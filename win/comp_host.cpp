@@ -176,7 +176,9 @@ float g_shadow = 1.0f;
 
 // Auto-hide / menu state (E-02, A-07, A-09).
 bool g_bar_visible = true;
-int g_menu_state[9] = {0, 0, 0, 1, 0, 0, 1, 1, 1};
+// 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
+// 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05).
+int g_menu_state[12] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1400,6 +1402,33 @@ __declspec(dllexport) void tb_set_xoff(float dip) {
 // Show desktop toggle (X-02): minimize visible group windows, or restore the ones we hid.
 __declspec(dllexport) int32_t tb_show_desktop() { return tbenum::show_desktop(); }
 
+// Atomic settings write (F-05): temp file + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)
+// so a crash mid-save never leaves a half-written settings.json.
+__declspec(dllexport) int32_t tb_write_atomic(const uint8_t* path, size_t path_len, const uint8_t* data, size_t data_len) {
+    if (!path || path_len == 0) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(path), static_cast<int>(path_len), nullptr, 0);
+    if (wlen <= 0) return 0;
+    std::wstring dst(static_cast<size_t>(wlen), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(path), static_cast<int>(path_len), dst.data(), wlen) != wlen) return 0;
+    std::wstring tmp = dst + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD wrote = 0;
+    BOOL ok = TRUE;
+    if (data_len > 0) ok = WriteFile(h, data, static_cast<DWORD>(data_len), &wrote, nullptr);
+    if (ok) ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || (data_len > 0 && wrote != static_cast<DWORD>(data_len))) {
+        DeleteFileW(tmp.c_str());
+        return 0;
+    }
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return 0;
+    }
+    return 1;
+}
+
 __declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
     if (index < 0 || index >= TB_MAX_SURFACES) return;
     TbSurfSpec old = g_spec[index];
@@ -1638,7 +1667,7 @@ __declspec(dllexport) void tb_set_bar_visible(int32_t visible) {
 
 __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
                                              int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
-                                             int32_t show_apps) {
+                                             int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1648,6 +1677,9 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[6] = show_clock;
     g_menu_state[7] = h24;
     g_menu_state[8] = show_apps;
+    g_menu_state[9] = show_desk;
+    g_menu_state[10] = radius;
+    g_menu_state[11] = gap;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1721,6 +1753,19 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
         AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
+        HMENU mr = CreatePopupMenu();
+        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 0 ? MF_CHECKED : MF_UNCHECKED), 170, L"自动（整颗胶囊）");
+        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 8 ? MF_CHECKED : MF_UNCHECKED), 171, L"小圆角 8");
+        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 14 ? MF_CHECKED : MF_UNCHECKED), 172, L"中圆角 14");
+        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 20 ? MF_CHECKED : MF_UNCHECKED), 173, L"大圆角 20");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mr), L"圆角");
+        HMENU mg = CreatePopupMenu();
+        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 0 ? MF_CHECKED : MF_UNCHECKED), 175, L"紧凑 0");
+        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 4 ? MF_CHECKED : MF_UNCHECKED), 176, L"标准 4");
+        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 8 ? MF_CHECKED : MF_UNCHECKED), 177, L"宽松 8");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mg), L"图标间距");
     }
     HWND owner = g_hwnd;
     if (owner) {
