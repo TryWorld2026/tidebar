@@ -2,7 +2,7 @@
 
 A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / WinRT Compositor / Direct2D shim.
 
-> **Current milestone: M0 — glass skeleton.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, and three switchable presets: **LiquidGlass** (default), **CalmGlass**, **Blood**.
+> **Current milestone: M1 — S2 interaction slice.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock, 4 size tiers, bottom/top placement, auto-hide, and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
 
 | LiquidGlass (default) | CalmGlass | Blood |
 | --- | --- | --- |
@@ -86,6 +86,9 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | Click the clock capsule | Cycles presets LiquidGlass → CalmGlass → Blood |
 | Mouse wheel over the clock | Toggles 12h / 24h |
 | Right-click the clock capsule | Quits Tidebar cleanly (exit code 0) |
+| Left-drag an app icon | Reorders slots across groups with live spring reflow; drop commits `order` to settings |
+| Right-click an app icon | Native menu: Activate / New instance / Close window / Pin–Unpin (checked) / Open file location |
+| Right-click the capsule gap | Dock menu: preset, material, appearance, auto-hide, size, position, show clock, 24-hour clock, open settings folder, quit |
 | Capsule gap / outer margins | Click-through: `WindowFromPoint` returns what is underneath |
 
 ### Flags
@@ -94,16 +97,25 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | --- | --- |
 | *(none)* | LiquidGlass dark |
 | `--light` | LiquidGlass light |
-| `--preset=1` | CalmGlass |
-| `--preset=2` | Blood |
-| `--middle=close` | Middle-click closes the window instead of opening a new instance |
-| `--middle=cycle` | Middle-click cycles the group's windows |
+| `--preset=0..2` | 0 LiquidGlass, 1 CalmGlass, 2 Blood |
+| `--material=live\|wallpaper\|solid` (or `0..2`) | Overview material |
+| `--size=0..3` | Size tier 1..4 (default 2) |
+| `--top` / `--bottom` | Dock at screen top / bottom |
+| `--autohide=on\|off` | Auto-hide enabled / disabled |
+| `--strength=low\|mid\|high` | Surface opacity 0.42 / 0.64 / 0.84 |
+| `--light` / `--dark` | Force light / dark appearance (default follows system) |
+| `--clock` / `--no-clock`, `--24h` / `--12h` | Clock capsule visibility and format |
+| `--accent=auto\|indigo` | Accent source (Windows accent or Indigo) |
+| `--middle=new\|close\|cycle` | Middle-click action |
+| `--reset` | Ignore saved `settings.json` for this launch (CLI flags still apply) |
 
 ## Verified checks (Windows 11, 2560×1600 @ 150% DPI)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 18 / 18 passed, 0 lint findings, 0 dead |
+| Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 22 / 22 passed, 0 lint findings, 0 dead |
+| M1 S2 live functional suite | `python E:/tmp/tbcap/s2func.py` (stripes + dummy windows) | 27 / 27 PASS — menus, persistence, size, position, auto-hide, pin, drag reorder, `--reset` |
+| M1 S2 captures | `docs/verify/m1/s2-*.png` | 11 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
 | M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |
 | License check | `python tools/check-license.py` | PASS |

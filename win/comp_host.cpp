@@ -39,6 +39,8 @@
 #include <d2d1effects.h>
 #include <wincodec.h>
 #include <objbase.h>
+#include <shlobj.h>
+#include <shellapi.h>
 
 #include <version>
 #ifdef __cpp_lib_format
@@ -170,6 +172,26 @@ uint32_t g_r0 = 0x40FFFFFF, g_r1 = 0x13FFFFFF;
 uint32_t g_solid = 0xE61A1B22;
 uint32_t g_acrylic = 0x7818100E;
 float g_shadow = 1.0f;
+
+// Auto-hide / menu state (E-02, A-07, A-09).
+bool g_bar_visible = true;
+int g_menu_state[8] = {0, 0, 0, 1, 0, 0, 1, 1};
+
+std::wstring settings_dir() {
+    std::wstring out;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)) && p) {
+        out = p;
+        CoTaskMemFree(p);
+    }
+    if (out.empty()) {
+        wchar_t buf[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+        if (n > 0) out.assign(buf, n);
+    }
+    if (!out.empty()) out += L"\\Tidebar";
+    return out;
+}
 
 HANDLE g_single_mutex = nullptr;
 HRESULT g_last_hr = S_OK;
@@ -784,6 +806,7 @@ void update_shadow_visuals() {
 // Recompute monitor placement for the configured size/position and move both windows.
 void place_windows(bool rebuild_wp) {
     if (!g_hwnd) return;
+    if (!g_bar_visible) return;
     int pw = static_cast<int>(std::round(g_win_w_dip * g_scale));
     int ph = static_cast<int>(std::round(g_win_h_dip * g_scale));
     if (pw < 8) pw = 8;
@@ -1424,6 +1447,149 @@ __declspec(dllexport) int32_t tb_group_action(int32_t index, int32_t action) {
     int r = tbenum::action(index, action);
     g_dirty_flag = true;
     return r;
+}
+
+__declspec(dllexport) int32_t tb_group_move(int32_t from, int32_t to) {
+    int r = tbenum::move(from, to);
+    g_dirty_flag = true;
+    return r;
+}
+
+__declspec(dllexport) int32_t tb_group_key_hash(int32_t index) { return tbenum::key_hash(index); }
+__declspec(dllexport) int32_t tb_group_pinned(int32_t index) { return tbenum::pinned(index); }
+
+__declspec(dllexport) int32_t tb_group_set_pin(int32_t index, int32_t on) {
+    int r = tbenum::set_pin(index, on != 0);
+    g_dirty_flag = true;
+    return r;
+}
+
+__declspec(dllexport) int32_t tb_open_settings_folder() {
+    std::wstring d = settings_dir();
+    if (d.empty()) return 0;
+    CreateDirectoryW(d.c_str(), nullptr);
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(r) > 32 ? 1 : 0;
+}
+
+// 1 when the cursor is over the bar (expanded by margin_dip) or on the work-area edge
+// where the bar lives; drives the Blood-side auto-hide state machine (A-09).
+__declspec(dllexport) int32_t tb_autohide_probe(float margin_dip) {
+    if (!g_hwnd) return 0;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return 0;
+    RECT rc{};
+    if (!GetWindowRect(g_hwnd, &rc)) return 0;
+    int pad = static_cast<int>(std::lround((margin_dip > 0.0f ? margin_dip : 8.0f) * g_scale));
+    if (pt.x >= rc.left - pad && pt.x <= rc.right + pad && pt.y >= rc.top - pad && pt.y <= rc.bottom + pad) return 1;
+    HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return 0;
+    int band = static_cast<int>(std::lround((g_win_margin_dip + 12.0f) * g_scale));
+    if (band < 8) band = 8;
+    if (pt.x < mi.rcWork.left || pt.x > mi.rcWork.right) return 0;
+    if (g_win_pos == 1) return pt.y <= mi.rcWork.top + band ? 1 : 0;
+    return pt.y >= mi.rcWork.bottom - band ? 1 : 0;
+}
+
+__declspec(dllexport) void tb_set_bar_visible(int32_t visible) {
+    bool v = visible != 0;
+    if (v == g_bar_visible) return;
+    g_bar_visible = v;
+    if (!g_inited || !g_hwnd) return;
+    if (!v) {
+        ShowWindow(g_hwnd, SW_HIDE);
+        if (g_back) ShowWindow(g_back, SW_HIDE);
+        g_dirty_flag = true;
+        return;
+    }
+    place_windows(true);
+    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    if (g_back) ShowWindow(g_back, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (g_back) SetWindowPos(g_back, g_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_dirty_flag = true;
+}
+
+__declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
+                                             int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24) {
+    g_menu_state[0] = preset;
+    g_menu_state[1] = dark;
+    g_menu_state[2] = material;
+    g_menu_state[3] = tier;
+    g_menu_state[4] = pos;
+    g_menu_state[5] = autohide;
+    g_menu_state[6] = show_clock;
+    g_menu_state[7] = h24;
+}
+
+// Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
+// Returns the chosen command id (0 when dismissed). See bridge.blood / main.blood for ids.
+__declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
+    HMENU m = CreatePopupMenu();
+    if (!m) return 0;
+    if (kind == 1) {
+        bool pin = tbenum::pinned(index) != 0;
+        AppendMenuW(m, MF_STRING, 200, L"激活 / 最小化");
+        AppendMenuW(m, MF_STRING, 201, L"新建实例");
+        AppendMenuW(m, MF_STRING, 202, L"关闭窗口");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (pin ? MF_CHECKED : MF_UNCHECKED), 210, pin ? L"取消固定" : L"固定到前端");
+        AppendMenuW(m, MF_STRING, 211, L"打开文件所在位置");
+    } else {
+        HMENU mp = CreatePopupMenu();
+        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 0 ? MF_CHECKED : MF_UNCHECKED), 100, L"Liquid Glass（实时模糊）");
+        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 1 ? MF_CHECKED : MF_UNCHECKED), 101, L"Calm Glass（低饱和）");
+        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 2 ? MF_CHECKED : MF_UNCHECKED), 102, L"Blood（暗红脉冲）");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mp), L"预设");
+        HMENU mm = CreatePopupMenu();
+        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 0 ? MF_CHECKED : MF_UNCHECKED), 110, L"Live 实时模糊");
+        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 1 ? MF_CHECKED : MF_UNCHECKED), 111, L"Wallpaper 壁纸采样");
+        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 2 ? MF_CHECKED : MF_UNCHECKED), 112, L"Solid 纯色");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mm), L"材质");
+        HMENU md = CreatePopupMenu();
+        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 0 ? MF_CHECKED : MF_UNCHECKED), 125, L"跟随系统");
+        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 1 ? MF_CHECKED : MF_UNCHECKED), 126, L"深色");
+        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 2 ? MF_CHECKED : MF_UNCHECKED), 127, L"浅色");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(md), L"外观");
+        AppendMenuW(m, MF_STRING | (g_menu_state[5] ? MF_CHECKED : MF_UNCHECKED), 121, L"自动隐藏");
+        HMENU ms = CreatePopupMenu();
+        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 0 ? MF_CHECKED : MF_UNCHECKED), 130, L"紧凑");
+        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 1 ? MF_CHECKED : MF_UNCHECKED), 131, L"标准");
+        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 2 ? MF_CHECKED : MF_UNCHECKED), 132, L"舒展");
+        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 3 ? MF_CHECKED : MF_UNCHECKED), 133, L"大号");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(ms), L"尺寸");
+        HMENU mpos = CreatePopupMenu();
+        AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 0 ? MF_CHECKED : MF_UNCHECKED), 140, L"底部");
+        AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 1 ? MF_CHECKED : MF_UNCHECKED), 141, L"顶部");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpos), L"位置");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
+        AppendMenuW(m, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
+        AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
+    }
+    HWND owner = g_hwnd;
+    if (owner) {
+        // Bring the owner to the foreground so the popup does not dismiss itself on the
+        // first click (foreground lock workaround used by tray-icon menus).
+        HWND fg = GetForegroundWindow();
+        DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD my_tid = GetCurrentThreadId();
+        bool attached = false;
+        if (fg_tid && fg_tid != my_tid) attached = AttachThreadInput(my_tid, fg_tid, TRUE) != 0;
+        SetForegroundWindow(owner);
+        BringWindowToTop(owner);
+        if (attached) AttachThreadInput(my_tid, fg_tid, FALSE);
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    int cmd = static_cast<int>(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, owner, nullptr));
+    if (owner) PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    return cmd;
 }
 
 __declspec(dllexport) void tb_draw_begin() {

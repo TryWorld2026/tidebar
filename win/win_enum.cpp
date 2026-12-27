@@ -8,6 +8,7 @@
 #include <propkey.h>
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@ struct Group {
     int flags = 0;
     HICON hIcon = nullptr;
     bool iconOwned = false;
+    bool pinned = false;
 };
 
 std::vector<Group> g_groups;
@@ -232,6 +234,7 @@ int refresh() {
     for (size_t pi = 0; pi < g_groups.size() && static_cast<int>(next.size()) < TB_MAX_GROUPS; ++pi) {
         for (auto& f : found) {
             if (!f.key.empty() && f.key == g_groups[pi].key) {
+                f.pinned = g_groups[pi].pinned;
                 next.push_back(f);
                 f.key.clear();
                 break;
@@ -240,10 +243,13 @@ int refresh() {
     }
     for (auto& f : found) {
         if (!f.key.empty() && static_cast<int>(next.size()) < TB_MAX_GROUPS) {
+            f.pinned = false;
             next.push_back(f);
             f.key.clear();
         }
     }
+    // Pinned groups always occupy the front block of the dock, in their pin order.
+    std::stable_partition(next.begin(), next.end(), [](const Group& g) { return g.pinned; });
 
     HWND fg = GetForegroundWindow();
     HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
@@ -314,6 +320,14 @@ int action(int index, int act) {
     const Group& g = g_groups[index];
     if (g.count == 0) return 0;
 
+    if (act == 6) return launch_new_instance(g) ? 1 : 0;
+    if (act == 7) {
+        if (g.exe.empty()) return 0;
+        std::wstring args = L"/select,\"" + g.exe + L"\"";
+        HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(r) > 32 ? 1 : 0;
+    }
+
     if (act == 1) {
         HWND fg = GetForegroundWindow();
         if (fg && hwnd_in_group(g, fg)) {
@@ -360,6 +374,63 @@ int action(int index, int act) {
 
 void set_middle_mode(int mode) {
     g_middle_mode = (mode < 0 || mode > 2) ? 0 : mode;
+}
+
+// Stable 32-bit FNV-1a hash of the group key, used by the Blood settings store (E-02).
+int key_hash(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    uint32_t h = 2166136261u;
+    for (wchar_t c : g_groups[index].key) {
+        h ^= static_cast<uint32_t>(c & 0xFF);
+        h *= 16777619u;
+        h ^= static_cast<uint32_t>((c >> 8) & 0xFF);
+        h *= 16777619u;
+    }
+    return static_cast<int>(h);
+}
+
+int pinned(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    return g_groups[index].pinned ? 1 : 0;
+}
+
+// Pin moves a group to the end of the pinned block; unpin moves it to the front of the rest.
+int set_pin(int index, bool on) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    if (g_groups[index].pinned == on) return 1;
+    Group g = g_groups[index];
+    g.pinned = on;
+    g_groups.erase(g_groups.begin() + index);
+    size_t insert = 0;
+    while (insert < g_groups.size() && g_groups[insert].pinned) ++insert;
+    g_groups.insert(g_groups.begin() + insert, g);
+    ++g_epoch;
+    return 1;
+}
+
+// Drag reorder: pinned groups may only move inside the pinned block and unpinned groups
+// inside the rest, so the front block invariant survives every move.
+int move(int from, int to) {
+    int sz = static_cast<int>(g_groups.size());
+    if (from < 0 || from >= sz) return 0;
+    if (to < 0) to = 0;
+    if (to >= sz) to = sz - 1;
+    int p = 0;
+    for (const auto& g : g_groups) {
+        if (g.pinned) ++p;
+    }
+    if (g_groups[from].pinned) {
+        if (to >= p) to = p - 1;
+        if (to < 0) to = 0;
+    } else {
+        if (to < p) to = p;
+    }
+    if (to == from) return 1;
+    Group g = g_groups[from];
+    g_groups.erase(g_groups.begin() + from);
+    g_groups.insert(g_groups.begin() + to, g);
+    ++g_epoch;
+    return 1;
 }
 
 int middle_mode() { return g_middle_mode; }

@@ -33,11 +33,13 @@ bool handle_mouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, float scale, int64_
         case WM_LBUTTONDOWN: {
             int32_t idown = 0;
             SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            SetCapture(hwnd); // keep receiving WM_MOUSEMOVE outside the window while dragging
             tbhost::push_event(1, dip_x(lp), dip_y(lp), 0);
             (void)idown;
             return true;
         }
         case WM_LBUTTONUP:
+            if (GetCapture() == hwnd) ReleaseCapture();
             tbhost::push_event(2, dip_x(lp), dip_y(lp), 0);
             return true;
         case WM_MBUTTONUP:
