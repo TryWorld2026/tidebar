@@ -1,5 +1,8 @@
-// PRD §5.2.5 / M0 gate: Tidebar.exe must import no VCRUNTIME140*.dll or MSVCP140.dll.
-// PRD-ID: A-01, A-02, F-04
+// PRD-ID: A-01, A-02, X-02, F-04
+// Windows.UI.Composition host: glass surface table, DComp materials (Live acrylic / blurred wallpaper / solid),
+// per-surface content atlas, drop-shadow companion window, DPI scaling and window region.
+//
+// M0 gate: Tidebar.exe must import no VCRUNTIME140*.dll or MSVCP140.dll.
 // MSVC headers emit /DEFAULTLIB:msvcprt.lib (dynamic C++ stdlib -> MSVCP140.dll) and
 // /DEFAULTLIB:vcruntime.lib (DLL import lib -> VCRUNTIME140.dll) into .drectve.
 // Suppress those two defaultlibs, provide libvcruntime.lib (pure static EH/mem runtime)
@@ -21,9 +24,6 @@
 #include <algorithm>
 #include <memory>
 #include <string>
-// <chrono>'s C++20 block pulls <format>/<sstream>/<locale> (and tzdb from MSVCP140.dll);
-// Tidebar only uses C++17 chrono::steady_clock/time_point. Include C++20 <xutility>/<string>
-// normally FIRST, then include <chrono>'s C++17 body so C++20 concept helpers exist.
 #pragma push_macro("_HAS_CXX20")
 #undef _HAS_CXX20
 #define _HAS_CXX20 0
@@ -37,6 +37,8 @@
 #include <dxgi1_2.h>
 #include <d2d1.h>
 #include <d2d1effects.h>
+#include <wincodec.h>
+#include <objbase.h>
 
 #include <version>
 #ifdef __cpp_lib_format
@@ -56,7 +58,6 @@
 #include <windows.ui.composition.h>
 
 #include <cmath>
-#include <string>
 #include <vector>
 #include <utility>
 #include <cstdlib>
@@ -65,7 +66,6 @@ extern "C" {
 [[noreturn]] void __cdecl crtimpl_xlength_error(const char*) { ExitProcess(3); }
 [[noreturn]] void __cdecl crtimpl_xout_of_range(const char*) { ExitProcess(3); }
 
-// Local scalar/wchar search primitives normally pulled from MSVCP140.dll (msvcprt.lib).
 const void* __stdcall __std_find_last_trivial_2(const void* f, const void* l, uint16_t v) noexcept {
     const uint16_t* p = static_cast<const uint16_t*>(l);
     const uint16_t* b = static_cast<const uint16_t*>(f);
@@ -89,7 +89,6 @@ namespace std {
 [[noreturn]] void __cdecl _Xbad_alloc() { ExitProcess(3); }
 }
 
-// Manual declaration avoids <DispatcherQueue.h> IReference header collision under MinGW.
 extern "C" {
 struct TbDqOpts { unsigned long dwSize; int threadType; int apartmentType; };
 __declspec(dllimport) long __stdcall CreateDispatcherQueueController(TbDqOpts, void**);
@@ -103,44 +102,41 @@ using namespace winrt::Windows::UI::Composition;
 namespace {
 
 constexpr wchar_t kWndClass[] = L"TidebarGlassWnd";
+constexpr wchar_t kBackClass[] = L"TidebarShadowWnd";
 constexpr wchar_t kWndTitle[] = L"Tidebar";
-constexpr float TB_GAP_DIP = 16.0f;
-constexpr float TB_RIGHT_PAD_DIP = 24.0f;
 constexpr int DQTYPE_THREAD_CURRENT = 2;
 constexpr int DQTAT_COM_NONE = 0;
-// Glass island visual tree (island composition model after Smooth `compose` glass.rs, MIT/Apache-2.0):
-// Live sibling-window blur comes from DWM SetWindowCompositionAttribute Acrylic on the HWND
-// (clipped to rounded capsules by SetWindowRgn and hit-tested by WM_NCHITTEST), because on Windows 11
-// CreateHostBackdropBrush only samples the desktop wallpaper, not sibling app windows.
-// root ├── shadow (CompositionNineGridBrush SpriteVisual)
-//      ├── body (ContainerVisual, GeometricClip of rounded rect geometry g)
-//      │    ├── backdrop (transparent SpriteVisual, lets DWM Acrylic pass through)
-//      │    ├── tint (CompositionLinearGradientBrush)
-//      │    └── content (ContainerVisual holding D2D drawing surface for icons/text)
-//      ├── rim (ShapeVisual, 1px gradient stroke)
-//      └── above (ContainerVisual)
-struct Island {
-    CompositionPropertySet props{nullptr};
+
+// Surface visual tree (island composition model after Smooth `compose` glass.rs, MIT/Apache-2.0):
+// Live sibling-window blur comes from DWM SWCA Acrylic on the HWND (clipped to rounded surfaces by
+// SetWindowRgn and hit-tested by WM_NCHITTEST); Wallpaper/Solid materials swap the backdrop brush.
+// root (ContainerVisual, clipped to content of the window)
+//   └── surface (ContainerVisual, per-surface visibility)
+//        ├── body (ContainerVisual, GeometricClip of rounded rect geo)
+//        │    ├── backdrop (SpriteVisual: transparent | blurred wallpaper | solid)
+//        │    ├── tint (SpriteVisual, linear gradient)
+//        │    └── content (ContainerVisual holding D2D drawing surface)
+//        └── rim (ShapeVisual, 1px gradient stroke)
+// Shadows live in the companion back window (behind the glass window, click-through).
+struct Surface {
     ContainerVisual root{nullptr};
     ContainerVisual body{nullptr};
     ContainerVisual content{nullptr};
-    ContainerVisual above{nullptr};
     CompositionRoundedRectangleGeometry geo{nullptr};
+    CompositionRoundedRectangleGeometry rimGeo{nullptr};
     ShapeVisual rim{nullptr};
     CompositionSpriteShape rimShape{nullptr};
-    SpriteVisual shadow{nullptr};
     SpriteVisual backdrop{nullptr};
     SpriteVisual tint{nullptr};
-    SpriteVisual surfaceVisual{nullptr};
     CompositionLinearGradientBrush tintBrush{nullptr};
     CompositionLinearGradientBrush rimBrush{nullptr};
+    SpriteVisual surfaceVisual{nullptr};
     CompositionDrawingSurface surf{nullptr};
     CompositionSurfaceBrush surfBrush{nullptr};
     ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop* interop{nullptr};
 
-    float base_w_dip = 0.0f;
-    int last_surf_w = 0;
-    int last_surf_h = 0;
+    int surf_w = 16;
+    int surf_h = 16;
     float draw_off_x = 0.0f;
     float draw_off_y = 0.0f;
 
@@ -152,37 +148,63 @@ struct Island {
 bool g_inited = false;
 bool g_open = false;
 HWND g_hwnd = nullptr;
+HWND g_back = nullptr;
 int g_dpi = 96;
 float g_scale = 1.0f;
-float g_app_w = 40.0f + 66.0f;
-float g_clock_x = 40.0f + g_app_w + TB_GAP_DIP;
-float g_bar_w = g_clock_x + TB_CLOCK_CAP_W + TB_RIGHT_PAD_DIP;
+
+float g_win_w_dip = 700.0f;
+float g_win_h_dip = 170.0f;
+int g_win_pos = 0; // 0 = bottom edge, 1 = top edge
+float g_win_margin_dip = 12.0f;
+
+TbSurfSpec g_spec[TB_MAX_SURFACES];
+bool g_region_dirty = true;
 bool g_dirty_flag = true;
-int g_use_24h = 1;
-int g_cur_dark = 1;
-int g_cur_preset = 0;
-int g_hover_apps = -1;
-int g_hover_clk = -1;
-int g_last_shadow_r = -1;
+
+// Style state pushed by Blood.
+int g_preset = 0;
+int g_dark = 1;
+int g_material = 0; // 0 Live, 1 Wallpaper, 2 Solid
+uint32_t g_t0 = 0x8C222A3C, g_t1 = 0x900E1420;
+uint32_t g_r0 = 0x40FFFFFF, g_r1 = 0x13FFFFFF;
+uint32_t g_solid = 0xE61A1B22;
+uint32_t g_acrylic = 0x7818100E;
+float g_shadow = 1.0f;
+
 HANDLE g_single_mutex = nullptr;
 HRESULT g_last_hr = S_OK;
-
-uint32_t g_pal_t0 = 0x22203048, g_pal_t1 = 0x340E1424, g_pal_r0 = 0x7CFFFFFF, g_pal_r1 = 0x2EFFFFFF;
-float g_pal_sat = 1.55f;
 
 void* g_dq = nullptr;
 Compositor g_comp{nullptr};
 winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget g_dt{nullptr};
+winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget g_backDt{nullptr};
 ContainerVisual g_rootVisual{nullptr};
+ContainerVisual g_backRoot{nullptr};
 CompositionGraphicsDevice g_gfx{nullptr};
 CompositionNineGridBrush g_nineBrush{nullptr};
+CompositionColorBrush g_transparentBrush{nullptr};
+CompositionColorBrush g_solidBrush{nullptr};
+CompositionSurfaceBrush g_wpBrush{nullptr};
+SpriteVisual g_shadowVis[TB_MAX_SURFACES]{
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 ID3D11Device* g_d3d = nullptr;
 IDXGIDevice* g_dxgi = nullptr;
 ID2D1Device* g_d2d = nullptr;
 IDWriteFactory* g_dw = nullptr;
 
-Island g_islands[2];
+Surface g_surfaces[TB_MAX_SURFACES];
+
+// Wallpaper sampling (48x27 blurred sample grid + a small blurred backdrop surface).
+uint8_t g_wpPixels[TB_WP_W * TB_WP_H * 4]{};
+bool g_wpSampled = false;
+std::wstring g_wpPath;
+uint64_t g_wpStamp = 0;
+bool g_wpSurfReady = false;
+CompositionDrawingSurface g_wpSurf{nullptr};
+ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop* g_wpInterop = nullptr;
+int g_wpSurfW = 0;
+int g_wpSurfH = 0;
 
 } // namespace
 
@@ -201,70 +223,15 @@ winrt::Windows::UI::Color color_of(uint32_t argb) {
         static_cast<uint8_t>(argb & 0xFF)};
 }
 
-ExpressionAnimation make_expr(CompositionPropertySet const& props, std::wstring const& code) {
-    auto ea = g_comp.CreateExpressionAnimation(hstring(code));
-    ea.SetReferenceParameter(L"g", props);
-    return ea;
-}
-
-void set_prop_scalar(CompositionPropertySet const& props, wchar_t const* name, float target, float damping, int period_ms, bool animate) {
-    if (!props) return;
-    if (animate) {
-        auto sp = g_comp.CreateSpringScalarAnimation();
-        sp.DampingRatio(damping);
-        sp.Period(TimeSpan{static_cast<int64_t>(period_ms) * 10000LL});
-        sp.FinalValue(box_value(target).as<IReference<float>>());
-        props.StartAnimation(name, sp);
-    } else {
-        props.StopAnimation(name);
-        props.InsertScalar(name, target);
-    }
-}
-
 float shadow_reach_px() {
-    float r = std::round(13.0f * g_scale);
-    return r < 10.0f ? 10.0f : r;
-}
-
-void bind_shadow_exprs(Island& L) {
-    float R = shadow_reach_px();
-    int R_i = static_cast<int>(std::lround(R));
-    int DY_i = static_cast<int>(std::lround(R * 0.30f));
-    int twoR = R_i * 2;
-    auto wi = [](int v) -> std::wstring {
-        wchar_t b[24];
-        int k = 0;
-        unsigned int u = static_cast<unsigned int>(v < 0 ? -v : v);
-        if (u == 0) b[k++] = L'0';
-        wchar_t tmp[16];
-        int t = 0;
-        while (u > 0 && t < 16) { tmp[t++] = static_cast<wchar_t>(L'0' + (u % 10)); u /= 10; }
-        if (v < 0) b[k++] = L'-';
-        while (t > 0) b[k++] = tmp[--t];
-        b[k] = L'\0';
-        return std::wstring(b);
-    };
-    std::wstring offExpr = L"Vector3(g.px - g.w * g.ax - ";
-    offExpr.append(wi(R_i));
-    offExpr.append(L", g.py - g.h * g.ay - ");
-    offExpr.append(wi(R_i));
-    offExpr.append(L" + ");
-    offExpr.append(wi(DY_i));
-    offExpr.append(L", 0)");
-    std::wstring sizeExpr = L"Vector2(g.w + ";
-    sizeExpr.append(wi(twoR));
-    sizeExpr.append(L", g.h + ");
-    sizeExpr.append(wi(twoR));
-    sizeExpr.append(L")");
-    L.shadow.StartAnimation(L"Offset", make_expr(L.props, offExpr));
-    L.shadow.StartAnimation(L"Size", make_expr(L.props, sizeExpr));
-    if (g_nineBrush) L.shadow.Brush(g_nineBrush);
+    float r = std::round(34.0f * g_scale);
+    return r < 12.0f ? 12.0f : r;
 }
 
 CompositionNineGridBrush build_shadow_brush() {
     float R = shadow_reach_px();
-    float corner = std::round(10.0f * g_scale);
-    int inset = static_cast<int>(R) + static_cast<int>(corner);
+    float corner = std::round(22.0f * g_scale);
+    int inset = static_cast<int>(std::lround(R + corner));
     int n = inset * 2 + 2;
 
     auto surf = g_gfx.CreateDrawingSurface(
@@ -333,12 +300,11 @@ CompositionNineGridBrush build_shadow_brush() {
     auto nine = g_comp.CreateNineGridBrush();
     nine.SetInsets(static_cast<float>(inset));
     nine.Source(sb);
-    g_last_shadow_r = static_cast<int>(std::lround(R));
     return nine;
 }
 
-// WCA_ACCENT_POLICY (undocumented DWM attribute 19, public user32 entry point used by Explorer/WinUI):
-// AccentState 4 = AcrylicBlurBehind (blurs live sibling windows AND wallpaper, unlike HostBackdropBrush).
+// WCA_ACCENT_POLICY (DWM attribute 19, public user32 entry point used by Explorer/WinUI):
+// AccentState 4 = AcrylicBlurBehind (blurs live sibling windows AND wallpaper).
 struct TbAccentPolicy { int AccentState; int AccentFlags; uint32_t GradientColor; int AnimationId; };
 struct TbWinCompAttrData { int Attribute; void* Data; unsigned long SizeOfData; };
 typedef BOOL (WINAPI* TbSetWCA)(HWND, TbWinCompAttrData*);
@@ -352,108 +318,378 @@ void set_acrylic_backdrop(int accent_state, uint32_t abgr) {
         if (u32) setWca = reinterpret_cast<TbSetWCA>(GetProcAddress(u32, "SetWindowCompositionAttribute"));
     }
     if (!setWca || !g_hwnd) return;
-    TbAccentPolicy p{accent_state, 0, accent_state == 4 ? abgr : 0u, 0};
+    uint32_t wca_color = (abgr & 0xFF00FF00u) | ((abgr & 0x000000FFu) << 16) | ((abgr >> 16) & 0x000000FFu);
+    TbAccentPolicy p{accent_state, 0, accent_state == 4 ? wca_color : 0u, 0};
     TbWinCompAttrData d{19, &p, static_cast<unsigned long>(sizeof(p))};
     setWca(g_hwnd, &d);
 }
 
-void apply_accent_preset() {
-    if (g_cur_dark != 0) {
-        if (g_cur_preset == 1) {
-            // CalmGlass dark: low-saturation cool slate frost (distinct from clear LiquidGlass).
-            set_acrylic_backdrop(4, (0xAAu << 24) | (0x2Cu << 16) | (0x26u << 8) | 0x22u);
-        } else if (g_cur_preset == 2) {
-            // Blood dark: smoked ruby/amber warmth with deeper glass base.
-            uint32_t base = (0xA6u << 24) | (0x26u << 16) | (0x14u << 8) | 0x62u;
-            set_acrylic_backdrop(4, base);
-        } else {
-            // LiquidGlass dark (PRD §9 default): clean frosted glass with strong text legibility.
-            set_acrylic_backdrop(4, (0x78u << 24) | (0x18u << 16) | (0x12u << 8) | 0x0Eu);
+// ---------- Wallpaper sampling (WIC) ----------
+
+std::wstring query_wallpaper_path() {
+    wchar_t buf[MAX_PATH * 4]{};
+    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, static_cast<UINT>(MAX_PATH * 4 - 1), buf, 0) && buf[0]) {
+        return buf;
+    }
+    return L"";
+}
+
+uint64_t file_stamp(const std::wstring& p) {
+    if (p.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    uint64_t t = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    uint64_t s = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    return t ^ (s << 7);
+}
+
+void fill_solid_wallpaper() {
+    COLORREF c = GetSysColor(COLOR_DESKTOP);
+    uint8_t r = static_cast<uint8_t>(GetRValue(c));
+    uint8_t g = static_cast<uint8_t>(GetGValue(c));
+    uint8_t b = static_cast<uint8_t>(GetBValue(c));
+    if (r == 0 && g == 0 && b == 0) { r = 0x20; g = 0x26; b = 0x3a; }
+    for (int i = 0; i < TB_WP_W * TB_WP_H; ++i) {
+        g_wpPixels[i * 4 + 0] = r;
+        g_wpPixels[i * 4 + 1] = g;
+        g_wpPixels[i * 4 + 2] = b;
+        g_wpPixels[i * 4 + 3] = 255;
+    }
+}
+
+bool load_wallpaper_samples(const std::wstring& path) {
+    if (path.empty()) return false;
+    IWICImagingFactory* fac = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    if (FAILED(hr) || !fac) {
+        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    }
+    if (FAILED(hr) || !fac) return false;
+
+    bool ok = false;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    if (SUCCEEDED(fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                 WICDecodeMetadataCacheOnDemand, &dec)) && dec &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) && frame &&
+        SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+        SUCCEEDED(scaler->Initialize(frame, TB_WP_W, TB_WP_H, WICBitmapInterpolationModeFant)) &&
+        SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+        SUCCEEDED(conv->Initialize(scaler, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                   nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        std::vector<uint8_t> tmp(static_cast<size_t>(TB_WP_W * TB_WP_H * 4), 0);
+        UINT cb = static_cast<UINT>(tmp.size());
+        if (SUCCEEDED(conv->CopyPixels(nullptr, TB_WP_W * 4, cb, tmp.data()))) {
+            for (int i = 0; i < TB_WP_W * TB_WP_H; ++i) {
+                g_wpPixels[i * 4 + 0] = tmp[i * 4 + 2];
+                g_wpPixels[i * 4 + 1] = tmp[i * 4 + 1];
+                g_wpPixels[i * 4 + 2] = tmp[i * 4 + 0];
+                g_wpPixels[i * 4 + 3] = 255;
+            }
+            ok = true;
         }
-    } else {
-        if (g_cur_preset == 1) {
-            set_acrylic_backdrop(4, (0x9Cu << 24) | (0xFAu << 16) | (0xF6u << 8) | 0xF4u);
-        } else if (g_cur_preset == 2) {
-            set_acrylic_backdrop(4, (0xA0u << 24) | (0xF0u << 16) | (0xECu << 8) | 0xFFu);
-        } else {
-            set_acrylic_backdrop(4, (0x98u << 24) | (0xFCu << 16) | (0xF6u << 8) | 0xF2u);
+    }
+    if (conv) conv->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    fac->Release();
+    return ok;
+}
+
+void sample_wallpaper(bool force) {
+    std::wstring path = query_wallpaper_path();
+    uint64_t stamp = file_stamp(path);
+    if (!force && g_wpSampled && path == g_wpPath && stamp == g_wpStamp) return;
+    g_wpSampled = true;
+    g_wpPath = path;
+    g_wpStamp = stamp;
+    if (!load_wallpaper_samples(path)) fill_solid_wallpaper();
+}
+
+void refresh_wallpaper_samples() {
+    sample_wallpaper(true);
+}
+
+// Separable box blur over the 48x27 sample grid; 3 passes approximate a soft gaussian.
+void blur_samples(std::vector<float>& rgb) {
+    const int W = TB_WP_W;
+    const int H = TB_WP_H;
+    const int R = 3;
+    std::vector<float> tmp(rgb.size(), 0.0f);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                int cnt = 0;
+                for (int k = -R; k <= R; ++k) {
+                    int xx = x + k;
+                    if (xx < 0) xx = 0;
+                    if (xx >= W) xx = W - 1;
+                    size_t o = static_cast<size_t>((y * W + xx) * 3);
+                    sr += rgb[o]; sg += rgb[o + 1]; sb += rgb[o + 2];
+                    ++cnt;
+                }
+                size_t d = static_cast<size_t>((y * W + x) * 3);
+                tmp[d] = sr / static_cast<float>(cnt);
+                tmp[d + 1] = sg / static_cast<float>(cnt);
+                tmp[d + 2] = sb / static_cast<float>(cnt);
+            }
+        }
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                int cnt = 0;
+                for (int k = -R; k <= R; ++k) {
+                    int yy = y + k;
+                    if (yy < 0) yy = 0;
+                    if (yy >= H) yy = H - 1;
+                    size_t o = static_cast<size_t>((yy * W + x) * 3);
+                    sr += tmp[o]; sg += tmp[o + 1]; sb += tmp[o + 2];
+                    ++cnt;
+                }
+                size_t d = static_cast<size_t>((y * W + x) * 3);
+                rgb[d] = sr / static_cast<float>(cnt);
+                rgb[d + 1] = sg / static_cast<float>(cnt);
+                rgb[d + 2] = sb / static_cast<float>(cnt);
+            }
         }
     }
 }
 
-void apply_palette_values(uint32_t t0, uint32_t t1, uint32_t r0, uint32_t r1, float sat, int dark, int preset, int use_24h) {
-    g_pal_t0 = t0; g_pal_t1 = t1; g_pal_r0 = r0; g_pal_r1 = r1; g_pal_sat = sat;
-    g_cur_dark = dark; g_cur_preset = preset; g_use_24h = use_24h;
-
-    for (int i = 0; i < 2; ++i) {
-        Island& L = g_islands[i];
-        if (!L.tintBrush || !L.rimBrush) continue;
-        auto ts = L.tintBrush.ColorStops();
-        ts.GetAt(0).Color(color_of(t0));
-        ts.GetAt(1).Color(color_of(t1));
-        auto rs = L.rimBrush.ColorStops();
-        rs.GetAt(0).Color(color_of(r0));
-        rs.GetAt(1).Color(color_of(r1));
+void bilinear_sample(const std::vector<float>& rgb, float u, float v, float out[3]) {
+    float fx = u * static_cast<float>(TB_WP_W) - 0.5f;
+    float fy = v * static_cast<float>(TB_WP_H) - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > TB_WP_W - 1.0f) fx = TB_WP_W - 1.0f;
+    if (fy > TB_WP_H - 1.0f) fy = TB_WP_H - 1.0f;
+    int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+    int x1 = x0 + 1 < TB_WP_W ? x0 + 1 : x0;
+    int y1 = y0 + 1 < TB_WP_H ? y0 + 1 : y0;
+    float tx = fx - static_cast<float>(x0);
+    float ty = fy - static_cast<float>(y0);
+    for (int c = 0; c < 3; ++c) {
+        float a = rgb[static_cast<size_t>((y0 * TB_WP_W + x0) * 3 + c)];
+        float b = rgb[static_cast<size_t>((y0 * TB_WP_W + x1) * 3 + c)];
+        float cc = rgb[static_cast<size_t>((y1 * TB_WP_W + x0) * 3 + c)];
+        float d = rgb[static_cast<size_t>((y1 * TB_WP_W + x1) * 3 + c)];
+        out[c] = (a * (1.0f - tx) + b * tx) * (1.0f - ty) + (cc * (1.0f - tx) + d * tx) * ty;
     }
-    apply_accent_preset();
+}
+
+void rebuild_wallpaper_surface() {
+    if (!g_inited || !g_gfx || !g_hwnd || !g_d2d) return;
+    if (!g_wpSampled) sample_wallpaper(true);
+    RECT wr{};
+    GetWindowRect(g_hwnd, &wr);
+    int pw = wr.right - wr.left;
+    int ph = wr.bottom - wr.top;
+    if (pw < 16) pw = 16;
+    if (ph < 16) ph = 16;
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    GetMonitorInfoW(hm, &mi);
+    float monW = static_cast<float>(mi.rcMonitor.right - mi.rcMonitor.left);
+    float monH = static_cast<float>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    if (monW < 1.0f) monW = 1.0f;
+    if (monH < 1.0f) monH = 1.0f;
+
+    int sw = pw / 3;
+    int sh = ph / 3;
+    if (sw < 24) sw = 24;
+    if (sh < 8) sh = 8;
+    if (sw > 900) sw = 900;
+    if (sh > 600) sh = 600;
+
+    if (!g_wpBrush) {
+        g_wpBrush = g_comp.CreateSurfaceBrush();
+        g_wpBrush.Stretch(CompositionStretch::Fill);
+    }
+    if (!g_wpSurfReady || sw != g_wpSurfW || sh != g_wpSurfH) {
+        if (g_wpInterop) { g_wpInterop->Release(); g_wpInterop = nullptr; }
+        g_wpSurf = g_gfx.CreateDrawingSurface(
+            Size{static_cast<float>(sw), static_cast<float>(sh)},
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+        ((::IUnknown*)winrt::get_abi(g_wpSurf))->QueryInterface(
+            __uuidof(ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop), (void**)&g_wpInterop);
+        g_wpBrush.Surface(g_wpSurf);
+        g_wpSurfW = sw;
+        g_wpSurfH = sh;
+        g_wpSurfReady = true;
+    }
+    if (!g_wpInterop) return;
+
+    std::vector<float> rgb(static_cast<size_t>(TB_WP_W * TB_WP_H * 3), 0.0f);
+    for (int i = 0; i < TB_WP_W * TB_WP_H; ++i) {
+        rgb[i * 3 + 0] = static_cast<float>(g_wpPixels[i * 4 + 0]);
+        rgb[i * 3 + 1] = static_cast<float>(g_wpPixels[i * 4 + 1]);
+        rgb[i * 3 + 2] = static_cast<float>(g_wpPixels[i * 4 + 2]);
+    }
+    blur_samples(rgb);
+
+    std::vector<uint32_t> px(static_cast<size_t>(sw * sh), 0xFF000000u);
+    for (int y = 0; y < sh; ++y) {
+        for (int x = 0; x < sw; ++x) {
+            float scrX = static_cast<float>(wr.left) + (static_cast<float>(x) + 0.5f) / static_cast<float>(sw) * static_cast<float>(pw);
+            float scrY = static_cast<float>(wr.top) + (static_cast<float>(y) + 0.5f) / static_cast<float>(sh) * static_cast<float>(ph);
+            float u = (scrX - static_cast<float>(mi.rcMonitor.left)) / monW;
+            float v = (scrY - static_cast<float>(mi.rcMonitor.top)) / monH;
+            float c[3];
+            bilinear_sample(rgb, u, v, c);
+            auto cl = [](float f) -> uint32_t {
+                int iv = static_cast<int>(f + 0.5f);
+                return static_cast<uint32_t>(iv < 0 ? 0 : iv > 255 ? 255 : iv);
+            };
+            uint32_t r = cl(c[0]), g = cl(c[1]), b = cl(c[2]);
+            // premultiplied BGRA, alpha 255
+            px[static_cast<size_t>(y * sw + x)] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    ID2D1DeviceContext* dc = nullptr;
+    POINT off{};
+    RECT full{0, 0, sw, sh};
+    if (SUCCEEDED(g_wpInterop->BeginDraw(&full, __uuidof(ID2D1DeviceContext), (void**)&dc, &off)) && dc) {
+        dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        auto bprops = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ID2D1Bitmap1* bmp = nullptr;
+        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(sw, sh), px.data(), static_cast<UINT32>(sw * 4), &bprops, &bmp)) && bmp) {
+            D2D1_RECT_F dst = D2D1::RectF(static_cast<float>(off.x), static_cast<float>(off.y),
+                                          static_cast<float>(off.x + sw), static_cast<float>(off.y + sh));
+            dc->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+            bmp->Release();
+        }
+        g_wpInterop->EndDraw();
+        dc->Release();
+    }
+}
+
+// ---------- Surface construction & geometry ----------
+
+void resize_surface_atlas(Surface& L, float wpx, float hpx) {
+    int needW = (static_cast<int>(std::ceil(wpx)) + 15) & ~15;
+    int needH = (static_cast<int>(std::ceil(hpx)) + 15) & ~15;
+    if (needW < 16) needW = 16;
+    if (needH < 16) needH = 16;
+    int tw = needW;
+    int th = needH;
+    // Hysteresis: grow immediately, shrink only when clearly oversized (avoids atlas churn while springs move).
+    if (tw < L.surf_w && tw + 64 > L.surf_w) tw = L.surf_w;
+    if (th < L.surf_h && th + 64 > L.surf_h) th = L.surf_h;
+    if (tw == L.surf_w && th == L.surf_h) return;
+    if (L.interop) L.interop->Resize(SIZE{tw, th});
+    if (L.surfaceVisual) {
+        L.surfaceVisual.Size(float2{static_cast<float>(tw), static_cast<float>(th)});
+        L.content.Size(float2{static_cast<float>(tw), static_cast<float>(th)});
+    }
+    L.surf_w = tw;
+    L.surf_h = th;
     g_dirty_flag = true;
 }
 
-void build_island(Island& L, int index) {
-    float winW = std::round(g_bar_w * g_scale);
-    float winH = std::round(TB_BAR_H_DIP * g_scale);
-    L.base_w_dip = (index == 0) ? g_app_w : TB_CLOCK_CAP_W;
-    float centerX = (index == 0 ? (TB_APP_CAP_X + g_app_w * 0.5f) : (g_clock_x + TB_CLOCK_CAP_W * 0.5f)) * g_scale;
-    float centerY = (TB_CAP_Y + TB_CAP_H * 0.5f) * g_scale;
+void apply_surface(int i) {
+    if (i < 0 || i >= TB_MAX_SURFACES) return;
+    Surface& L = g_surfaces[i];
+    if (!L.root || !g_comp) return;
+    const TbSurfSpec& s = g_spec[i];
+    float S = g_scale;
+    float x = s.x * S;
+    float y = s.y * S;
+    float w = s.w * S;
+    float h = s.h * S;
+    float rr = s.r;
+    if (rr > s.w * 0.5f) rr = s.w * 0.5f;
+    if (rr > s.h * 0.5f) rr = s.h * 0.5f;
+    float r = rr * S;
+    if (r < 0.0f) r = 0.0f;
+    float winW = g_win_w_dip * S;
+    float winH = g_win_h_dip * S;
+    bool vis = s.visible && s.w > 0.5f && s.h > 0.5f;
 
-    L.props = g_comp.CreatePropertySet();
-    L.props.InsertScalar(L"px", centerX);
-    L.props.InsertScalar(L"py", centerY);
-    L.props.InsertScalar(L"w", L.base_w_dip * g_scale);
-    L.props.InsertScalar(L"h", TB_CAP_H * g_scale);
-    L.props.InsertScalar(L"r", TB_CAP_R * g_scale);
-    L.props.InsertScalar(L"ax", 0.5f);
-    L.props.InsertScalar(L"ay", 0.5f);
+    L.root.IsVisible(vis);
+    L.root.Size(float2{winW, winH});
+    L.body.Size(float2{winW, winH});
+    L.rim.Size(float2{winW, winH});
+
+    L.geo.Offset(float2{x, y});
+    L.geo.Size(float2{w, h});
+    L.geo.CornerRadius(float2{r, r});
+
+    L.rimGeo.Offset(float2{x + 0.5f, y + 0.5f});
+    L.rimGeo.Size(float2{w > 1.0f ? w - 1.0f : 0.0f, h > 1.0f ? h - 1.0f : 0.0f});
+    L.rimGeo.CornerRadius(float2{r > 0.5f ? r - 0.5f : 0.0f, r > 0.5f ? r - 0.5f : 0.0f});
+
+    if (g_material == 0) {
+        L.backdrop.Offset(float3{x, y, 0.0f});
+        L.backdrop.Size(float2{w, h});
+    } else {
+        L.backdrop.Offset(float3{0.0f, 0.0f, 0.0f});
+        L.backdrop.Size(float2{winW, winH});
+    }
+    L.tint.Offset(float3{x, y, 0.0f});
+    L.tint.Size(float2{w, h});
+    L.content.Offset(float3{x, y, 0.0f});
+
+    if (vis) resize_surface_atlas(L, w, h);
+
+    SpriteVisual& sv = g_shadowVis[i];
+    if (sv) {
+        int R = static_cast<int>(std::lround(shadow_reach_px()));
+        int DY = static_cast<int>(std::lround(static_cast<float>(R) * 0.18f));
+        sv.Offset(float3{x - static_cast<float>(R), y - static_cast<float>(R) + static_cast<float>(DY), 0.0f});
+        sv.Size(float2{w + 2.0f * static_cast<float>(R), h + 2.0f * static_cast<float>(R)});
+        sv.Opacity(vis ? g_shadow : 0.0f);
+        sv.IsVisible(vis);
+    }
+}
+
+void build_surface(Surface& L, int index) {
+    (void)index;
+    float winW = g_win_w_dip * g_scale;
+    float winH = g_win_h_dip * g_scale;
 
     L.root = g_comp.CreateContainerVisual();
     L.root.Size(float2{winW, winH});
+    L.root.IsVisible(false);
 
     L.geo = g_comp.CreateRoundedRectangleGeometry();
-    L.geo.StartAnimation(L"Offset", make_expr(L.props, L"Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"));
-    L.geo.StartAnimation(L"Size", make_expr(L.props, L"Vector2(g.w, g.h)"));
-    L.geo.StartAnimation(L"CornerRadius", make_expr(L.props, L"Vector2(Min(g.r, g.h / 2), Min(g.r, g.h / 2))"));
+    L.geo.Offset(float2{0.0f, 0.0f});
+    L.geo.Size(float2{1.0f, 1.0f});
+    L.geo.CornerRadius(float2{0.0f, 0.0f});
 
     L.body = g_comp.CreateContainerVisual();
     L.body.Size(float2{winW, winH});
     L.body.Clip(g_comp.CreateGeometricClip(L.geo));
 
-    L.shadow = g_comp.CreateSpriteVisual();
-    L.shadow.Brush(g_nineBrush);
-    bind_shadow_exprs(L);
-
     L.backdrop = g_comp.CreateSpriteVisual();
-    L.backdrop.StartAnimation(L"Offset", make_expr(L.props, L"Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"));
-    L.backdrop.StartAnimation(L"Size", make_expr(L.props, L"Vector2(g.w, g.h)"));
+    L.backdrop.Brush(g_transparentBrush);
+    L.backdrop.Offset(float3{0.0f, 0.0f, 0.0f});
+    L.backdrop.Size(float2{1.0f, 1.0f});
 
     L.tint = g_comp.CreateSpriteVisual();
     L.tintBrush = g_comp.CreateLinearGradientBrush();
     L.tintBrush.StartPoint(float2{0.0f, 0.0f});
     L.tintBrush.EndPoint(float2{0.0f, 1.0f});
-    L.tintBrush.ColorStops().Append(g_comp.CreateColorGradientStop(0.0f, color_of(g_pal_t0)));
-    L.tintBrush.ColorStops().Append(g_comp.CreateColorGradientStop(1.0f, color_of(g_pal_t1)));
+    L.tintBrush.ColorStops().Append(g_comp.CreateColorGradientStop(0.0f, color_of(g_t0)));
+    L.tintBrush.ColorStops().Append(g_comp.CreateColorGradientStop(1.0f, color_of(g_t1)));
     L.tint.Brush(L.tintBrush);
-    L.tint.StartAnimation(L"Offset", make_expr(L.props, L"Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"));
-    L.tint.StartAnimation(L"Size", make_expr(L.props, L"Vector2(g.w, g.h)"));
-
-    L.backdrop.Brush(g_comp.CreateColorBrush(color_of(0x00000000u)));
+    L.tint.Offset(float3{0.0f, 0.0f, 0.0f});
+    L.tint.Size(float2{1.0f, 1.0f});
 
     L.content = g_comp.CreateContainerVisual();
-    L.content.StartAnimation(L"Offset", make_expr(L.props, L"Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"));
+    L.content.Offset(float3{0.0f, 0.0f, 0.0f});
+    L.content.Size(float2{16.0f, 16.0f});
 
-    int surfW = (static_cast<int>(std::ceil(L.base_w_dip * g_scale)) + 15) & ~15;
-    int surfH = (static_cast<int>(std::ceil(TB_CAP_H * g_scale)) + 15) & ~15;
     L.surf = g_gfx.CreateDrawingSurface(
-        Size{static_cast<float>(surfW), static_cast<float>(surfH)},
+        Size{16.0f, 16.0f},
         winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
         winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
     L.surfBrush = g_comp.CreateSurfaceBrush();
@@ -464,12 +700,11 @@ void build_island(Island& L, int index) {
 
     L.surfaceVisual = g_comp.CreateSpriteVisual();
     L.surfaceVisual.Offset(float3{0.0f, 0.0f, 0.0f});
-    L.surfaceVisual.Size(float2{static_cast<float>(surfW), static_cast<float>(surfH)});
+    L.surfaceVisual.Size(float2{16.0f, 16.0f});
     L.surfaceVisual.Brush(L.surfBrush);
     L.content.Children().InsertAtTop(L.surfaceVisual);
-    L.content.Size(float2{static_cast<float>(surfW), static_cast<float>(surfH)});
-    L.last_surf_w = surfW;
-    L.last_surf_h = surfH;
+    L.surf_w = 16;
+    L.surf_h = 16;
 
     ((::IUnknown*)winrt::get_abi(L.surf))->QueryInterface(
         __uuidof(ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop), (void**)&L.interop);
@@ -481,75 +716,109 @@ void build_island(Island& L, int index) {
 
     L.rim = g_comp.CreateShapeVisual();
     L.rim.Size(float2{winW, winH});
-    auto line = g_comp.CreateRoundedRectangleGeometry();
-    line.StartAnimation(L"Offset", make_expr(L.props, L"Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"));
-    line.StartAnimation(L"Size", make_expr(L.props, L"Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"));
-    line.StartAnimation(L"CornerRadius", make_expr(L.props, L"Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"));
-    L.rimShape = g_comp.CreateSpriteShape(line);
+    L.rimGeo = g_comp.CreateRoundedRectangleGeometry();
+    L.rimShape = g_comp.CreateSpriteShape(L.rimGeo);
     L.rimShape.StrokeThickness(1.0f);
     L.rimBrush = g_comp.CreateLinearGradientBrush();
     L.rimBrush.StartPoint(float2{0.0f, 0.0f});
     L.rimBrush.EndPoint(float2{0.0f, 1.0f});
-    L.rimBrush.ColorStops().Append(g_comp.CreateColorGradientStop(0.0f, color_of(g_pal_r0)));
-    L.rimBrush.ColorStops().Append(g_comp.CreateColorGradientStop(1.0f, color_of(g_pal_r1)));
+    L.rimBrush.ColorStops().Append(g_comp.CreateColorGradientStop(0.0f, color_of(g_r0)));
+    L.rimBrush.ColorStops().Append(g_comp.CreateColorGradientStop(1.0f, color_of(g_r1)));
     L.rimShape.StrokeBrush(L.rimBrush);
     L.rim.Shapes().Append(L.rimShape);
 
-    L.above = g_comp.CreateContainerVisual();
-    L.above.Size(float2{winW, winH});
-
-    // Order bottom-to-top: shadow, body, rim, above.
-    L.root.Children().InsertAtTop(L.shadow);
+    // Order bottom-to-top: body, rim.
     L.root.Children().InsertAtTop(L.body);
     L.root.Children().InsertAtTop(L.rim);
-    L.root.Children().InsertAtTop(L.above);
-    L.root.IsVisible(true);
-
     g_rootVisual.Children().InsertAtTop(L.root);
 }
 
-void resize_island_surface(Island& L) {
-    int wantW = (static_cast<int>(std::ceil(L.base_w_dip * g_scale)) + 15) & ~15;
-    int wantH = (static_cast<int>(std::ceil(TB_CAP_H * g_scale)) + 15) & ~15;
-    if (wantW < 8) wantW = 8;
-    if (wantH < 8) wantH = 8;
-    if (wantW != L.last_surf_w || wantH != L.last_surf_h) {
-        if (L.interop) L.interop->Resize(SIZE{wantW, wantH});
-        L.surfaceVisual.Size(float2{static_cast<float>(wantW), static_cast<float>(wantH)});
-        L.content.Size(float2{static_cast<float>(wantW), static_cast<float>(wantH)});
-        L.last_surf_w = wantW;
-        L.last_surf_h = wantH;
-        g_dirty_flag = true;
+void apply_material() {
+    if (!g_inited) return;
+    if (g_material == 0) {
+        set_acrylic_backdrop(4, g_acrylic);
+        for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+            if (g_surfaces[i].backdrop) g_surfaces[i].backdrop.Brush(g_transparentBrush);
+        }
+    } else if (g_material == 1) {
+        set_acrylic_backdrop(0, 0);
+        rebuild_wallpaper_surface();
+        for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+            if (g_surfaces[i].backdrop) g_surfaces[i].backdrop.Brush(g_wpBrush);
+        }
+    } else {
+        set_acrylic_backdrop(0, 0);
+        if (g_solidBrush) g_solidBrush.Color(color_of(g_solid));
+        for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+            if (g_surfaces[i].backdrop) g_surfaces[i].backdrop.Brush(g_solidBrush);
+        }
+    }
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) apply_surface(i);
+    g_dirty_flag = true;
+}
+
+void update_gradients() {
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        Surface& L = g_surfaces[i];
+        if (L.tintBrush) {
+            auto ts = L.tintBrush.ColorStops();
+            ts.GetAt(0).Color(color_of(g_t0));
+            ts.GetAt(1).Color(color_of(g_t1));
+        }
+        if (L.rimBrush) {
+            auto rs = L.rimBrush.ColorStops();
+            rs.GetAt(0).Color(color_of(g_r0));
+            rs.GetAt(1).Color(color_of(g_r1));
+        }
     }
 }
 
-void rebuild_island_layout(bool animate) {
-    float winW = std::round(g_bar_w * g_scale);
-    float winH = std::round(TB_BAR_H_DIP * g_scale);
-    float R = shadow_reach_px();
-    if (static_cast<int>(std::lround(R)) != g_last_shadow_r) {
-        g_nineBrush = build_shadow_brush();
+void update_shadow_visuals() {
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        if (g_shadowVis[i]) {
+            g_shadowVis[i].Opacity(g_material == 1 ? g_shadow * 0.75f : g_shadow);
+        }
     }
-    for (int i = 0; i < 2; ++i) {
-        Island& L = g_islands[i];
-        if (!L.props) continue;
-        L.base_w_dip = (i == 0) ? g_app_w : TB_CLOCK_CAP_W;
-        float centerX = (i == 0 ? (TB_APP_CAP_X + g_app_w * 0.5f) : (g_clock_x + TB_CLOCK_CAP_W * 0.5f)) * g_scale;
-        float centerY = (TB_CAP_Y + TB_CAP_H * 0.5f) * g_scale;
-        L.root.Size(float2{winW, winH});
-        L.body.Size(float2{winW, winH});
-        L.rim.Size(float2{winW, winH});
-        L.above.Size(float2{winW, winH});
-        set_prop_scalar(L.props, L"px", centerX, 0.84f, 240, animate);
-        set_prop_scalar(L.props, L"w", L.base_w_dip * g_scale, 0.84f, 240, animate);
-        set_prop_scalar(L.props, L"py", centerY, 0.8f, 220, false);
-        set_prop_scalar(L.props, L"r", TB_CAP_R * g_scale, 0.8f, 220, false);
-        bind_shadow_exprs(L);
-        resize_island_surface(L);
+}
+
+// Recompute monitor placement for the configured size/position and move both windows.
+void place_windows(bool rebuild_wp) {
+    if (!g_hwnd) return;
+    int pw = static_cast<int>(std::round(g_win_w_dip * g_scale));
+    int ph = static_cast<int>(std::round(g_win_h_dip * g_scale));
+    if (pw < 8) pw = 8;
+    if (ph < 8) ph = 8;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    if (!hm) hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    GetMonitorInfoW(hm, &mi);
+    int workW = mi.rcWork.right - mi.rcWork.left;
+    int gx = mi.rcWork.left + (workW - pw) / 2;
+    int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
+    int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
+
+    bool moved = false;
+    RECT cur{};
+    if (GetWindowRect(g_hwnd, &cur)) {
+        moved = cur.left != gx || cur.top != gy || (cur.right - cur.left) != pw || (cur.bottom - cur.top) != ph;
     }
-    g_hover_apps = -1;
-    g_hover_clk = -1;
-    g_dirty_flag = true;
+    if (moved) {
+        SetWindowPos(g_hwnd, HWND_TOPMOST, gx, gy, pw, ph, SWP_NOACTIVATE);
+    }
+    if (g_back) {
+        SetWindowPos(g_back, g_hwnd, gx, gy, pw, ph, SWP_NOACTIVATE);
+    }
+    if (g_rootVisual) g_rootVisual.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+    if (g_backRoot) g_backRoot.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        if (g_surfaces[i].root) {
+            g_surfaces[i].root.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+            g_surfaces[i].body.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+            g_surfaces[i].rim.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+        }
+    }
+    if (moved && g_material == 1 && rebuild_wp) rebuild_wallpaper_surface();
 }
 
 } // namespace
@@ -559,56 +828,79 @@ namespace tbhost {
 HWND hwnd() { return g_hwnd; }
 float scale() { return g_scale; }
 int dpi() { return g_dpi; }
-float app_w_dip() { return g_app_w; }
-float clock_x_dip() { return g_clock_x; }
-float bar_w_dip() { return g_bar_w; }
 bool is_open_flag() { return g_open; }
 void set_open_flag(bool v) { g_open = v; }
+
+int surface_at(float x, float y) {
+    // Pick the visible surface containing the point (rounded-rect test, small tolerance).
+    int best = -1;
+    float bestArea = 0.0f;
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        const TbSurfSpec& s = g_spec[i];
+        if (!s.visible || s.w <= 0.5f || s.h <= 0.5f) continue;
+        if (!tbinput::in_round_rect(x, y, s.x - 0.5f, s.y - 0.5f, s.w + 1.0f, s.h + 1.0f, s.r)) {
+            // allow hover glow / ripple spill slightly beyond the capsule, clipped by the body clip
+            if (!(x >= s.x - 12.0f && x <= s.x + s.w + 12.0f && y >= s.y - 12.0f && y <= s.y + s.h + 12.0f)) continue;
+        }
+        float area = s.w * s.h;
+        if (best < 0 || area < bestArea) {
+            best = i;
+            bestArea = area;
+        }
+    }
+    return best;
+}
+
+const TbSurfSpec* surface_spec(int index) {
+    if (index < 0 || index >= TB_MAX_SURFACES) return nullptr;
+    return &g_spec[index];
+}
 
 void apply_window_region() {
     if (!g_hwnd) return;
     auto px = [](float dip) { return static_cast<int>(std::lround(dip * g_scale)); };
-    int d = px(TB_CAP_R * 2.0f);
-    // Kernel hit-test region: cross-thread WindowFromPoint and real clicks pass through gaps/margins.
-    HRGN r1 = CreateRoundRectRgn(px(TB_APP_CAP_X), px(TB_CAP_Y), px(TB_APP_CAP_X + g_app_w), px(TB_CAP_Y + TB_CAP_H), d, d);
-    HRGN r2 = CreateRoundRectRgn(px(g_clock_x), px(TB_CAP_Y), px(g_clock_x + TB_CLOCK_CAP_W), px(TB_CAP_Y + TB_CAP_H), d, d);
     HRGN total = CreateRectRgn(0, 0, 0, 0);
-    CombineRgn(total, r1, r2, RGN_OR);
-    DeleteObject(r1);
-    DeleteObject(r2);
-    SetWindowRgn(g_hwnd, total, FALSE); // system owns `total` on success
-}
-
-void reposition_window() {
-    if (!g_hwnd) return;
-    int pw = static_cast<int>(std::round(g_bar_w * g_scale));
-    int ph = static_cast<int>(std::round(TB_BAR_H_DIP * g_scale));
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
-    GetMonitorInfoW(hm, &mi);
-    int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
-    int gx = static_cast<int>(mi.rcWork.left) + (workW - pw) / 2;
-    int gy = static_cast<int>(mi.rcWork.bottom) - ph - static_cast<int>(std::round(16.0f * g_scale));
-
-    RECT cur{};
-    GetWindowRect(g_hwnd, &cur);
-    if (cur.left != gx || cur.top != gy || (cur.right - cur.left) != pw || (cur.bottom - cur.top) != ph) {
-        SetWindowPos(g_hwnd, HWND_TOPMOST, gx, gy, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    int visCount = 0;
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        const TbSurfSpec& s = g_spec[i];
+        if (!s.visible || s.w <= 0.5f || s.h <= 0.5f) continue;
+        int d = px(s.r * 2.0f);
+        HRGN r = CreateRoundRectRgn(px(s.x), px(s.y), px(s.x + s.w), px(s.y + s.h), d, d);
+        CombineRgn(total, total, r, RGN_OR);
+        DeleteObject(r);
+        ++visCount;
     }
-    apply_window_region();
+    if (visCount == 0) {
+        HRGN empty = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(total, total, empty, RGN_OR);
+        DeleteObject(empty);
+    }
+    SetWindowRgn(g_hwnd, total, TRUE); // system owns `total` on success
 }
+
+void request_region_rebuild() { g_region_dirty = true; }
+
+void reposition_window() { place_windows(true); }
+
+void rebuild_all_surfaces() {
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) apply_surface(i);
+    if (g_material == 1) rebuild_wallpaper_surface();
+    g_region_dirty = true;
+}
+
+} // namespace tbhost
+
+namespace {
 
 // CompositionDrawingSurface shares a single backing ID2D1DeviceContext per graphics device:
-// only ONE surface session may be open on that device at a time. Opening island 1 while island 0
-// is inside BeginDraw returns COR_E_INVALIDOPERATION (0x80131509).
-// Sessions are therefore opened lazily per island and closed before switching to another island.
-static int g_open_island = -1;
+// only ONE surface session may be open on that device at a time. Sessions are opened lazily per
+// surface and closed before switching to another surface.
+int g_open_surface = -1;
 
-void end_open_island() {
-    if (g_open_island < 0) return;
-    Island& L = g_islands[g_open_island];
-    g_open_island = -1;
+void end_open_surface() {
+    if (g_open_surface < 0) return;
+    Surface& L = g_surfaces[g_open_surface];
+    g_open_surface = -1;
     if (!L.drawing) return;
     ID2D1DeviceContext* dc = L.dc;
     if (L.brush) { L.brush->Release(); L.brush = nullptr; }
@@ -618,127 +910,43 @@ void end_open_island() {
     L.dc = nullptr;
 }
 
-bool open_island_session(int island) {
-    if (island < 0 || island > 1 || !g_inited || !g_open) return false;
-    end_open_island();
-    Island& L = g_islands[island];
+bool open_surface_session(int index) {
+    if (index < 0 || index >= TB_MAX_SURFACES || !g_inited || !g_open) return false;
+    end_open_surface();
+    Surface& L = g_surfaces[index];
     if (!L.interop) return false;
 
     POINT off{0, 0};
-    RECT fullRc{0, 0, L.last_surf_w, L.last_surf_h};
+    RECT fullRc{0, 0, L.surf_w, L.surf_h};
     HRESULT hrB = L.interop->BeginDraw(&fullRc, __uuidof(ID2D1DeviceContext), (void**)&L.dc, &off);
     if (FAILED(hrB) || !L.dc) {
         if (L.dc) { L.dc->Release(); L.dc = nullptr; }
         return false;
     }
     L.drawing = true;
-    g_open_island = island;
+    g_open_surface = index;
     L.draw_off_x = static_cast<float>(off.x);
     L.draw_off_y = static_cast<float>(off.y);
-    // Keep BeginDraw's identity transform and 96 DPI untouched: callers map capsule-local DIPs to
-    // surface pixels (local_dip * scale) and translate by draw_off_x/y via draw_origin().
     L.brush = nullptr;
     L.dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &L.brush);
-    // Content surfaces are composited above Acrylic/tint; clear this surface's dirty rect so
-    // repeated sheen fills and moving icons never accumulate into an opaque layer over glass.
     L.dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     return true;
 }
 
-bool draw_session_begin() {
-    end_open_island();
-    for (int i = 0; i < 2; ++i) {
-        g_islands[i].dc = nullptr;
-        g_islands[i].brush = nullptr;
-        g_islands[i].drawing = false;
-    }
-    return true;
-}
-
-ID2D1DeviceContext* draw_context_for(int island) {
-    if (island < 0 || island > 1) return nullptr;
-    if (g_open_island != island) {
-        if (!open_island_session(island)) return nullptr;
-    }
-    return g_islands[island].drawing ? g_islands[island].dc : nullptr;
-}
-
-ID2D1SolidColorBrush* draw_brush_for(int island) {
-    if (island < 0 || island > 1) return nullptr;
-    if (g_open_island != island) {
-        if (!open_island_session(island)) return nullptr;
-    }
-    return g_islands[island].drawing ? g_islands[island].brush : nullptr;
-}
-
-void draw_origin(int island, float& ox, float& oy) {
-    if (island < 0 || island > 1) { ox = 0.0f; oy = 0.0f; return; }
-    ox = g_islands[island].draw_off_x;
-    oy = g_islands[island].draw_off_y;
-}
-
-void draw_session_end() {
-    end_open_island();
-}
-
-void apply_palette(uint32_t t0, uint32_t t1, uint32_t r0, uint32_t r1, float sat, int dark) {
-    apply_palette_values(t0, t1, r0, r1, sat, dark, g_cur_preset, g_use_24h);
-}
-
-void set_hover_state(int apps_hover, int clock_hover) {
-    if (apps_hover == g_hover_apps && clock_hover == g_hover_clk) return;
-    g_hover_apps = apps_hover;
-    g_hover_clk = clock_hover;
-    // Rim & tint brighten through apply_palette_values(hover=1); island geometry stays inside
-    // the SetWindowRgn capsule rect so DWM Acrylic blur and hit regions never clip or bleed.
-    g_dirty_flag = true;
-}
-
-} // namespace tbhost
-
-namespace {
-
-// PRD M0 gate probe: one complete close+reopen cycle of both glass islands (WM_APP+0x51 = 0x8051).
-void cycle_islands_once() {
-    if (!g_inited || !g_comp || !g_rootVisual) return;
-    for (int i = 0; i < 2; ++i) {
-        Island& L = g_islands[i];
-        if (L.drawing) {
-            ID2D1DeviceContext* dc = L.dc;
-            if (L.brush) { L.brush->Release(); L.brush = nullptr; }
-            L.drawing = false;
-            if (L.interop) L.interop->EndDraw();
-            if (dc) dc->Release();
-            L.dc = nullptr;
-        }
-        if (L.root) {
-            try { g_rootVisual.Children().Remove(L.root); } catch (...) {}
-        }
-        if (L.interop) { L.interop->Release(); L.interop = nullptr; }
-        L = Island{};
-    }
-    build_island(g_islands[0], 0);
-    build_island(g_islands[1], 1);
-    rebuild_island_layout(false);
-    apply_palette_values(g_pal_t0, g_pal_t1, g_pal_r0, g_pal_r1, g_pal_sat, g_cur_dark, g_cur_preset, g_use_24h);
-    tbhost::apply_window_region();
-    g_dirty_flag = true;
-}
-
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK GlassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case 0x8051: // WM_APP + 0x51
-            cycle_islands_once();
-            return 0;
         case WM_NCHITTEST: {
             if (!g_open) return HTTRANSPARENT;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
             float x = static_cast<float>(pt.x) / g_scale;
             float y = static_cast<float>(pt.y) / g_scale;
-            bool inApps = tbinput::in_round_rect(x, y, TB_APP_CAP_X, TB_CAP_Y, g_app_w, TB_CAP_H, TB_CAP_R);
-            bool inClk = tbinput::in_round_rect(x, y, g_clock_x, TB_CAP_Y, TB_CLOCK_CAP_W, TB_CAP_H, TB_CAP_R);
-            return (inApps || inClk) ? HTCLIENT : HTTRANSPARENT;
+            for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+                const TbSurfSpec& s = g_spec[i];
+                if (!s.visible || s.w <= 0.5f || s.h <= 0.5f) continue;
+                if (tbinput::in_round_rect(x, y, s.x, s.y, s.w, s.h, s.r)) return HTCLIENT;
+            }
+            return HTTRANSPARENT;
         }
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -756,9 +964,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED: {
             UINT nd = HIWORD(wp);
             if (nd > 0) { g_dpi = static_cast<int>(nd); g_scale = g_dpi / 96.0f; }
-            tbhost::reposition_window();
-            rebuild_island_layout(false);
-            apply_palette_values(g_pal_t0, g_pal_t1, g_pal_r0, g_pal_r1, g_pal_sat, g_cur_dark, g_cur_preset, g_use_24h);
+            // Rebuild DPI-dependent shadow brush.
+            if (g_gfx && g_inited) {
+                g_nineBrush = build_shadow_brush();
+                for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+                    if (g_shadowVis[i]) g_shadowVis[i].Brush(g_nineBrush);
+                }
+            }
+            place_windows(true);
+            tbhost::rebuild_all_surfaces();
             return 0;
         }
         case WM_CLOSE:
@@ -780,39 +994,72 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void destroy_resources() {
-    for (int i = 0; i < 2; ++i) {
-        if (g_islands[i].drawing) {
-            ID2D1DeviceContext* dc = g_islands[i].dc;
-            if (g_islands[i].brush) { g_islands[i].brush->Release(); g_islands[i].brush = nullptr; }
-            g_islands[i].drawing = false;
-            if (g_islands[i].interop) g_islands[i].interop->EndDraw();
-            if (dc) dc->Release();
-            g_islands[i].dc = nullptr;
+LRESULT CALLBACK ShadowWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
         }
-        if (g_islands[i].interop) { g_islands[i].interop->Release(); g_islands[i].interop = nullptr; }
-        g_islands[i].surf = nullptr;
-        g_islands[i].surfBrush = nullptr;
-        g_islands[i].surfaceVisual = nullptr;
-        g_islands[i].tintBrush = nullptr;
-        g_islands[i].rimBrush = nullptr;
-        g_islands[i].tint = nullptr;
-        g_islands[i].backdrop = nullptr;
-        g_islands[i].rimShape = nullptr;
-        g_islands[i].rim = nullptr;
-        g_islands[i].content = nullptr;
-        g_islands[i].body = nullptr;
-        g_islands[i].geo = nullptr;
-        g_islands[i].shadow = nullptr;
-        g_islands[i].above = nullptr;
-        g_islands[i].root = nullptr;
-        g_islands[i].props = nullptr;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+void destroy_surface(Surface& L) {
+    if (L.drawing) {
+        ID2D1DeviceContext* dc = L.dc;
+        if (L.brush) { L.brush->Release(); L.brush = nullptr; }
+        L.drawing = false;
+        if (L.interop) L.interop->EndDraw();
+        if (dc) dc->Release();
+        L.dc = nullptr;
+    }
+    if (L.interop) { L.interop->Release(); L.interop = nullptr; }
+    L.surf = nullptr;
+    L.surfBrush = nullptr;
+    L.surfaceVisual = nullptr;
+    L.tintBrush = nullptr;
+    L.rimBrush = nullptr;
+    L.tint = nullptr;
+    L.backdrop = nullptr;
+    L.rimShape = nullptr;
+    L.rimGeo = nullptr;
+    L.rim = nullptr;
+    L.content = nullptr;
+    L.body = nullptr;
+    L.geo = nullptr;
+    L.root = nullptr;
+}
+
+void destroy_resources() {
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        destroy_surface(g_surfaces[i]);
+        g_shadowVis[i] = nullptr;
     }
     g_nineBrush = nullptr;
+    g_transparentBrush = nullptr;
+    g_solidBrush = nullptr;
+    g_wpBrush = nullptr;
+    if (g_wpInterop) { g_wpInterop->Release(); g_wpInterop = nullptr; }
+    g_wpSurf = nullptr;
+    g_wpSurfReady = false;
+    g_wpSurfW = 0;
+    g_wpSurfH = 0;
+    g_wpSampled = false;
     tbcontent::release_resources();
     tbenum::cleanup();
+    g_backRoot = nullptr;
     g_rootVisual = nullptr;
     g_dt = nullptr;
+    g_backDt = nullptr;
     g_gfx = nullptr;
     g_comp = nullptr;
 
@@ -820,6 +1067,8 @@ void destroy_resources() {
     if (g_d2d) { g_d2d->Release(); g_d2d = nullptr; }
     if (g_dxgi) { g_dxgi->Release(); g_dxgi = nullptr; }
     if (g_d3d) { g_d3d->Release(); g_d3d = nullptr; }
+    g_hwnd = nullptr;
+    g_back = nullptr;
     g_inited = false;
     g_open = false;
     if (g_single_mutex) {
@@ -839,9 +1088,10 @@ int fail_tb_init(int code) {
 extern "C" {
 
 __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
-    (void)logical_h;
     if (g_inited && g_open) return 1;
     g_last_hr = S_OK;
+    if (logical_w > 50.0f) g_win_w_dip = logical_w;
+    if (logical_h > 50.0f) g_win_h_dip = logical_h;
 
 #if defined(__cpp_exceptions)
     try {
@@ -922,28 +1172,38 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
         if (g_dpi <= 0) g_dpi = 96;
         g_scale = static_cast<float>(g_dpi) / 96.0f;
 
-        g_bar_w = logical_w > 100.0f ? logical_w : (TB_APP_CAP_X + g_app_w + TB_GAP_DIP + TB_CLOCK_CAP_W + TB_RIGHT_PAD_DIP);
-        g_clock_x = g_bar_w - TB_CLOCK_CAP_W - TB_RIGHT_PAD_DIP;
-        g_app_w = g_clock_x - TB_APP_CAP_X - TB_GAP_DIP;
+        g_transparentBrush = g_comp.CreateColorBrush(color_of(0x00000000u));
+        g_solidBrush = g_comp.CreateColorBrush(color_of(g_solid));
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = WndProc;
+        wc.lpfnWndProc = GlassWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kWndClass;
         RegisterClassExW(&wc);
 
-        int pw = static_cast<int>(std::round(g_bar_w * g_scale));
-        int ph = static_cast<int>(std::round(TB_BAR_H_DIP * g_scale));
+        WNDCLASSEXW wc2{};
+        wc2.cbSize = sizeof(wc2);
+        wc2.lpfnWndProc = ShadowWndProc;
+        wc2.hInstance = GetModuleHandleW(nullptr);
+        wc2.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc2.hbrBackground = nullptr;
+        wc2.lpszClassName = kBackClass;
+        RegisterClassExW(&wc2);
+
+        int pw = static_cast<int>(std::round(g_win_w_dip * g_scale));
+        int ph = static_cast<int>(std::round(g_win_h_dip * g_scale));
+        if (pw < 8) pw = 8;
+        if (ph < 8) ph = 8;
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
         int gx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pw) / 2;
-        int gy = mi.rcWork.bottom - ph - static_cast<int>(std::round(16.0f * g_scale));
+        int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
+        int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
 
-        // Standard redirection HWND hosts DWM SWCA Acrylic blur behind the WinRT Compositor islands.
         g_hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kWndClass, kWndTitle, WS_POPUP,
@@ -960,9 +1220,7 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
         if (!di) return fail_tb_init(-9);
         ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget* dtRaw = nullptr;
         g_last_hr = di->CreateDesktopWindowTarget(g_hwnd, TRUE, &dtRaw);
-        di->Release();
-        if (FAILED(g_last_hr) || !dtRaw) return fail_tb_init(-10);
-        g_dt = winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget(reinterpret_cast<void*>(dtRaw), take_ownership_from_abi);
+        if (FAILED(g_last_hr) || !dtRaw) { di->Release(); return fail_tb_init(-10); }
 
         g_rootVisual = g_comp.CreateContainerVisual();
         g_rootVisual.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
@@ -970,22 +1228,65 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
         ABI::Windows::UI::Composition::ICompositionTarget* rt = nullptr;
         ((::IUnknown*)dtRaw)->QueryInterface(
             __uuidof(ABI::Windows::UI::Composition::ICompositionTarget), (void**)&rt);
-        if (!rt) return fail_tb_init(-11);
+        g_dt = winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget(reinterpret_cast<void*>(dtRaw), take_ownership_from_abi);
+        if (!rt) { di->Release(); return fail_tb_init(-11); }
         rt->put_Root(reinterpret_cast<ABI::Windows::UI::Composition::IVisual*>(winrt::get_abi(g_rootVisual)));
         rt->Release();
 
+        // Companion shadow window sits directly behind the glass window (click-through).
+        g_back = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            kBackClass, L"", WS_POPUP,
+            gx, gy, pw, ph,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (g_back) {
+            ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget* bdtRaw = nullptr;
+            HRESULT hrB = di->CreateDesktopWindowTarget(g_back, TRUE, &bdtRaw);
+            if (SUCCEEDED(hrB) && bdtRaw) {
+                g_backRoot = g_comp.CreateContainerVisual();
+                g_backRoot.Size(float2{static_cast<float>(pw), static_cast<float>(ph)});
+                ABI::Windows::UI::Composition::ICompositionTarget* brt = nullptr;
+                ((::IUnknown*)bdtRaw)->QueryInterface(
+                    __uuidof(ABI::Windows::UI::Composition::ICompositionTarget), (void**)&brt);
+                g_backDt = winrt::Windows::UI::Composition::Desktop::DesktopWindowTarget(reinterpret_cast<void*>(bdtRaw), take_ownership_from_abi);
+                if (brt) {
+                    brt->put_Root(reinterpret_cast<ABI::Windows::UI::Composition::IVisual*>(winrt::get_abi(g_backRoot)));
+                    brt->Release();
+                }
+            }
+        }
+        di->Release();
+
         g_nineBrush = build_shadow_brush();
-        build_island(g_islands[0], 0);
-        build_island(g_islands[1], 1);
+        if (g_backRoot) {
+            for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+                g_shadowVis[i] = g_comp.CreateSpriteVisual();
+                g_shadowVis[i].Brush(g_nineBrush);
+                g_shadowVis[i].Opacity(g_shadow);
+                g_shadowVis[i].IsVisible(false);
+                g_backRoot.Children().InsertAtTop(g_shadowVis[i]);
+            }
+        }
+        for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+            g_spec[i] = TbSurfSpec{};
+            build_surface(g_surfaces[i], i);
+        }
 
         tbcontent::init_resources(nullptr, g_dw);
 
         g_open = true;
         g_inited = true;
         g_dirty_flag = true;
+        g_region_dirty = true;
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        if (g_back) {
+            ShowWindow(g_back, SW_SHOWNOACTIVATE);
+            SetWindowPos(g_back, g_hwnd, gx, gy, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
         UpdateWindow(g_hwnd);
         SetWindowPos(g_hwnd, HWND_TOPMOST, gx, gy, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (g_back) SetWindowPos(g_back, g_hwnd, gx, gy, pw, ph, SWP_NOACTIVATE);
+        apply_material();
         tbhost::apply_window_region();
         return 1;
 #if defined(__cpp_exceptions)
@@ -1003,10 +1304,8 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
 
 __declspec(dllexport) void tb_close() {
     g_open = false;
-    if (g_hwnd) {
-        DestroyWindow(g_hwnd);
-        g_hwnd = nullptr;
-    }
+    if (g_back) { DestroyWindow(g_back); g_back = nullptr; }
+    if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
     destroy_resources();
 }
 
@@ -1014,28 +1313,99 @@ __declspec(dllexport) int32_t tb_is_open() { return g_open ? 1 : 0; }
 
 __declspec(dllexport) int32_t tb_last_error_hr() { return static_cast<int32_t>(g_last_hr); }
 
-__declspec(dllexport) void tb_sync_layout(float app_w, float clock_x, float bar_w) {
-    g_app_w = app_w;
-    g_clock_x = clock_x;
-    g_bar_w = bar_w;
-    tbhost::reposition_window();
-    rebuild_island_layout(true);
-    g_rootVisual.Size(float2{std::round(g_bar_w * g_scale), std::round(TB_BAR_H_DIP * g_scale)});
+__declspec(dllexport) void tb_set_window(float w, float h, int32_t pos, float margin) {
+    float nw = w > 50.0f ? w : g_win_w_dip;
+    float nh = h > 50.0f ? h : g_win_h_dip;
+    int np = pos == 1 ? 1 : 0;
+    float nm = (margin >= -200.0f && margin < 400.0f) ? margin : g_win_margin_dip;
+    // Called every frame by the UI loop: skip the whole relayout when nothing moved.
+    if (nw == g_win_w_dip && nh == g_win_h_dip && np == g_win_pos && nm == g_win_margin_dip) return;
+    g_win_w_dip = nw;
+    g_win_h_dip = nh;
+    g_win_pos = np;
+    g_win_margin_dip = nm;
+    if (!g_inited) return;
+    place_windows(true);
+    tbhost::rebuild_all_surfaces();
+    g_region_dirty = true;
+    g_dirty_flag = true;
 }
 
-__declspec(dllexport) void tb_set_palette(int32_t preset, int32_t dark, int32_t use_24h,
-                                          uint32_t t0, uint32_t t1, uint32_t r0, uint32_t r1, float sat) {
-    apply_palette_values(t0, t1, r0, r1, sat, dark, preset, use_24h);
+__declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
+    if (index < 0 || index >= TB_MAX_SURFACES) return;
+    TbSurfSpec old = g_spec[index];
+    TbSurfSpec ns{};
+    ns.x = x; ns.y = y; ns.w = w; ns.h = h; ns.r = r; ns.visible = visible != 0;
+    g_spec[index] = ns;
+    if (!g_inited) return;
+    bool changed = old.x != ns.x || old.y != ns.y || old.w != ns.w || old.h != ns.h ||
+                   old.r != ns.r || old.visible != ns.visible;
+    if (!changed) return;
+    apply_surface(index);
+    if (old.visible != ns.visible || old.x != ns.x || old.y != ns.y || old.w != ns.w || old.h != ns.h || old.r != ns.r) {
+        g_region_dirty = true;
+    }
+    g_dirty_flag = true;
 }
 
-__declspec(dllexport) void tb_set_hover(int32_t apps_hover, int32_t clock_hover) {
-    tbhost::set_hover_state(apps_hover, clock_hover);
+__declspec(dllexport) void tb_set_style(int32_t preset, int32_t dark, int32_t material,
+                                        uint32_t t0, uint32_t t1, uint32_t r0, uint32_t r1,
+                                        uint32_t solid, uint32_t acrylic, float shadow) {
+    if (shadow < 0.0f) shadow = 0.0f;
+    if (shadow > 2.5f) shadow = 2.5f;
+    bool matChanged = (material != g_material);
+    g_preset = preset;
+    g_dark = dark;
+    g_t0 = t0; g_t1 = t1; g_r0 = r0; g_r1 = r1;
+    g_solid = solid;
+    g_acrylic = acrylic;
+    g_shadow = shadow;
+    if (!g_inited) { g_material = material; return; }
+    g_material = material;
+    update_gradients();
+    update_shadow_visuals();
+    if (matChanged) {
+        apply_material();
+    } else if (material == 0) {
+        set_acrylic_backdrop(4, g_acrylic);
+    } else if (material == 2 && g_solidBrush) {
+        g_solidBrush.Color(color_of(g_solid));
+    }
+    g_dirty_flag = true;
+}
+
+__declspec(dllexport) int32_t tb_system_theme() {
+    DWORD v = 0;
+    DWORD sz = sizeof(v);
+    LONG r = RegGetValueW(HKEY_CURRENT_USER,
+                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                          L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    if (r != ERROR_SUCCESS) return 1;
+    return v == 0 ? 1 : 0; // 0 = dark
+}
+
+__declspec(dllexport) int32_t tb_wallpaper_samples() { return TB_WP_W * TB_WP_H; }
+
+__declspec(dllexport) uint32_t tb_wallpaper_pixel(int32_t i) {
+    if (i < 0 || i >= TB_WP_W * TB_WP_H) return 0;
+    const uint8_t* p = &g_wpPixels[i * 4];
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__declspec(dllexport) int32_t tb_wallpaper_sync() {
+    bool had = g_wpSampled;
+    std::wstring oldPath = g_wpPath;
+    uint64_t oldStamp = g_wpStamp;
+    sample_wallpaper(false);
+    bool changed = !had || oldPath != g_wpPath || oldStamp != g_wpStamp;
+    if (changed && g_inited && g_material == 1) rebuild_wallpaper_surface();
+    return changed ? 1 : 0;
 }
 
 __declspec(dllexport) void tb_set_middle_mode(int32_t mode) {
     tbenum::set_middle_mode(mode);
     char buf[16]{};
-    // Optional env override for tests / power users without UI (TIDEBAR_MIDDLE=close|cycle|new).
     DWORD n = GetEnvironmentVariableA("TIDEBAR_MIDDLE", buf, sizeof(buf));
     if (n > 0 && n < sizeof(buf)) {
         std::string s(buf, n);
@@ -1046,17 +1416,9 @@ __declspec(dllexport) void tb_set_middle_mode(int32_t mode) {
     }
 }
 
-__declspec(dllexport) int32_t tb_refresh_windows() {
-    return tbenum::refresh();
-}
-
-__declspec(dllexport) int32_t tb_group_epoch() {
-    return tbenum::epoch();
-}
-
-__declspec(dllexport) int32_t tb_group_flags(int32_t index) {
-    return tbenum::flags(index);
-}
+__declspec(dllexport) int32_t tb_refresh_windows() { return tbenum::refresh(); }
+__declspec(dllexport) int32_t tb_group_epoch() { return tbenum::epoch(); }
+__declspec(dllexport) int32_t tb_group_flags(int32_t index) { return tbenum::flags(index); }
 
 __declspec(dllexport) int32_t tb_group_action(int32_t index, int32_t action) {
     int r = tbenum::action(index, action);
@@ -1065,17 +1427,53 @@ __declspec(dllexport) int32_t tb_group_action(int32_t index, int32_t action) {
 }
 
 __declspec(dllexport) void tb_draw_begin() {
-    tbhost::draw_session_begin();
+    end_open_surface();
+    for (int i = 0; i < TB_MAX_SURFACES; ++i) {
+        g_surfaces[i].dc = nullptr;
+        g_surfaces[i].brush = nullptr;
+        g_surfaces[i].drawing = false;
+    }
 }
 
-__declspec(dllexport) void tb_draw_end() {
-    tbhost::draw_session_end();
-}
+__declspec(dllexport) void tb_draw_end() { end_open_surface(); }
 
 __declspec(dllexport) int32_t tb_take_dirty() {
+    if (g_region_dirty && g_inited && g_open) {
+        g_region_dirty = false;
+        tbhost::apply_window_region();
+    }
     int v = g_dirty_flag ? 1 : 0;
     g_dirty_flag = false;
     return v;
 }
 
 } // extern "C"
+
+namespace tbhost {
+
+ID2D1DeviceContext* draw_context_for(int surface) {
+    if (surface < 0 || surface >= TB_MAX_SURFACES) return nullptr;
+    if (g_open_surface != surface) {
+        if (!open_surface_session(surface)) return nullptr;
+    }
+    return g_surfaces[surface].drawing ? g_surfaces[surface].dc : nullptr;
+}
+
+ID2D1SolidColorBrush* draw_brush_for(int surface) {
+    if (surface < 0 || surface >= TB_MAX_SURFACES) return nullptr;
+    if (g_open_surface != surface) {
+        if (!open_surface_session(surface)) return nullptr;
+    }
+    return g_surfaces[surface].drawing ? g_surfaces[surface].brush : nullptr;
+}
+
+void draw_origin(int surface, float& ox, float& oy) {
+    if (surface < 0 || surface >= TB_MAX_SURFACES) { ox = 0.0f; oy = 0.0f; return; }
+    ox = g_surfaces[surface].draw_off_x;
+    oy = g_surfaces[surface].draw_off_y;
+}
+
+bool draw_session_begin() { return true; }
+void draw_session_end() { end_open_surface(); }
+
+} // namespace tbhost

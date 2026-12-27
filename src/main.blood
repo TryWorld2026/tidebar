@@ -1,8 +1,15 @@
 namespace tidebar.main
 
 // PRD-ID: A-01, A-02, A-04, E-02, F-04
-// Tidebar M0 shell: Blood owns state, layout, physics springs, presets and input policy;
-// Windows.UI.Composition (via C ABI) renders live-glass island bodies on the render thread.
+// Tidebar M1 shell: Blood owns state, layout, springs, palette and input policy; the Windows
+// host (win/comp_host.cpp) runs one independent glass island per pill (Composition + D2D).
+
+@derive(Copy) pub struct Ripple {
+    x: f32
+    y: f32
+    age: f32
+    life: f32
+}
 
 pub fn main() -> u8 {
     provide { tidebar.bridge.Win } {
@@ -23,154 +30,261 @@ priv fn arg_has(args: [str], flag: str) -> bool {
     false
 }
 
-priv fn sync_layout(n: i32) needs { tidebar.bridge.Win } {
-    tidebar.bridge.Win.sync_layout(
-        tidebar.layout.app_cap_w(n),
-        tidebar.layout.clock_cap_x(n),
-        tidebar.layout.bar_w(n))
+priv fn period_of(preset: i32) -> f32 {
+    if preset == 2 { return 0.46 }
+    if preset == 1 { return 0.40 }
+    0.34
 }
 
-priv fn apply_style(style: tidebar.theme.GlassStyle, preset: i32, hover: i32, use_24h: bool) needs { tidebar.bridge.Win } {
-    let dark = tidebar.theme.is_dark(style)
-    let p = tidebar.preset.palette(preset, dark, hover, style)
-    tidebar.bridge.Win.set_palette(preset, if dark { 1 } else { 0 }, if use_24h { 1 } else { 0 }, p.t0, p.t1, p.r0, p.r1, p.sat)
+priv fn zeta_of(preset: i32) -> f32 {
+    if preset == 2 { return 0.30 }
+    if preset == 1 { return 0.90 }
+    0.74
 }
 
-priv fn draw_bar(style: tidebar.theme.GlassStyle, n: i32, hover_x: f32,
-                 springs: Vec<tidebar.physics.Spring>, hover_sp: tidebar.physics.Spring2, mins: i32, use_24h: bool) needs { tidebar.bridge.Win, std.mem.Arena } {
-    let dark = tidebar.theme.is_dark(style)
-    let apps_w = tidebar.layout.app_cap_w(n)
-    let in_apps = hover_x >= tidebar.layout.APP_CAP_X - 6.0 && hover_x <= tidebar.layout.APP_CAP_X + apps_w + 6.0
+priv fn draw_label(s: str, x: f32, y: f32, w: f32, h: f32, size: f32, argb: u32, align: i32, weight: i32) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let cs = std.ffi.CStr.from_str(s) catch { std.Malformed {} => c"" }
+    tidebar.bridge.Win.draw_text(cs.as_ptr(), cs.len(), x, y, w, h, size, argb, align, weight)
+}
 
-    // Live blur, palette tint and specular rim are rendered by the compositor island tree;
-    // content surfaces add only inner sheen, hover tile pills, icons, running dots and clock digits.
-    tidebar.bridge.Win.draw_capsule(tidebar.layout.APP_CAP_X, tidebar.layout.CAP_Y, apps_w, tidebar.layout.CAP_H, tidebar.layout.CAP_R, if dark { 1 } else { 0 }, if in_apps { 0.6 } else { 0.0 })
-    if in_apps {
-        tidebar.bridge.Win.draw_round_rect(hover_sp.x - 32.0, tidebar.layout.CAP_Y + 4.0, 64.0, 2.4, 1.2, if dark { 0x34FFFFFF } else { 0x48FFFFFF })
-    }
+priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr: tidebar.layout.Arrangement,
+                   n: i32, mins: i32, date_num: i32, use_24h: bool,
+                   hover_x: f32, hover_on: bool, pressed: i32,
+                   xs: Vec<tidebar.physics.Spring2>, scales: Vec<tidebar.physics.Spring>,
+                   hover_pill: tidebar.physics.Spring2, hover_a: tidebar.physics.Spring,
+                   ripples: Vec<tidebar.main.Ripple>) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let cy = sp.pill_h * 0.5
+    let px0: f32 = 40.0
+    let py0: f32 = 30.0
+    let ha = tidebar.palette.clampf(hover_a.pos, 0.0, 1.0)
+    let tile = tidebar.palette.from_argb(p.tile)
 
-    let slots = tidebar.layout.visible_slots(n)
-    let i: i32 = 0
-    while i < slots {
-        let s = springs[i.to_u64()]
-        let sc = if s.pos < 0.86 { 0.86 } else if s.pos > 1.36 { 1.36 } else { s.pos }
-        let cx = tidebar.layout.slot_cx(i)
-        let hovered = hover_x > cx - 27.0 && hover_x < cx + 27.0 && in_apps
-        if hovered {
-            tidebar.bridge.Win.draw_round_rect(cx - 26.0, tidebar.layout.CAP_Y + 9.0, 52.0, tidebar.layout.CAP_H - 18.0, 18.0, tidebar.theme.tile_fill(style, true))
+    if arr.apps_visible {
+        // Gliding hover pill behind the icon under the pointer.
+        if ha > 0.01 {
+            let pw = sp.pitch * 0.84
+            let ph = sp.pill_h - 10.0
+            tidebar.bridge.Win.draw_round_rect(px0 + hover_pill.x - pw * 0.5, py0 + (sp.pill_h - ph) * 0.5, pw, ph, ph * 0.5,
+                tidebar.palette.to_argb(tidebar.palette.with_alpha(tile, tile.a * ha)))
         }
-        if i < n {
-            tidebar.bridge.Win.draw_win_icon(i, cx, tidebar.layout.slot_cy() + tidebar.layout.lift_y(sc), 34.0 * sc)
-            let gflags = tidebar.bridge.Win.group_flags(i)
-            let dc = tidebar.theme.dot_color(style, gflags)
-            if (dc >> 24) != 0 {
-                tidebar.bridge.Win.draw_circle(cx, tidebar.layout.CAP_Y + tidebar.layout.CAP_H - 7.5, 2.3, dc)
+
+        // Hairline separators between arrows and icon row.
+        let sepx1 = sp.pad_x + sp.arrow_w + sp.sep_gap
+        let sepx2 = arr.apps_w - sepx1 - sp.sep_w
+        tidebar.bridge.Win.draw_round_rect(px0 + sepx1, py0 + cy - sp.sep_h * 0.5, sp.sep_w, sp.sep_h, sp.sep_w * 0.5, p.faint)
+        tidebar.bridge.Win.draw_round_rect(px0 + sepx2, py0 + cy - sp.sep_h * 0.5, sp.sep_w, sp.sep_h, sp.sep_w * 0.5, p.faint)
+
+        // Arrows (chevrons drawn as text so no rotation is needed).
+        let in_pill = hover_on && hover_x >= 0.0 && hover_x <= arr.apps_w
+        let pcx = tidebar.layout.prev_cx(sp)
+        let ncx = tidebar.layout.next_rel_cx(sp, n)
+        let p_hot = in_pill && tidebar.layout.absf(hover_x - pcx) <= sp.arrow_w * 0.5 + 4.0
+        let n_hot = in_pill && tidebar.layout.absf(hover_x - ncx) <= sp.arrow_w * 0.5 + 4.0
+        if p_hot {
+            tidebar.bridge.Win.draw_round_rect(px0 + pcx - sp.arrow_w * 0.5, py0 + cy - sp.arrow_w * 0.5, sp.arrow_w, sp.arrow_w, sp.arrow_w * 0.5, p.tile)
+        }
+        if n_hot {
+            tidebar.bridge.Win.draw_round_rect(px0 + ncx - sp.arrow_w * 0.5, py0 + cy - sp.arrow_w * 0.5, sp.arrow_w, sp.arrow_w, sp.arrow_w * 0.5, p.tile)
+        }
+        let acol = if pressed == tidebar.layout.HIT_PREV { p.accent } else if p_hot { p.text } else { p.dim }
+        draw_label("‹", px0 + pcx - sp.arrow_w * 0.5, py0, sp.arrow_w, sp.pill_h, sp.arrow_icon * 2.1, acol, 1, 0)
+        let acol2 = if pressed == tidebar.layout.HIT_NEXT { p.accent } else if n_hot { p.text } else { p.dim }
+        draw_label("›", px0 + ncx - sp.arrow_w * 0.5, py0, sp.arrow_w, sp.pill_h, sp.arrow_icon * 2.1, acol2, 1, 0)
+
+        // Icons + running indicators.
+        let i: i32 = 0
+        while i < n {
+            let s = xs[i.to_u64()]
+            let sc = tidebar.palette.clampf(scales[i.to_u64()].pos, 0.6, 1.45)
+            let cx = px0 + arr.apps_x + s.x
+            let icy = py0 + cy - (sc - 1.0) * 7.0
+            tidebar.bridge.Win.draw_win_icon(i, cx, icy, sp.icon * sc)
+            let gf = tidebar.bridge.Win.group_flags(i)
+            if (gf & 1) != 0 {
+                let dy = py0 + sp.pill_h - 7.0
+                if (gf & 2) != 0 {
+                    tidebar.bridge.Win.draw_round_rect(cx - 5.5, dy - 1.5, 11.0, 3.0, 1.5, p.dot_fg)
+                } else if (gf & 4) != 0 {
+                    tidebar.bridge.Win.draw_circle(cx, dy, 1.8, p.dot_min)
+                } else {
+                    tidebar.bridge.Win.draw_circle(cx, dy, 2.2, p.dot_run)
+                }
             }
-        } else {
-            tidebar.bridge.Win.draw_round_stroke(cx - 14.0, tidebar.layout.slot_cy() - 14.0, 28.0, 28.0, 14.0, 1.2, 0x2EFFFFFF)
+            i += 1
         }
-        i += 1
+
+        // Click ripples: accent glow + expanding ring, above the icons.
+        let acc = tidebar.palette.from_argb(p.accent)
+        let ri: u64 = 0
+        while ri < ripples.len() {
+            let r = ripples[ri]
+            let t = tidebar.palette.clampf(r.age / r.life, 0.0, 1.0)
+            let inv = 1.0 - t
+            let ease = 1.0 - inv * inv
+            let rad = 9.0 + 30.0 * ease
+            let ring_a = 0.85 * inv * inv
+            let glow_a = 0.30 * inv * inv
+            tidebar.bridge.Win.draw_glow(px0 + r.x, py0 + r.y, rad * 1.7, tidebar.palette.to_argb(tidebar.palette.with_alpha(acc, glow_a)))
+            tidebar.bridge.Win.draw_round_stroke(px0 + r.x - rad, py0 + r.y - rad, rad * 2.0, rad * 2.0, rad, 0.6 + 2.2 * inv,
+                tidebar.palette.to_argb(tidebar.palette.with_alpha(acc, ring_a)))
+            ri += 1
+        }
     }
 
-    let cx_clk = tidebar.layout.clock_cap_x(n)
-    let clk_hover = hover_x >= cx_clk - 4.0 && hover_x <= cx_clk + tidebar.layout.CLOCK_CAP_W + 4.0
-    tidebar.bridge.Win.draw_capsule(cx_clk, tidebar.layout.CAP_Y, tidebar.layout.CLOCK_CAP_W, tidebar.layout.CAP_H, tidebar.layout.CAP_R, if dark { 1 } else { 0 }, if clk_hover { 0.8 } else { 0.0 })
-    let label = tidebar.clock.format_hhmm(mins, use_24h)
-    let ct = std.ffi.CStr.from_str(label) catch { std.Malformed {} => c"" }
-    tidebar.bridge.Win.draw_text(ct.as_ptr(), ct.len(), cx_clk + 4.0, tidebar.layout.CAP_Y, tidebar.layout.CLOCK_CAP_W - 8.0, tidebar.layout.CAP_H, if use_24h { 21.0 } else { 16.5 }, tidebar.theme.text_primary(style), 1)
+    if arr.clock_visible {
+        let ox = arr.clock_x
+        let label = tidebar.clock.format_hhmm(mins, use_24h)
+        let tsz = if use_24h { sp.clock_size } else { sp.clock_size * 0.72 }
+        draw_label(label, px0 + ox + 2.0, py0 + 1.0, arr.clock_w - 4.0, sp.pill_h - 14.0, tsz, p.text, 1, 2)
+        let date_s = tidebar.clock.format_date(date_num)
+        if date_s != "" {
+            draw_label(date_s, px0 + ox, py0 + sp.pill_h - 21.0, arr.clock_w, 16.0, sp.date_size, p.dim, 1, 1)
+        }
+    }
+}
+
+priv fn accent_hash(c: tidebar.palette.Color) -> i32 {
+    let v = tidebar.palette.opaque_argb(c)
+    ((v & 0xFFFFFF) % 89).to_i32()
 }
 
 priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena } {
     let args = std.os.args()
-    let style = if arg_has(args, "--light") { tidebar.theme.GlassStyle.LiquidLight } else { tidebar.theme.GlassStyle.LiquidDark }
 
+    let preset_id: i32 = if arg_has(args, "--preset=1") { 1 } else if arg_has(args, "--preset=2") { 2 } else { 0 }
+    let material: i32 = if arg_has(args, "--material=wallpaper") || arg_has(args, "--material=1") { 1 } else if arg_has(args, "--material=solid") || arg_has(args, "--material=2") { 2 } else { 0 }
+    let tier: i32 = if arg_has(args, "--size=0") { 0 } else if arg_has(args, "--size=2") { 2 } else if arg_has(args, "--size=3") { 3 } else { 1 }
+    let pos_flag: i32 = if arg_has(args, "--top") { 1 } else { 0 }
+    let strength: f32 = if arg_has(args, "--strength=low") { 0.42 } else if arg_has(args, "--strength=high") { 0.84 } else { 0.64 }
+    let show_clock: bool = !arg_has(args, "--no-clock")
+    let use_24h: bool = !arg_has(args, "--12h")
+    let accent_mode: i32 = if arg_has(args, "--accent=indigo") { 1 } else { 0 }
     let middle_mode: i32 = if arg_has(args, "--middle=close") { 1 } else if arg_has(args, "--middle=cycle") { 2 } else { 0 }
 
+    let sp = tidebar.layout.spec(tier)
     let init_n = tidebar.bridge.Win.refresh_windows()
-    let init_rc = tidebar.bridge.Win.init(tidebar.layout.bar_w(init_n), tidebar.layout.BAR_H)
+    let init_arr = tidebar.layout.arrange(sp, tidebar.layout.visible_slots(init_n, tidebar.layout.MAX_GROUPS), show_clock)
+    let padx: f32 = 40.0
+    let pady: f32 = 30.0
+    let init_w = (if init_arr.bar_w > 1.0 { init_arr.bar_w } else { 120.0 }) + padx * 2.0
+    let init_rc = tidebar.bridge.Win.init(init_w, sp.pill_h + pady * 2.0)
     if init_rc <= 0 {
         return 1
     }
-    let preset_id: i32 = if arg_has(args, "--preset=1") { 1 } else if arg_has(args, "--preset=2") { 2 } else { 0 }
     tidebar.bridge.Win.set_middle_mode(middle_mode)
-    sync_layout(init_n)
-    apply_style(style, preset_id, 0, true)
+
+    let dark: bool = if arg_has(args, "--light") {
+        false
+    } else if arg_has(args, "--dark") {
+        true
+    } else {
+        tidebar.bridge.Win.system_theme() != 0
+    }
+
+    // Wallpaper accent (Smooth-style: dominant hue bucket, pushed to a readable vivid tone).
+    let wp_ok = tidebar.bridge.Win.wallpaper_sync()
+    let accent: tidebar.palette.Color = if accent_mode == 1 || wp_ok < 0 {
+        tidebar.palette.vivid(tidebar.palette.rgb(0x6366F1))
+    } else {
+        tidebar.palette.accent_from_wallpaper()
+    }
 
     let n = init_n
-    let use_24h = true
-    let springs = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring(1.0))
-    let hover_x = -1000.0
-    let press_slot = -1
-    let last_apps_hov = false
-    let last_clk_hov = false
-    let last_mins = tidebar.bridge.Win.local_minutes()
-    let last_epoch = tidebar.bridge.Win.group_epoch()
+    let mins = tidebar.bridge.Win.local_minutes()
+    let date_num = tidebar.bridge.Win.local_date()
+    let hover_x = -9999.0
+    let hover_y = -9999.0
+    let hover_on = false
+    let pressed = tidebar.layout.HIT_NONE
     let refresh_ms: i32 = 0
+    let last_epoch = tidebar.bridge.Win.group_epoch()
     let repaint = true
-    let hover_sp = tidebar.physics.spring2(tidebar.layout.APP_CAP_X + 120.0, tidebar.layout.CAP_Y + 34.0)
+    let applied_key: i32 = -1
+
+    let xs: Vec<tidebar.physics.Spring2> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring2(-9999.0, 0.0))
+    let scales: Vec<tidebar.physics.Spring> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring(1.0))
+    let ripples: Vec<tidebar.main.Ripple> = Vec.new()
+    let hover_pill = tidebar.physics.spring2(0.0, 0.0)
+    let hover_a = tidebar.physics.spring(0.0)
+    let placed = false
+
+    let cur_period = period_of(preset_id)
+    let cur_zeta = zeta_of(preset_id)
 
     while tidebar.bridge.Win.is_open() != 0 {
         tidebar.bridge.Win.pump()
         if tidebar.bridge.Win.is_open() == 0 { break }
 
+        let n_vis = tidebar.layout.visible_slots(n, tidebar.layout.MAX_GROUPS)
+        let arr = tidebar.layout.arrange(sp, n_vis, show_clock)
+
         let dt_ms = tidebar.bridge.Win.frame_dt_ms()
         let dt = dt_ms.to_f32() / 1000.0
         let dt_c = if dt < 0.001 { 0.016 } else if dt > 0.05 { 0.05 } else { dt }
 
+        // ---- events ----
         let ev = tidebar.bridge.TbEvent { kind: 0, x: 0.0, y: 0.0, wheel: 0, pad: 0 }
         while tidebar.bridge.Win.poll_event(mut ev) != 0 {
-            let hit = tidebar.layout.hit_test(ev.x, ev.y, n)
+            let lx = ev.x - padx
+            let ly = ev.y - pady
+            let hit = tidebar.layout.hit_test(sp, arr, lx, ly, n_vis)
             if ev.kind == 1 {
-                hover_x = ev.x
-                press_slot = hit
-                if hit >= 0 && hit < tidebar.layout.MAX_GROUPS {
-                    springs = tidebar.physics.kick(move springs, hit.to_u64(), -5.5)
+                hover_x = lx
+                hover_y = ly
+                hover_on = true
+                pressed = hit
+                if hit >= 0 && hit < n_vis {
+                    let sx = arr.apps_x + xs[hit.to_u64()].x
+                    ripples.push(tidebar.main.Ripple { x: sx, y: sp.pill_h * 0.5, age: 0.0, life: 0.46 })
+                } else if hit == tidebar.layout.HIT_PREV {
+                    ripples.push(tidebar.main.Ripple { x: tidebar.layout.prev_cx(sp), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
+                } else if hit == tidebar.layout.HIT_NEXT {
+                    ripples.push(tidebar.main.Ripple { x: tidebar.layout.next_rel_cx(sp, n_vis), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
+                } else if hit == tidebar.layout.CLOCK_ID {
+                    ripples.push(tidebar.main.Ripple { x: arr.clock_x + arr.clock_w * 0.5, y: sp.pill_h * 0.5, age: 0.0, life: 0.40 })
                 }
                 repaint = true
             } else if ev.kind == 2 {
-                if hit >= 0 && hit == press_slot {
+                if hit == pressed && hit != tidebar.layout.HIT_NONE && hit != tidebar.layout.HIT_PILL {
                     if hit == tidebar.layout.CLOCK_ID {
                         preset_id = (preset_id + 1) % 3
-                        apply_style(style, preset_id, 0, use_24h)
+                        cur_period = period_of(preset_id)
+                        cur_zeta = zeta_of(preset_id)
                         repaint = true
-                    } else {
+                    } else if hit >= 0 && hit < n_vis {
                         tidebar.bridge.Win.group_action(hit, 1)
-                        refresh_ms = 280
+                        refresh_ms = 240
+                        repaint = true
+                    } else if hit == tidebar.layout.HIT_NEXT {
+                        tidebar.bridge.Win.group_action(0, 5)
                         repaint = true
                     }
                 }
-                press_slot = -1
+                pressed = tidebar.layout.HIT_NONE
+                repaint = true
             } else if ev.kind == 3 {
-                if ev.x != hover_x { repaint = true }
-                hover_x = ev.x
-                let apps_hov = ev.x >= tidebar.layout.APP_CAP_X && ev.x <= tidebar.layout.APP_CAP_X + tidebar.layout.app_cap_w(n) && ev.y >= tidebar.layout.CAP_Y - 4.0 && ev.y <= tidebar.layout.CAP_Y + tidebar.layout.CAP_H + 4.0
-                let clk_hov = hit == tidebar.layout.CLOCK_ID
-                if apps_hov != last_apps_hov || clk_hov != last_clk_hov {
-                    last_apps_hov = apps_hov
-                    last_clk_hov = clk_hov
-                    tidebar.bridge.Win.set_hover(if apps_hov { 1 } else { 0 }, if clk_hov { 1 } else { 0 })
-                    apply_style(style, preset_id, if apps_hov || clk_hov { 1 } else { 0 }, use_24h)
-                }
+                hover_x = lx
+                hover_y = ly
+                hover_on = true
+                repaint = true
             } else if ev.kind == 4 {
-                hover_x = -1000.0
-                last_apps_hov = false
-                last_clk_hov = false
-                tidebar.bridge.Win.set_hover(0, 0)
-                apply_style(style, preset_id, 0, use_24h)
+                hover_on = false
+                hover_x = -9999.0
+                hover_y = -9999.0
+                pressed = tidebar.layout.HIT_NONE
                 repaint = true
             } else if ev.kind == 5 {
-                if hit == tidebar.layout.CLOCK_ID {
-                    use_24h = !use_24h
-                    apply_style(style, preset_id, if last_clk_hov { 1 } else { 0 }, use_24h)
-                    repaint = true
-                } else if hit >= 0 && hit < n {
+                if hit >= 0 && hit < n_vis {
                     tidebar.bridge.Win.group_action(hit, 5)
+                    repaint = true
+                } else if hit == tidebar.layout.CLOCK_ID {
+                    use_24h = !use_24h
                     repaint = true
                 }
             } else if ev.kind == 6 {
-                if hit >= 0 && hit < n {
+                if hit >= 0 && hit < n_vis {
                     tidebar.bridge.Win.group_action(hit, 4)
-                    refresh_ms = 250
+                    refresh_ms = 220
                     repaint = true
                 }
             } else if ev.kind == 7 {
@@ -181,14 +295,13 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
             }
         }
 
+        // ---- wallpaper / theme follow-ups ----
         refresh_ms += dt_ms
-        if refresh_ms >= 500 {
+        if refresh_ms >= 400 {
             refresh_ms = 0
             let nn = tidebar.bridge.Win.refresh_windows()
             if nn != n {
                 n = nn
-                sync_layout(n)
-                apply_style(style, preset_id, if last_apps_hov || last_clk_hov { 1 } else { 0 }, use_24h)
                 repaint = true
             }
             let ep = tidebar.bridge.Win.group_epoch()
@@ -196,39 +309,99 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                 last_epoch = ep
                 repaint = true
             }
+            if tidebar.bridge.Win.wallpaper_sync() > 0 {
+                accent = if accent_mode == 1 {
+                    tidebar.palette.vivid(tidebar.palette.rgb(0x6366F1))
+                } else {
+                    tidebar.palette.accent_from_wallpaper()
+                }
+                repaint = true
+            }
         }
-
         let m_now = tidebar.bridge.Win.local_minutes()
-        if m_now != last_mins {
-            last_mins = m_now
+        if m_now != mins {
+            mins = m_now
+            date_num = tidebar.bridge.Win.local_date()
             repaint = true
         }
 
-        let apps_w = tidebar.layout.app_cap_w(n)
-        let over_apps = hover_x >= tidebar.layout.APP_CAP_X - 20.0 && hover_x <= tidebar.layout.APP_CAP_X + apps_w + 20.0
-        let eff_hx = if over_apps { hover_x } else { -1000.0 }
-        let slots = tidebar.layout.visible_slots(n)
-        let base_cx = tidebar.layout.first_slot_cx()
-        let spring_settled = tidebar.physics.row_settled(springs, slots, base_cx, tidebar.layout.PITCH, eff_hx)
-        if !spring_settled {
-            springs = tidebar.physics.step_row(move springs, slots, base_cx, tidebar.layout.PITCH, eff_hx, dt_c)
-            repaint = true
+        // ---- style ----
+        let p = tidebar.palette.make(preset_id, dark, accent, strength)
+        let key = preset_id * 100000 + (if dark { 1 } else { 0 }) * 10000 + material * 1000
+            + ((strength * 100.0).to_i32()) * 10 + accent_hash(accent)
+        if key != applied_key {
+            // First frame, or preset/dark/material/strength/accent changed.
+            applied_key = key
+            tidebar.bridge.Win.set_style(preset_id, if dark { 1 } else { 0 }, material, p.t0, p.t1, p.r0, p.r1, p.solid, p.acrylic, p.shadow)
         }
-        let gtx = if over_apps { hover_x } else { tidebar.layout.APP_CAP_X + apps_w * 0.5 }
-        if !tidebar.physics.settled2(hover_sp, gtx, tidebar.layout.slot_cy()) {
-            hover_sp = tidebar.physics.step2_zeta(hover_sp, gtx, tidebar.layout.slot_cy(), dt_c, 0.34, 0.78)
+
+        // ---- window + surfaces ----
+        let win_w = (if arr.bar_w > 1.0 { arr.bar_w } else { 1.0 }) + padx * 2.0
+        let win_h = sp.pill_h + pady * 2.0
+        tidebar.bridge.Win.set_window(win_w, win_h, pos_flag, sp.margin_y - pady)
+        tidebar.bridge.Win.set_surface(0, padx + arr.apps_x, pady, arr.apps_w, sp.pill_h, arr.radius, if arr.apps_visible { 1 } else { 0 })
+        tidebar.bridge.Win.set_surface(1, padx + arr.clock_x, pady, arr.clock_w, sp.pill_h, arr.radius, if arr.clock_visible { 1 } else { 0 })
+
+        // ---- physics ----
+        let cy = sp.pill_h * 0.5
+        let in_apps = hover_on && hover_x >= 0.0 && hover_x <= arr.apps_w && hover_y >= -8.0 && hover_y <= sp.pill_h + 8.0
+        let animating = false
+        let i: i32 = 0
+        let hover_target: f32 = -9999.0
+        while i < n_vis {
+            let tx = arr.apps_x + tidebar.layout.slot_rel_cx(sp, i)
+            if !placed && i < n {
+                xs[i.to_u64()] = tidebar.physics.spring2(tx, 0.0)
+            }
+            let sx = tidebar.physics.step2_zeta(xs[i.to_u64()], tx, 0.0, dt_c, cur_period, cur_zeta)
+            xs[i.to_u64()] = sx
+            if !tidebar.physics.settled2(sx, tx, 0.0) { animating = true }
+            let hov_t = if in_apps { tidebar.layout.hover_scale(hover_x - (arr.apps_x + sx.x), i == pressed) } else { 1.0 }
+            let press_t = if i == pressed { 0.86 } else { 1.0 }
+            let st = hov_t * press_t
+            if i < n {
+                let sc = tidebar.physics.step_zeta(scales[i.to_u64()], st, dt_c, cur_period * 0.9, cur_zeta)
+                scales[i.to_u64()] = sc
+                if !tidebar.physics.settled(sc, st) { animating = true }
+            }
+            if in_apps && tidebar.layout.absf(hover_x - (arr.apps_x + sx.x)) <= sp.pitch * 0.62 && hover_target < -100.0 {
+                hover_target = arr.apps_x + sx.x
+            }
+            i += 1
+        }
+        placed = true
+        let hp_x_target = if hover_target > -100.0 { hover_target } else { hover_pill.x }
+        let hp_a_target = if hover_target > -100.0 { 1.0 } else { 0.0 }
+        hover_pill = tidebar.physics.step2_zeta(hover_pill, hp_x_target, cy, dt_c, cur_period * 1.15, cur_zeta * 0.9)
+        hover_a = tidebar.physics.step_zeta(hover_a, hp_a_target, dt_c, cur_period * 0.85, 0.95)
+        if !tidebar.physics.settled2(hover_pill, hp_x_target, cy) || !tidebar.physics.settled(hover_a, hp_a_target) { animating = true }
+
+        // Ripples age; dead ones drop out.
+        if ripples.len() > 0 {
+            let rnext: Vec<tidebar.main.Ripple> = Vec.new()
+            let ri: u64 = 0
+            while ri < ripples.len() {
+                let r = ripples[ri]
+                let age2 = r.age + dt_c
+                if age2 < r.life {
+                    rnext.push(tidebar.main.Ripple { x: r.x, y: r.y, age: age2, life: r.life })
+                }
+                ri += 1
+            }
+            ripples = move rnext
+            animating = true
             repaint = true
         }
 
         let dirty_flag = tidebar.bridge.Win.take_dirty()
         if repaint || dirty_flag != 0 {
             tidebar.bridge.Win.draw_begin()
-            draw_bar(style, n, hover_x, springs, hover_sp, last_mins, use_24h)
+            draw_frame(p, sp, arr, n, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples)
             tidebar.bridge.Win.draw_end()
-            repaint = false
+            repaint = animating
         }
 
-        tidebar.bridge.Win.wait_event(if spring_settled { 120 } else { 16 })
+        tidebar.bridge.Win.wait_event(if animating || repaint { 16 } else { 120 })
     }
 
     tidebar.bridge.Win.close()
