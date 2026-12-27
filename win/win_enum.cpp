@@ -1,4 +1,4 @@
-// PRD-ID: A-04
+// PRD-ID: A-04, A-06
 #include "native.h"
 
 #include <objbase.h>
@@ -444,6 +444,51 @@ int middle_click(int index) {
 
 void cleanup() {
     clear_groups();
+}
+
+int window_count(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    return g_groups[index].count;
+}
+
+HWND window_hwnd(int index, int wi) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return nullptr;
+    const Group& g = g_groups[index];
+    if (wi < 0 || wi >= g.count) return nullptr;
+    return g.hwnds[wi];
+}
+
+// Per-window actions for the hover preview cards (A-06): act 1 = activate, act 2 = close.
+int window_action(int index, int wi, int act) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    const Group& g = g_groups[index];
+    if (wi < 0 || wi >= g.count) return 0;
+    HWND h = g.hwnds[wi];
+    if (!IsWindow(h)) return 0;
+    if (act == 1) {
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        bring_to_front(h);
+        ++g_epoch;
+        return 1;
+    }
+    if (act == 2) {
+        PostMessageW(h, WM_SYSCOMMAND, SC_CLOSE, 0);
+        ++g_epoch;
+        return 1;
+    }
+    return 0;
+}
+
+std::wstring window_title(int index, int wi) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return L"";
+    const Group& g = g_groups[index];
+    if (wi < 0 || wi >= g.count) return L"";
+    wchar_t buf[256]{};
+    int n = GetWindowTextW(g.hwnds[wi], buf, 256);
+    if (n > 0) return std::wstring(buf, static_cast<size_t>(n));
+    size_t slash = g.exe.find_last_of(L'\\');
+    if (slash != std::wstring::npos && slash + 1 < g.exe.size()) return g.exe.substr(slash + 1);
+    return g.key;
 }
 
 } // namespace tbenum

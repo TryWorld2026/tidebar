@@ -1,4 +1,4 @@
-// PRD-ID: A-01, A-02, X-02, F-04
+// PRD-ID: A-01, A-02, A-06, X-02, F-04
 // Windows.UI.Composition host: glass surface table, DComp materials (Live acrylic / blurred wallpaper / solid),
 // per-surface content atlas, drop-shadow companion window, DPI scaling and window region.
 //
@@ -227,6 +227,24 @@ CompositionDrawingSurface g_wpSurf{nullptr};
 ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop* g_wpInterop = nullptr;
 int g_wpSurfW = 0;
 int g_wpSurfH = 0;
+
+// Hover preview cards (A-06): one DWM live thumbnail per card slot, registered on the main HWND.
+constexpr int TB_PREV_SLOTS = 4;
+struct PrevThumb {
+    HTHUMBNAIL th = nullptr;
+    HWND src = nullptr;
+    int group = -1;
+    int wi = -1;
+    RECT rc{0, 0, 0, 0};
+};
+PrevThumb g_prevThumbs[TB_PREV_SLOTS];
+
+void preview_unregister_all() {
+    for (int i = 0; i < TB_PREV_SLOTS; ++i) {
+        if (g_prevThumbs[i].th && g_hwnd) DwmUnregisterThumbnail(g_prevThumbs[i].th);
+        g_prevThumbs[i] = PrevThumb{};
+    }
+}
 
 } // namespace
 
@@ -1077,6 +1095,7 @@ void destroy_resources() {
     g_wpSurfW = 0;
     g_wpSurfH = 0;
     g_wpSampled = false;
+    preview_unregister_all();
     tbcontent::release_resources();
     tbenum::cleanup();
     g_backRoot = nullptr;
@@ -1453,6 +1472,84 @@ __declspec(dllexport) int32_t tb_group_move(int32_t from, int32_t to) {
     int r = tbenum::move(from, to);
     g_dirty_flag = true;
     return r;
+}
+
+// ---- hover preview (A-06) ----
+__declspec(dllexport) int32_t tb_prev_count(int32_t group) { return tbenum::window_count(group); }
+
+__declspec(dllexport) int32_t tb_prev_action(int32_t group, int32_t wi, int32_t act) {
+    int r = tbenum::window_action(group, wi, act);
+    g_dirty_flag = true;
+    return r;
+}
+
+// Draws the UTF-8 window title of (group, wi) on the surface under the text rect centre.
+__declspec(dllexport) void tb_prev_title(int32_t group, int32_t wi, float x, float y, float w, float h,
+                                         float size, uint32_t argb, int32_t align, int32_t weight) {
+    std::wstring t = tbenum::window_title(group, wi);
+    if (t.empty()) return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0 || need > 1024) return;
+    char buf[1025]{};
+    WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), buf, need, nullptr, nullptr);
+    tbcontent::draw_text_utf8(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(need), x, y, w, h, size, argb, align, weight);
+}
+
+// Registers / updates / releases one DWM live thumbnail for preview slot `slot` (0..3).
+__declspec(dllexport) int32_t tb_prev_thumb(int32_t slot, int32_t group, int32_t wi,
+                                            float x, float y, float w, float h) {
+    if (!g_inited || !g_hwnd || slot < 0 || slot >= TB_PREV_SLOTS) return 0;
+    if (w <= 1.0f || h <= 1.0f) return 0;
+    int cnt = tbenum::window_count(group);
+    if (wi < 0 || wi >= cnt) return 0;
+    HWND src = nullptr;
+    // Fetch the HWND via a helper on the host side.
+    src = tbenum::window_hwnd(group, wi);
+    if (!src || !IsWindow(src)) return 0;
+    RECT rc{};
+    rc.left = static_cast<LONG>(std::lround(x * g_scale));
+    rc.top = static_cast<LONG>(std::lround(y * g_scale));
+    rc.right = static_cast<LONG>(std::lround((x + w) * g_scale));
+    rc.bottom = static_cast<LONG>(std::lround((y + h) * g_scale));
+    PrevThumb& P = g_prevThumbs[slot];
+    bool sameRect = P.rc.left == rc.left && P.rc.top == rc.top && P.rc.right == rc.right && P.rc.bottom == rc.bottom;
+    if (P.th && P.src == src && P.group == group && P.wi == wi) {
+        if (sameRect) return 1;
+        DWM_THUMBNAIL_PROPERTIES tp{};
+        tp.dwFlags = DWM_TNP_RECTDESTINATION;
+        tp.rcDestination = rc;
+        DwmUpdateThumbnailProperties(P.th, &tp);
+        P.rc = rc;
+        return 1;
+    }
+    if (P.th) {
+        DwmUnregisterThumbnail(P.th);
+        P = PrevThumb{};
+    }
+    HTHUMBNAIL th = nullptr;
+    if (FAILED(DwmRegisterThumbnail(g_hwnd, src, &th)) || !th) return 0;
+    DWM_THUMBNAIL_PROPERTIES tp{};
+    tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    tp.rcDestination = rc;
+    tp.fVisible = TRUE;
+    tp.opacity = 255;
+    tp.fSourceClientAreaOnly = FALSE;
+    if (FAILED(DwmUpdateThumbnailProperties(th, &tp))) {
+        DwmUnregisterThumbnail(th);
+        return 0;
+    }
+    P.th = th;
+    P.src = src;
+    P.group = group;
+    P.wi = wi;
+    P.rc = rc;
+    g_dirty_flag = true;
+    return 1;
+}
+
+__declspec(dllexport) void tb_prev_clear() {
+    preview_unregister_all();
+    g_dirty_flag = true;
 }
 
 __declspec(dllexport) int32_t tb_group_key_hash(int32_t index) { return tbenum::key_hash(index); }

@@ -1,6 +1,6 @@
 namespace tidebar.main
 
-// PRD-ID: A-01, A-02, A-04, A-05, A-07, A-09, A-11, E-02, F-04
+// PRD-ID: A-01, A-02, A-04, A-05, A-06, A-07, A-09, A-11, E-02, F-04
 // Tidebar M1 shell: Blood owns state, layout, springs, palette and input policy; the Windows
 // host (win/comp_host.cpp) runs one independent glass island per pill (Composition + D2D).
 // S2 adds: persisted settings (src/settings.blood), drag reorder + pins, native context menus,
@@ -49,17 +49,75 @@ priv fn draw_label(s: str, x: f32, y: f32, w: f32, h: f32, size: f32, argb: u32,
     tidebar.bridge.Win.draw_text(cs.as_ptr(), cs.len(), x, y, w, h, size, argb, align, weight)
 }
 
+priv fn plus_label(n: i32) -> str {
+    let out = "+"
+    if n >= 100 { out.push(digit_char(n / 100)) }
+    if n >= 10 { out.push(digit_char((n / 10) % 10)) }
+    out.push(digit_char(n % 10))
+    out
+}
+
+priv fn digit_char(d: i32) -> str {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
+    else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
+    else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
+    else { "9" }
+}
+
 priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr: tidebar.layout.Arrangement,
                    n: i32, mins: i32, date_num: i32, use_24h: bool,
                    hover_x: f32, hover_on: bool, pressed: i32,
                    xs: Vec<tidebar.physics.Spring2>, scales: Vec<tidebar.physics.Spring>,
                    hover_pill: tidebar.physics.Spring2, hover_a: tidebar.physics.Spring,
-                   ripples: Vec<tidebar.main.Ripple>) needs { tidebar.bridge.Win, std.mem.Arena } {
+                   ripples: Vec<tidebar.main.Ripple>,
+                   f: tidebar.layout.PrevFrame, prev_group: i32, prev_count: i32, prev_total: i32,
+                   prev_card_hover: i32, prev_close_hover: i32, prev_press: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
     let cy = sp.pill_h * 0.5
-    let px0: f32 = 40.0
-    let py0: f32 = 30.0
+    let px0 = f.ox
+    let py0 = f.pill_y
     let ha = tidebar.palette.clampf(hover_a.pos, 0.0, 1.0)
     let tile = tidebar.palette.from_argb(p.tile)
+
+    // Hover preview cards (A-06): glass surfaces 2..5 host DWM live thumbnails; titles,
+    // hover outline and close buttons are drawn on each card's own surface.
+    if f.active && prev_count > 0 {
+        let ps = tidebar.layout.prev_spec(sp, prev_count)
+        let acc = tidebar.palette.from_argb(p.accent)
+        let solidc = tidebar.palette.from_argb(p.solid)
+        let ci: i32 = 0
+        while ci < prev_count {
+            let c = tidebar.layout.prev_card(ps, f.grid_x, f.grid_y, ci)
+            let th = tidebar.layout.prev_thumb_rect(ps, c)
+            // Well behind the thumbnail (visible while DWM paints the first frame).
+            tidebar.bridge.Win.draw_round_rect(th.x, th.y, th.w, th.h, 8.0,
+                tidebar.palette.to_argb(tidebar.palette.with_alpha(solidc, 0.35)))
+            let hot = prev_card_hover == ci || prev_press == ci
+            if hot {
+                let a: f32 = if prev_press == ci { 0.85 } else { 0.5 }
+                tidebar.bridge.Win.draw_round_stroke(c.x + 0.75, c.y + 0.75, c.w - 1.5, c.h - 1.5, ps.radius - 0.75, 1.5,
+                    tidebar.palette.to_argb(tidebar.palette.with_alpha(acc, a)))
+            } else {
+                tidebar.bridge.Win.draw_round_stroke(th.x + 0.5, th.y + 0.5, th.w - 1.0, th.h - 1.0, 8.0, 1.0, p.faint)
+            }
+            let extra = prev_total > tidebar.layout.PREV_MAX && ci == prev_count - 1
+            let ti = tidebar.layout.prev_title_rect(ps, c, extra)
+            tidebar.bridge.Win.prev_title(prev_group, ci, ti.x, ti.y, ti.w, ti.h, ps.title_size, p.text, 0, 1)
+            if extra {
+                let more = prev_total - tidebar.layout.PREV_MAX
+                draw_label(plus_label(more), ti.x + ti.w, ti.y, 22.0, ti.h, ps.title_size - 0.5, p.dim, 2, 1)
+            }
+            let ccx = tidebar.layout.prev_close_cx(ps, c)
+            let ccy = tidebar.layout.prev_close_cy(ps, c)
+            let chot = prev_close_hover == ci || prev_press == 100 + ci
+            if chot {
+                tidebar.bridge.Win.draw_circle(ccx, ccy, 9.5, p.tile)
+            }
+            let xcol = if chot { p.text } else { p.dim }
+            draw_label("×", ccx - 9.0, ccy - 9.0, 18.0, 18.0, 13.0, xcol, 1, 1)
+            ci += 1
+        }
+    }
 
     if arr.apps_visible {
         // Gliding hover pill behind the icon under the pointer.
@@ -277,7 +335,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let date_num = tidebar.bridge.Win.local_date()
     let hover_x = -9999.0
     let hover_y = -9999.0
+    let hover_mx = -9999.0
+    let hover_my = -9999.0
     let hover_on = false
+    let cur_hit = tidebar.layout.HIT_NONE
     let pressed = tidebar.layout.HIT_NONE
     let refresh_ms: i32 = 0
     let last_epoch = tidebar.bridge.Win.group_epoch()
@@ -294,6 +355,19 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     // Auto-hide state machine (A-09).
     let shown = true
     let hide_timer_ms: i32 = 0
+
+    // Hover preview state machine (A-06): dwell 320 ms on a slot opens live window cards.
+    let prev_on = false
+    let prev_group: i32 = 0
+    let prev_count: i32 = 0
+    let prev_total: i32 = 0
+    let dwell_slot: i32 = -1
+    let dwell_ms: i32 = 0
+    let prev_grace_ms: i32 = 0
+    let prev_press: i32 = -1
+    let prev_card_hover: i32 = -1
+    let prev_close_hover: i32 = -1
+    let prev_thumb_key: i32 = 0
 
     let xs: Vec<tidebar.physics.Spring2> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring2(-9999.0, 0.0))
     let scales: Vec<tidebar.physics.Spring> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring(1.0))
@@ -319,31 +393,75 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         // ---- events ----
         let ev = tidebar.bridge.TbEvent { kind: 0, x: 0.0, y: 0.0, wheel: 0, pad: 0 }
         while tidebar.bridge.Win.poll_event(mut ev) != 0 {
-            let lx = ev.x - padx
-            let ly = ev.y - pady
+            let f_ev = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0, prev_count,
+                if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x })
+            let lx = ev.x - f_ev.ox
+            let ly = ev.y - f_ev.pill_y
             let hit = tidebar.layout.hit_test(sp, arr, lx, ly, n_vis)
+            let ph = if f_ev.active {
+                tidebar.layout.prev_hit(f_ev, tidebar.layout.prev_spec(sp, prev_count), prev_count, ev.x, ev.y)
+            } else {
+                -1
+            }
             if ev.kind == 1 {
                 hover_x = lx
                 hover_y = ly
+                hover_mx = ev.x
+                hover_my = ev.y
                 hover_on = true
-                pressed = hit
-                drag_on = hit >= 0 && hit < n_vis
-                drag_active = false
-                drag_start = lx
-                drag_x = lx
-                if hit >= 0 && hit < n_vis {
-                    let sx = arr.apps_x + xs[hit.to_u64()].x
-                    ripples.push(tidebar.main.Ripple { x: sx, y: sp.pill_h * 0.5, age: 0.0, life: 0.46 })
-                } else if hit == tidebar.layout.HIT_PREV {
-                    ripples.push(tidebar.main.Ripple { x: tidebar.layout.prev_cx(sp), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
-                } else if hit == tidebar.layout.HIT_NEXT {
-                    ripples.push(tidebar.main.Ripple { x: tidebar.layout.next_rel_cx(sp, n_vis), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
-                } else if hit == tidebar.layout.CLOCK_ID {
-                    ripples.push(tidebar.main.Ripple { x: arr.clock_x + arr.clock_w * 0.5, y: sp.pill_h * 0.5, age: 0.0, life: 0.40 })
+                cur_hit = hit
+                if ph >= 0 {
+                    // Press starts on a preview card or its close button.
+                    prev_press = ph
+                    pressed = tidebar.layout.HIT_NONE
+                    drag_on = false
+                    drag_active = false
+                    repaint = true
+                } else {
+                    prev_press = -1
+                    pressed = hit
+                    drag_on = hit >= 0 && hit < n_vis
+                    drag_active = false
+                    drag_start = lx
+                    drag_x = lx
+                    if hit >= 0 && hit < n_vis {
+                        let sx = arr.apps_x + xs[hit.to_u64()].x
+                        ripples.push(tidebar.main.Ripple { x: sx, y: sp.pill_h * 0.5, age: 0.0, life: 0.46 })
+                    } else if hit == tidebar.layout.HIT_PREV {
+                        ripples.push(tidebar.main.Ripple { x: tidebar.layout.prev_cx(sp), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
+                    } else if hit == tidebar.layout.HIT_NEXT {
+                        ripples.push(tidebar.main.Ripple { x: tidebar.layout.next_rel_cx(sp, n_vis), y: sp.pill_h * 0.5, age: 0.0, life: 0.38 })
+                    } else if hit == tidebar.layout.CLOCK_ID {
+                        ripples.push(tidebar.main.Ripple { x: arr.clock_x + arr.clock_w * 0.5, y: sp.pill_h * 0.5, age: 0.0, life: 0.40 })
+                    }
+                    repaint = true
                 }
-                repaint = true
             } else if ev.kind == 2 {
-                if drag_active {
+                if prev_press >= 0 {
+                    // Release over the same preview target: activate (card) or close (×) that window.
+                    let act = prev_press
+                    prev_press = -1
+                    if ph == act {
+                        if act >= 100 {
+                            tidebar.bridge.Win.prev_action(prev_group, act - 100, 2)
+                            refresh_ms = 0
+                        } else {
+                            tidebar.bridge.Win.prev_action(prev_group, act, 1)
+                        }
+                        prev_on = false
+                        prev_count = 0
+                        prev_grace_ms = 0
+                        dwell_slot = -1
+                        dwell_ms = 0
+                        prev_card_hover = -1
+                        prev_close_hover = -1
+                        hover_mx = -9999.0
+                        hover_my = -9999.0
+                    }
+                    pressed = tidebar.layout.HIT_NONE
+                    drag_on = false
+                    repaint = true
+                } else if drag_active {
                     // Dropped after a reorder: persist the new slot order, never activate.
                     drag_active = false
                     drag_on = false
@@ -371,7 +489,19 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             } else if ev.kind == 3 {
                 hover_x = lx
                 hover_y = ly
+                hover_mx = ev.x
+                hover_my = ev.y
                 hover_on = true
+                cur_hit = hit
+                if ph >= 0 {
+                    prev_card_hover = ph % 100
+                    prev_close_hover = if ph >= 100 { ph - 100 } else { -1 }
+                    repaint = true
+                } else if prev_card_hover >= 0 || prev_close_hover >= 0 {
+                    prev_card_hover = -1
+                    prev_close_hover = -1
+                    repaint = true
+                }
                 if drag_on && pressed >= 0 && pressed < n_vis {
                     if !drag_active && tidebar.layout.absf(lx - drag_start) > 7.0 {
                         drag_active = true
@@ -394,6 +524,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 hover_on = false
                 hover_x = -9999.0
                 hover_y = -9999.0
+                hover_mx = -9999.0
+                hover_my = -9999.0
+                cur_hit = tidebar.layout.HIT_NONE
+                prev_card_hover = -1
+                prev_close_hover = -1
                 if !drag_active {
                     pressed = tidebar.layout.HIT_NONE
                     drag_on = false
@@ -418,7 +553,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 // Context menus (A-07). App menu on a slot, dock menu on clock / pill body.
                 hover_x = lx
                 hover_y = ly
+                hover_mx = ev.x
+                hover_my = ev.y
                 hover_on = true
+                cur_hit = hit
                 if hit >= 0 && hit < n_vis {
                     let cmd = tidebar.bridge.Win.menu(1, hit)
                     if cmd == 200 {
@@ -485,6 +623,73 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             }
         }
 
+        // ---- hover preview (A-06) ----
+        let ps_t = tidebar.layout.prev_spec(sp, if prev_count > 0 { prev_count } else { 1 })
+        let slot_rx_t = if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x }
+        let f_t = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0, prev_count, slot_rx_t)
+        if hover_on {
+            hover_x = hover_mx - f_t.ox
+            hover_y = hover_my - f_t.pill_y
+        }
+        let over_slot = hover_on && cur_hit >= 0 && cur_hit < n_vis
+        let over_prev = hover_on && f_t.active && tidebar.layout.prev_hit(f_t, ps_t, prev_count, hover_mx, hover_my) >= 0
+        if !prev_on {
+            if over_slot && !drag_active && !drag_on {
+                if dwell_slot != cur_hit {
+                    dwell_slot = cur_hit
+                    dwell_ms = 0
+                }
+                dwell_ms += dt_ms
+                if dwell_ms >= 320 {
+                    let cnt = tidebar.bridge.Win.prev_count(cur_hit)
+                    dwell_ms = 0
+                    if cnt > 0 {
+                        prev_on = true
+                        prev_group = cur_hit
+                        prev_total = cnt
+                        prev_count = if cnt > tidebar.layout.PREV_MAX { tidebar.layout.PREV_MAX } else { cnt }
+                        prev_grace_ms = 0
+                        prev_card_hover = -1
+                        prev_close_hover = -1
+                        repaint = true
+                    }
+                }
+            } else {
+                dwell_slot = -1
+                dwell_ms = 0
+            }
+        } else {
+            // Moving onto another slot switches the preview immediately.
+            if over_slot && cur_hit != prev_group && prev_press < 0 {
+                let cnt2 = tidebar.bridge.Win.prev_count(cur_hit)
+                if cnt2 > 0 {
+                    prev_group = cur_hit
+                    prev_total = cnt2
+                    prev_count = if cnt2 > tidebar.layout.PREV_MAX { tidebar.layout.PREV_MAX } else { cnt2 }
+                    prev_grace_ms = 0
+                    prev_card_hover = -1
+                    prev_close_hover = -1
+                    repaint = true
+                }
+            }
+            let keep = (over_slot && cur_hit == prev_group) || over_prev || prev_press >= 0
+            if keep {
+                prev_grace_ms = 0
+            } else {
+                prev_grace_ms += dt_ms
+                if prev_grace_ms >= 260 {
+                    prev_on = false
+                    prev_count = 0
+                    prev_grace_ms = 0
+                    dwell_slot = -1
+                    dwell_ms = 0
+                    prev_card_hover = -1
+                    prev_close_hover = -1
+                    repaint = true
+                }
+            }
+        }
+
         // ---- auto-hide (A-09) ----
         if auto_hide {
             let near = tidebar.bridge.Win.autohide_probe(10.0) != 0
@@ -499,9 +704,17 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         tidebar.bridge.Win.set_bar_visible(0)
                         hover_on = false
                         hover_x = -9999.0
+                        hover_mx = -9999.0
+                        hover_my = -9999.0
+                        cur_hit = tidebar.layout.HIT_NONE
                         pressed = tidebar.layout.HIT_NONE
                         drag_on = false
                         drag_active = false
+                        prev_on = false
+                        prev_count = 0
+                        prev_press = -1
+                        prev_card_hover = -1
+                        prev_close_hover = -1
                     }
                 }
             } else if near {
@@ -520,6 +733,29 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             if nn != n {
                 n = nn
                 repaint = true
+                let nv2 = tidebar.layout.visible_slots(n, tidebar.layout.MAX_GROUPS)
+                if prev_on && prev_group >= nv2 {
+                    prev_on = false
+                    prev_count = 0
+                    prev_press = -1
+                    prev_card_hover = -1
+                    prev_close_hover = -1
+                }
+            }
+            if prev_on {
+                let cnt3 = tidebar.bridge.Win.prev_count(prev_group)
+                if cnt3 <= 0 {
+                    prev_on = false
+                    prev_count = 0
+                    repaint = true
+                } else {
+                    let cap3 = if cnt3 > tidebar.layout.PREV_MAX { tidebar.layout.PREV_MAX } else { cnt3 }
+                    if cnt3 != prev_total || cap3 != prev_count {
+                        prev_total = cnt3
+                        prev_count = cap3
+                        repaint = true
+                    }
+                }
             }
             let ep = tidebar.bridge.Win.group_epoch()
             if ep != last_epoch {
@@ -561,11 +797,39 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         }
 
         // ---- window + surfaces ----
-        let win_w = (if arr.bar_w > 1.0 { arr.bar_w } else { 1.0 }) + padx * 2.0
-        let win_h = sp.pill_h + pady * 2.0
+        let ps_f = tidebar.layout.prev_spec(sp, if prev_count > 0 { prev_count } else { 1 })
+        let slot_rx_f = if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x }
+        let f = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0, prev_count, slot_rx_f)
+        let win_w = f.win_w
+        let win_h = sp.pill_h + pady * 2.0 + f.extra_h
         tidebar.bridge.Win.set_window(win_w, win_h, pos_flag, sp.margin_y - pady)
-        tidebar.bridge.Win.set_surface(0, padx + arr.apps_x, pady, arr.apps_w, sp.pill_h, arr.radius, if arr.apps_visible { 1 } else { 0 })
-        tidebar.bridge.Win.set_surface(1, padx + arr.clock_x, pady, arr.clock_w, sp.pill_h, arr.radius, if arr.clock_visible { 1 } else { 0 })
+        tidebar.bridge.Win.set_surface(0, f.ox + arr.apps_x, f.pill_y, arr.apps_w, sp.pill_h, arr.radius, if arr.apps_visible { 1 } else { 0 })
+        tidebar.bridge.Win.set_surface(1, f.ox + arr.clock_x, f.pill_y, arr.clock_w, sp.pill_h, arr.radius, if arr.clock_visible { 1 } else { 0 })
+        let si: i32 = 0
+        while si < tidebar.layout.PREV_MAX {
+            if f.active && si < prev_count {
+                let cr = tidebar.layout.prev_card(ps_f, f.grid_x, f.grid_y, si)
+                tidebar.bridge.Win.set_surface(2 + si, cr.x, cr.y, cr.w, cr.h, ps_f.radius, 1)
+            } else {
+                tidebar.bridge.Win.set_surface(2 + si, 0.0, 0.0, 0.0, 0.0, ps_f.radius, 0)
+            }
+            si += 1
+        }
+        // DWM live thumbnails follow the card thumb rects (re-registered only when the set changes).
+        let thumb_key: i32 = if f.active { (prev_group + 1) * 100 + prev_count } else { 0 }
+        if thumb_key != prev_thumb_key {
+            prev_thumb_key = thumb_key
+            tidebar.bridge.Win.prev_clear()
+        }
+        if f.active {
+            let ti: i32 = 0
+            while ti < prev_count {
+                let cr2 = tidebar.layout.prev_card(ps_f, f.grid_x, f.grid_y, ti)
+                let thr = tidebar.layout.prev_thumb_rect(ps_f, cr2)
+                tidebar.bridge.Win.prev_thumb(ti, prev_group, ti, thr.x, thr.y, thr.w, thr.h)
+                ti += 1
+            }
+        }
 
         // ---- physics ----
         let cy = sp.pill_h * 0.5
@@ -631,12 +895,13 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         let dirty_flag = tidebar.bridge.Win.take_dirty()
         if repaint || dirty_flag != 0 {
             tidebar.bridge.Win.draw_begin()
-            draw_frame(p, sp, arr, n, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples)
+            draw_frame(p, sp, arr, n, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples,
+                f, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_press)
             tidebar.bridge.Win.draw_end()
             repaint = animating
         }
 
-        let idle_ms: i32 = if animating || repaint { 16 } else if auto_hide { if shown { 90 } else { 60 } } else { 120 }
+        let idle_ms: i32 = if animating || repaint { 16 } else if prev_on { 50 } else if auto_hide { if shown { 90 } else { 60 } } else { 120 }
         tidebar.bridge.Win.wait_event(idle_ms)
     }
 

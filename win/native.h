@@ -1,5 +1,5 @@
 #pragma once
-// PRD-ID: A-01, A-02, X-02
+// PRD-ID: A-01, A-02, A-06, X-02
 
 // Internal shared C++ contracts between win/*.cpp translation units.
 // Pure Win32 / Direct2D headers only — C++/WinRT headers stay isolated in comp_host.cpp.
@@ -70,6 +70,10 @@ int pinned(int index);
 int set_pin(int index, bool on);
 int move(int from, int to);
 void cleanup();
+int window_count(int index);
+HWND window_hwnd(int index, int wi);
+int window_action(int index, int wi, int act);
+std::wstring window_title(int index, int wi);
 
 } // namespace tbenum
 

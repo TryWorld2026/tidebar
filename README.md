@@ -2,7 +2,7 @@
 
 A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / WinRT Compositor / Direct2D shim.
 
-> **Current milestone: M1 — S2 interaction slice.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock, 4 size tiers, bottom/top placement, auto-hide, and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
+> **Current milestone: M1 — S2 interaction slice.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock, 4 size tiers, bottom/top placement, auto-hide, hover preview cards with live DWM thumbnails (click to focus, × to close), and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
 
 | LiquidGlass (default) | CalmGlass | Blood |
 | --- | --- | --- |
@@ -113,9 +113,10 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 22 / 22 passed, 0 lint findings, 0 dead |
+| Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 25 / 25 passed, 0 lint findings, 0 dead |
 | M1 S2 live functional suite | `python E:/tmp/tbcap/s2func.py` (stripes + dummy windows) | 27 / 27 PASS — menus, persistence, size, position, auto-hide, pin, drag reorder, `--reset` |
-| M1 S2 captures | `docs/verify/m1/s2-*.png` | 11 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide |
+| M1 S2 hover preview suite | `python E:/tmp/tbcap/prev.py <open\|hover\|click\|close\|leave>` + `python E:/tmp/tbcap/prev_multi.py` | PASS — dwell opens preview (174→489px), card hover/close-hover states, card click activates window and closes preview, × closes dummy window (process exits), pointer leave collapses, 2-window group grid 804×422px |
+| M1 S2 captures | `docs/verify/m1/s2-*.png` | 15 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide, 4 hover-preview |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
 | M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |
 | License check | `python tools/check-license.py` | PASS |
