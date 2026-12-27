@@ -148,4 +148,14 @@ __declspec(dllexport) int32_t tb_local_date() {
     return static_cast<int32_t>(st.wYear) * 10000 + static_cast<int32_t>(st.wMonth) * 100 + static_cast<int32_t>(st.wDay);
 }
 
+// Cursor x in DIP on the primary monitor (X-02): stable reference while the bar window itself
+// is being dragged horizontally.
+__declspec(dllexport) float tb_cursor_x() {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return 0.0f;
+    float s = tbhost::scale();
+    if (s <= 0.0f) s = 1.0f;
+    return static_cast<float>(pt.x) / s;
+}
+
 } // extern "C"

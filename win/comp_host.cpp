@@ -158,6 +158,7 @@ float g_win_w_dip = 700.0f;
 float g_win_h_dip = 170.0f;
 int g_win_pos = 0; // 0 = bottom edge, 1 = top edge
 float g_win_margin_dip = 12.0f;
+float g_win_xoff_dip = 0.0f; // horizontal offset from the centered position (X-02 drag)
 
 TbSurfSpec g_spec[TB_MAX_SURFACES];
 bool g_region_dirty = true;
@@ -175,7 +176,19 @@ float g_shadow = 1.0f;
 
 // Auto-hide / menu state (E-02, A-07, A-09).
 bool g_bar_visible = true;
-int g_menu_state[8] = {0, 0, 0, 1, 0, 0, 1, 1};
+int g_menu_state[9] = {0, 0, 0, 1, 0, 0, 1, 1, 1};
+
+// Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
+int bar_x_on_work(const RECT& work, int pw) {
+    long long x = static_cast<long long>(work.left) + (static_cast<long long>(work.right - work.left) - pw) / 2 +
+                  static_cast<long long>(std::lround(g_win_xoff_dip * g_scale));
+    long long lo = work.left;
+    long long hi = static_cast<long long>(work.right) - pw;
+    if (hi < lo) hi = lo;
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    return static_cast<int>(x);
+}
 
 std::wstring settings_dir() {
     std::wstring out;
@@ -834,8 +847,7 @@ void place_windows(bool rebuild_wp) {
     HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
     if (!hm) hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     GetMonitorInfoW(hm, &mi);
-    int workW = mi.rcWork.right - mi.rcWork.left;
-    int gx = mi.rcWork.left + (workW - pw) / 2;
+    int gx = bar_x_on_work(mi.rcWork, pw);
     int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
     int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
 
@@ -1242,7 +1254,7 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
-        int gx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pw) / 2;
+        int gx = bar_x_on_work(mi.rcWork, pw);
         int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
         int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
 
@@ -1372,6 +1384,21 @@ __declspec(dllexport) void tb_set_window(float w, float h, int32_t pos, float ma
     g_region_dirty = true;
     g_dirty_flag = true;
 }
+
+// Horizontal drag offset in DIP from the centered position (X-02); clamped to +-2000.
+__declspec(dllexport) void tb_set_xoff(float dip) {
+    if (dip != dip) dip = 0.0f;
+    if (dip < -2000.0f) dip = -2000.0f;
+    if (dip > 2000.0f) dip = 2000.0f;
+    if (dip == g_win_xoff_dip) return;
+    g_win_xoff_dip = dip;
+    if (!g_inited) return;
+    place_windows(true);
+    g_dirty_flag = true;
+}
+
+// Show desktop toggle (X-02): minimize visible group windows, or restore the ones we hid.
+__declspec(dllexport) int32_t tb_show_desktop() { return tbenum::show_desktop(); }
 
 __declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
     if (index < 0 || index >= TB_MAX_SURFACES) return;
@@ -1610,7 +1637,8 @@ __declspec(dllexport) void tb_set_bar_visible(int32_t visible) {
 }
 
 __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
-                                             int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24) {
+                                             int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
+                                             int32_t show_apps) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1619,6 +1647,7 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[5] = autohide;
     g_menu_state[6] = show_clock;
     g_menu_state[7] = h24;
+    g_menu_state[8] = show_apps;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1688,6 +1717,7 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
         AppendMenuW(m, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
+        AppendMenuW(m, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
         AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");

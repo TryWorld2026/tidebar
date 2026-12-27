@@ -30,6 +30,7 @@ struct Group {
 };
 
 std::vector<Group> g_groups;
+std::vector<HWND> g_desk_saved;
 int g_epoch = 1;
 int g_middle_mode = 0; // 0 = new instance (PRD §9 default), 1 = close, 2 = cycle
 
@@ -299,6 +300,36 @@ int refresh() {
 }
 
 int epoch() { return g_epoch; }
+
+// Show desktop button (X-02): first press minimizes every visible group window and remembers it;
+// the next press restores exactly those windows. Mirrors the Win+D toggle semantics.
+int show_desktop() {
+    bool any_visible = false;
+    for (const Group& g : g_groups) {
+        for (int i = 0; i < g.count; ++i) {
+            HWND h = g.hwnds[i];
+            if (h && IsWindow(h) && IsWindowVisible(h) && !IsIconic(h)) { any_visible = true; break; }
+        }
+        if (any_visible) break;
+    }
+    if (any_visible) {
+        g_desk_saved.clear();
+        for (const Group& g : g_groups) {
+            for (int i = 0; i < g.count; ++i) {
+                HWND h = g.hwnds[i];
+                if (h && IsWindow(h) && IsWindowVisible(h) && !IsIconic(h)) g_desk_saved.push_back(h);
+            }
+        }
+        for (HWND h : g_desk_saved) ShowWindow(h, SW_MINIMIZE);
+    } else {
+        for (HWND h : g_desk_saved) {
+            if (IsWindow(h) && IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        }
+        g_desk_saved.clear();
+    }
+    ++g_epoch;
+    return 1;
+}
 
 int flags(int index) {
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;

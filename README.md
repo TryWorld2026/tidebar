@@ -2,7 +2,7 @@
 
 A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / WinRT Compositor / Direct2D shim.
 
-> **Current milestone: M1 — S2 interaction slice.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock, 4 size tiers, bottom/top placement, auto-hide, hover preview cards with live DWM thumbnails (click to focus, × to close), and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
+> **Current milestone: M1 — X-02 islands slice.** Up to three separated floating glass capsules — a dynamic app capsule, a clock capsule, and a Show desktop button (right end of the bar) — with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock (including per-island visibility: show apps island toggle), drag the bar horizontally to move it (offset persisted as `xoff`), 4 size tiers, bottom/top placement, auto-hide, hover preview cards with live DWM thumbnails (click to focus, × to close), and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
 
 | LiquidGlass (default) | CalmGlass | Blood |
 | --- | --- | --- |
@@ -88,7 +88,9 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | Right-click the clock capsule | Quits Tidebar cleanly (exit code 0) |
 | Left-drag an app icon | Reorders slots across groups with live spring reflow; drop commits `order` to settings |
 | Right-click an app icon | Native menu: Activate / New instance / Close window / Pin–Unpin (checked) / Open file location |
-| Right-click the capsule gap | Dock menu: preset, material, appearance, auto-hide, size, position, show clock, 24-hour clock, open settings folder, quit |
+| Click the Show desktop button (right end of the bar) | Minimizes every open app window; click again to restore only the windows this button minimized |
+| Left-drag the bar background (not a slot) | Moves the bar horizontally; offset persisted as `xoff` |
+| Right-click any island background or the gap | Dock menu: preset, material, appearance, auto-hide, size, position, show clock, 24-hour clock, show apps island, open settings folder, quit |
 | Capsule gap / outer margins | Click-through: `WindowFromPoint` returns what is underneath |
 
 ### Flags
@@ -105,6 +107,7 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | `--strength=low\|mid\|high` | Surface opacity 0.42 / 0.64 / 0.84 |
 | `--light` / `--dark` | Force light / dark appearance (default follows system) |
 | `--clock` / `--no-clock`, `--24h` / `--12h` | Clock capsule visibility and format |
+| `--apps` / `--no-apps` | Show / hide the app capsule (clock and Show desktop stay) |
 | `--accent=auto\|indigo` | Accent source (Windows accent or Indigo) |
 | `--middle=new\|close\|cycle` | Middle-click action |
 | `--reset` | Ignore saved `settings.json` for this launch (CLI flags still apply) |
@@ -117,6 +120,7 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | M1 S2 live functional suite | `python E:/tmp/tbcap/s2func.py` (stripes + dummy windows) | 27 / 27 PASS — menus, persistence, size, position, auto-hide, pin, drag reorder, `--reset` |
 | M1 S2 hover preview suite | `python E:/tmp/tbcap/prev.py <open\|hover\|click\|close\|leave>` + `python E:/tmp/tbcap/prev_multi.py` | PASS — dwell opens preview (174→489px), card hover/close-hover states, card click activates window and closes preview, × closes dummy window (process exits), pointer leave collapses, 2-window group grid 804×422px |
 | M1 S2 full app menu suite | `python E:/tmp/tbcap/menu12.py` | 18 / 18 PASS — 10 top-level items + 所有窗口 submenu, minimize all, per-window activate, close all, end-task confirm terminating the process |
+| M1 X-02 islands suite | `python E:/tmp/tbcap/x02.py` | 29 / 29 PASS — three-island bar 503.3 DIP, Show desktop minimizes/restores the dummy windows without touching the preset, apps-island toggle via dock menu (503 → 284 DIP clock+desk, clock off auto-re-enables apps 355 DIP), right-click menu on desk button, drag bar +120 DIP → `xoff` 119 persisted and restored on relaunch, drag back, `--no-apps`, ESC closes menu |
 | M1 S2 captures | `docs/verify/m1/s2-*.png` | 15 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide, 4 hover-preview |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
 | M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |
