@@ -1,8 +1,10 @@
 namespace tidebar.main
 
-// PRD-ID: A-01, A-02, A-04, E-02, F-04
+// PRD-ID: A-01, A-02, A-04, A-05, A-07, A-09, A-11, E-02, F-04
 // Tidebar M1 shell: Blood owns state, layout, springs, palette and input policy; the Windows
 // host (win/comp_host.cpp) runs one independent glass island per pill (Composition + D2D).
+// S2 adds: persisted settings (src/settings.blood), drag reorder + pins, native context menus,
+// and an auto-hide state machine.
 
 @derive(Copy) pub struct Ripple {
     x: f32
@@ -148,21 +150,102 @@ priv fn accent_hash(c: tidebar.palette.Color) -> i32 {
     ((v & 0xFFFFFF) % 89).to_i32()
 }
 
-priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena } {
+// Write the current shell state + host slot order/pins into %APPDATA%\Tidebar\settings.json.
+priv fn persist(preset_id: i32, dark_ov: i32, material: i32, strength: f32, tier: i32, pos_flag: i32,
+                show_clock: bool, use_24h: bool, accent_mode: i32, middle_mode: i32, auto_hide: bool, n: i32)
+    needs { tidebar.bridge.Win, std.sys.Env, std.sys.Fs } {
+    let pins: Vec<u32> = Vec.new()
+    let order: Vec<u32> = Vec.new()
+    let i: i32 = 0
+    while i < n {
+        let h = tidebar.bridge.Win.group_key_hash(i).to_u32()
+        order.push(h)
+        if tidebar.bridge.Win.group_pinned(i) != 0 { pins.push(h) }
+        i += 1
+    }
+    let cfg = tidebar.settings.Config {
+        preset: preset_id,
+        dark: dark_ov,
+        material: material,
+        strength: (strength * 100.0).to_i32(),
+        size: tier,
+        pos: pos_flag,
+        clock: show_clock,
+        h24: use_24h,
+        accent: accent_mode,
+        middle: middle_mode,
+        autohide: auto_hide,
+        pins: pins,
+        order: order,
+    }
+    tidebar.settings.save(cfg)
+}
+
+// Replay saved slot order and pins onto the live host groups.
+priv fn apply_saved_order(order: Vec<u32>, pins: Vec<u32>, n: i32) needs { tidebar.bridge.Win } {
+    let k: i32 = 0
+    while k < n && k < order.len().to_i32() {
+        let want = order[k.to_u64()]
+        let found: i32 = -1
+        let j = k
+        while j < n {
+            if tidebar.bridge.Win.group_key_hash(j).to_u32() == want {
+                found = j
+                break
+            }
+            j += 1
+        }
+        if found > k { tidebar.bridge.Win.group_move(found, k) }
+        k += 1
+    }
+    let pi: i32 = 0
+    while pi < pins.len().to_i32() && pi < n {
+        let want = pins[pi.to_u64()]
+        let found: i32 = -1
+        let j = 0
+        while j < n {
+            if tidebar.bridge.Win.group_key_hash(j).to_u32() == want {
+                found = j
+                break
+            }
+            j += 1
+        }
+        if found >= 0 { tidebar.bridge.Win.group_set_pin(found, 1) }
+        pi += 1
+    }
+}
+
+// Index of the group with the given key hash, or `fallback` when it is gone.
+priv fn index_of_hash(h: u32, n: i32, fallback: i32) -> i32 needs { tidebar.bridge.Win } {
+    let j: i32 = 0
+    while j < n {
+        if tidebar.bridge.Win.group_key_hash(j).to_u32() == h { return j }
+        j += 1
+    }
+    fallback
+}
+
+priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs } {
     let args = std.os.args()
 
-    let preset_id: i32 = if arg_has(args, "--preset=1") { 1 } else if arg_has(args, "--preset=2") { 2 } else { 0 }
-    let material: i32 = if arg_has(args, "--material=wallpaper") || arg_has(args, "--material=1") { 1 } else if arg_has(args, "--material=solid") || arg_has(args, "--material=2") { 2 } else { 0 }
-    let tier: i32 = if arg_has(args, "--size=0") { 0 } else if arg_has(args, "--size=2") { 2 } else if arg_has(args, "--size=3") { 3 } else { 1 }
-    let pos_flag: i32 = if arg_has(args, "--top") { 1 } else { 0 }
-    let strength: f32 = if arg_has(args, "--strength=low") { 0.42 } else if arg_has(args, "--strength=high") { 0.84 } else { 0.64 }
-    let show_clock: bool = !arg_has(args, "--no-clock")
-    let use_24h: bool = !arg_has(args, "--12h")
-    let accent_mode: i32 = if arg_has(args, "--accent=indigo") { 1 } else { 0 }
-    let middle_mode: i32 = if arg_has(args, "--middle=close") { 1 } else if arg_has(args, "--middle=cycle") { 2 } else { 0 }
+    // ---- settings: load file first, then let CLI flags override (E-02) ----
+    let cfg = if arg_has(args, "--reset") { tidebar.settings.defaults() } else { tidebar.settings.load() }
+
+    let preset_id: i32 = if arg_has(args, "--preset=0") { 0 } else if arg_has(args, "--preset=1") { 1 } else if arg_has(args, "--preset=2") { 2 } else { cfg.preset }
+    let material: i32 = if arg_has(args, "--material=live") || arg_has(args, "--material=0") { 0 } else if arg_has(args, "--material=wallpaper") || arg_has(args, "--material=1") { 1 } else if arg_has(args, "--material=solid") || arg_has(args, "--material=2") { 2 } else { cfg.material }
+    let tier: i32 = if arg_has(args, "--size=0") { 0 } else if arg_has(args, "--size=1") { 1 } else if arg_has(args, "--size=2") { 2 } else if arg_has(args, "--size=3") { 3 } else { cfg.size }
+    let pos_flag: i32 = if arg_has(args, "--top") { 1 } else if arg_has(args, "--bottom") { 0 } else { cfg.pos }
+    let strength: f32 = if arg_has(args, "--strength=low") { 0.42 } else if arg_has(args, "--strength=high") { 0.84 } else if arg_has(args, "--strength=mid") { 0.64 } else { cfg.strength.to_f32() / 100.0 }
+    let show_clock: bool = if arg_has(args, "--no-clock") { false } else if arg_has(args, "--clock") { true } else { cfg.clock }
+    let use_24h: bool = if arg_has(args, "--12h") { false } else if arg_has(args, "--24h") { true } else { cfg.h24 }
+    let accent_mode: i32 = if arg_has(args, "--accent=indigo") { 1 } else if arg_has(args, "--accent=auto") { 0 } else { cfg.accent }
+    let middle_mode: i32 = if arg_has(args, "--middle=new") { 0 } else if arg_has(args, "--middle=close") { 1 } else if arg_has(args, "--middle=cycle") { 2 } else { cfg.middle }
+    let dark_ov: i32 = if arg_has(args, "--light") { 2 } else if arg_has(args, "--dark") { 1 } else { cfg.dark }
+    let auto_hide: bool = if arg_has(args, "--autohide=on") { true } else if arg_has(args, "--autohide=off") { false } else { cfg.autohide }
 
     let sp = tidebar.layout.spec(tier)
     let init_n = tidebar.bridge.Win.refresh_windows()
+    apply_saved_order(cfg.order, cfg.pins, init_n)
     let init_arr = tidebar.layout.arrange(sp, tidebar.layout.visible_slots(init_n, tidebar.layout.MAX_GROUPS), show_clock)
     let padx: f32 = 40.0
     let pady: f32 = 30.0
@@ -173,10 +256,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
     }
     tidebar.bridge.Win.set_middle_mode(middle_mode)
 
-    let dark: bool = if arg_has(args, "--light") {
-        false
-    } else if arg_has(args, "--dark") {
+    let dark: bool = if dark_ov == 1 {
         true
+    } else if dark_ov == 2 {
+        false
     } else {
         tidebar.bridge.Win.system_theme() != 0
     }
@@ -200,6 +283,17 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
     let last_epoch = tidebar.bridge.Win.group_epoch()
     let repaint = true
     let applied_key: i32 = -1
+    let menu_key: i32 = -1
+
+    // Drag reorder state (A-05): press a slot, move past 7 DIP to start dragging.
+    let drag_on = false
+    let drag_active = false
+    let drag_start = 0.0
+    let drag_x = 0.0
+
+    // Auto-hide state machine (A-09).
+    let shown = true
+    let hide_timer_ms: i32 = 0
 
     let xs: Vec<tidebar.physics.Spring2> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring2(-9999.0, 0.0))
     let scales: Vec<tidebar.physics.Spring> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring(1.0))
@@ -233,6 +327,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                 hover_y = ly
                 hover_on = true
                 pressed = hit
+                drag_on = hit >= 0 && hit < n_vis
+                drag_active = false
+                drag_start = lx
+                drag_x = lx
                 if hit >= 0 && hit < n_vis {
                     let sx = arr.apps_x + xs[hit.to_u64()].x
                     ripples.push(tidebar.main.Ripple { x: sx, y: sp.pill_h * 0.5, age: 0.0, life: 0.46 })
@@ -245,11 +343,18 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                 }
                 repaint = true
             } else if ev.kind == 2 {
-                if hit == pressed && hit != tidebar.layout.HIT_NONE && hit != tidebar.layout.HIT_PILL {
+                if drag_active {
+                    // Dropped after a reorder: persist the new slot order, never activate.
+                    drag_active = false
+                    drag_on = false
+                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    refresh_ms = 0
+                } else if hit == pressed && hit != tidebar.layout.HIT_NONE && hit != tidebar.layout.HIT_PILL {
                     if hit == tidebar.layout.CLOCK_ID {
                         preset_id = (preset_id + 1) % 3
                         cur_period = period_of(preset_id)
                         cur_zeta = zeta_of(preset_id)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
                         repaint = true
                     } else if hit >= 0 && hit < n_vis {
                         tidebar.bridge.Win.group_action(hit, 1)
@@ -261,17 +366,38 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                     }
                 }
                 pressed = tidebar.layout.HIT_NONE
+                drag_on = false
                 repaint = true
             } else if ev.kind == 3 {
                 hover_x = lx
                 hover_y = ly
                 hover_on = true
+                if drag_on && pressed >= 0 && pressed < n_vis {
+                    if !drag_active && tidebar.layout.absf(lx - drag_start) > 7.0 {
+                        drag_active = true
+                    }
+                    if drag_active {
+                        drag_x = lx
+                        let idx_f = (lx - (arr.apps_x + tidebar.layout.apps_pad(sp) + sp.pitch * 0.5)) / sp.pitch + 0.5
+                        let target = idx_f.to_i32()
+                        if target < 0 { target = 0 }
+                        if target > n_vis - 1 { target = n_vis - 1 }
+                        if target != pressed {
+                            let h = tidebar.bridge.Win.group_key_hash(pressed).to_u32()
+                            tidebar.bridge.Win.group_move(pressed, target)
+                            pressed = index_of_hash(h, n, pressed)
+                        }
+                    }
+                }
                 repaint = true
             } else if ev.kind == 4 {
                 hover_on = false
                 hover_x = -9999.0
                 hover_y = -9999.0
-                pressed = tidebar.layout.HIT_NONE
+                if !drag_active {
+                    pressed = tidebar.layout.HIT_NONE
+                    drag_on = false
+                }
                 repaint = true
             } else if ev.kind == 5 {
                 if hit >= 0 && hit < n_vis {
@@ -279,6 +405,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                     repaint = true
                 } else if hit == tidebar.layout.CLOCK_ID {
                     use_24h = !use_24h
+                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
                     repaint = true
                 }
             } else if ev.kind == 6 {
@@ -288,10 +415,100 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
                     repaint = true
                 }
             } else if ev.kind == 7 {
-                if hit == tidebar.layout.CLOCK_ID {
-                    tidebar.bridge.Win.close()
-                    return 0
+                // Context menus (A-07). App menu on a slot, dock menu on clock / pill body.
+                hover_x = lx
+                hover_y = ly
+                hover_on = true
+                if hit >= 0 && hit < n_vis {
+                    let cmd = tidebar.bridge.Win.menu(1, hit)
+                    if cmd == 200 {
+                        tidebar.bridge.Win.group_action(hit, 1)
+                        refresh_ms = 240
+                    } else if cmd == 201 {
+                        tidebar.bridge.Win.group_action(hit, 6)
+                        refresh_ms = 240
+                    } else if cmd == 202 {
+                        tidebar.bridge.Win.group_action(hit, 2)
+                        refresh_ms = 240
+                    } else if cmd == 210 {
+                        let on: i32 = if tidebar.bridge.Win.group_pinned(hit) != 0 { 0 } else { 1 }
+                        tidebar.bridge.Win.group_set_pin(hit, on)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                        refresh_ms = 240
+                    } else if cmd == 211 {
+                        tidebar.bridge.Win.group_action(hit, 7)
+                    }
+                    last_epoch = tidebar.bridge.Win.group_epoch()
+                } else if hit != tidebar.layout.HIT_NONE {
+                    let cmd = tidebar.bridge.Win.menu(0, 0)
+                    if cmd == 100 || cmd == 101 || cmd == 102 {
+                        preset_id = cmd - 100
+                        cur_period = period_of(preset_id)
+                        cur_zeta = zeta_of(preset_id)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 110 || cmd == 111 || cmd == 112 {
+                        material = cmd - 110
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 125 || cmd == 126 || cmd == 127 {
+                        dark_ov = cmd - 125
+                        dark = if dark_ov == 1 { true } else if dark_ov == 2 { false } else { tidebar.bridge.Win.system_theme() != 0 }
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 121 {
+                        auto_hide = !auto_hide
+                        hide_timer_ms = 0
+                        if !auto_hide {
+                            shown = true
+                            tidebar.bridge.Win.set_bar_visible(1)
+                        }
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 130 || cmd == 131 || cmd == 132 || cmd == 133 {
+                        tier = cmd - 130
+                        sp = tidebar.layout.spec(tier)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 140 || cmd == 141 {
+                        pos_flag = cmd - 140
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 150 {
+                        show_clock = !show_clock
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 151 {
+                        use_24h = !use_24h
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n)
+                    } else if cmd == 160 {
+                        tidebar.bridge.Win.open_settings_folder()
+                    } else if cmd == 161 {
+                        tidebar.bridge.Win.close()
+                        return 0
+                    }
                 }
+                repaint = true
+            }
+        }
+
+        // ---- auto-hide (A-09) ----
+        if auto_hide {
+            let near = tidebar.bridge.Win.autohide_probe(10.0) != 0
+            if shown {
+                if near {
+                    hide_timer_ms = 0
+                } else {
+                    hide_timer_ms += dt_ms
+                    if hide_timer_ms >= 650 {
+                        hide_timer_ms = 0
+                        shown = false
+                        tidebar.bridge.Win.set_bar_visible(0)
+                        hover_on = false
+                        hover_x = -9999.0
+                        pressed = tidebar.layout.HIT_NONE
+                        drag_on = false
+                        drag_active = false
+                    }
+                }
+            } else if near {
+                shown = true
+                hide_timer_ms = 0
+                tidebar.bridge.Win.set_bar_visible(1)
+                repaint = true
             }
         }
 
@@ -335,6 +552,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
             tidebar.bridge.Win.set_style(preset_id, if dark { 1 } else { 0 }, material, p.t0, p.t1, p.r0, p.r1, p.solid, p.acrylic, p.shadow)
         }
 
+        // Menu checkmarks mirror the live state.
+        let mk = preset_id * 10000000 + dark_ov * 1000000 + material * 100000 + tier * 10000
+            + pos_flag * 1000 + (if auto_hide { 1 } else { 0 }) * 100 + (if show_clock { 1 } else { 0 }) * 10 + (if use_24h { 1 } else { 0 })
+        if mk != menu_key {
+            menu_key = mk
+            tidebar.bridge.Win.set_menu_state(preset_id, dark_ov, material, tier, pos_flag, if auto_hide { 1 } else { 0 }, if show_clock { 1 } else { 0 }, if use_24h { 1 } else { 0 })
+        }
+
         // ---- window + surfaces ----
         let win_w = (if arr.bar_w > 1.0 { arr.bar_w } else { 1.0 }) + padx * 2.0
         let win_h = sp.pill_h + pady * 2.0
@@ -350,21 +575,31 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
         let hover_target: f32 = -9999.0
         while i < n_vis {
             let tx = arr.apps_x + tidebar.layout.slot_rel_cx(sp, i)
+            if drag_active && i == pressed {
+                // Dragged icon tracks the pointer, clamped to the slot row.
+                let lo = arr.apps_x + tidebar.layout.slot_rel_cx(sp, 0)
+                let hi = arr.apps_x + tidebar.layout.slot_rel_cx(sp, n_vis - 1)
+                let want = drag_x - arr.apps_x
+                if want < lo { want = lo }
+                if want > hi { want = hi }
+                tx = arr.apps_x + want
+            }
             if !placed && i < n {
                 xs[i.to_u64()] = tidebar.physics.spring2(tx, 0.0)
             }
-            let sx = tidebar.physics.step2_zeta(xs[i.to_u64()], tx, 0.0, dt_c, cur_period, cur_zeta)
+            let sx_step = tidebar.physics.step2_zeta(xs[i.to_u64()], tx, 0.0, dt_c, cur_period, cur_zeta)
+            let sx = if drag_active && i == pressed { tidebar.physics.spring2(tx, 0.0) } else { sx_step }
             xs[i.to_u64()] = sx
             if !tidebar.physics.settled2(sx, tx, 0.0) { animating = true }
             let hov_t = if in_apps { tidebar.layout.hover_scale(hover_x - (arr.apps_x + sx.x), i == pressed) } else { 1.0 }
-            let press_t = if i == pressed { 0.86 } else { 1.0 }
+            let press_t = if i == pressed { if drag_active { 1.04 } else { 0.86 } } else { 1.0 }
             let st = hov_t * press_t
             if i < n {
                 let sc = tidebar.physics.step_zeta(scales[i.to_u64()], st, dt_c, cur_period * 0.9, cur_zeta)
                 scales[i.to_u64()] = sc
                 if !tidebar.physics.settled(sc, st) { animating = true }
             }
-            if in_apps && tidebar.layout.absf(hover_x - (arr.apps_x + sx.x)) <= sp.pitch * 0.62 && hover_target < -100.0 {
+            if in_apps && !drag_active && tidebar.layout.absf(hover_x - (arr.apps_x + sx.x)) <= sp.pitch * 0.62 && hover_target < -100.0 {
                 hover_target = arr.apps_x + sx.x
             }
             i += 1
@@ -401,7 +636,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena }
             repaint = animating
         }
 
-        tidebar.bridge.Win.wait_event(if animating || repaint { 16 } else { 120 })
+        let idle_ms: i32 = if animating || repaint { 16 } else if auto_hide { if shown { 90 } else { 60 } } else { 120 }
+        tidebar.bridge.Win.wait_event(idle_ms)
     }
 
     tidebar.bridge.Win.close()

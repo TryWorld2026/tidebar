@@ -65,6 +65,10 @@ HICON icon(int index);
 int group_count();
 void set_middle_mode(int mode);
 int middle_mode();
+int key_hash(int index);
+int pinned(int index);
+int set_pin(int index, bool on);
+int move(int from, int to);
 void cleanup();
 
 } // namespace tbenum
