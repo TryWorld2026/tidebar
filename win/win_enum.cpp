@@ -8,6 +8,7 @@
 #include <propsys.h>
 #include <propkey.h>
 #include <dwmapi.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -420,6 +421,8 @@ std::wstring custom_icon_source(const std::wstring& key) {
 
 bool key_has_custom_icon(const std::wstring& key) { return !custom_icon_source(key).empty(); }
 
+HICON png_to_hicon(const std::wstring& src);
+
 HICON load_custom_icon(const std::wstring& key, bool& out_owned) {
     out_owned = false;
     std::wstring src = custom_icon_source(key);
@@ -429,6 +432,10 @@ HICON load_custom_icon(const std::wstring& key, bool& out_owned) {
     if (dot != std::wstring::npos) ext = to_lower(src.substr(dot));
     if (ext == L".ico") {
         HICON ico = static_cast<HICON>(LoadImageW(nullptr, src.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
+        if (ico) { out_owned = true; return ico; }
+    }
+    if (ext == L".png") {
+        HICON ico = png_to_hicon(src);
         if (ico) { out_owned = true; return ico; }
     }
     SHFILEINFOW sfi{};
@@ -498,6 +505,94 @@ BOOL CALLBACK collect_hwnd_proc(HWND h, LPARAM lp) {
     return TRUE;
 }
 
+// X-01: attention requests captured from the shell hook (HSHELL_FLASH) until the window is focused.
+std::vector<HWND> g_flash;
+
+int flash_index_of(HWND h) {
+    for (size_t i = 0; i < g_flash.size(); ++i) {
+        if (g_flash[i] == h) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void flash_note_internal(HWND h) {
+    if (!h) return;
+    if (flash_index_of(h) < 0 && g_flash.size() < 32) g_flash.push_back(h);
+}
+
+void flash_clear_internal(HWND h) {
+    int at = flash_index_of(h);
+    if (at >= 0) g_flash.erase(g_flash.begin() + at);
+}
+
+// Decodes an image file (.png) through WIC into a 64x64 alpha icon (X-01 custom icons).
+HICON png_to_hicon(const std::wstring& src) {
+    IWICImagingFactory* fac = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) return nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    HICON out = nullptr;
+    if (SUCCEEDED(fac->CreateDecoderFromFilename(src.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && dec &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) && frame &&
+        SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0) {
+            std::vector<uint8_t> spx(static_cast<size_t>(w) * h * 4);
+            if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(spx.size()), spx.data()))) {
+                const int S = 64;
+                const double sc = 64.0 / static_cast<double>(w > h ? w : h);
+                const int dw = static_cast<int>(w * sc + 0.5), dh = static_cast<int>(h * sc + 0.5);
+                const int ox = (S - dw) / 2, oy = (S - dh) / 2;
+                std::vector<uint8_t> px(static_cast<size_t>(S) * S * 4, 0);
+                for (int y = 0; y < dh; ++y) {
+                    int sy = static_cast<int>((y + 0.5) * static_cast<double>(h) / dh);
+                    if (sy >= static_cast<int>(h)) sy = static_cast<int>(h) - 1;
+                    for (int x = 0; x < dw; ++x) {
+                        int sx = static_cast<int>((x + 0.5) * static_cast<double>(w) / dw);
+                        if (sx >= static_cast<int>(w)) sx = static_cast<int>(w) - 1;
+                        const uint8_t* s0 = &spx[(static_cast<size_t>(sy) * w + sx) * 4];
+                        uint8_t* d0 = &px[(static_cast<size_t>(oy + y) * S + (ox + x)) * 4];
+                        d0[0] = s0[0]; d0[1] = s0[1]; d0[2] = s0[2]; d0[3] = s0[3];
+                    }
+                }
+                BITMAPV5HEADER bi{};
+                bi.bV5Size = sizeof(bi);
+                bi.bV5Width = S;
+                bi.bV5Height = -S;
+                bi.bV5Planes = 1;
+                bi.bV5BitCount = 32;
+                bi.bV5Compression = BI_BITFIELDS;
+                bi.bV5RedMask = 0x00FF0000;
+                bi.bV5GreenMask = 0x0000FF00;
+                bi.bV5BlueMask = 0x000000FF;
+                bi.bV5AlphaMask = 0xFF000000;
+                void* bits = nullptr;
+                HDC hdc = GetDC(nullptr);
+                HBITMAP hbm = hdc ? CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+                if (hbm && bits) {
+                    memcpy(bits, px.data(), px.size());
+                    HBITMAP hbmMask = CreateBitmap(S, S, 1, 1, nullptr);
+                    ICONINFO ii{};
+                    ii.fIcon = TRUE;
+                    ii.hbmColor = hbm;
+                    ii.hbmMask = hbmMask;
+                    out = CreateIconIndirect(&ii);
+                    if (hbmMask) DeleteObject(hbmMask);
+                }
+                if (hbm) DeleteObject(hbm);
+                if (hdc) ReleaseDC(nullptr, hdc);
+            }
+        }
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    fac->Release();
+    return out;
+}
+
 } // namespace
 
 namespace tbenum {
@@ -551,7 +646,7 @@ int pick_icon(int index) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = tbhost::hwnd();
-    ofn.lpstrFilter = L"图标或程序 (*.ico;*.exe;*.dll)\0*.ico;*.exe;*.dll\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFilter = L"图标或程序 (*.ico;*.png;*.exe;*.dll)\0*.ico;*.png;*.exe;*.dll\0所有文件 (*.*)\0*.*\0\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = static_cast<DWORD>(sizeof(file) / sizeof(file[0]));
     ofn.lpstrTitle = L"选择图标文件";
@@ -574,6 +669,24 @@ int reset_icon(int index) {
     ++g_epoch;
     return 1;
 }
+
+// X-01: amber "needs attention" state (HSHELL_FLASH); clears on focus, destroy or when the window hides.
+int flashing(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    const Group& g = g_groups[index];
+    HWND fg = GetForegroundWindow();
+    for (int i = 0; i < g.count; ++i) {
+        HWND h = g.hwnds[i];
+        int at = flash_index_of(h);
+        if (at < 0) continue;
+        if (h == fg) { g_flash.erase(g_flash.begin() + at); continue; }
+        if (IsWindow(h) && IsWindowVisible(h)) return 1;
+    }
+    return 0;
+}
+
+void flash_note(HWND h) { flash_note_internal(h); }
+void flash_clear(HWND h) { flash_clear_internal(h); }
 
 int refresh() {
     std::vector<HWND> hwndsRaw;

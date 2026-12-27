@@ -80,7 +80,8 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
                    hover_pill: tidebar.physics.Spring2, hover_a: tidebar.physics.Spring,
                    ripples: Vec<tidebar.main.Ripple>,
                    f: tidebar.layout.PrevFrame, prev_group: i32, prev_count: i32, prev_total: i32,
-                   prev_card_hover: i32, prev_close_hover: i32, prev_press: i32)
+                   prev_card_hover: i32, prev_close_hover: i32, prev_press: i32,
+                   bounce_idx: i32, bounce_dy: f32, flash_mask: i32)
     needs { tidebar.bridge.Win, std.mem.Arena } {
     let cy = sp.pill_h * 0.5
     let px0 = f.ox
@@ -161,12 +162,22 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
         draw_label("›", px0 + ncx - sp.arrow_w * 0.5, py0, sp.arrow_w, sp.pill_h, sp.arrow_icon * 2.1, acol2, 1, 0)
 
         // Icons + running indicators.
+        let amber = tidebar.palette.rgb(0xF59E0B)
         let i: i32 = 0
         while i < n {
             let s = xs[i.to_u64()]
             let sc = tidebar.palette.clampf(scales[i.to_u64()].pos, 0.6, 1.45)
             let cx = px0 + arr.apps_x + s.x
-            let icy = py0 + cy - (sc - 1.0) * 7.0
+            let icy = py0 + cy - (sc - 1.0) * 7.0 + (if i == bounce_idx { bounce_dy } else { 0.0 })
+            if (flash_mask & (1 << i)) != 0 {
+                // X-01: amber attention highlight until the flashing window is focused.
+                let fw = sp.pitch * 0.84
+                let fh = sp.pill_h - 10.0
+                tidebar.bridge.Win.draw_round_rect(cx - fw * 0.5, py0 + (sp.pill_h - fh) * 0.5, fw, fh, fh * 0.5,
+                    tidebar.palette.to_argb(tidebar.palette.with_alpha(amber, 0.40)))
+                tidebar.bridge.Win.draw_round_stroke(cx - fw * 0.5, py0 + (sp.pill_h - fh) * 0.5, fw, fh, fh * 0.5, 1.2,
+                    tidebar.palette.to_argb(tidebar.palette.with_alpha(amber, 0.78)))
+            }
             tidebar.bridge.Win.draw_win_icon(i, cx, icy, sp.icon * sc)
             let gf = tidebar.bridge.Win.group_flags(i)
             if (gf & 1) != 0 {
@@ -482,6 +493,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let hover_a = tidebar.physics.spring(0.0)
     let placed = false
 
+    // X-01 feedback: launch bounce (hops until a window appears, 8 s cap) and amber HSHELL_FLASH highlight.
+    let bounce_on = false
+    let bounce_hash: i32 = 0
+    let bounce_age: f32 = 0.0
+    let bounce_idx: i32 = -1
+    let bounce_dy: f32 = 0.0
+    let flash_mask: i32 = 0
+
     // Bar body drag (X-02): press on pill background, clock or desktop button, then drag horizontally.
     let body_on = false
     let body_active = false
@@ -606,6 +625,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag)
                         repaint = true
                     } else if hit >= 0 && hit < n_vis {
+                        if (tidebar.bridge.Win.group_flags(hit) & 2) == 0 {
+                            bounce_on = true
+                            bounce_hash = tidebar.bridge.Win.group_key_hash(hit)
+                            bounce_age = 0.0
+                        }
                         tidebar.bridge.Win.group_action(hit, 1)
                         refresh_ms = 240
                         repaint = true
@@ -704,9 +728,19 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 if hit >= 0 && hit < n_vis {
                     let cmd = tidebar.bridge.Win.menu(1, hit)
                     if cmd == 200 {
+                        if (tidebar.bridge.Win.group_flags(hit) & 2) == 0 {
+                            bounce_on = true
+                            bounce_hash = tidebar.bridge.Win.group_key_hash(hit)
+                            bounce_age = 0.0
+                        }
                         tidebar.bridge.Win.group_action(hit, 1)
                         refresh_ms = 240
                     } else if cmd == 201 {
+                        if (tidebar.bridge.Win.group_flags(hit) & 2) == 0 {
+                            bounce_on = true
+                            bounce_hash = tidebar.bridge.Win.group_key_hash(hit)
+                            bounce_age = 0.0
+                        }
                         tidebar.bridge.Win.group_action(hit, 6)
                         refresh_ms = 240
                     } else if cmd == 202 {
@@ -1131,6 +1165,47 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         hover_a = tidebar.physics.step_zeta(hover_a, hp_a_target, dt_c, cur_period * 0.85, 0.95)
         if !tidebar.physics.settled2(hover_pill, hp_x_target, cy) || !tidebar.physics.settled(hover_a, hp_a_target) { animating = true }
 
+        // X-01 launch bounce: hop the slot keyed by hash until its window exists (or 8 s pass).
+        bounce_idx = -1
+        if bounce_on {
+            let bj: i32 = 0
+            while bj < n {
+                if tidebar.bridge.Win.group_key_hash(bj) == bounce_hash { bounce_idx = bj }
+                bj += 1
+            }
+            if bounce_idx < 0 || ((tidebar.bridge.Win.group_flags(bounce_idx) & 8) == 0 && (tidebar.bridge.Win.group_flags(bounce_idx) & 2) != 0) {
+                bounce_on = false
+                bounce_idx = -1
+            }
+        }
+        bounce_dy = 0.0
+        if bounce_on {
+            bounce_age += dt_c
+            if bounce_age >= 8.0 {
+                bounce_on = false
+                bounce_idx = -1
+            } else {
+                let hop = bounce_age * 2.2
+                let frac = hop - hop.to_i32().to_f32()
+                bounce_dy = -9.0 * 4.0 * frac * (1.0 - frac)
+                animating = true
+            }
+        }
+        // X-01 amber attention highlight: HSHELL_FLASH windows of a slot until focus/destroy.
+        let fm: i32 = 0
+        if arr.apps_visible {
+            let fi: i32 = 0
+            while fi < n_vis {
+                if tidebar.bridge.Win.group_flashing(fi) != 0 { fm = fm | (1 << fi) }
+                fi += 1
+            }
+        }
+        if fm != flash_mask {
+            flash_mask = fm
+            repaint = true
+        }
+        if flash_mask != 0 { animating = true }
+
         // Ripples age; dead ones drop out.
         if ripples.len() > 0 {
             let rnext: Vec<tidebar.main.Ripple> = Vec.new()
@@ -1164,7 +1239,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         if repaint || dirty_flag != 0 {
             tidebar.bridge.Win.draw_begin()
             draw_frame(p, sp, arr, n, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples,
-                f, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_press)
+                f, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_press,
+                bounce_idx, bounce_dy, flash_mask)
             tidebar.bridge.Win.draw_end()
             repaint = animating
         }

@@ -991,7 +991,14 @@ bool open_surface_session(int index) {
     return true;
 }
 
+UINT g_shellhook_msg = 0;
+
 LRESULT CALLBACK GlassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_shellhook_msg != 0 && msg == g_shellhook_msg) { // SHELLHOOK (X-01): HSHELL_FLASH lights the amber slot until focus/destroy.
+        if (wp == 0x8006) tbenum::flash_note(reinterpret_cast<HWND>(lp));
+        else if (wp == 0x8004 || wp == 0x0004 || wp == 0x8007 || wp == 0x0002) tbenum::flash_clear(reinterpret_cast<HWND>(lp));
+        return 0;
+    }
     switch (msg) {
         case WM_NCHITTEST: {
             if (!g_open) return HTTRANSPARENT;
@@ -1269,6 +1276,8 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
             gx, gy, pw, ph,
             nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!g_hwnd) { g_last_hr = HRESULT_FROM_WIN32(GetLastError()); return fail_tb_init(-8); }
+        g_shellhook_msg = RegisterWindowMessageW(L"SHELLHOOK");
+        RegisterShellHookWindow(g_hwnd);
 
         BOOL darkAttr = TRUE;
         DwmSetWindowAttribute(g_hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkAttr, sizeof(darkAttr));
@@ -1364,7 +1373,7 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
 __declspec(dllexport) void tb_close() {
     g_open = false;
     if (g_back) { DestroyWindow(g_back); g_back = nullptr; }
-    if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
+    if (g_hwnd) { DeregisterShellHookWindow(g_hwnd); DestroyWindow(g_hwnd); g_hwnd = nullptr; }
     destroy_resources();
 }
 
@@ -1534,6 +1543,8 @@ __declspec(dllexport) void tb_set_middle_mode(int32_t mode) {
 }
 
 __declspec(dllexport) int32_t tb_refresh_windows() { return tbenum::refresh(); }
+
+__declspec(dllexport) int32_t tb_group_flashing(int32_t index) { return tbenum::flashing(index); }
 __declspec(dllexport) int32_t tb_group_epoch() { return tbenum::epoch(); }
 __declspec(dllexport) int32_t tb_group_flags(int32_t index) { return tbenum::flags(index); }
 

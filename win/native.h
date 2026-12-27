@@ -84,6 +84,9 @@ int hidden_count();
 int has_custom_icon(int index);
 int pick_icon(int index);
 int reset_icon(int index);
+int flashing(int index);
+void flash_note(HWND h);
+void flash_clear(HWND h);
 
 } // namespace tbenum
 
