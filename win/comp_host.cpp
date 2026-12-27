@@ -1627,13 +1627,37 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
     HMENU m = CreatePopupMenu();
     if (!m) return 0;
     if (kind == 1) {
+        // Full app menu (A-07 / X-01): every entry maps to a real group/window action.
         bool pin = tbenum::pinned(index) != 0;
-        AppendMenuW(m, MF_STRING, 200, L"激活 / 最小化");
-        AppendMenuW(m, MF_STRING, 201, L"新建实例");
+        AppendMenuW(m, MF_STRING, 200, L"打开（激活 / 还原）");
+        AppendMenuW(m, MF_STRING, 201, L"新窗口");
+        AppendMenuW(m, MF_STRING, 203, L"以管理员身份运行");
+        AppendMenuW(m, MF_STRING, 211, L"打开文件所在位置");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        int wc = tbenum::window_count(index);
+        HMENU mw = CreatePopupMenu();
+        HWND fg_now = GetForegroundWindow();
+        for (int i = 0; i < wc && mw; ++i) {
+            std::wstring title = tbenum::window_title(index, i);
+            if (title.size() > 40) title = title.substr(0, 39) + L"…";
+            HWND wh = tbenum::window_hwnd(index, i);
+            UINT f = MF_STRING | ((wh && wh == fg_now) ? MF_DEFAULT : 0);
+            std::wstring label = L"切换到 — " + title;
+            AppendMenuW(mw, f, 300 + i, label.c_str());
+        }
+        if (mw) {
+            if (wc > 0) AppendMenuW(mw, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(mw, MF_STRING, 206, L"最小化全部窗口");
+            AppendMenuW(mw, MF_STRING, 207, L"关闭全部窗口");
+            AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mw), L"所有窗口");
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (pin ? MF_CHECKED : MF_UNCHECKED), 210, pin ? L"取消固定" : L"固定到 Bar");
+        AppendMenuW(m, MF_STRING, 204, L"最小化");
         AppendMenuW(m, MF_STRING, 202, L"关闭窗口");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (pin ? MF_CHECKED : MF_UNCHECKED), 210, pin ? L"取消固定" : L"固定到前端");
-        AppendMenuW(m, MF_STRING, 211, L"打开文件所在位置");
+        AppendMenuW(m, MF_STRING, 215, L"结束任务…");
+        AppendMenuW(m, MF_STRING, 216, L"属性");
     } else {
         HMENU mp = CreatePopupMenu();
         AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 0 ? MF_CHECKED : MF_UNCHECKED), 100, L"Liquid Glass（实时模糊）");

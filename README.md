@@ -116,6 +116,7 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 25 / 25 passed, 0 lint findings, 0 dead |
 | M1 S2 live functional suite | `python E:/tmp/tbcap/s2func.py` (stripes + dummy windows) | 27 / 27 PASS — menus, persistence, size, position, auto-hide, pin, drag reorder, `--reset` |
 | M1 S2 hover preview suite | `python E:/tmp/tbcap/prev.py <open\|hover\|click\|close\|leave>` + `python E:/tmp/tbcap/prev_multi.py` | PASS — dwell opens preview (174→489px), card hover/close-hover states, card click activates window and closes preview, × closes dummy window (process exits), pointer leave collapses, 2-window group grid 804×422px |
+| M1 S2 full app menu suite | `python E:/tmp/tbcap/menu12.py` | 18 / 18 PASS — 10 top-level items + 所有窗口 submenu, minimize all, per-window activate, close all, end-task confirm terminating the process |
 | M1 S2 captures | `docs/verify/m1/s2-*.png` | 15 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide, 4 hover-preview |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
 | M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |

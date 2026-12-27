@@ -327,6 +327,62 @@ int action(int index, int act) {
         HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
         return reinterpret_cast<INT_PTR>(r) > 32 ? 1 : 0;
     }
+    if (act == 8) {
+        // Run as administrator (X-01): UAC elevation through the runas verb; UWP apps fall back to launching the AUMID.
+        if (!g.exe.empty()) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_FLAG_NO_UI;
+            sei.lpVerb = L"runas";
+            sei.lpFile = g.exe.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&sei) ? 1 : 0;
+        }
+        if (!g.aumid.empty()) {
+            std::wstring target = L"shell:appsFolder\\" + g.aumid;
+            return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"explorer.exe", target.c_str(), nullptr, SW_SHOWNORMAL)) > 32 ? 1 : 0;
+        }
+        return 0;
+    }
+    if (act == 9) {
+        // End task (X-01): confirm, then terminate the process that owns the group's window.
+        std::wstring name = g.exe;
+        size_t slash = name.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) name = name.substr(slash + 1);
+        if (name.empty()) name = g.key;
+        std::wstring msg = L"结束任务？\n\n将强制终止 \"" + name + L"\" 的进程，未保存的数据可能丢失。";
+        if (MessageBoxW(nullptr, msg.c_str(), L"Tidebar", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g.hwnds[0], &pid);
+        if (!pid) return 0;
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (!hp) return 0;
+        BOOL ok = TerminateProcess(hp, 1);
+        CloseHandle(hp);
+        ++g_epoch;
+        return ok ? 1 : 0;
+    }
+    if (act == 10) {
+        // Shell properties dialog for the app executable (X-01 "属性").
+        if (g.exe.empty()) return 0;
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_INVOKEIDLIST;
+        sei.lpVerb = L"properties";
+        sei.lpFile = g.exe.c_str();
+        sei.nShow = SW_SHOW;
+        return ShellExecuteExW(&sei) ? 1 : 0;
+    }
+    if (act == 11) {
+        for (int i = 0; i < g.count; ++i) PostMessageW(g.hwnds[i], WM_SYSCOMMAND, SC_CLOSE, 0);
+        ++g_epoch;
+        return 1;
+    }
+    if (act == 12) {
+        for (int i = 0; i < g.count; ++i) ShowWindow(g.hwnds[i], SW_MINIMIZE);
+        ++g_epoch;
+        return 1;
+    }
 
     if (act == 1) {
         HWND fg = GetForegroundWindow();
