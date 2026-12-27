@@ -1,4 +1,4 @@
-// PRD-ID: A-01, E-02
+// PRD-ID: A-01, A-02, E-02
 #include "native.h"
 
 #include <d2d1.h>
@@ -15,12 +15,12 @@ IDWriteFactory* g_dw = nullptr;
 ID2D1Bitmap1* g_iconBitmap[TB_MAX_GROUPS]{};
 HICON g_iconHandle[TB_MAX_GROUPS]{};
 
-// Small cache of text formats keyed by quantized size and alignment.
+// Small cache of text formats keyed by quantized size, alignment and weight.
 struct FormatEntry {
     int key;
     IDWriteTextFormat* fmt;
 };
-FormatEntry g_formats[24]{};
+FormatEntry g_formats[32]{};
 int g_formatCount = 0;
 
 inline D2D1_COLOR_F color_of(uint32_t argb) {
@@ -29,17 +29,6 @@ inline D2D1_COLOR_F color_of(uint32_t argb) {
     float g = static_cast<float>((argb >> 8) & 0xFF) / 255.0f;
     float b = static_cast<float>(argb & 0xFF) / 255.0f;
     return D2D1::ColorF(r, g, b, a);
-}
-
-inline int island_for_point(float cx) {
-    return (cx >= tbhost::clock_x_dip() - 8.0f) ? 1 : 0;
-}
-
-inline float local_x(int island, float x) {
-    return x - (island == 0 ? TB_APP_CAP_X : tbhost::clock_x_dip());
-}
-inline float local_y(float y) {
-    return y - TB_CAP_Y;
 }
 
 ID2D1Bitmap1* create_icon_bitmap(ID2D1DeviceContext* dc, HICON hicon) {
@@ -74,7 +63,6 @@ ID2D1Bitmap1* create_icon_bitmap(ID2D1DeviceContext* dc, HICON hicon) {
                     if ((bits[i] >> 24) != 0) { anyAlpha = true; break; }
                 }
                 if (!anyAlpha && maskBmp) {
-                    // Monochrome mask icons: pixels where mask==0 are foreground black, mask!=0 transparent.
                     BITMAPINFO mbi{};
                     mbi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
                     mbi.bmiHeader.biWidth = w;
@@ -132,20 +120,23 @@ ID2D1Bitmap1* cached_icon(ID2D1DeviceContext* dc, int index, HICON hicon) {
     return bmp;
 }
 
-IDWriteTextFormat* text_format(float size, int align) {
+IDWriteTextFormat* text_format(float size, int align, int weight) {
     if (!g_dw) return nullptr;
     int sizeKey = static_cast<int>(std::round(size * 10.0f));
-    int key = sizeKey * 4 + (align >= 0 && align <= 2 ? align : 0);
+    int key = (sizeKey * 4 + (align >= 0 && align <= 2 ? align : 0)) * 4 + (weight >= 0 && weight <= 2 ? weight : 0);
     for (int i = 0; i < g_formatCount; ++i) {
         if (g_formats[i].key == key) return g_formats[i].fmt;
     }
-    if (g_formatCount >= 24) {
+    if (g_formatCount >= 32) {
         g_formats[0].fmt->Release();
-        g_formats[0] = g_formats[23];
-        g_formatCount = 23;
+        g_formats[0] = g_formats[31];
+        g_formatCount = 31;
     }
+    DWRITE_FONT_WEIGHT fw = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    if (weight == 0) fw = DWRITE_FONT_WEIGHT_NORMAL;
+    else if (weight == 2) fw = DWRITE_FONT_WEIGHT_BOLD;
     IDWriteTextFormat* fmt = nullptr;
-    HRESULT hr = g_dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    HRESULT hr = g_dw->CreateTextFormat(L"Segoe UI", nullptr, fw,
                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                         size, L"en-US", &fmt);
     if (FAILED(hr) || !fmt) return nullptr;
@@ -183,7 +174,7 @@ void init_resources(ID2D1Factory1* d2d, IDWriteFactory* dw) {
 }
 
 void release_resources() {
-    for (int i = 0; i < 24; ++i) {
+    for (int i = 0; i < 32; ++i) {
         if (g_formats[i].fmt) { g_formats[i].fmt->Release(); g_formats[i].fmt = nullptr; }
     }
     g_formatCount = 0;
@@ -198,27 +189,33 @@ void release_resources() {
 
 namespace {
 
-// Maps global bar DIPs onto surface pixels inside the BeginDraw target. Composition's BeginDraw
-// returns an identity-transform device context offset into a shared atlas; explicit coordinate
-// mapping (without SetTransform) is verified to land on the surface at capsule-local pixel positions.
+// Maps window DIPs onto the atlas pixels of the surface under the reference point.
 struct SurfaceMap {
-    int island;
+    int surface = -1;
     ID2D1DeviceContext* dc = nullptr;
     ID2D1SolidColorBrush* brush = nullptr;
     float ox = 0.0f, oy = 0.0f, s = 1.0f;
+    float lx = 0.0f, ly = 0.0f; // surface origin in window DIPs
 
-    explicit SurfaceMap(int isl) : island(isl) {
+    // refx/refy: a point inside the intended surface (shape center).
+    explicit SurfaceMap(float refx, float refy) {
         s = tbhost::scale();
-        dc = tbhost::draw_context_for(island);
-        if (!dc) return;
-        brush = tbhost::draw_brush_for(island);
-        tbhost::draw_origin(island, ox, oy);
+        surface = tbhost::surface_at(refx, refy);
+        if (surface < 0) return;
+        const TbSurfSpec* spec = tbhost::surface_spec(surface);
+        if (!spec) { surface = -1; return; }
+        lx = spec->x;
+        ly = spec->y;
+        dc = tbhost::draw_context_for(surface);
+        if (!dc) { surface = -1; return; }
+        brush = tbhost::draw_brush_for(surface);
+        tbhost::draw_origin(surface, ox, oy);
     }
-    float x(float global_dip_x) const { return ox + local_x(island, global_dip_x) * s; }
-    float y(float global_dip_y) const { return oy + local_y(global_dip_y) * s; }
-    D2D1_RECT_F rect(float x, float y, float w, float h) const {
-        float lx = this->x(x), ly = this->y(y);
-        return D2D1::RectF(lx, ly, lx + w * s, ly + h * s);
+    float x(float wx) const { return ox + (wx - lx) * s; }
+    float y(float wy) const { return oy + (wy - ly) * s; }
+    D2D1_RECT_F rect(float rx, float ry, float rw, float rh) const {
+        float px0 = x(rx), py0 = y(ry);
+        return D2D1::RectF(px0, py0, px0 + rw * s, py0 + rh * s);
     }
 };
 
@@ -226,19 +223,16 @@ struct SurfaceMap {
 
 namespace tbcontent {
 
-void draw_island_sheen(int island, float x, float y, float w, float h, float r, uint32_t argb) {
-    SurfaceMap m(island);
-    fill_rr(m.dc, m.brush, m.x(x), m.y(y), w * m.s, h * m.s, r * m.s, argb);
-}
-
 void draw_round_rect(float x, float y, float w, float h, float radius, uint32_t argb) {
-    SurfaceMap m(island_for_point(x + w * 0.5f));
+    if (w <= 0.0f || h <= 0.0f || (argb >> 24) == 0) return;
+    SurfaceMap m(x + w * 0.5f, y + h * 0.5f);
+    if (!m.dc) return;
     fill_rr(m.dc, m.brush, m.x(x), m.y(y), w * m.s, h * m.s, radius * m.s, argb);
 }
 
 void draw_round_stroke(float x, float y, float w, float h, float radius, float thickness, uint32_t argb) {
     if (w <= 0.0f || h <= 0.0f || thickness <= 0.0f || (argb >> 24) == 0) return;
-    SurfaceMap m(island_for_point(x + w * 0.5f));
+    SurfaceMap m(x + w * 0.5f, y + h * 0.5f);
     if (!m.dc || !m.brush) return;
     m.brush->SetColor(color_of(argb));
     auto geom = D2D1::RoundedRect(m.rect(x, y, w, h), radius * m.s, radius * m.s);
@@ -247,17 +241,44 @@ void draw_round_stroke(float x, float y, float w, float h, float radius, float t
 
 void draw_circle(float cx, float cy, float r, uint32_t argb) {
     if (r <= 0.0f || (argb >> 24) == 0) return;
-    SurfaceMap m(island_for_point(cx));
+    SurfaceMap m(cx, cy);
     if (!m.dc || !m.brush) return;
     m.brush->SetColor(color_of(argb));
     D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(m.x(cx), m.y(cy)), r * m.s, r * m.s);
     m.dc->FillEllipse(e, m.brush);
 }
 
+// Radial glow: argb at the center fading to transparent at `radius` (ripples / liquid press pulse).
+void draw_glow(float cx, float cy, float radius, uint32_t argb) {
+    if (radius <= 0.5f || (argb >> 24) == 0) return;
+    SurfaceMap m(cx, cy);
+    if (!m.dc || !m.brush) return;
+    ID2D1DeviceContext* dc = m.dc;
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, color_of(argb)},
+        {0.55f, color_of(argb & 0x40FFFFFFu)},
+        {1.0f, color_of(argb & 0x00FFFFFFu)},
+    };
+    ID2D1GradientStopCollection* sc = nullptr;
+    if (FAILED(dc->CreateGradientStopCollection(stops, 3, &sc)) || !sc) return;
+    D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(m.x(cx), m.y(cy)), radius * m.s, radius * m.s);
+    ID2D1RadialGradientBrush* gb = nullptr;
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES gp{};
+    gp.center = D2D1::Point2F(m.x(cx), m.y(cy));
+    gp.gradientOriginOffset = D2D1::Point2F(0.0f, 0.0f);
+    gp.radiusX = radius * m.s;
+    gp.radiusY = radius * m.s;
+    if (SUCCEEDED(dc->CreateRadialGradientBrush(gp, sc, &gb)) && gb) {
+        dc->FillEllipse(e, gb);
+        gb->Release();
+    }
+    sc->Release();
+}
+
 void draw_win_icon(int index, float cx, float cy, float size) {
     HICON hicon = tb_get_group_icon(index);
     if (!hicon || size <= 0.0f) return;
-    SurfaceMap m(island_for_point(cx));
+    SurfaceMap m(cx, cy);
     if (!m.dc) return;
     ID2D1Bitmap1* bmp = cached_icon(m.dc, index, hicon);
     if (!bmp) return;
@@ -267,9 +288,9 @@ void draw_win_icon(int index, float cx, float cy, float size) {
 }
 
 void draw_text_utf8(const uint8_t* data, size_t len, float x, float y, float w, float h,
-                    float size, uint32_t argb, int align) {
+                    float size, uint32_t argb, int align, int weight) {
     if (!data || len == 0 || size <= 0.0f || (argb >> 24) == 0) return;
-    SurfaceMap m(island_for_point(x + w * 0.5f));
+    SurfaceMap m(x + w * 0.5f, y + h * 0.5f);
     if (!m.dc || !m.brush) return;
 
     int inLen = static_cast<int>(len > 2048 ? 2048 : len);
@@ -278,7 +299,7 @@ void draw_text_utf8(const uint8_t* data, size_t len, float x, float y, float w, 
     wchar_t wbuf[1025]{};
     MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data), inLen, wbuf, wLen);
 
-    IDWriteTextFormat* fmt = text_format(size * m.s, align);
+    IDWriteTextFormat* fmt = text_format(size * m.s, align, weight);
     if (!fmt) return;
     m.brush->SetColor(color_of(argb));
     auto rect = m.rect(x, y, w, h);
@@ -301,42 +322,18 @@ __declspec(dllexport) void tb_draw_circle(float cx, float cy, float r, uint32_t 
     tbcontent::draw_circle(cx, cy, r, argb);
 }
 
+__declspec(dllexport) void tb_draw_glow(float cx, float cy, float radius, uint32_t argb) {
+    tbcontent::draw_glow(cx, cy, radius, argb);
+}
+
 __declspec(dllexport) void tb_draw_win_icon(int index, float cx, float cy, float size) {
     tbcontent::draw_win_icon(index, cx, cy, size);
 }
 
 __declspec(dllexport) void tb_draw_text(uint64_t ptr_addr, uint64_t byte_len, float x, float y, float w, float h,
-                                       float size, uint32_t argb, int32_t align) {
+                                       float size, uint32_t argb, int32_t align, int32_t weight) {
     tbcontent::draw_text_utf8(reinterpret_cast<const uint8_t*>(ptr_addr), static_cast<size_t>(byte_len),
-                              x, y, w, h, size, argb, align);
-}
-
-// Capsule glossy inner highlight: draws a subtle top half sheen on top of compositor tint.
-__declspec(dllexport) void tb_draw_capsule(float x, float y, float w, float h, float radius, int32_t dark, float glow) {
-    SurfaceMap m(island_for_point(x + w * 0.5f));
-    ID2D1DeviceContext* dc = m.dc;
-    if (!dc || w <= 4.0f || h <= 4.0f) return;
-
-    float lx = m.x(x), ly = m.y(y), pw = w * m.s, ph = h * m.s;
-    float inset = 2.0f * m.s;
-    auto rect = D2D1::RectF(lx + inset, ly + inset, lx + pw - inset, ly + ph * 0.52f);
-    auto gradProps = D2D1::LinearGradientBrushProperties(
-        D2D1::Point2F(lx, ly), D2D1::Point2F(lx, ly + ph * 0.55f));
-    D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f + glow * 0.06f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-    };
-    ID2D1GradientStopCollection* sc = nullptr;
-    if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
-        ID2D1LinearGradientBrush* gb = nullptr;
-        if (SUCCEEDED(dc->CreateLinearGradientBrush(gradProps, sc, &gb)) && gb) {
-            float rr_r = (radius - 2.0f) > 0.0f ? (radius - 2.0f) * m.s : m.s;
-            auto rr = D2D1::RoundedRect(rect, rr_r, rr_r);
-            dc->FillRoundedRectangle(rr, gb);
-            gb->Release();
-        }
-        sc->Release();
-    }
+                              x, y, w, h, size, argb, align, weight);
 }
 
 } // extern "C"

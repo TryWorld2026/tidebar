@@ -139,4 +139,11 @@ __declspec(dllexport) int32_t tb_local_minutes() {
     return static_cast<int32_t>(st.wHour) * 60 + static_cast<int32_t>(st.wMinute);
 }
 
+// Local calendar date packed as yyyymmdd (clock pill date line).
+__declspec(dllexport) int32_t tb_local_date() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    return static_cast<int32_t>(st.wYear) * 10000 + static_cast<int32_t>(st.wMonth) * 100 + static_cast<int32_t>(st.wDay);
+}
+
 } // extern "C"

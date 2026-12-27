@@ -8,7 +8,7 @@
 
 | ID | 状态 | 代码位置 | 测试脚本 | 截图或验证产物路径 | 备注 |
 |---|---|---|---|---|---|
-| A-01 | 进行中 | `win/comp_host.cpp` `src/layout.blood` `src/theme.blood` `src/preset.blood` | `tools/verify-taskbar.py` | `docs/verify/m0/liquid-rest.png` | 已落地 WinRT Compositor 双岛视觉树（圆角裁剪、九宫格阴影、渐变 tint/描边、D2D/DWrite 内容层、实时模糊底）与 `WM_NCHITTEST` 圆角穿透；多岛形态扩展与透明度/圆角实时滑条在 M1 完成。 |
+| A-01 | 进行中 | `win/comp_host.cpp` `win/content.cpp` `src/layout.blood` `src/main.blood` | `blood test` `tools/verify-taskbar.py` | `docs/verify/m0/liquid-rest.png` | S1：Smooth 式双岛布局（独立圆角胶囊、间距、阴影伴随窗、图标/分隔线/时钟/日期），弹簧槽位/hover 放大/涟漪，4 档尺寸（`--size`），`--top` 位置与多显示器自适配；圆角实时滑条与拖拽排序留待后续 M1 切片。 |
 | A-02 | 已完成 | `src/physics.blood` `src/main.blood` | `tools/tests/run-blood-tests.py` `tools/verify-taskbar.py` | `docs/verify/m0/blood-test.log` `docs/verify/m0/verify-taskbar.log` | 弹簧引擎本体（标量/二维向量、ζ/T 可调、retarget 初速度连续、临界不过冲、欠阻尼回弹单测）及 3s 空闲 CPU <0.05s 门禁通过；岛宽变化当前由 WinRT 弹簧动画承担、多岛槽位全面接入 Blood 弹簧在 M1 A-01 继续跟踪。 |
 | A-03 | 未开始 | 未建 | - | - | M2 三种任务栏关系模式与独立 `--guard` 守护恢复器。 |
 | A-04 | 进行中 | `win/win_enum.cpp` `win/input.cpp` `src/main.blood` `src/bridge.blood` | `tools/verify-taskbar.py` | `docs/verify/m0/liquid-rest.png` | 已实现可见窗口枚举、按 exe/AUMID 分组、激活/最小化切换、默认中键新开实例（`--middle=close` 可切关闭）、滚轮组内切换；未读角标、UWP 深度核对与管理员提权前台键盘放行待 M1/M4。 |
@@ -42,7 +42,7 @@
 | F-01 | 未开始 | 未建 | - | - | M7 AI 用量统计（本地源优先 `--statusline` 200ms 预算，联网默认关）。 |
 | F-02 | 未开始 | 未建 | - | - | M7 AI Agents 活动监听面板（本地优先、默认关）。 |
 | F-03 | 未开始 | 未建 | - | - | M7 联网扩展与自定义额度 URL（默认关、明示权限）。 |
-| F-04 | 进行中 | `src/preset.blood` `src/theme.blood` `win/comp_host.cpp` `src/main.blood` | `tools/tests/m0_gate.py` | `docs/verify/m0/liquid-rest.png` `docs/verify/m0/calm-hover.png` `docs/verify/m0/blood-hover.png` | M0 已实现 LiquidGlass/CalmGlass/Blood 三预设与运行时点击时钟循环切换、6 张静置/悬停截图；完整 Live/Wallpaper/Solid 三材质、实度滑条、屏幕取色与动效档位在 M1 完成。 |
+| F-04 | 进行中 | `src/palette.blood` `win/comp_host.cpp` `src/main.blood` | `blood test` | `docs/verify/m0/liquid-rest.png` | S1：Smooth 颜色算法移植（HSL、luminance/contrast、readable、vivid、36 桶壁纸主色取色）落地 LiquidGlass/CalmGlass/Blood 三预设（点击时钟循环），Live/Wallpaper/Solid 材质（`--material`）、`--strength` 实度、`--light/--dark`、`--accent=indigo`；设置界面滑条与动效档位留待后续 M1 切片。 |
 | F-05 | 未开始 | 未建 | - | - | M1 先做 JSON 原子写入与 `.corrupt` 回退存储核心，M7 补齐全部设置分类页。 |
 | G-01 | 未开始 | 未建 | - | - | M7 完整键盘快捷键表。 |
 | G-02 | 未开始 | 未建 | - | - | M7 UI Automation Provider 与全键盘导航。 |

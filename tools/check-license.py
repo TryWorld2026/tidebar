@@ -25,6 +25,8 @@ SYSTEM_LIBS = {
     "kernel32", "synchronization", "bcrypt", "ws2_32", "msvcrt", "ucrt", "legacy_stdio_definitions",
     "winmm", "uxtheme", "comctl32", "version", "winhttp", "crypt32", "powrprof", "cfgmgr32",
     "setupapi", "iphlpapi", "mfplat", "mfuuid", "wmcodecdspuuid", "runtimeobject",
+    "windowscodecs", # WIC imaging factory (wallpaper sampling)
+
 }
 # Windows system token/security library and statically-linked MSVC vcruntime import lib
 # (libvcruntime produces zero DLL imports; \x61 escape keeps the literal ASCII 'a' intact).
