@@ -1,128 +1,130 @@
 # Tidebar
 
-A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / DirectComposition / Direct2D shim.
+A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / WinRT Compositor / Direct2D shim.
 
-> **Current milestone:** two separated floating glass capsules (an app capsule and a clock capsule) with real-time desktop blur, optical rim highlights, soft drop shadows, real high-resolution app icons that float directly on the glass, spring magnification, and a 4-preset glass switcher.
+> **Current milestone: M0 — glass skeleton.** Two separated floating glass capsules (a dynamic app capsule and a clock capsule) with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, and three switchable presets: **LiquidGlass** (default), **CalmGlass**, **Blood**.
 
-| LiquidDark (default) | LiquidLight (click the clock once, or pass `--light`) |
-| --- | --- |
-| ![Tidebar LiquidDark liquid glass](design/liquid-glass-dark.png) | ![Tidebar LiquidLight pearl glass](design/liquid-glass-light.png) |
+| LiquidGlass (default) | CalmGlass | Blood |
+| --- | --- | --- |
+| ![LiquidGlass](docs/verify/m0/liquid-rest.png) | ![CalmGlass](docs/verify/m0/calm-rest.png) | ![Blood](docs/verify/m0/blood-rest.png) |
 
-*Unedited live desktop screen captures of `dist/tidebar.exe` on Windows 11 at 150% DPI scaling. The blur inside each capsule comes from Windows Acrylic blurring whatever windows are behind it — it is not a static screenshot.*
+*Unedited live captures of `dist/tidebar.exe` on Windows 11 at 150% DPI. The blur inside each capsule is Windows Acrylic blurring whatever is behind the window — not a static screenshot.*
 
-**Scope boundary:** this is a working glass dock prototype, **not yet a full taskbar replacement**. It shows 3 app slots (File Explorer, Terminal, Edge/Browser) and a clock; it does not yet track open windows, the system tray, or system flyouts (see [Roadmap](#roadmap)).
+**Scope boundary:** M0 is a usable lightweight taskbar, not a complete shell yet: up to `MAX_GROUPS = 14` groups (up to 32 windows each, no `+N` overflow badge), no system tray, no calendar / network / volume flyouts, no auto-hide, no start menu / search / Alt-Tab. Full backlog and status: [`docs/PRD-STATUS.md`](docs/PRD-STATUS.md), [`docs/PRD.md`](docs/PRD.md).
 
 ---
 
-## Why it looks like glass instead of a tinted rectangle
+## Why it looks like glass
 
-1. **Two-HWND sandwich — Acrylic blur below, D2D optical glass above**
-   - Back window (`TidebarBlur`): `SetWindowCompositionAttribute` enables `ACCENT_ENABLE_ACRYLICBLURBEHIND`. `SetWindowRgn` restricts the Acrylic region to the **union of the two rounded capsule shapes**, so the 14 DIP breathing gap between capsules stays completely clear (no frosted bar connecting them).
-   - Front window (`TidebarGlassWnd`): `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition + Direct2D premultiplied swapchain (`Clear` fully transparent). It draws a 16-ring soft drop-shadow halo around each capsule, a multi-stop smoky/pearl tint gradient, a glossy top sheen band, a 4-stop gradient rim highlight, a subtle hover glow, and crisp DirectWrite text with a soft drop shadow. Clicks go to the front window; Acrylic blur sits directly underneath it in Z-order.
-   - Why two HWNDs instead of one? In-process experiments showed that putting `SetWindowRgn` directly on a `WS_EX_NOREDIRECTIONBITMAP` DComp window interferes with per-pixel transparent shadow rendering and Acrylic edge behaviour; separating the Acrylic backdrop from the D2D visual layer keeps both clean and crisp.
-   - Why not `ICompositor3::CreateHostBackdropBrush`? On this Windows 11 build we measured `HostBackdropBrush` sampling the desktop wallpaper rather than sibling application windows behind our overlay. `SWCA` Acrylic reliably blurs live application windows.
+1. **One pass-through HWND: DWM Acrylic live backdrop + WinRT Compositor glass islands**
+   - Live sibling-window blur comes from `user32!SetWindowCompositionAttribute` (`ACCENT_ENABLE_ACRYLICBLURBEHIND = 4`) on the HWND; `SetWindowRgn` clips it to the union of the two rounded capsules so the 16 DIP gap and outer margins stay clear.
+   - Each island is a `Windows.UI.Composition` `DesktopWindowTarget` visual tree: nine-grid SDF drop shadow, rounded-rect `GeometricClip` body (vertical tint gradient over a D2D content surface), and a 1 px gradient specular rim. Geometry lives in a `CompositionPropertySet` and drives expression animations (spring-backed on width changes).
+   - Why not `HostBackdropBrush`? On this Windows 11 build it samples the desktop wallpaper, not sibling application windows behind our window; `SWCA` Acrylic blurs live windows. Recorded as `D-M0-1` in [`docs/verify/decisions.md`](docs/verify/decisions.md).
+   - Click pass-through: `WM_NCHITTEST` returns `HTTRANSPARENT` outside each capsule's rounded-corner SDF; the region (rebuilt only on layout/DPI changes) also keeps cross-thread `WindowFromPoint` correct (`D-M0-2`).
 
-2. **Icons float on glass — no backing boxes at idle**
-   - App icons are extracted at 128×128 via `PrivateExtractIconsW` (real Explorer yellow folder, Terminal blue, Edge teal icons), converted once to premultiplied BGRA `ID2D1Bitmap`s and cached. Idle `tile_fill` alpha is `0`; a soft rounded pill appears only under the hovered icon.
+2. **Icons float on glass — no idle backing boxes**
+   - Group icons resolved via `WM_GETICON` (`ICON_BIG`, then `ICON_SMALL2`, 35 ms timeout), class icon, then `SHGetFileInfoW` on the exe; cached per group as premultiplied D2D bitmaps. Idle tile alpha is 0; hover shows a soft rounded pill.
 
-3. **Spring physics in pure Blood**
-   - Each icon runs a sub-stepped damped harmonic oscillator (`physics.step(spring, target, dt, stiffness, damping)`), giving overshoot and settle on hover and an upward impulse kick on click. Frame-time spikes are clamped and sub-stepped so springs never diverge.
+3. **Spring physics in pure Blood** — sub-stepped damped harmonic oscillators (`physics.step_row`) with real `GetTickCount64()` frame dt clamped to 4–50 ms: hover magnification/lift with overshoot, click kick, clock-hover indicator.
 
-4. **Idle means zero rendering**
-   - Rendering happens only on input events, a clock-minute tick, theme change, or while a spring has not settled. When idle, the loop sleeps 100 ms and never touches D2D or presents a swapchain frame.
+4. **Idle means zero rendering** — redraw only on pointer events, minute tick, preset change, group change or unsettled springs; the loop blocks in `MsgWaitForMultipleObjectsEx` (`tb_wait_event`) — 16 ms while animating, 120 ms once settled — with a window rescan every 500 ms.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Blood["Blood (src/*.blood)"]
-        M["main.blood<br/>event loop, demo &amp; self-test"]
-        P["physics.blood<br/>sub-stepped springs + tests"]
-        L["layout.blood<br/>capsule geometry, hit test, magnify + tests"]
-        T["theme.blood<br/>4 glass presets &amp; ARGB tokens + tests"]
-        C["clock.blood<br/>12h/24h formatting + tests"]
-        B["bridge.blood<br/>C FFI declarations + needs Win"]
-        M --> P & L & T & C
+        M["main.blood<br/>event loop, input policy"]
+        P["physics.blood<br/>sub-stepped springs"]
+        L["layout.blood<br/>capsule geometry & hit test"]
+        T["theme.blood<br/>glass styles & tokens"]
+        R["preset.blood<br/>Liquid / Calm / Blood palettes"]
+        C["clock.blood<br/>12h/24h formatting"]
+        B["bridge.blood<br/>C FFI declarations"]
+        M --> P & L & T & R & C
         M --> B
     end
-    subgraph Native["Native shim (win/shim.cpp)"]
-        BL["TidebarBlur HWND<br/>SWCA Acrylic + capsule SetWindowRgn"]
-        FR["TidebarGlassWnd HWND<br/>DComp + D2D sheen/rim/shadow/icons + DWrite clock"]
+    subgraph Native["Native shim (win/*.cpp)"]
+        CH["comp_host.cpp<br/>HWND, SWCA Acrylic, WinRT Compositor"]
+        CN["content.cpp<br/>D2D surface: icons, pills, dots, DirectWrite clock"]
+        WE["win_enum.cpp<br/>EnumWindows + AUMID grouping, icons, actions"]
+        IN["input.cpp<br/>messages, hit test, wait_event"]
+        CH --- CN & WE & IN
     end
-    B -- extern "C" tb_* --> Native
+    B -- "extern \"C\" tb_*" --> Native
 ```
 
-Blood owns policy and state (theme tokens, hit-testing, magnification curve, spring integration, 12/24h time formatting, event dispatch). The C++ shim only handles Win32 HWNDs, DWM/Acrylic attributes, Direct3D/DXGI/DirectComposition plumbing, Direct2D drawing, DirectWrite text, and icon extraction.
+Blood owns state and policy (layout geometry, hit testing, springs, presets/theme tokens, 12/24h formatting, event dispatch). The C++ shim owns Win32 window / region / WM_NCHITTEST, the DWM Acrylic attribute, the WinRT Compositor visual tree, D2D/DirectWrite content, window enumeration/AUMID grouping and icon extraction.
+
+FFI rules: strings cross as `(ptr_addr, byte_len)` built from `std.ffi.CStr` (Blood `str` is a 24-byte value type and must never be passed directly as a C string); `[T]` / `mut [T]` parameters expand to `(ptr, len)`; non-`move` structs pass as `const S*`. See [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md).
 
 ## Build, test, run
 
-Requires the Blood toolchain (`blood` 0.0.25+) on Windows 10/11.
-
-Note on Blood 0.0.25 entry naming: `package.blood` sets `entry: "tidebar.main.main"` (the dot-qualified symbol name). Passing module name `tidebar.main` to `blood build` fails with `expected exactly one build entry: tidebar.main`. `blood build` also rejects packages with unwired/dead exports, so keep `blood lint --dead --entry tidebar.main.main` clean.
+Requires the Blood toolchain (`blood` 0.0.25+) on Windows 11.
 
 ```bash
-# Unit tests (pure logic: clock, hit-testing, magnification, springs, theme)
-blood test
-
-# Build standalone GUI executable (compiles win/shim.cpp via c_sources and links statically)
+blood test          # pure logic unit tests
 blood build -o dist/tidebar.exe
-
-# Run interactive LiquidDark dock
-./dist/tidebar.exe
-
-# Run interactive LiquidLight dock
-./dist/tidebar.exe --light
-
-# Automated hover sweep for preview
-./dist/tidebar.exe --demo
-
-# Smoke self-test: runs demo frames then closes cleanly with exit code 0
-./dist/tidebar.exe --self-test
+./dist/tidebar.exe              # LiquidGlass, interactive
+./dist/tidebar.exe --light      # LiquidGlass light variant
+./dist/tidebar.exe --preset=1   # CalmGlass
+./dist/tidebar.exe --preset=2   # Blood
 ```
+
+`package.blood` sets `entry: "tidebar.main.main"` (dot-qualified symbol). Keep `blood lint --dead --entry tidebar.main.main` clean.
 
 ### Interactive controls
 
+Icons are **real open top-level windows** grouped by AppUserModelID (fallback: process exe path). The dock uses `WS_EX_NOACTIVATE` and never steals focus.
+
 | Action | Result |
 | --- | --- |
-| Move mouse over icons | Magnification (`scale_target`) + spring lift & overshoot + soft hover pill |
-| Click an app icon | Spring impulse + launches File Explorer (slot 0), Windows Terminal with fallback (slot 1), or default browser (slot 2) |
-| Click the clock capsule | Cycles presets `LiquidDark → LiquidLight → Dark → Light → LiquidDark`, updating both Acrylic tint and D2D glass tint/rim/text together |
-| Close window (`Alt+F4` / `WM_CLOSE`) | Clean exit with code `0` (~0.04s) |
+| Hover an app icon | Distance-based spring magnification + lift + soft hover pill |
+| Left-click an app icon | Activates the group's representative window; clicking again while it is foreground minimizes it |
+| Middle-click an app icon | Opens a new instance (default; `--middle=close` closes the window, `--middle=cycle` cycles the group) |
+| Mouse wheel over a group | Cycles windows in the group |
+| Click the clock capsule | Cycles presets LiquidGlass → CalmGlass → Blood |
+| Mouse wheel over the clock | Toggles 12h / 24h |
+| Right-click the clock capsule | Quits Tidebar cleanly (exit code 0) |
+| Capsule gap / outer margins | Click-through: `WindowFromPoint` returns what is underneath |
 
 ### Flags
 
 | Flag | Effect |
 | --- | --- |
-| *(none)* | Starts in `LiquidDark` liquid glass |
-| `--light` | Starts in `LiquidLight` pearl glass |
-| `--smoked` | Starts in classic `Dark` smoked glass |
-| `--demo` | Deterministic cursor sweep across app icons for hands-free preview |
-| `--self-test` | Implies `--demo`, closes after 61 rendered frames with exit code `0` |
+| *(none)* | LiquidGlass dark |
+| `--light` | LiquidGlass light |
+| `--preset=1` | CalmGlass |
+| `--preset=2` | Blood |
+| `--middle=close` | Middle-click closes the window instead of opening a new instance |
+| `--middle=cycle` | Middle-click cycles the group's windows |
 
-## Measured numbers (this build, Windows 11, 2560×1600 @ 150% DPI)
+## Verified checks (Windows 11, 2560×1600 @ 150% DPI)
 
-- Unit tests: **9 / 9 passing** (`blood test`). `blood lint --dead --entry tidebar.main.main`: **0 lint findings, 0 dead definitions**.
-- Idle CPU (mouse away, no `--demo`): **`0.000` CPU-seconds over 4.01s wall time** measured via `GetProcessTimes` (`0.00%` of one core).
-- Memory: Working Set **~63–70 MB** (two layered HWNDs, D3D11/D2D context, cached 128px icon bitmaps).
-- Clean shutdown: `WM_CLOSE` exits with code `0` in **~0.04s**.
-- Clock theme cycle verified by real mouse-button messages (`WM_LBUTTONDOWN`/`WM_LBUTTONUP` on clock capsule): clock capsule mean RGB moved from dark `(34.8, 38.9, 44.9)` to light pearl `(183.3, 183.7, 184.0)`.
+| Check | Command | Result |
+| --- | --- | --- |
+| Blood tests / check / lint | `python tools/tests/run-blood-tests.py` | 18 / 18 passed, 0 lint findings, 0 dead |
+| Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
+| M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |
+| License check | `python tools/check-license.py` | PASS |
+| PRD coverage | `python tools/check-prd-coverage.py` | PASS (50 IDs 1:1) |
 
-## Regenerate the preview screenshot
+Highlights: live blur shift over red/blue sibling windows `R-B = 136.7` (gate > 80); idle CPU `0.000 s` over 3.0 s wall; 200 island open/close cycles leak `GDI 0 / USER 0`; PE imports contain no `VCRUNTIME140`/`MSVCP140`; single-instance mutex; 3-preset rest+hover screenshots with non-empty clock text pixels.
 
-`tools/capture-preview.ps1` launches the binary, locates the front window by class `TidebarGlassWnd`, captures physical-pixel bounds, closes via `WM_CLOSE` and verifies exit code 0:
+## Docs
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/capture-preview.ps1 `
-  -OutPng design/liquid-glass-dark.png -LaunchArgs "--demo"
-```
+- [`docs/PRD.md`](docs/PRD.md) — product requirements, 50 feature IDs, milestones M0–M8
+- [`docs/PRD-STATUS.md`](docs/PRD-STATUS.md) — per-ID status registry
+- [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md) — Blood FFI, compositor/D2D pitfalls
+- [`docs/verify/decisions.md`](docs/verify/decisions.md) — recorded decisions & deviations
+- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — attribution & license notes
 
 ## Roadmap
 
-- **M1 — Real taskbar shell:** open-window enumeration (`ITaskbarList` / AppUserModelID), running-app icons and active indicator states, click-to-activate/minimize, docking & auto-hide of the built-in taskbar, multi-monitor placement.
-- **M2 — System surface & tray:** system tray flyout, clock/calendar flyout, network / volume / battery indicators, settings & hotkeys.
-
-See [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md) for Blood FFI, entry, and Windows glass rendering pitfalls.
+- **M0 (done)** — glass skeleton, FFI contract, license gates.
+- **M1** — core dock & appearance engine: multi-island layout, opacity/radius controls, three materials (Live / Wallpaper / Solid), accent and wallpaper palette, full spring wiring, drag reordering, pins, overflow, 4 size tiers, custom icons, DWM live thumbnails, context menus, auto-hide, multi-monitor, settings storage, blood-bar inherited items.
+- **M2–M8** — survival modes & guard, high-risk spikes (tray, media keys, audio, notifications), start / search / Alt-Tab, central pill / media / home / clipboard / screenshot, quick settings / tray, AI usage / agents / online opt-ins, accessibility / i18n / updater, polish & release. See PRD §6.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Independent clean-room implementation; shares no source code with `blood-bar`.
+MIT — see [LICENSE](LICENSE). Independent clean-room implementation; behavior-level comparison with Smooth and blood-bar only (see THIRD-PARTY-NOTICES.md).
