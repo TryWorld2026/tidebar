@@ -26,6 +26,7 @@ SYSTEM_LIBS = {
     "winmm", "uxtheme", "comctl32", "version", "winhttp", "crypt32", "powrprof", "cfgmgr32",
     "setupapi", "iphlpapi", "mfplat", "mfuuid", "wmcodecdspuuid", "runtimeobject",
     "windowscodecs", # WIC imaging factory (wallpaper sampling)
+    "comdlg32", # system open/save dialog (custom dock icon picker)
 
 }
 # Windows system token/security library and statically-linked MSVC vcruntime import lib

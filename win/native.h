@@ -78,6 +78,12 @@ int show_desktop();
 int dock_covered();
 int import_taskbar_pins(const std::wstring& dir_override);
 void suppress_ghosts();
+int hide_group(int index);
+int unhide_all();
+int hidden_count();
+int has_custom_icon(int index);
+int pick_icon(int index);
+int reset_icon(int index);
 
 } // namespace tbenum
 

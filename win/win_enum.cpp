@@ -2,6 +2,7 @@
 #include "native.h"
 
 #include <objbase.h>
+#include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <propsys.h>
@@ -9,6 +10,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -26,6 +28,8 @@ struct Group {
     int flags = 0;
     HICON hIcon = nullptr;
     bool iconOwned = false;
+    bool custom = false; // icon comes from %APPDATA%\Tidebar\icons (X-01)
+    int iconVer = 1;
     bool pinned = false;
     bool ghost = false; // pinned app with no open window (A-05 / X-01)
 };
@@ -36,6 +40,10 @@ std::vector<Group> g_groups;
 std::vector<Group> g_ghosts;
 bool g_ghosts_loaded = false;
 bool g_ghosts_suppress = false;
+// App key hashes hidden from the bar via the app menu (%APPDATA%\Tidebar\hidden.txt).
+std::vector<uint32_t> g_hidden;
+bool g_hidden_loaded = false;
+int g_icon_ver = 1;
 std::vector<HWND> g_desk_saved;
 int g_epoch = 1;
 int g_middle_mode = 0; // 0 = new instance (PRD §9 default), 1 = close, 2 = cycle
@@ -318,6 +326,133 @@ bool ghost_exists(const std::wstring& key) {
     return false;
 }
 
+std::wstring hidden_path() {
+    std::wstring d = appdata_dir();
+    if (d.empty()) return L"";
+    return d + L"\\hidden.txt";
+}
+
+void save_hidden() {
+    std::wstring path = hidden_path();
+    if (path.empty()) return;
+    std::string text;
+    for (uint32_t h : g_hidden) {
+        text += std::to_string(h);
+        text += '\n';
+    }
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    bool ok = text.empty() || WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (ok) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+void ensure_hidden_loaded() {
+    if (g_hidden_loaded) return;
+    g_hidden_loaded = true;
+    std::wstring path = hidden_path();
+    if (path.empty()) return;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string text;
+    char buf[4096];
+    DWORD rd = 0;
+    while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) text.append(buf, rd);
+    CloseHandle(h);
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = start;
+        while (end < text.size() && text[end] != '\n' && text[end] != '\r') ++end;
+        if (end > start) {
+            uint32_t v = static_cast<uint32_t>(strtoul(text.substr(start, end - start).c_str(), nullptr, 10));
+            if (v != 0) g_hidden.push_back(v);
+        }
+        while (end < text.size() && (text[end] == '\n' || text[end] == '\r')) ++end;
+        start = end;
+    }
+}
+
+bool is_hidden(uint32_t hash) {
+    ensure_hidden_loaded();
+    for (uint32_t h : g_hidden) {
+        if (h == hash) return true;
+    }
+    return false;
+}
+
+std::wstring icons_dir() {
+    std::wstring d = appdata_dir();
+    if (d.empty()) return L"";
+    std::wstring dir = d + L"\\icons";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring custom_src_path(const std::wstring& key) {
+    std::wstring dir = icons_dir();
+    if (dir.empty() || key.empty()) return L"";
+    uint32_t h = fnv_key_hash(key);
+    static const wchar_t* hex = L"0123456789abcdef";
+    wchar_t name[16];
+    int k = 0;
+    for (int shift = 28; shift >= 0; shift -= 4) name[k++] = hex[(h >> shift) & 0xF];
+    name[k] = L'\0';
+    return dir + L"\\" + name + L".src";
+}
+
+// Returns the stored icon source path (an .ico or an .exe/.dll) or "" when none is set.
+std::wstring custom_icon_source(const std::wstring& key) {
+    std::wstring p = custom_src_path(key);
+    if (p.empty()) return L"";
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    std::string text;
+    char buf[2048];
+    DWORD rd = 0;
+    while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) text.append(buf, rd);
+    CloseHandle(h);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+    return utf8_to_wide(text);
+}
+
+bool key_has_custom_icon(const std::wstring& key) { return !custom_icon_source(key).empty(); }
+
+HICON load_custom_icon(const std::wstring& key, bool& out_owned) {
+    out_owned = false;
+    std::wstring src = custom_icon_source(key);
+    if (src.empty()) return nullptr;
+    std::wstring ext;
+    size_t dot = src.find_last_of(L'.');
+    if (dot != std::wstring::npos) ext = to_lower(src.substr(dot));
+    if (ext == L".ico") {
+        HICON ico = static_cast<HICON>(LoadImageW(nullptr, src.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
+        if (ico) { out_owned = true; return ico; }
+    }
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(src.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+        out_owned = true;
+        return sfi.hIcon;
+    }
+    return nullptr;
+}
+
+void write_custom_source(const std::wstring& key, const std::wstring& src) {
+    std::wstring p = custom_src_path(key);
+    if (p.empty()) return;
+    std::string text = wide_to_utf8(src);
+    std::wstring tmp = p + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (ok) MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 void clear_groups() {
     for (auto& g : g_groups) {
         if (g.iconOwned && g.hIcon) DestroyIcon(g.hIcon);
@@ -367,7 +502,78 @@ BOOL CALLBACK collect_hwnd_proc(HWND h, LPARAM lp) {
 
 namespace tbenum {
 
+int refresh();
+
 void suppress_ghosts() { ghosts_suppress_internal(); }
+
+// X-01: "Hide this app from the bar" keeps the key hash in hidden.txt so the app stays
+// out of the dock (live and ghost) until the dock menu restores hidden apps.
+int hide_group(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    std::wstring key = g_groups[index].key;
+    if (key.empty()) return 0;
+    ensure_hidden_loaded();
+    uint32_t h = fnv_key_hash(key);
+    if (!is_hidden(h)) g_hidden.push_back(h);
+    save_hidden();
+    refresh();
+    ++g_epoch;
+    return 1;
+}
+
+int unhide_all() {
+    ensure_hidden_loaded();
+    if (g_hidden.empty()) return 0;
+    g_hidden.clear();
+    save_hidden();
+    refresh();
+    ++g_epoch;
+    return 1;
+}
+
+int hidden_count() {
+    ensure_hidden_loaded();
+    return static_cast<int>(g_hidden.size());
+}
+
+int has_custom_icon(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    return key_has_custom_icon(g_groups[index].key) ? 1 : 0;
+}
+
+// X-01: "Change icon…" picks an .ico/.exe/.dll through the system open dialog and records
+// the source path in %APPDATA%\Tidebar\icons\<hash>.src; the icon is re-extracted on refresh.
+int pick_icon(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    std::wstring key = g_groups[index].key;
+    if (key.empty()) return 0;
+    wchar_t file[MAX_PATH * 2]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = tbhost::hwnd();
+    ofn.lpstrFilter = L"图标或程序 (*.ico;*.exe;*.dll)\0*.ico;*.exe;*.dll\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file) / sizeof(file[0]));
+    ofn.lpstrTitle = L"选择图标文件";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return 0;
+    write_custom_source(key, file);
+    ++g_icon_ver;
+    refresh();
+    ++g_epoch;
+    return 1;
+}
+
+int reset_icon(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    std::wstring p = custom_src_path(g_groups[index].key);
+    if (p.empty()) return 0;
+    DeleteFileW(p.c_str());
+    ++g_icon_ver;
+    refresh();
+    ++g_epoch;
+    return 1;
+}
 
 int refresh() {
     std::vector<HWND> hwndsRaw;
@@ -376,9 +582,11 @@ int refresh() {
 
     std::vector<Group> found;
     found.reserve(32);
+    ensure_hidden_loaded();
     for (HWND hwnd : hwndsRaw) {
         std::wstring exe, aumid;
         std::wstring key = group_key_for(hwnd, exe, aumid);
+        if (is_hidden(fnv_key_hash(key))) continue;
         int idx = -1;
         for (size_t i = 0; i < found.size(); ++i) {
             if (found[i].key == key) { idx = static_cast<int>(i); break; }
@@ -398,6 +606,7 @@ int refresh() {
     // Pinned apps with no live window stay as launchable ghost slots (A-05 / X-01).
     ensure_ghosts_loaded();
     for (const auto& gh : g_ghosts) {
+        if (is_hidden(fnv_key_hash(gh.key))) continue;
         bool live = false;
         for (auto& f : found) {
             if (f.key == gh.key) { f.pinned = true; live = true; break; }
@@ -448,11 +657,14 @@ int refresh() {
         }
         g.flags = 1 | (anyFg ? 2 : 0) | (allMin ? 4 : 0) | (g.ghost ? 8 : 0);
 
+        bool want_custom = key_has_custom_icon(g.key);
+        g.iconVer = g_icon_ver;
         bool reused = false;
         for (auto& prev : g_groups) {
-            if (prev.hIcon && prev.key == g.key) {
+            if (prev.hIcon && prev.key == g.key && prev.custom == want_custom && prev.iconVer == g_icon_ver) {
                 g.hIcon = prev.hIcon;
                 g.iconOwned = prev.iconOwned;
+                g.custom = prev.custom;
                 prev.hIcon = nullptr;
                 prev.iconOwned = false;
                 reused = true;
@@ -461,8 +673,16 @@ int refresh() {
         }
         if (!reused) {
             bool owned = false;
-            g.hIcon = extract_hicon(g.count > 0 ? g.hwnds[0] : nullptr, g.exe, owned);
-            g.iconOwned = owned;
+            if (want_custom) {
+                g.hIcon = load_custom_icon(g.key, owned);
+                g.iconOwned = owned;
+                g.custom = owned;
+            }
+            if (!g.hIcon) {
+                g.hIcon = extract_hicon(g.count > 0 ? g.hwnds[0] : nullptr, g.exe, owned);
+                g.iconOwned = owned;
+                g.custom = false;
+            }
         }
     }
 

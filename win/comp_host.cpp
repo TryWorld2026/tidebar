@@ -1628,6 +1628,12 @@ __declspec(dllexport) void tb_prev_clear() {
 }
 
 __declspec(dllexport) int32_t tb_group_key_hash(int32_t index) { return tbenum::key_hash(index); }
+__declspec(dllexport) int32_t tb_group_hide(int32_t index) { return tbenum::hide_group(index); }
+__declspec(dllexport) int32_t tb_unhide_all() { return tbenum::unhide_all(); }
+__declspec(dllexport) int32_t tb_hidden_count() { return tbenum::hidden_count(); }
+__declspec(dllexport) int32_t tb_group_has_custom_icon(int32_t index) { return tbenum::has_custom_icon(index); }
+__declspec(dllexport) int32_t tb_group_pick_icon(int32_t index) { return tbenum::pick_icon(index); }
+__declspec(dllexport) int32_t tb_group_reset_icon(int32_t index) { return tbenum::reset_icon(index); }
 __declspec(dllexport) int32_t tb_group_pinned(int32_t index) { return tbenum::pinned(index); }
 
 __declspec(dllexport) int32_t tb_group_set_pin(int32_t index, int32_t on) {
@@ -1731,6 +1737,10 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(m, MF_STRING, 201, L"新窗口");
         AppendMenuW(m, MF_STRING, 203, L"以管理员身份运行");
         AppendMenuW(m, MF_STRING, 211, L"打开文件所在位置");
+        bool custom_ico = tbenum::has_custom_icon(index) != 0;
+        AppendMenuW(m, MF_STRING, 217, L"更改图标…");
+        AppendMenuW(m, MF_STRING | (custom_ico ? 0 : MF_GRAYED), 218, L"重置图标");
+        AppendMenuW(m, MF_STRING, 212, L"在 Bar 上隐藏此应用");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         int wc = tbenum::window_count(index);
         HMENU mw = CreatePopupMenu();
@@ -1791,6 +1801,9 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(m, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
         AppendMenuW(m, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
         AppendMenuW(m, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
+        int hidden_n = tbenum::hidden_count();
+        std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
+        AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
         AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
