@@ -1,23 +1,23 @@
 param(
     [string]$Exe = (Join-Path $PSScriptRoot "..\dist\tidebar.exe"),
-    [string]$OutPng = (Join-Path $PSScriptRoot "..\design\m0-glass-preview.png"),
-    [string[]]$LaunchArgs = @("--demo", "--liquid")
+    [string]$OutPng = (Join-Path $PSScriptRoot "..\design\m1-liquid-glass.png"),
+    [string[]]$LaunchArgs = @("--demo")
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
-Add-Type @"
+Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class TbWin32 {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string name);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
-"@
+"@ -ReferencedAssemblies System.Drawing
+[TbWin32]::SetProcessDPIAware() | Out-Null
 
-[void][TbWin32]::SetProcessDPIAware()
 $Exe = (Resolve-Path $Exe).Path
 $argLine = $LaunchArgs -join ' '
 $proc = Start-Process -FilePath $Exe -ArgumentList $argLine -PassThru
@@ -25,37 +25,27 @@ try {
     $hwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 50; $i++) {
         Start-Sleep -Milliseconds 100
-        $proc.Refresh()
-        if ($proc.HasExited) { throw "tidebar exited early with code $($proc.ExitCode)" }
-        if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $proc.MainWindowHandle; break }
+        $hwnd = [TbWin32]::FindWindowW('TidebarGlassWnd', 'Tidebar')
+        if ($hwnd -ne [IntPtr]::Zero) { break }
     }
-    if ($hwnd -eq [IntPtr]::Zero) { throw "Main window handle not found within 5s" }
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'TidebarGlassWnd front window not found' }
     Start-Sleep -Milliseconds 900
 
     $r = New-Object TbWin32+RECT
     [void][TbWin32]::GetWindowRect($hwnd, [ref]$r)
-    $margin = 72
-    $x = [Math]::Max(0, $r.Left - $margin)
-    $y = [Math]::Max(0, $r.Top - $margin)
-    $w = ($r.Right - $r.Left) + 2 * $margin
-    $h = ($r.Bottom - $r.Top) + 2 * $margin
-
-    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $bmp = New-Object System.Drawing.Bitmap(($r.Right - $r.Left), ($r.Bottom - $r.Top))
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
     $dir = Split-Path -Parent $OutPng
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
     $bmp.Save($OutPng, [System.Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
-    Write-Output "Saved screenshot: $OutPng (${w}x${h})"
+    Write-Output "Saved screenshot: $OutPng ($($r.Right - $r.Left)x$($r.Bottom - $r.Top))"
 
-    # Clean close via WM_CLOSE
     [void][TbWin32]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-    $exited = $proc.WaitForExit(4000)
-    if (-not $exited) { Write-Output "WARN: process did not exit within 4s after WM_CLOSE"; $proc.Kill() }
-    else { Write-Output "Clean WM_CLOSE exit code: $($proc.ExitCode)" }
+    if ($proc.WaitForExit(4000)) { Write-Output "Clean WM_CLOSE exit code: $($proc.ExitCode)" }
+    else { Write-Output "WARN: process did not exit within 4s after WM_CLOSE"; $proc.Kill() }
 
-    # Measure idle CPU over 3 seconds in non-demo mode
     $idle = Start-Process -FilePath $Exe -PassThru
     Start-Sleep -Milliseconds 1200
     $idle.Refresh()
@@ -67,10 +57,7 @@ try {
     $privMB = [Math]::Round($idle.PrivateMemorySize64 / 1MB, 2)
     $cores = [Environment]::ProcessorCount
     $cpuPct = [Math]::Round((($cpu1 - $cpu0) / 3.0 / $cores) * 100.0, 3)
-    $idleHwnd = $idle.MainWindowHandle
-    if ($idleHwnd -eq [IntPtr]::Zero) {
-        for ($j = 0; $j -lt 20; $j++) { Start-Sleep -Milliseconds 100; $idle.Refresh(); if ($idle.MainWindowHandle -ne [IntPtr]::Zero) { $idleHwnd = $idle.MainWindowHandle; break } }
-    }
+    $idleHwnd = [TbWin32]::FindWindowW('TidebarGlassWnd', 'Tidebar')
     if ($idleHwnd -ne [IntPtr]::Zero) { [void][TbWin32]::PostMessageW($idleHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
     [void]$idle.WaitForExit(3000)
     if (-not $idle.HasExited) { $idle.Kill() }
