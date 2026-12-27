@@ -76,6 +76,8 @@ int window_action(int index, int wi, int act);
 std::wstring window_title(int index, int wi);
 int show_desktop();
 int dock_covered();
+int import_taskbar_pins(const std::wstring& dir_override);
+void suppress_ghosts();
 
 } // namespace tbenum
 

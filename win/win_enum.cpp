@@ -1,4 +1,4 @@
-// PRD-ID: A-04, A-06, A-09
+// PRD-ID: A-04, A-05, A-06, A-09, X-01
 #include "native.h"
 
 #include <objbase.h>
@@ -27,9 +27,15 @@ struct Group {
     HICON hIcon = nullptr;
     bool iconOwned = false;
     bool pinned = false;
+    bool ghost = false; // pinned app with no open window (A-05 / X-01)
 };
 
 std::vector<Group> g_groups;
+// Pinned apps remembered by key + executable path (%APPDATA%\Tidebar\pins.txt).
+// They stay in the dock as launchable ghost slots while no window of theirs is open.
+std::vector<Group> g_ghosts;
+bool g_ghosts_loaded = false;
+bool g_ghosts_suppress = false;
 std::vector<HWND> g_desk_saved;
 int g_epoch = 1;
 int g_middle_mode = 0; // 0 = new instance (PRD §9 default), 1 = close, 2 = cycle
@@ -128,22 +134,24 @@ bool hwnd_in_group(const Group& g, HWND hwnd) {
     return false;
 }
 
-HICON extract_hicon(HWND hwnd, bool& out_owned) {
+HICON extract_hicon(HWND hwnd, const std::wstring& fallback_exe, bool& out_owned) {
     out_owned = false;
-    if (!hwnd) return nullptr;
-    DWORD_PTR result = 0;
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 35, &result) && result) {
-        return reinterpret_cast<HICON>(result);
+    if (hwnd) {
+        DWORD_PTR result = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 35, &result) && result) {
+            return reinterpret_cast<HICON>(result);
+        }
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 35, &result) && result) {
+            return reinterpret_cast<HICON>(result);
+        }
+        LONG_PTR h = GetClassLongPtrW(hwnd, GCLP_HICON);
+        if (h) return reinterpret_cast<HICON>(h);
+        h = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+        if (h) return reinterpret_cast<HICON>(h);
     }
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 35, &result) && result) {
-        return reinterpret_cast<HICON>(result);
-    }
-    LONG_PTR h = GetClassLongPtrW(hwnd, GCLP_HICON);
-    if (h) return reinterpret_cast<HICON>(h);
-    h = GetClassLongPtrW(hwnd, GCLP_HICONSM);
-    if (h) return reinterpret_cast<HICON>(h);
 
-    std::wstring exe = query_exe_path(hwnd);
+    std::wstring exe = hwnd ? query_exe_path(hwnd) : std::wstring();
+    if (exe.empty()) exe = fallback_exe;
     if (!exe.empty()) {
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(exe.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
@@ -152,6 +160,162 @@ HICON extract_hicon(HWND hwnd, bool& out_owned) {
         }
     }
     return nullptr;
+}
+
+uint32_t fnv_key_hash(const std::wstring& key) {
+    uint32_t h = 2166136261u;
+    for (wchar_t c : key) {
+        h ^= static_cast<uint32_t>(c & 0xFF);
+        h *= 16777619u;
+        h ^= static_cast<uint32_t>((c >> 8) & 0xFF);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+std::wstring appdata_dir() {
+    wchar_t buf[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0, buf))) return L"";
+    std::wstring d = std::wstring(buf) + L"\\Tidebar";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
+
+std::wstring ghost_pins_path() {
+    std::wstring d = appdata_dir();
+    if (d.empty()) return L"";
+    return d + L"\\pins.txt";
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+void save_ghost_pins() {
+    std::wstring path = ghost_pins_path();
+    if (path.empty()) return;
+    std::string text;
+    for (const auto& g : g_ghosts) {
+        if (g.ghost && !g.key.empty() && !g.exe.empty()) {
+            text += wide_to_utf8(g.key);
+            text += '\t';
+            text += wide_to_utf8(g.exe);
+            text += '\n';
+        }
+    }
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    bool ok = text.empty() || WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (ok) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+void ensure_ghosts_loaded() {
+    if (g_ghosts_loaded) return;
+    g_ghosts_loaded = true;
+    if (g_ghosts_suppress) return;
+    std::wstring path = ghost_pins_path();
+    if (path.empty()) return;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string text;
+    char buf[4096];
+    DWORD rd = 0;
+    while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) text.append(buf, rd);
+    CloseHandle(h);
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = start;
+        while (end < text.size() && text[end] != '\n') ++end;
+        size_t line_end = end;
+        if (line_end > start && text[line_end - 1] == '\r') --line_end;
+        size_t tab = start;
+        while (tab < line_end && text[tab] != '\t') ++tab;
+        if (tab < line_end) {
+            std::string key8(text.begin() + static_cast<std::ptrdiff_t>(start), text.begin() + static_cast<std::ptrdiff_t>(tab));
+            std::string exe8(text.begin() + static_cast<std::ptrdiff_t>(tab + 1), text.begin() + static_cast<std::ptrdiff_t>(line_end));
+            std::wstring key = utf8_to_wide(key8);
+            std::wstring exe = utf8_to_wide(exe8);
+            if (key.empty() || exe.empty()) { start = end + 1; continue; }
+            bool dup = false;
+            for (auto& g : g_ghosts) {
+                if (g.key == key) { dup = true; break; }
+            }
+            if (!dup) {
+                Group g;
+                g.key = key;
+                g.exe = exe;
+                g.pinned = true;
+                g.ghost = true;
+                g_ghosts.push_back(g);
+            }
+        }
+        start = end + 1;
+    }
+}
+// `--reset` ignores saved settings for this launch: drop the on-disk pin sidecar too, while
+// pins added later in this process (e.g. --import-pins) still work and persist.
+void ghosts_suppress_internal() {
+    g_ghosts.clear();
+    g_ghosts_suppress = true;
+    g_ghosts_loaded = true;
+}
+void upsert_ghost(const std::wstring& key, const std::wstring& exe, const std::wstring& aumid) {
+    if (key.empty() || exe.empty()) return;
+    ensure_ghosts_loaded();
+    for (auto& g : g_ghosts) {
+        if (g.key == key) {
+            if (g.exe != exe || g.aumid != aumid) { g.exe = exe; g.aumid = aumid; save_ghost_pins(); }
+            return;
+        }
+    }
+    Group g;
+    g.key = key;
+    g.exe = exe;
+    g.aumid = aumid;
+    g.pinned = true;
+    g.ghost = true;
+    g_ghosts.push_back(g);
+    save_ghost_pins();
+}
+
+void remove_ghost(const std::wstring& key) {
+    if (key.empty()) return;
+    ensure_ghosts_loaded();
+    size_t before = g_ghosts.size();
+    for (size_t i = 0; i < g_ghosts.size();) {
+        if (g_ghosts[i].key == key) {
+            g_ghosts.erase(g_ghosts.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+    if (g_ghosts.size() != before) save_ghost_pins();
+}
+
+bool ghost_exists(const std::wstring& key) {
+    ensure_ghosts_loaded();
+    for (const auto& g : g_ghosts) {
+        if (g.key == key) return true;
+    }
+    return false;
 }
 
 void clear_groups() {
@@ -203,6 +367,8 @@ BOOL CALLBACK collect_hwnd_proc(HWND h, LPARAM lp) {
 
 namespace tbenum {
 
+void suppress_ghosts() { ghosts_suppress_internal(); }
+
 int refresh() {
     std::vector<HWND> hwndsRaw;
     hwndsRaw.reserve(64);
@@ -229,13 +395,29 @@ int refresh() {
         if (g.count < MAX_HWND_PER_GROUP) g.hwnds[g.count++] = hwnd;
     }
 
+    // Pinned apps with no live window stay as launchable ghost slots (A-05 / X-01).
+    ensure_ghosts_loaded();
+    for (const auto& gh : g_ghosts) {
+        bool live = false;
+        for (auto& f : found) {
+            if (f.key == gh.key) { f.pinned = true; live = true; break; }
+        }
+        if (!live) {
+            Group g = gh;
+            g.pinned = true;
+            g.ghost = true;
+            g.count = 0;
+            found.push_back(g);
+        }
+    }
+
     // Preserve existing slot order first, then append newly seen groups (stable taskbar slots).
     std::vector<Group> next;
     next.reserve(TB_MAX_GROUPS);
     for (size_t pi = 0; pi < g_groups.size() && static_cast<int>(next.size()) < TB_MAX_GROUPS; ++pi) {
         for (auto& f : found) {
             if (!f.key.empty() && f.key == g_groups[pi].key) {
-                f.pinned = g_groups[pi].pinned;
+                f.pinned = g_groups[pi].pinned || f.ghost;
                 next.push_back(f);
                 f.key.clear();
                 break;
@@ -244,7 +426,8 @@ int refresh() {
     }
     for (auto& f : found) {
         if (!f.key.empty() && static_cast<int>(next.size()) < TB_MAX_GROUPS) {
-            f.pinned = false;
+            // A ghost is always a pinned placeholder; a live app on the ghost list stays pinned.
+            f.pinned = f.pinned || f.ghost;
             next.push_back(f);
             f.key.clear();
         }
@@ -263,7 +446,7 @@ int refresh() {
             if (h == fg || (root && fg && root == fgRoot)) anyFg = true;
             if (!IsIconic(h)) allMin = false;
         }
-        g.flags = 1 | (anyFg ? 2 : 0) | (allMin ? 4 : 0);
+        g.flags = 1 | (anyFg ? 2 : 0) | (allMin ? 4 : 0) | (g.ghost ? 8 : 0);
 
         bool reused = false;
         for (auto& prev : g_groups) {
@@ -278,7 +461,7 @@ int refresh() {
         }
         if (!reused) {
             bool owned = false;
-            g.hIcon = extract_hicon(g.count > 0 ? g.hwnds[0] : nullptr, owned);
+            g.hIcon = extract_hicon(g.count > 0 ? g.hwnds[0] : nullptr, g.exe, owned);
             g.iconOwned = owned;
         }
     }
@@ -375,7 +558,8 @@ int action(int index, int act) {
     if (act == 4) return middle_click(index); // configured middle-click action (PRD §9)
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
     const Group& g = g_groups[index];
-    if (g.count == 0) return 0;
+    // Ghost slots (pinned, no window yet) only support launching and shell actions.
+    if (g.count == 0 && act != 1 && act != 6 && act != 7 && act != 8 && act != 10) return 0;
 
     if (act == 6) return launch_new_instance(g) ? 1 : 0;
     if (act == 7) {
@@ -442,6 +626,7 @@ int action(int index, int act) {
     }
 
     if (act == 1) {
+        if (g.count == 0) return launch_new_instance(g) ? 1 : 0;
         HWND fg = GetForegroundWindow();
         if (fg && hwnd_in_group(g, fg)) {
             ShowWindow(fg, SW_MINIMIZE);
@@ -492,14 +677,7 @@ void set_middle_mode(int mode) {
 // Stable 32-bit FNV-1a hash of the group key, used by the Blood settings store (E-02).
 int key_hash(int index) {
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
-    uint32_t h = 2166136261u;
-    for (wchar_t c : g_groups[index].key) {
-        h ^= static_cast<uint32_t>(c & 0xFF);
-        h *= 16777619u;
-        h ^= static_cast<uint32_t>((c >> 8) & 0xFF);
-        h *= 16777619u;
-    }
-    return static_cast<int>(h);
+    return static_cast<int>(fnv_key_hash(g_groups[index].key));
 }
 
 int pinned(int index) {
@@ -512,6 +690,18 @@ int set_pin(int index, bool on) {
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
     if (g_groups[index].pinned == on) return 1;
     Group g = g_groups[index];
+    if (!on && g.ghost) {
+        // Unpinning a not-running slot removes it from the dock and from pins.txt.
+        remove_ghost(g.key);
+        g_groups.erase(g_groups.begin() + index);
+        ++g_epoch;
+        return 1;
+    }
+    if (on && !g.exe.empty()) {
+        upsert_ghost(g.key, g.exe, g.aumid);
+    } else if (!on) {
+        remove_ghost(g.key);
+    }
     g.pinned = on;
     g_groups.erase(g_groups.begin() + index);
     size_t insert = 0;
@@ -553,6 +743,61 @@ int middle_click(int index) {
     if (g_middle_mode == 2) return action(index, 5);
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
     return launch_new_instance(g_groups[index]) ? 1 : 0;
+}
+
+// Import Windows taskbar pins (X-01): resolve every .lnk in the TaskBar pinned folder
+// (or an explicit directory for tests) to its .exe target and keep it as a pinned slot.
+int import_taskbar_pins(const std::wstring& dir_override) {
+    std::wstring dir = dir_override;
+    if (dir.empty()) {
+        std::wstring appdata = appdata_dir();
+        if (appdata.empty()) return 0;
+        size_t slash = appdata.find_last_of(L'\\');
+        std::wstring base = slash == std::wstring::npos ? appdata : appdata.substr(0, slash);
+        dir = base + L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
+    }
+    std::wstring pattern = dir + L"\\*.lnk";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW(pattern.c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    ensure_ghosts_loaded();
+    bool com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    int added = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        IShellLinkW* sl = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl))) || !sl) continue;
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf))) && pf) {
+            std::wstring full = dir + L"\\" + fd.cFileName;
+            if (SUCCEEDED(pf->Load(full.c_str(), STGM_READ))) {
+                wchar_t target[MAX_PATH * 4]{};
+                if (SUCCEEDED(sl->GetPath(target, MAX_PATH * 4, nullptr, 0)) && target[0]) {
+                    std::wstring exe(target);
+                    if (exe.size() > 4 && _wcsicmp(exe.c_str() + exe.size() - 4, L".exe") == 0) {
+                        if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            std::wstring key = to_lower(exe);
+                            bool exists = ghost_exists(key);
+                            if (!exists) {
+                                for (const auto& lg : g_groups) {
+                                    if (lg.key == key) { exists = true; break; }
+                                }
+                            }
+                            if (!exists) {
+                                upsert_ghost(key, exe, L"");
+                                ++added;
+                            }
+                        }
+                    }
+                }
+            }
+            pf->Release();
+        }
+        sl->Release();
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    if (com_init) CoUninitialize();
+    return added;
 }
 
 void cleanup() {

@@ -1636,6 +1636,24 @@ __declspec(dllexport) int32_t tb_group_set_pin(int32_t index, int32_t on) {
     return r;
 }
 
+__declspec(dllexport) void tb_suppress_ghosts() { tbenum::suppress_ghosts(); }
+
+// Import the Windows taskbar pinned shortcuts (X-01) as pinned dock slots; returns how many
+// new pins were added. `dir` (UTF-8, len bytes) overrides the real TaskBar folder for tests.
+__declspec(dllexport) int32_t tb_import_taskbar_pins(const uint8_t* dir, size_t len) {
+    std::wstring override_dir;
+    if (dir && len > 0) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(dir), static_cast<int>(len), nullptr, 0);
+        if (n > 0) {
+            override_dir.assign(static_cast<size_t>(n), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(dir), static_cast<int>(len), override_dir.data(), n);
+        }
+    }
+    int r = tbenum::import_taskbar_pins(override_dir);
+    g_dirty_flag = true;
+    return r;
+}
+
 __declspec(dllexport) int32_t tb_open_settings_folder() {
     std::wstring d = settings_dir();
     if (d.empty()) return 0;
