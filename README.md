@@ -1,27 +1,35 @@
 # Tidebar
 
-A calm, translucent liquid-glass dock for Windows 11 — written in Blood with a thin native C++ Win32 / DWM / DirectComposition / Direct2D shim.
+A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / DirectComposition / Direct2D shim.
 
-> **Milestone M0 (working glass & physics core).** Tidebar M0 proves the hard part: real Windows Acrylic blur + D2D premultiplied glass drawing, single-transform per-monitor DPI scaling, spring magnification, crisp vector icons and a pure Blood state/clock/layout core with unit tests — at **~0.02% total-machine CPU when idle** and **~52 MB working set**.
-> It is **not yet a full taskbar replacement** (no open-window tracking, system tray, or system flyouts yet — see [Roadmap](#roadmap)).
+> **Current milestone:** two separated floating glass capsules (an app capsule and a clock capsule) with real-time desktop blur, optical rim highlights, soft drop shadows, real high-resolution app icons that float directly on the glass, spring magnification, and a 4-preset glass switcher.
 
-| LiquidDark (`--demo --liquid`) | LiquidLight (`--demo --liquid --light`) |
+| LiquidDark (default) | LiquidLight (click the clock once, or pass `--light`) |
 | --- | --- |
-| ![Tidebar LiquidDark glass bar over a browser](design/m0-glass-dark.png) | ![Tidebar LiquidLight frosted glass bar over a browser](design/m0-glass-light.png) |
+| ![Tidebar LiquidDark liquid glass](design/liquid-glass-dark.png) | ![Tidebar LiquidLight pearl glass](design/liquid-glass-light.png) |
 
-*Both images above are unedited screen captures of `dist/tidebar.exe` running on Windows 11 at 150% DPI scaling over a live browser window — note the blurred text and avatars inside the glass.*
+*Unedited live desktop screen captures of `dist/tidebar.exe` on Windows 11 at 150% DPI scaling. The blur inside each capsule comes from Windows Acrylic blurring whatever windows are behind it — it is not a static screenshot.*
+
+**Scope boundary:** this is a working glass dock prototype, **not yet a full taskbar replacement**. It shows 3 app slots (File Explorer, Terminal, Edge/Browser) and a clock; it does not yet track open windows, the system tray, or system flyouts (see [Roadmap](#roadmap)).
 
 ---
 
-## Why it feels different from "paste a blur on a rectangle"
+## Why it looks like glass instead of a tinted rectangle
 
-1. **Two-layer glass, not a flat overlay**
-   - Layer 1 (DWM / shell backdrop): real `ACCENT_ENABLE_ACRYLICBLURBEHIND` desktop blur behind the window, with dark/light tint swapped to match the active glass preset (`DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE`, so DWM doesn't fight the custom capsule shape).
-   - Layer 2 (Direct2D over the transparent swapchain): rounded capsule fill, 1.3px specular rim stroke, top highlight bar, hover capsule tiles, spring-driven icons, running indicators, and clock text — all alpha-composited *over* the live blurred backdrop via premultiplied BGRA DirectComposition swapchain.
-2. **Spring physics in pure Blood, not linear lerp**
-   - Each icon runs a damped harmonic oscillator (`step(spring, target, dt, stiffness, damping)`), so hovering and clicking produce overshoot and settle, and frame-time spikes are clamped and sub-stepped so springs never explode.
-3. **Idle means idle**
-   - Rendering only happens when input arrives, a theme/clock minute changes, or a spring hasn't settled. When idle, the loop sleeps 16ms and never touches D2D or DWM.
+1. **Two-HWND sandwich — Acrylic blur below, D2D optical glass above**
+   - Back window (`TidebarBlur`): `SetWindowCompositionAttribute` enables `ACCENT_ENABLE_ACRYLICBLURBEHIND`. `SetWindowRgn` restricts the Acrylic region to the **union of the two rounded capsule shapes**, so the 14 DIP breathing gap between capsules stays completely clear (no frosted bar connecting them).
+   - Front window (`TidebarGlassWnd`): `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition + Direct2D premultiplied swapchain (`Clear` fully transparent). It draws a 16-ring soft drop-shadow halo around each capsule, a multi-stop smoky/pearl tint gradient, a glossy top sheen band, a 4-stop gradient rim highlight, a subtle hover glow, and crisp DirectWrite text with a soft drop shadow. Clicks go to the front window; Acrylic blur sits directly underneath it in Z-order.
+   - Why two HWNDs instead of one? In-process experiments showed that putting `SetWindowRgn` directly on a `WS_EX_NOREDIRECTIONBITMAP` DComp window interferes with per-pixel transparent shadow rendering and Acrylic edge behaviour; separating the Acrylic backdrop from the D2D visual layer keeps both clean and crisp.
+   - Why not `ICompositor3::CreateHostBackdropBrush`? On this Windows 11 build we measured `HostBackdropBrush` sampling the desktop wallpaper rather than sibling application windows behind our overlay. `SWCA` Acrylic reliably blurs live application windows.
+
+2. **Icons float on glass — no backing boxes at idle**
+   - App icons are extracted at 128×128 via `PrivateExtractIconsW` (real Explorer yellow folder, Terminal blue, Edge teal icons), converted once to premultiplied BGRA `ID2D1Bitmap`s and cached. Idle `tile_fill` alpha is `0`; a soft rounded pill appears only under the hovered icon.
+
+3. **Spring physics in pure Blood**
+   - Each icon runs a sub-stepped damped harmonic oscillator (`physics.step(spring, target, dt, stiffness, damping)`), giving overshoot and settle on hover and an upward impulse kick on click. Frame-time spikes are clamped and sub-stepped so springs never diverge.
+
+4. **Idle means zero rendering**
+   - Rendering happens only on input events, a clock-minute tick, theme change, or while a spring has not settled. When idle, the loop sleeps 100 ms and never touches D2D or presents a swapchain frame.
 
 ## Architecture
 
@@ -30,41 +38,45 @@ flowchart LR
     subgraph Blood["Blood (src/*.blood)"]
         M["main.blood<br/>event loop, demo &amp; self-test"]
         P["physics.blood<br/>sub-stepped springs + tests"]
-        L["layout.blood<br/>hit test, magnify curve + tests"]
+        L["layout.blood<br/>capsule geometry, hit test, magnify + tests"]
         T["theme.blood<br/>4 glass presets &amp; ARGB tokens + tests"]
         C["clock.blood<br/>12h/24h formatting + tests"]
         B["bridge.blood<br/>C FFI declarations + needs Win"]
         M --> P & L & T & C
         M --> B
     end
-    subgraph Native["Native shim (win/shim.cpp via package.blood c_sources)"]
-        S["Win32 popup (WS_EX_NOREDIRECTIONBITMAP)<br/>DWM Acrylic + message pump"]
-        D["D3D11 + DXGI + DirectComposition<br/>D2D1 premultiplied render target<br/>vector icons + DirectWrite clock"]
-        S --> D
+    subgraph Native["Native shim (win/shim.cpp)"]
+        BL["TidebarBlur HWND<br/>SWCA Acrylic + capsule SetWindowRgn"]
+        FR["TidebarGlassWnd HWND<br/>DComp + D2D sheen/rim/shadow/icons + DWrite clock"]
     end
-    B -- extern "C" tb_* --> S
+    B -- extern "C" tb_* --> Native
 ```
 
-Blood owns **all policy and state** (theme tokens, hit-testing, spring physics, time formatting, event dispatch). The C++ shim only does what C/COM does best on Windows: HWND/message pump, DWM attributes, D3D11/DXGI/DComp swapchain plumbing, and Direct2D/DirectWrite drawing primitives. `package.blood` compiles and links `win/shim.cpp` directly into the executable (`c_sources` + `libs`), producing a standalone GUI binary (`/SUBSYSTEM:WINDOWS`).
+Blood owns policy and state (theme tokens, hit-testing, magnification curve, spring integration, 12/24h time formatting, event dispatch). The C++ shim only handles Win32 HWNDs, DWM/Acrylic attributes, Direct3D/DXGI/DirectComposition plumbing, Direct2D drawing, DirectWrite text, and icon extraction.
 
 ## Build, test, run
 
-Requires the Blood toolchain (`blood` on `PATH`) on Windows 10/11. `package.blood` links: `user32 gdi32 dwmapi ole32 shell32 d3d11 dxgi dcomp d2d1 dwrite` with C++17.
+Requires the Blood toolchain (`blood` 0.0.25+) on Windows 10/11.
+
+Note on Blood 0.0.25 entry naming: `package.blood` sets `entry: "tidebar.main.main"` (the dot-qualified symbol name). Passing module name `tidebar.main` to `blood build` fails with `expected exactly one build entry: tidebar.main`. `blood build` also rejects packages with unwired/dead exports, so keep `blood lint --dead --entry tidebar.main.main` clean.
 
 ```bash
-# Run pure unit tests (clock, hit-test, magnification curve, springs, theme)
-blood test --all-errors
+# Unit tests (pure logic: clock, hit-testing, magnification, springs, theme)
+blood test
 
-# Build standalone GUI executable (compiles win/shim.cpp and links statically)
+# Build standalone GUI executable (compiles win/shim.cpp via c_sources and links statically)
 blood build -o dist/tidebar.exe
 
-# Run LiquidDark glass dock with an automated hover sweep
-./dist/tidebar.exe --demo --liquid
+# Run interactive LiquidDark dock
+./dist/tidebar.exe
 
-# Run LiquidLight frosted glass variant
-./dist/tidebar.exe --demo --liquid --light
+# Run interactive LiquidLight dock
+./dist/tidebar.exe --light
 
-# Headless-ish CI smoke test: runs 90 demo frames and closes with exit code 0
+# Automated hover sweep for preview
+./dist/tidebar.exe --demo
+
+# Smoke self-test: runs demo frames then closes cleanly with exit code 0
 ./dist/tidebar.exe --self-test
 ```
 
@@ -72,54 +84,45 @@ blood build -o dist/tidebar.exe
 
 | Action | Result |
 | --- | --- |
-| Move mouse over icons | Gaussian falloff magnification (`layout.scale_target`) + spring lift & overshoot |
-| Click an app icon | Spring impulse kick + launches File Explorer (slot 0), Windows Terminal with `cmd.exe` fallback (slot 1), Microsoft Edge (slot 2) |
-| Click the clock pill | Cycles all 4 presets: `Dark → Light → LiquidLight → LiquidDark`, updating Acrylic tint, rim, tile fill and text colors together |
-| Close window (`Alt+F4` / `WM_CLOSE`) | Clean exit with code `0` |
+| Move mouse over icons | Magnification (`scale_target`) + spring lift & overshoot + soft hover pill |
+| Click an app icon | Spring impulse + launches File Explorer (slot 0), Windows Terminal with fallback (slot 1), or default browser (slot 2) |
+| Click the clock capsule | Cycles presets `LiquidDark → LiquidLight → Dark → Light → LiquidDark`, updating both Acrylic tint and D2D glass tint/rim/text together |
+| Close window (`Alt+F4` / `WM_CLOSE`) | Clean exit with code `0` (~0.04s) |
 
 ### Flags
 
 | Flag | Effect |
 | --- | --- |
-| *(none)* | `Dark` glass preset over dark Acrylic |
-| `--light` | `Light` glass preset over light Acrylic |
-| `--liquid` | Use liquid glass (`LiquidDark` by default, `LiquidLight` when combined with `--light`) |
-| `--demo` | Deterministic cursor sweep across icons for hands-free preview & benchmarking |
-| `--self-test` | Implies `--demo`, closes after 90 rendered frames; used as a binary smoke test |
+| *(none)* | Starts in `LiquidDark` liquid glass |
+| `--light` | Starts in `LiquidLight` pearl glass |
+| `--smoked` | Starts in classic `Dark` smoked glass |
+| `--demo` | Deterministic cursor sweep across app icons for hands-free preview |
+| `--self-test` | Implies `--demo`, closes after 61 rendered frames with exit code `0` |
 
-## Measured numbers (M0, Windows 11, 16 logical cores, 2560×1600 @ 150% DPI)
+## Measured numbers (this build, Windows 11, 2560×1600 @ 150% DPI)
 
-Measured with mouse parked away from the bar after 2s warmup, sampled over 5 seconds (`Get-Process` CPU delta):
+- Unit tests: **9 / 9 passing** (`blood test`). `blood lint --dead --entry tidebar.main.main`: **0 lint findings, 0 dead definitions**.
+- Idle CPU (mouse away, no `--demo`): **`0.000` CPU-seconds over 4.01s wall time** measured via `GetProcessTimes` (`0.00%` of one core).
+- Memory: Working Set **~63–70 MB** (two layered HWNDs, D3D11/D2D context, cached 128px icon bitmaps).
+- Clean shutdown: `WM_CLOSE` exits with code `0` in **~0.04s**.
+- Clock theme cycle verified by real mouse-button messages (`WM_LBUTTONDOWN`/`WM_LBUTTONUP` on clock capsule): clock capsule mean RGB moved from dark `(34.8, 38.9, 44.9)` to light pearl `(183.3, 183.7, 184.0)`.
 
-| Metric | Idle (mouse away, no `--demo`) | Active (`--demo --liquid` continuous sweep) |
-| --- | --- | --- |
-| CPU (% of total 16-core machine) | **0.0195%** (~0.31% of one core) | **0.62%** (~10% of one core) |
-| Working Set | **51.62 MB** | **53.32 MB** |
-| Private Bytes | **55.69 MB** | **57.29 MB** |
-| `WM_CLOSE` (`CloseMainWindow`) | **Exits cleanly (code 0)** | **Exits cleanly (code 0)** |
+## Regenerate the preview screenshot
 
-Unit tests: **8 / 8 passing** (`blood test --all-errors`). The tests caught a real production bug before window rendering ever shipped: 12-hour formatting routed two-digit hours `10` and `11` through a single-digit `digit_char()` lookup, which would have rendered `10:00 AM` and `11:59 PM` as `9:00 AM` and `9:59 PM`.
-
-## Regenerate the preview screenshots
-
-`tools/capture-preview.ps1` launches a build, sets `SetProcessDPIAware()` so `GetWindowRect` and `CopyFromScreen` share physical pixel coordinates, captures the live composited window, closes it cleanly and verifies exit code 0 + idle metrics:
+`tools/capture-preview.ps1` launches the binary, locates the front window by class `TidebarGlassWnd`, captures physical-pixel bounds, closes via `WM_CLOSE` and verifies exit code 0:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/capture-preview.ps1 `
-  -OutPng design/m0-glass-dark.png -LaunchArgs "--demo --liquid"
-
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/capture-preview.ps1 `
-  -OutPng design/m0-glass-light.png -LaunchArgs "--demo --liquid --light"
+  -OutPng design/liquid-glass-dark.png -LaunchArgs "--demo"
 ```
 
 ## Roadmap
 
-- **M0 — Glass & motion foundation (this release):** Acrylic + D2D premultiplied glass, DPI-correct single-scale transform, pure Blood physics/layout/theme/clock modules with tests, native icon vector drawing, `--self-test` and screenshot benchmark tooling.
-- **M1 — Real taskbar shell:** Shell_TrayWnd / taskbar window enumeration (`ITaskbarList` / AppUserModelID), real running-app icons and active indicator states, click-to-activate/minimize, minimize animation hooks, docking & auto-hide of the built-in taskbar, multi-monitor placement.
-- **M2 — System surface & tray:** system tray icons in a flyout, clock/date/calendar flyout, network / volume / battery indicators and flyouts, settings & hotkeys.
+- **M1 — Real taskbar shell:** open-window enumeration (`ITaskbarList` / AppUserModelID), running-app icons and active indicator states, click-to-activate/minimize, docking & auto-hide of the built-in taskbar, multi-monitor placement.
+- **M2 — System surface & tray:** system tray flyout, clock/calendar flyout, network / volume / battery indicators, settings & hotkeys.
 
-See [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md) for the Blood FFI ownership pitfalls, DPI scaling rules, and DWM/DComp glass lessons learned while building M0.
+See [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md) for Blood FFI, entry, and Windows glass rendering pitfalls.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Independent clean-room implementation inspired by the idea of a calm Windows glass dock; shares no source code with `blood-bar`.
+MIT — see [LICENSE](LICENSE). Independent clean-room implementation; shares no source code with `blood-bar`.

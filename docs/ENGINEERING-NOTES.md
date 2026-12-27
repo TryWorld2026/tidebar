@@ -81,3 +81,14 @@ Causes and fixes:
   - `moving` checks `physics.settled(s, target)` on all springs.
   - When neither is true, the loop calls `sleep_ms(16)` and skips D2D/DComp entirely.
 - Result: idle CPU drops to **~0.0195% of total 16-core machine capacity** and Working Set stays around **51.6 MB**.
+
+## Liquid glass two-HWND architecture & Blood 0.0.25 notes (2026-12-27)
+
+- **Blood 0.0.25 build entry**: `package.blood` `entry` must be the dot-qualified symbol (`"tidebar.main.main"`). Using module name `"tidebar.main"` fails with `error: expected exactly one build entry: tidebar.main` even when `blood check` and `blood test` pass. Symbols in `--entry` for `lint` / `build` use dots, not colons (`tidebar.main:main` returns `not found`).
+- **Build-time dead/unwired gate**: `blood build` fails when public exports are unreachable from the entry closure (`lint[unwired_export]`) or dead definitions exist. Keep `blood lint --dead --entry tidebar.main.main` at zero findings before building.
+- **Two-HWND liquid glass**: back `TidebarBlur` (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`) uses `SetWindowCompositionAttribute` Acrylic with `SetWindowRgn` union of `CreateRoundRectRgn` capsules. Front `TidebarGlassWnd` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`) uses classic DComp `CreateTargetForHwnd` + `IDCompositionVisual::SetContent` on a `CreateSwapChainForComposition` swapchain with `D2D` premultiplied transparent clear. Re-assert Z-order so front sits above back (`SetWindowPos(..., HWND_TOPMOST)` front after back). `SWCA` `GradientColor` is `0xAABBGGRR` (low byte = Red).
+- **`HostBackdropBrush` limitation**: on this Windows 11 build `ICompositor3::CreateHostBackdropBrush` sampled desktop wallpaper colors rather than sibling app windows, whereas `SWCA` Acrylic reliably blurred sibling windows.
+- **PowerShell interop pitfalls**:
+  - Never name a script parameter `$Args` (shadows automatic variable `$Args`, silently becomes empty).
+  - `[string]` P/Invoke parameter converts PowerShell `$null` to `""` — `FindWindowW("Cls", $null)` searches for an empty window title and fails. Pass literal title (`FindWindowW("TidebarGlassWnd", "Tidebar")`) or declare `[IntPtr]` and pass `[IntPtr]::Zero`.
+  - In a multi-HWND process `$proc.MainWindowHandle` may return a window that ignores `WM_CLOSE` — locate the front window explicitly and use `GetWindowRect` after `SetProcessDPIAware()`.
