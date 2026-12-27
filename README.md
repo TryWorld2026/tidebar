@@ -2,7 +2,7 @@
 
 A liquid-glass dock for Windows 11, written in **Blood** with a thin native C++ Win32 / DWM Acrylic / WinRT Compositor / Direct2D shim.
 
-> **Current milestone: M1 — F-05 settings slice.** Up to three separated floating glass capsules — a dynamic app capsule, a clock capsule, and a Show desktop button (right end of the bar) — with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock (including per-island visibility: show apps island toggle, show desktop button toggle, corner radius and icon spacing overrides), live settings hot reload (the bar re-reads `settings.json` every ~600 ms; a corrupt file is quarantined to `settings.json.corrupt` and defaults are restored; older files without the new fields migrate in place), drag the bar horizontally to move it (offset persisted as `xoff`), 4 size tiers, bottom/top placement, auto-hide, hover preview cards with live DWM thumbnails (click to focus, × to close), and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
+> **Current milestone: M1 — A-09 auto-hide slice.** Up to three separated floating glass capsules — a dynamic app capsule, a clock capsule, and a Show desktop button (right end of the bar) — with live desktop blur, specular rim highlights, soft drop shadows, real app icons floating directly on the glass, distance-based spring magnification, drag-to-reorder slots with spring reflow, pinned apps (pins/order persisted to `%APPDATA%\Tidebar\settings.json`), native right-click menus for apps and the dock (including per-island visibility: show apps island toggle, show desktop button toggle, corner radius and icon spacing overrides), live settings hot reload (the bar re-reads `settings.json` every ~600 ms; a corrupt file is quarantined to `settings.json.corrupt` and defaults are restored; older files without the new fields migrate in place), drag the bar horizontally to move it (offset persisted as `xoff`), 4 size tiers, bottom/top placement, tri-state auto-hide (never / smart when a maximized or near-fullscreen window covers the dock / always; the bar springs past the screen edge to a 3 DIP glass peek strip and returns on edge hover, bottom or top), hover preview cards with live DWM thumbnails (click to focus, × to close), and dock-menu switching of presets **LiquidGlass** (default) / **CalmGlass** / **Blood**, materials Live / Wallpaper / Solid, and appearance System / Dark / Light.
 
 | LiquidGlass (default) | CalmGlass | Blood |
 | --- | --- | --- |
@@ -103,7 +103,7 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | `--material=live\|wallpaper\|solid` (or `0..2`) | Overview material |
 | `--size=0..3` | Size tier 1..4 (default 2) |
 | `--top` / `--bottom` | Dock at screen top / bottom |
-| `--autohide=on\|off` | Auto-hide enabled / disabled |
+| `--autohide=never\|smart\|always` (legacy `on`/`off` still accepted) | Auto-hide: never / only under maximized windows / always |
 | `--strength=low\|mid\|high` | Surface opacity 0.42 / 0.64 / 0.84 |
 | `--light` / `--dark` | Force light / dark appearance (default follows system) |
 | `--clock` / `--no-clock`, `--24h` / `--12h` | Clock capsule visibility and format |
@@ -116,13 +116,15 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Blood tests / check / lint | `blood check` / `blood test` | check ok; `blood test` 26 / 27 passed — the single failure (`tidebar.layout.preview grid clamps to the window when anchored near the bar edge`, src/layout.blood:432) is pre-existing and fails identically on the previous HEAD checkout |
+| Blood tests / check / lint | `blood check` / `blood test` | check ok; `blood test` 27 / 27 passed (the earlier preview-grid clamp failure was a stale anchor in the test after X-02 widened the bar; test anchored at the edge again) |
 | M1 S2 live functional suite | `python E:/tmp/tbcap/s2func.py` (stripes + dummy windows) | 27 / 27 PASS — menus, persistence, size, position, auto-hide, pin, drag reorder, `--reset` |
 | M1 S2 hover preview suite | `python E:/tmp/tbcap/prev.py <open\|hover\|click\|close\|leave>` + `python E:/tmp/tbcap/prev_multi.py` | PASS — dwell opens preview (174→489px), card hover/close-hover states, card click activates window and closes preview, × closes dummy window (process exits), pointer leave collapses, 2-window group grid 804×422px |
 | M1 S2 full app menu suite | `python E:/tmp/tbcap/menu12.py` | 18 / 18 PASS — 10 top-level items + 所有窗口 submenu, minimize all, per-window activate, close all, end-task confirm terminating the process |
 | M1 X-02 islands suite | `python E:/tmp/tbcap/x02.py` | 29 / 29 PASS — three-island bar 503.3 DIP, Show desktop minimizes/restores the dummy windows without touching the preset, apps-island toggle via dock menu (503 → 284 DIP clock+desk, clock off auto-re-enables apps 355 DIP), right-click menu on desk button, drag bar +120 DIP → `xoff` 119 persisted and restored on relaunch, drag back, `--no-apps`, ESC closes menu |
 | M1 F-05 settings suite | `python E:/tmp/tbcap/f05.py` | 24 / 24 PASS — dock menu toggles show-desktop button (503 → 431 DIP), radius 14 and gap 8 submenus persist (bar 519 DIP), hot reload applies file edits live, corrupt `settings.json` quarantined to `.corrupt` with defaults restored (503 DIP), legacy v1 file migrates without quarantine, save writes v2 fields atomically with no `.tmp` left, drag offset persisted and restored on relaunch |
 | M1 F-05 captures | `docs/verify/m1/f05-*.png` | 2 live captures: dock menu with the new entries, radius-14 bar |
+| M1 A-09 auto-hide suite | `python E:/tmp/tbcap/a09.py` | 20 / 20 PASS — always mode tucks to a 3 DIP peek at the bottom edge (window stays visible, top = work bottom − 3 DIP), edge hover springs it back to the original rect, leaving tucks again; dock menu 自动隐藏 is a 3-row submenu persisting 2/1/0; smart mode stays shown normally, hides only while a maximized probe window is up, pops on edge hover, returns when that window closes; legacy `autohide:true` boots in always mode; top dock tucks to the top edge and returns |
+| M1 A-09 captures | `docs/verify/m1/a09-*.png` | 6 live captures: shown bar, bottom peek strip, top peek strip, top shown, auto-hide submenu, smart over a maximized window |
 | M1 S2 captures | `docs/verify/m1/s2-*.png` | 15 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide, 4 hover-preview |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
 | M0 gate | `python tools/tests/m0_gate.py` | 9 / 9 PASS |

@@ -1,4 +1,4 @@
-// PRD-ID: A-04, A-06
+// PRD-ID: A-04, A-06, A-09
 #include "native.h"
 
 #include <objbase.h>
@@ -329,6 +329,32 @@ int show_desktop() {
     }
     ++g_epoch;
     return 1;
+}
+
+// Smart auto-hide (A-09): true when a maximized window or a near-fullscreen window
+// (>= 85% of the work area, e.g. borderless video) sits on the dock's monitor.
+int dock_covered() {
+    HWND self = tbhost::hwnd();
+    if (!self) return 0;
+    HMONITOR hm = MonitorFromWindow(self, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return 0;
+    struct Ctx { HMONITOR hm; RECT work; bool hit; } ctx{ hm, mi.rcWork, false };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (!is_taskbar_candidate(h)) return TRUE;
+        if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != c->hm) return TRUE;
+        if (IsZoomed(h)) { c->hit = true; return FALSE; }
+        RECT r{};
+        if (!GetWindowRect(h, &r)) return TRUE;
+        long long ww = r.right - r.left, wh = r.bottom - r.top;
+        long long mw = c->work.right - c->work.left, mh = c->work.bottom - c->work.top;
+        if (mw <= 0 || mh <= 0) return TRUE;
+        if (ww * 100 >= mw * 85 && wh * 100 >= mh * 85) { c->hit = true; return FALSE; }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hit ? 1 : 0;
 }
 
 int flags(int index) {

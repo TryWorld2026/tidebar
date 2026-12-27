@@ -159,6 +159,7 @@ float g_win_h_dip = 170.0f;
 int g_win_pos = 0; // 0 = bottom edge, 1 = top edge
 float g_win_margin_dip = 12.0f;
 float g_win_xoff_dip = 0.0f; // horizontal offset from the centered position (X-02 drag)
+float g_win_tuck_dip = 0.0f; // vertical auto-hide slide in DIP (A-09): 0 shown, h+margin-3 hidden
 
 TbSurfSpec g_spec[TB_MAX_SURFACES];
 bool g_region_dirty = true;
@@ -852,6 +853,8 @@ void place_windows(bool rebuild_wp) {
     int gx = bar_x_on_work(mi.rcWork, pw);
     int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
     int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
+    int tuck = static_cast<int>(std::lround(g_win_tuck_dip * g_scale));
+    if (g_win_pos == 1) gy -= tuck; else gy += tuck;
 
     bool moved = false;
     RECT cur{};
@@ -1402,6 +1405,22 @@ __declspec(dllexport) void tb_set_xoff(float dip) {
 // Show desktop toggle (X-02): minimize visible group windows, or restore the ones we hid.
 __declspec(dllexport) int32_t tb_show_desktop() { return tbenum::show_desktop(); }
 
+// Vertical auto-hide tuck in DIP (A-09): slides the whole window past the screen edge
+// (down for a bottom dock, up for a top dock), leaving the top/bottom 3 DIP peek strip.
+__declspec(dllexport) void tb_set_tuck(float dip) {
+    if (dip != dip) dip = 0.0f;
+    if (dip < 0.0f) dip = 0.0f;
+    float lim = g_win_h_dip + 220.0f;
+    if (dip > lim) dip = lim;
+    if (dip == g_win_tuck_dip) return;
+    g_win_tuck_dip = dip;
+    if (!g_inited) return;
+    place_windows(false);
+}
+
+// Smart auto-hide probe (A-09): 1 when a maximized / near-fullscreen window covers the dock.
+__declspec(dllexport) int32_t tb_dock_covered() { return tbenum::dock_covered(); }
+
 // Atomic settings write (F-05): temp file + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)
 // so a crash mid-save never leaves a half-written settings.json.
 __declspec(dllexport) int32_t tb_write_atomic(const uint8_t* path, size_t path_len, const uint8_t* data, size_t data_len) {
@@ -1735,7 +1754,11 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(md, MF_STRING | (g_menu_state[1] == 1 ? MF_CHECKED : MF_UNCHECKED), 126, L"深色");
         AppendMenuW(md, MF_STRING | (g_menu_state[1] == 2 ? MF_CHECKED : MF_UNCHECKED), 127, L"浅色");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(md), L"外观");
-        AppendMenuW(m, MF_STRING | (g_menu_state[5] ? MF_CHECKED : MF_UNCHECKED), 121, L"自动隐藏");
+        HMENU mah = CreatePopupMenu();
+        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 0 ? MF_CHECKED : MF_UNCHECKED), 121, L"从不");
+        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 1 ? MF_CHECKED : MF_UNCHECKED), 122, L"智能（最大化时隐藏）");
+        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 2 ? MF_CHECKED : MF_UNCHECKED), 123, L"始终");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mah), L"自动隐藏");
         HMENU ms = CreatePopupMenu();
         AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 0 ? MF_CHECKED : MF_UNCHECKED), 130, L"紧凑");
         AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 1 ? MF_CHECKED : MF_UNCHECKED), 131, L"标准");

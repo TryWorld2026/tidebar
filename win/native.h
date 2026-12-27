@@ -75,6 +75,7 @@ HWND window_hwnd(int index, int wi);
 int window_action(int index, int wi, int act);
 std::wstring window_title(int index, int wi);
 int show_desktop();
+int dock_covered();
 
 } // namespace tbenum
 
