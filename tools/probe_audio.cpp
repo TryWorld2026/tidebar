@@ -1,9 +1,13 @@
 // PRD-ID: D-02, X-08
-// Console probe for win/net_audio.cpp (tb_na_*). Strictly read-only:
-//   * enumerates per-app audio sessions, render endpoints and Wi-Fi networks;
-//   * calls setters ONLY with out-of-range indices (must fail with 0 and change nothing);
-//   * never switches the default output, never changes a volume/mute, never calls WlanConnect
-//     or WlanSetProfile, never triggers WlanScan.
+// Console probe for win/net_audio.cpp (tb_na_*).
+//   * enumerates per-app audio sessions, render endpoints, microphone state and Wi-Fi networks;
+//   * calls session setters ONLY with out-of-range indices (must fail with 0, changes nothing);
+//   * reversible self-tests (skipped with --readonly): toggles the default microphone mute once
+//     and immediately restores it to the recorded original value; when >= 2 render endpoints
+//     exist, switches the default output to another endpoint and immediately switches back,
+//     verifying both read-backs (with 1 endpoint only the idempotent self-switch + invalid index
+//     are checked). The original state is always restored before exit;
+//   * never changes application volumes, never calls WlanConnect / WlanSetProfile / WlanScan.
 #include <windows.h>
 
 #include <cstdint>
@@ -27,6 +31,12 @@ int32_t tb_na_output_is_default(int32_t i);
 int32_t tb_na_output_default();
 int32_t tb_na_output_switch_supported();
 int32_t tb_na_output_switch(int32_t i);
+int32_t tb_na_output_set_default(int32_t i);
+int32_t tb_na_mic_avail();
+int32_t tb_na_mic_vol();
+int32_t tb_na_mic_muted();
+int32_t tb_na_mic_set_mute(int32_t on);
+int32_t tb_na_mic_set_vol(int32_t pct);
 int32_t tb_na_wifi_available();
 int32_t tb_na_wifi_scan();
 int32_t tb_na_wifi_refresh();
@@ -72,8 +82,13 @@ std::string quote(const std::string& s) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool readonly = false;
+    for (int a = 1; a < argc; ++a) {
+        if (std::strcmp(argv[a], "--readonly") == 0) readonly = true;
+    }
     std::printf("probe=net_audio\n");
+    std::printf("mode=%s\n", readonly ? "readonly" : "reversible");
 
     // ---- audio sessions ----
     const int32_t sn = tb_na_sessions_refresh();
@@ -101,6 +116,69 @@ int main() {
         const std::string nm = utf8_text(tb_na_output_name, i, &ok);
         std::printf("output i=%d default=%d name=%s\n", static_cast<int>(i),
                     static_cast<int>(tb_na_output_is_default(i)), quote(nm).c_str());
+    }
+
+    // ---- default microphone (eCapture): read, then reversible mute toggle ----
+    const int32_t mavail = tb_na_mic_avail();
+    const int32_t mvol = tb_na_mic_vol();
+    const int32_t mmuted = tb_na_mic_muted();
+    std::printf("mic avail=%d vol=%d muted=%d\n", static_cast<int>(mavail),
+                static_cast<int>(mvol), static_cast<int>(mmuted));
+    if (readonly) {
+        std::printf("mic_test skipped=1\n");
+    } else if (mavail == 1 && (mmuted == 0 || mmuted == 1)) {
+        const int32_t orig = mmuted;
+        const int32_t target = orig != 0 ? 0 : 1;
+        const int32_t t_set = tb_na_mic_set_mute(target);
+        const int32_t t_read = tb_na_mic_muted();
+        // Always restore, even if the toggle failed.
+        const int32_t r_set = tb_na_mic_set_mute(orig);
+        const int32_t r_read = tb_na_mic_muted();
+        const int32_t end = tb_na_mic_muted();
+        const int32_t restored = (end == orig && r_read == orig) ? 1 : 0;
+        std::printf("mic_test tested=1 orig=%d target=%d toggle_set=%d toggle_read=%d "
+                    "restore_set=%d restore_read=%d end=%d restored=%d\n",
+                    static_cast<int>(orig), static_cast<int>(target), static_cast<int>(t_set),
+                    static_cast<int>(t_read), static_cast<int>(r_set), static_cast<int>(r_read),
+                    static_cast<int>(end), static_cast<int>(restored));
+    } else {
+        std::printf("mic_test tested=0 orig=%d restored=0 reason=unavailable\n",
+                    static_cast<int>(mmuted));
+    }
+
+    // ---- default output switch (reversible: other endpoint -> back to original) ----
+    if (readonly) {
+        std::printf("output_switch_test skipped=1\n");
+    } else if (oc == 1) {
+        // Single endpoint: only the idempotent self-switch and invalid index are exercised.
+        const int32_t self_set = tb_na_output_set_default(0);
+        const int32_t self_def = tb_na_output_default();
+        const int32_t invalid = tb_na_output_set_default(9999);
+        std::printf("output_switch_test tested=0 endpoints=1 self_set=%d self_default=%d "
+                    "invalid=%d restored=1\n",
+                    static_cast<int>(self_set), static_cast<int>(self_def),
+                    static_cast<int>(invalid));
+    } else if (oc > 1) {
+        int32_t d0 = od;
+        if (d0 < 0 || d0 >= oc) d0 = 0;
+        const int32_t d1 = (d0 + 1) % oc;
+        const int32_t sw = tb_na_output_set_default(d1);
+        const int32_t mid = tb_na_output_default();
+        const int32_t mid_flag = tb_na_output_is_default(d1);
+        const int32_t back = tb_na_output_set_default(d0);
+        const int32_t end = tb_na_output_default();
+        const int32_t end_flag = tb_na_output_is_default(d0);
+        const int32_t invalid = tb_na_output_set_default(9999);
+        const int32_t restored = (end == d0 && end_flag == 1) ? 1 : 0;
+        std::printf("output_switch_test tested=1 endpoints=%d d0=%d d1=%d switch_set=%d "
+                    "default_after=%d is_default_d1=%d restore_set=%d default_back=%d "
+                    "is_default_d0=%d invalid=%d restored=%d\n",
+                    static_cast<int>(oc), static_cast<int>(d0), static_cast<int>(d1),
+                    static_cast<int>(sw), static_cast<int>(mid), static_cast<int>(mid_flag),
+                    static_cast<int>(back), static_cast<int>(end), static_cast<int>(end_flag),
+                    static_cast<int>(invalid), static_cast<int>(restored));
+    } else {
+        std::printf("output_switch_test tested=0 endpoints=0 restored=1\n");
     }
 
     // ---- wifi (read-only list; no WlanScan) ----

@@ -5,21 +5,27 @@
 Builds a throw-away stand-alone console probe (never dist/tidebar.exe, never starts Tidebar):
   tools/probe_audio.cpp + win/net_audio.cpp with MSVC + the Windows SDK.
 
-Strictly read-only checks (nothing on the machine is modified):
+Checks (no permanent machine change; two REVERSIBLE self-tests with restore verification):
   1. build succeeds;
   2. `sessions`  -> count matches cache, 0 <= n <= 64, every entry has pid > 0, vol 0..100,
      mute 0/1 and a non-empty name;
   3. `outputs`   -> at least one active render endpoint, every name non-empty, exactly one
      default endpoint flagged and it equals default_index;
   4. `switch_supported` in {0, 1} (read-only CoCreateInstance probe of IPolicyConfig);
-  5. `wifi`      -> available flag agrees with interface count; with a wireless interface the
+  5. `mic`       -> default capture endpoint availability/volume/mute are consistent; the
+     reversible mute self-test flips mute once, verifies the read-back and ALWAYS restores the
+     recorded original state (`restored=1`, `end == orig`);
+  6. `output_switch_test` -> with >= 2 endpoints: switch to another endpoint, verify the
+     read-back, switch back to the original and verify restored; with 1 endpoint: idempotent
+     self-switch succeeds and an out-of-range index returns 0; always `restored=1`;
+  7. `wifi`      -> available flag agrees with interface count; with a wireless interface the
      list is non-crashing (0 networks allowed); each entry has signal 0..100, secured/connected
      0/1 and a non-empty SSID; at most one entry is marked connected and it matches the
      interface's current-connection SSID when the list is non-empty;
-  6. boundary    -> invalid indices / null buffers fail cleanly (-1 strings, 0 setters).
+  8. boundary    -> invalid indices / null buffers fail cleanly (-1 strings, 0 setters).
 
-The probe never calls set_vol / set_mute on a valid session, never calls output_switch on a
-valid endpoint, and never calls WlanConnect / WlanSetProfile / WlanScan.
+The probe never changes application volumes or mutes, never calls WlanConnect / WlanSetProfile /
+WlanScan, never triggers WlanScan, and restores the microphone mute + default output before exit.
 
 Log: docs/verify/m2/verify-audio.log
 Exit code 0 only when every check passed.
@@ -155,7 +161,7 @@ def main():
     log("date      : " + datetime.datetime.now().isoformat(timespec="seconds"))
     log("machine   : " + platform.platform())
     log("repo      : " + ROOT)
-    log("mode      : READ-ONLY (no volume/mute changes, no default-output switch, no WlanConnect)")
+    log("mode      : reversible (no app-volume changes, no WlanConnect/WlanScan; mic mute toggled once and restored; default output switched and restored when >= 2 endpoints)")
     log("")
     tmpdir = tempfile.mkdtemp(prefix="tidebar-audio-")
     try:
@@ -221,6 +227,70 @@ def main():
         check("IPolicyConfig read-only probe returns 0 or 1", sup in (0, 1), f"switch_supported={sup}")
         log("")
 
+        # ---- microphone (read + reversible mute toggle with mandatory restore) ----
+        mic_line = next((l for l in out.splitlines() if l.startswith("mic ")), "")
+        mikv = dict(KV_RE.findall(mic_line))
+        mavail = int(mikv.get("avail", "-1"))
+        mvol = int(mikv.get("vol", "-99"))
+        mmuted = int(mikv.get("muted", "-99"))
+        check("microphone state is consistent (avail in {0,1})",
+              (mavail == 1 and 0 <= mvol <= 100 and mmuted in (0, 1))
+              or (mavail == 0 and mvol == -1 and mmuted == -1),
+              f"avail={mavail} vol={mvol} muted={mmuted}")
+        mt_line = next((l for l in out.splitlines() if l.startswith("mic_test ")), "")
+        mtkv = dict(KV_RE.findall(mt_line))
+        if mtkv.get("skipped") == "1":
+            check("microphone reversible test skipped (readonly mode)", False, mt_line)
+        elif mtkv.get("tested") == "1":
+            orig = int(mtkv.get("orig", "-1"))
+            target = int(mtkv.get("target", "-1"))
+            t_set = int(mtkv.get("toggle_set", "0"))
+            t_read = int(mtkv.get("toggle_read", "-1"))
+            end = int(mtkv.get("end", "-1"))
+            restored = int(mtkv.get("restored", "0"))
+            check("microphone mute test restores the original state", restored == 1 and end == orig,
+                  f"orig={orig} end={end} restored={restored}")
+            if t_set == 1:
+                check("microphone mute toggle takes effect and reads back",
+                      t_read == target and t_read != orig, f"target={target} read={t_read}")
+            else:
+                check("microphone mute toggle degraded (set failed, original left intact)",
+                      end == orig, f"toggle_set={t_set} end={end}")
+        else:
+            check("microphone reversible test degrades cleanly (no capture endpoint)",
+                  mavail == 0 and mikv.get("avail") == "0", mt_line)
+        log("")
+
+        # ---- default output switch (reversible) ----
+        os_line = next((l for l in out.splitlines() if l.startswith("output_switch_test ")), "")
+        oskv = dict(KV_RE.findall(os_line))
+        if oskv.get("skipped") == "1":
+            check("output switch test skipped (readonly mode)", False, os_line)
+        elif oskv.get("tested") == "1":
+            d0 = int(oskv.get("d0", "-1"))
+            d1 = int(oskv.get("d1", "-1"))
+            restored = int(oskv.get("restored", "0"))
+            check("default output switches to another endpoint and reads back",
+                  int(oskv.get("switch_set", "0")) == 1 and int(oskv.get("default_after", "-1")) == d1
+                  and int(oskv.get("is_default_d1", "-1")) == 1,
+                  f"d0={d0} d1={d1} switch_set={oskv.get('switch_set')} after={oskv.get('default_after')}")
+            check("default output is restored to the original endpoint",
+                  restored == 1 and int(oskv.get("restore_set", "0")) == 1
+                  and int(oskv.get("default_back", "-1")) == d0
+                  and int(oskv.get("is_default_d0", "-1")) == 1,
+                  f"d0={d0} back={oskv.get('default_back')} restored={restored}")
+            check("out-of-range output_set_default returns 0", int(oskv.get("invalid", "-1")) == 0,
+                  f"invalid={oskv.get('invalid')}")
+        else:
+            check("single output endpoint: idempotent self-switch succeeds and stays default",
+                  int(oskv.get("self_set", "0")) == 1 and int(oskv.get("self_default", "-1")) == 0,
+                  f"self_set={oskv.get('self_set')} self_default={oskv.get('self_default')}")
+            check("single output endpoint: out-of-range output_set_default returns 0",
+                  int(oskv.get("invalid", "-1")) == 0, f"invalid={oskv.get('invalid')}")
+            check("single output endpoint: state unchanged (restored=1)",
+                  int(oskv.get("restored", "0")) == 1, os_line)
+        log("")
+
         # ---- wifi ----
         wifis = []
         for line in out.splitlines():
@@ -275,7 +345,7 @@ def main():
         bad = {k: bkv.get(k) for k, v in expect.items() if bkv.get(k) != v}
         check("invalid index / null buffer probes fail cleanly", len(bad) == 0, bad if bad else "all as expected")
         log("")
-        log("note: no write API was called with a valid index; machine audio/wifi state untouched.")
+        log("note: no app volume/mute was changed; microphone mute and default output were restored to their recorded originals; no WlanConnect/WlanSetProfile/WlanScan was called.")
     finally:
         try:
             for f in os.listdir(tmpdir):
