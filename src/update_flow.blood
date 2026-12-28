@@ -1,0 +1,684 @@
+namespace tidebar.update_flow
+
+// PRD-ID: X-11 ④, M7
+// Pure self-update state machine for Tidebar: check -> download -> staged (SHA-256 gate) ->
+// handover -> observe health heartbeat (default 30 s) -> commit or rollback. No bridge, no IO,
+// no clock: the host injects elapsed times and boolean outcomes, so every rule is unit-tested.
+//
+// States:
+//   ST_IDLE -----> ST_CHECKING ----> ST_DOWNLOADING ----> ST_STAGED ----> ST_HANDOVER
+//                      |  ^               |                  |                |
+//                      v  |               v                  v                v
+//                   ST_FAILED <-----------+------------ ST_OBSERVING <--------+
+//                      |                                   | (healthy)        | (unhealthy)
+//                      +------> ST_CHECKING (retry)        +------> ST_IDLE   +--> ST_FAILED
+//
+// Safety policy (PRD X-11 ④ / §9):
+//   * Update checks are opt-in (network default off); finding a newer release only notifies.
+//   * AUTO_DOWNLOAD_DEFAULT = false: downloading needs an explicit user action.
+//   * SILENT_INSTALL_DEFAULT = false: nothing restarts or replaces the UI process without the
+//     user's consent. `should_auto_restart` / `can_auto_restart` return false whenever
+//     `user_approved` is false, and the session must be STAGED with a SHA-256-verified file.
+//   * After handover the new binary must prove health within `observe_ms` (default 30000 ms)
+//     or `observe_verdict` says OBSERVE_ROLLBACK; the host then calls tb_up_rollback and
+//     may relaunch the previous version (launch_detached).
+// The release manifest that supplies `version` / `sha256` / `size_bytes` is produced by
+// tools/package_release.py (fields: version, sha256, size_bytes, unsigned, files, artifact).
+
+pub const ST_IDLE: i32 = 0
+pub const ST_CHECKING: i32 = 1
+pub const ST_DOWNLOADING: i32 = 2
+pub const ST_STAGED: i32 = 3
+pub const ST_HANDOVER: i32 = 4
+pub const ST_OBSERVING: i32 = 5
+pub const ST_FAILED: i32 = 6
+
+pub const DEFAULT_INTERVAL_H: i32 = 6
+pub const DEFAULT_OBSERVE_MS: i64 = 30000
+pub const AUTO_DOWNLOAD_DEFAULT: bool = false
+pub const SILENT_INSTALL_DEFAULT: bool = false
+pub const MAX_VERSION_PARTS: u64 = 8
+
+pub const OBSERVE_WAIT: i32 = 0
+pub const OBSERVE_COMMIT: i32 = 1
+pub const OBSERVE_ROLLBACK: i32 = 2
+
+@derive(Copy) pub struct UpdateCfg {
+    interval_h: i32    // hours between scheduled checks; <= 0 disables scheduled checks
+    observe_ms: i64    // health observation window after handover (default 30000 = 30 s)
+}
+
+pub fn default_cfg() -> UpdateCfg {
+    UpdateCfg { interval_h: DEFAULT_INTERVAL_H, observe_ms: DEFAULT_OBSERVE_MS }
+}
+
+pub fn valid_phase(p: i32) -> bool {
+    p >= ST_IDLE && p <= ST_FAILED
+}
+
+// Short Chinese label for the settings/update panel ("空闲" .. "失败"); "" for unknown values.
+pub fn phase_name(p: i32) -> str {
+    if p == ST_IDLE { return "空闲" }
+    if p == ST_CHECKING { return "检查更新中" }
+    if p == ST_DOWNLOADING { return "下载中" }
+    if p == ST_STAGED { return "待校验 / 待安装" }
+    if p == ST_HANDOVER { return "交接中" }
+    if p == ST_OBSERVING { return "观察新版本健康状态" }
+    if p == ST_FAILED { return "更新失败（已回滚）" }
+    ""
+}
+
+// True while an update operation is in flight; used to refuse duplicate concurrent starts.
+pub fn is_busy(p: i32) -> bool {
+    p == ST_CHECKING || p == ST_DOWNLOADING || p == ST_HANDOVER || p == ST_OBSERVING
+}
+
+// Exact transition table. Self transitions and unknown phase numbers are rejected.
+pub fn can_transition(from: i32, to: i32) -> bool {
+    if !valid_phase(from) || !valid_phase(to) { return false }
+    if from == to { return false }
+    if from == ST_IDLE { return to == ST_CHECKING }
+    if from == ST_CHECKING { return to == ST_DOWNLOADING || to == ST_IDLE || to == ST_FAILED }
+    if from == ST_DOWNLOADING { return to == ST_STAGED || to == ST_FAILED || to == ST_IDLE }
+    if from == ST_STAGED { return to == ST_HANDOVER || to == ST_FAILED || to == ST_IDLE }
+    if from == ST_HANDOVER { return to == ST_OBSERVING || to == ST_FAILED }
+    if from == ST_OBSERVING { return to == ST_IDLE || to == ST_FAILED }
+    // ST_FAILED: acknowledge (idle) or retry (checking).
+    to == ST_IDLE || to == ST_CHECKING
+}
+
+// ---- concurrency / consent guards ----
+
+// A new check may start only from idle or after a failed attempt (never while staged with
+// a ready update, or while another operation is in flight).
+pub fn can_start_check(phase: i32) -> bool {
+    phase == ST_IDLE || phase == ST_FAILED
+}
+
+// Download may start only from the checking state (after the manifest reported a newer version).
+pub fn can_start_download(phase: i32) -> bool {
+    phase == ST_CHECKING
+}
+
+// Handover (swap + relaunch) needs a staged candidate AND a passed SHA-256/size verification.
+pub fn can_start_handover(phase: i32, verified: bool) -> bool {
+    verified && phase == ST_STAGED
+}
+
+// Downloading is opt-in: only an explicit user action (or a future opt-in setting that is
+// off by default) allows it.
+pub fn should_auto_download(user_approved: bool) -> bool {
+    if AUTO_DOWNLOAD_DEFAULT { return true }
+    user_approved
+}
+
+// Policy predicate for restarting into the new version. `cfg` is accepted for symmetry with
+// the other flow helpers; a zero/negative observation window disables handover. The caller
+// must only evaluate this for a SHA-256-verified STAGED session — `can_auto_restart` below
+// enforces the phase + verified gates explicitly.
+pub fn should_auto_restart(cfg: UpdateCfg, user_approved: bool) -> bool {
+    if !user_approved { return false }
+    if SILENT_INSTALL_DEFAULT { return false }
+    cfg.observe_ms > 0
+}
+
+// Full consent gate: staged + verified + user approved + a positive observation window.
+pub fn can_auto_restart(phase: i32, verified: bool, cfg: UpdateCfg, user_approved: bool) -> bool {
+    can_start_handover(phase, verified) && should_auto_restart(cfg, user_approved)
+}
+
+// ---- outcome gates ----
+
+// Download completes into STAGED only when BOTH the SHA-256 digest and the byte size match
+// the release manifest; anything else fails and the downloaded file must be deleted.
+pub fn after_download(sha_ok: bool, size_ok: bool) -> i32 {
+    if sha_ok && size_ok { ST_STAGED } else { ST_FAILED }
+}
+
+// Handover (swap + launch) reaches OBSERVING only when both steps succeeded; a failed swap
+// leaves the old exe in place, a failed launch triggers rollback — both end in FAILED.
+pub fn after_handover(swap_ok: bool, launch_ok: bool) -> i32 {
+    if swap_ok && launch_ok { ST_OBSERVING } else { ST_FAILED }
+}
+
+// ---- observation window ----
+
+// True once the health window has elapsed without a healthy signal (timeout => rollback).
+// A non-positive observation window counts as immediately expired.
+pub fn observe_deadline_reached(elapsed_ms: i64, cfg: UpdateCfg) -> bool {
+    if cfg.observe_ms <= 0 { return true }
+    if elapsed_ms < 0 { return false }
+    elapsed_ms >= cfg.observe_ms
+}
+
+// healthy -> commit immediately (no need to wait out the window); unhealthy -> wait until
+// the deadline, then roll back.
+pub fn observe_verdict(healthy: bool, elapsed_ms: i64, cfg: UpdateCfg) -> i32 {
+    if healthy { return OBSERVE_COMMIT }
+    if observe_deadline_reached(elapsed_ms, cfg) { return OBSERVE_ROLLBACK }
+    OBSERVE_WAIT
+}
+
+// Next phase for an observation verdict: commit -> IDLE, wait -> OBSERVING, rollback -> FAILED.
+pub fn verdict_phase(verdict: i32) -> i32 {
+    if verdict == OBSERVE_COMMIT { return ST_IDLE }
+    if verdict == OBSERVE_WAIT { return ST_OBSERVING }
+    ST_FAILED
+}
+
+// ---- schedule ----
+
+pub fn interval_ms(cfg: UpdateCfg) -> i64 {
+    if cfg.interval_h <= 0 { return 0 }
+    cfg.interval_h.to_i64() * 3600000i64
+}
+
+// Scheduled check due? Disabled when interval_h <= 0; negative elapsed is treated as not due.
+pub fn check_due(elapsed_since_last_ms: i64, cfg: UpdateCfg) -> bool {
+    let ms = interval_ms(cfg)
+    if ms <= 0 { return false }
+    if elapsed_since_last_ms < 0 { return false }
+    elapsed_since_last_ms >= ms
+}
+
+// ---- version comparison ----
+
+fn strip_v(s: str) -> str {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n > 0 {
+        let b = std.text.byte(t, 0)
+        if b == 118 || b == 86 {
+            if n <= 1 { return "" }
+            return t[1..n].clone()
+        }
+    }
+    t
+}
+
+struct ParsedVer {
+    ok: bool
+    parts: Vec<i64>
+}
+
+// Dot-separated decimal components (optional leading v/V, up to 8 parts, 12 digits each).
+// Anything else marks the version non-numeric so callers fall back to string comparison.
+fn parse_numeric(s: str) -> ParsedVer {
+    let t = strip_v(s)
+    let n = std.text.len(t)
+    let parts: Vec<i64> = Vec.new()
+    let ok = n > 0
+    let cur: i64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < n && ok {
+        let b = std.text.byte(t, i)
+        if b >= 48 && b <= 57 {
+            digits += 1
+            if digits > 12 {
+                ok = false
+            } else {
+                cur = cur * 10 + (b.to_i64() - 48)
+            }
+        } else if b == 46 {
+            if digits == 0 || parts.len() >= MAX_VERSION_PARTS {
+                ok = false
+            } else {
+                parts.push(cur)
+                cur = 0
+                digits = 0
+            }
+        } else {
+            ok = false
+        }
+        i += 1
+    }
+    if ok && digits > 0 && parts.len() < MAX_VERSION_PARTS {
+        parts.push(cur)
+    } else {
+        ok = false
+    }
+    ParsedVer { ok: ok, parts: parts }
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Lexicographic fallback for non-numeric version strings (trimmed, leading v/V stripped,
+// ASCII case-insensitive). Deterministic and crash-free for any input.
+fn compare_norm(a: str, b: str) -> i32 {
+    let sa = strip_v(a)
+    let sb = strip_v(b)
+    let na = std.text.len(sa)
+    let nb = std.text.len(sb)
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let ca = lower_byte(std.text.byte(sa, i))
+        let cb = lower_byte(std.text.byte(sb, i))
+        if ca != cb { return if ca < cb { -1 } else { 1 } }
+        i += 1
+    }
+    if na == nb { return 0 }
+    if na < nb { -1 } else { 1 }
+}
+
+// -1 when a < b, 0 when equal, 1 when a > b. Numeric versions compare component-wise with
+// missing trailing components treated as 0 (1.0 == 1.0.0); if either side is not purely
+// numeric the comparison falls back to `compare_norm`.
+pub fn compare_versions(a: str, b: str) -> i32 {
+    let pa = parse_numeric(a)
+    let pb = parse_numeric(b)
+    if !pa.ok || !pb.ok { return compare_norm(a, b) }
+    let n = if pa.parts.len() > pb.parts.len() { pa.parts.len() } else { pb.parts.len() }
+    let i: u64 = 0
+    while i < n {
+        let x: i64 = if i < pa.parts.len() { pa.parts[i] } else { 0 }
+        let y: i64 = if i < pb.parts.len() { pb.parts[i] } else { 0 }
+        if x != y { return if x < y { -1 } else { 1 } }
+        i += 1
+    }
+    0
+}
+
+// True when candidate `cand` is strictly newer than installed `cur`. An empty candidate is
+// never newer; an empty current version accepts any non-empty candidate.
+pub fn is_newer_version(cur: str, cand: str) -> bool {
+    let tc = std.text.trim(cand)
+    if std.text.len(tc) == 0 { return false }
+    let tr = std.text.trim(cur)
+    if std.text.len(tr) == 0 { return true }
+    compare_versions(tc, tr) > 0
+}
+
+// ---- `--version` / health helper primitives ----
+
+// One-line stdout text for `tidebar.exe --version` (host prints it and exits 0). The version
+// string must match package.blood `version:` and release-manifest.json `version`.
+pub fn version_line(version: str) -> str {
+    let v = std.text.trim(version)
+    if std.text.len(v) == 0 { return "Tidebar unknown" }
+    "Tidebar ${v}"
+}
+
+// True once the new build has reported a healthy heartbeat inside the observation window
+// (the host writes its health marker and calls tb_up_commit on this).
+pub fn is_healthy_heartbeat(healthy: bool, elapsed_ms: i64, cfg: UpdateCfg) -> bool {
+    observe_verdict(healthy, elapsed_ms, cfg) == OBSERVE_COMMIT
+}
+
+// ---- tests ----
+
+test "update_flow defaults and safety policy constants" {
+    let cfg = default_cfg()
+    assert cfg.interval_h == 6 && cfg.observe_ms == 30000
+    assert DEFAULT_INTERVAL_H == 6 && DEFAULT_OBSERVE_MS == 30000
+    assert AUTO_DOWNLOAD_DEFAULT == false && SILENT_INSTALL_DEFAULT == false
+    assert should_auto_download(false) == false
+    assert should_auto_download(true) == true
+    assert ST_IDLE == 0 && ST_CHECKING == 1 && ST_DOWNLOADING == 2 && ST_STAGED == 3
+    assert ST_HANDOVER == 4 && ST_OBSERVING == 5 && ST_FAILED == 6
+    assert OBSERVE_WAIT == 0 && OBSERVE_COMMIT == 1 && OBSERVE_ROLLBACK == 2
+}
+
+test "update_flow phase validation names and busy flag" {
+    let i: i32 = 0
+    while i <= 6 {
+        assert valid_phase(i)
+        assert std.text.len(phase_name(i)) > 0
+        i += 1
+    }
+    assert !valid_phase(-1) && !valid_phase(7) && !valid_phase(999)
+    assert phase_name(-1) == "" && phase_name(7) == ""
+    assert phase_name(0) != phase_name(1) && phase_name(3) != phase_name(6)
+    assert is_busy(ST_CHECKING) && is_busy(ST_DOWNLOADING) && is_busy(ST_HANDOVER) && is_busy(ST_OBSERVING)
+    assert !is_busy(ST_IDLE) && !is_busy(ST_STAGED) && !is_busy(ST_FAILED) && !is_busy(-1)
+}
+
+test "update_flow happy path transition chain is allowed" {
+    assert can_transition(ST_IDLE, ST_CHECKING)
+    assert can_transition(ST_CHECKING, ST_DOWNLOADING)
+    assert can_transition(ST_DOWNLOADING, ST_STAGED)
+    assert can_transition(ST_STAGED, ST_HANDOVER)
+    assert can_transition(ST_HANDOVER, ST_OBSERVING)
+    assert can_transition(ST_OBSERVING, ST_IDLE)
+    // side exits: user declines / up to date / failure
+    assert can_transition(ST_CHECKING, ST_IDLE) && can_transition(ST_CHECKING, ST_FAILED)
+    assert can_transition(ST_DOWNLOADING, ST_IDLE) && can_transition(ST_DOWNLOADING, ST_FAILED)
+    assert can_transition(ST_STAGED, ST_IDLE) && can_transition(ST_STAGED, ST_FAILED)
+    assert can_transition(ST_HANDOVER, ST_FAILED)
+    assert can_transition(ST_OBSERVING, ST_FAILED)
+    assert can_transition(ST_FAILED, ST_IDLE) && can_transition(ST_FAILED, ST_CHECKING)
+}
+
+test "update_flow rejects invalid jumps self loops and unknown phases" {
+    assert !can_transition(ST_IDLE, ST_DOWNLOADING)
+    assert !can_transition(ST_IDLE, ST_STAGED)
+    assert !can_transition(ST_IDLE, ST_HANDOVER)
+    assert !can_transition(ST_IDLE, ST_OBSERVING)
+    assert !can_transition(ST_IDLE, ST_FAILED)
+    assert !can_transition(ST_CHECKING, ST_STAGED)
+    assert !can_transition(ST_CHECKING, ST_HANDOVER)
+    assert !can_transition(ST_CHECKING, ST_OBSERVING)
+    assert !can_transition(ST_CHECKING, ST_CHECKING)
+    assert !can_transition(ST_DOWNLOADING, ST_CHECKING)
+    assert !can_transition(ST_DOWNLOADING, ST_HANDOVER)
+    assert !can_transition(ST_DOWNLOADING, ST_OBSERVING)
+    assert !can_transition(ST_STAGED, ST_CHECKING)
+    assert !can_transition(ST_STAGED, ST_OBSERVING)
+    assert !can_transition(ST_STAGED, ST_DOWNLOADING)
+    assert !can_transition(ST_HANDOVER, ST_IDLE)
+    assert !can_transition(ST_HANDOVER, ST_STAGED)
+    assert !can_transition(ST_HANDOVER, ST_CHECKING)
+    assert !can_transition(ST_OBSERVING, ST_CHECKING)
+    assert !can_transition(ST_OBSERVING, ST_STAGED)
+    assert !can_transition(ST_OBSERVING, ST_DOWNLOADING)
+    assert !can_transition(ST_FAILED, ST_DOWNLOADING)
+    assert !can_transition(ST_FAILED, ST_STAGED)
+    assert !can_transition(ST_FAILED, ST_HANDOVER)
+    assert !can_transition(ST_FAILED, ST_OBSERVING)
+    let p: i32 = 0
+    while p <= 6 {
+        assert !can_transition(p, p)
+        p += 1
+    }
+    assert !can_transition(-1, ST_CHECKING) && !can_transition(ST_IDLE, 7)
+    assert !can_transition(999, 998)
+}
+
+test "update_flow numeric version ordering is component-wise" {
+    assert is_newer_version("0.1.0", "0.2.0")
+    assert is_newer_version("0.1.9", "0.2.0")
+    assert is_newer_version("1.9.9", "1.10.0")
+    assert is_newer_version("1.0", "1.0.1")
+    assert is_newer_version("1.0.0", "1.0.0.1")
+    assert is_newer_version("2.0.0", "2.0.0.1")
+    assert is_newer_version("0.1.0", "1.0.0")
+    assert is_newer_version("9.9.9", "10.0.0")
+    assert !is_newer_version("0.2.0", "0.1.0")
+    assert !is_newer_version("1.10.0", "1.9.9")
+    assert !is_newer_version("2.0.0.1", "2.0.0")
+    assert !is_newer_version("10.0.0", "9.9.9")
+}
+
+test "update_flow equal versions and missing trailing components are not newer" {
+    assert !is_newer_version("0.1.0", "0.1.0")
+    assert !is_newer_version("1.0.0", "1.0")
+    assert !is_newer_version("1.0", "1.0.0")
+    assert !is_newer_version("1.0.0", "1")
+    assert !is_newer_version("1", "1.0.0.0")
+    assert !is_newer_version("2.3.4", "2.3.4.0")
+    // optional leading v/V and surrounding whitespace
+    assert !is_newer_version("v0.1.0", "0.1.0")
+    assert is_newer_version("v0.1.0", " V0.2.0 ")
+    assert compare_versions("1.0.0", "1.0") == 0
+    assert compare_versions("1.2.0", "1.10.0") == -1
+    assert compare_versions("1.10.0", "1.2.0") == 1
+    assert compare_versions("2.0", "2.0.0") == 0
+    assert compare_versions("0.1.0", "0.1.0") == 0
+}
+
+test "update_flow non-numeric versions fall back to lexicographic compare safely" {
+    // empty inputs
+    assert !is_newer_version("0.1.0", "")
+    assert !is_newer_version("0.1.0", "   ")
+    assert is_newer_version("", "0.1.0")
+    assert is_newer_version("   ", "0.1.0")
+    // pre-release tags are not numeric -> deterministic byte-wise fallback ("1.0.0-beta" > "1.0.0")
+    assert compare_versions("1.0.0", "1.0.0-beta") == -1
+    assert is_newer_version("1.0.0", "1.0.0-beta")
+    assert !is_newer_version("1.0.0-beta", "1.0.0")
+    // plain words
+    assert is_newer_version("abc", "abd")
+    assert !is_newer_version("abd", "abc")
+    assert compare_versions("abc", "ABC") == 0
+    // one invalid segment
+    assert compare_versions("1.x.0", "1.0.9") == 1
+    assert is_newer_version("1.0.9", "1.x.0")
+    // huge segments overflow the numeric parser -> string fallback, never a crash
+    let big = "1.99999999999999999999.0"
+    let small = "1.2.0"
+    assert compare_versions(big, small) == 1
+    assert is_newer_version(small, big)
+    assert compare_versions(big, big) == 0
+    // negative signs / trailing dot / empty segments are non-numeric
+    assert compare_versions("1.2", "1.") == 1
+    assert compare_versions("-1.0", "1.0") == -1
+    assert compare_versions("", "") == 0
+    assert compare_versions("", "0") == -1
+}
+
+test "update_flow observe deadline boundaries follow cfg" {
+    let cfg = default_cfg()
+    assert !observe_deadline_reached(0, cfg)
+    assert !observe_deadline_reached(29999, cfg)
+    assert observe_deadline_reached(30000, cfg)
+    assert observe_deadline_reached(30001, cfg)
+    assert observe_deadline_reached(999999, cfg)
+    assert !observe_deadline_reached(-5, cfg)
+    let fast = UpdateCfg { interval_h: 1, observe_ms: 5000 }
+    assert !observe_deadline_reached(4999, fast)
+    assert observe_deadline_reached(5000, fast)
+    assert observe_deadline_reached(0, UpdateCfg { interval_h: 6, observe_ms: 0 })
+    assert observe_deadline_reached(0, UpdateCfg { interval_h: 6, observe_ms: -1 })
+    assert !observe_deadline_reached(-1, UpdateCfg { interval_h: 6, observe_ms: 1 })
+    assert observe_deadline_reached(1, UpdateCfg { interval_h: 6, observe_ms: 1 })
+}
+
+test "update_flow observe verdict healthy commits immediately unhealthy waits then rolls back" {
+    let cfg = default_cfg()
+    assert observe_verdict(true, 0, cfg) == OBSERVE_COMMIT
+    assert observe_verdict(true, 500, cfg) == OBSERVE_COMMIT
+    assert observe_verdict(true, 30000, cfg) == OBSERVE_COMMIT
+    assert observe_verdict(true, 99999, cfg) == OBSERVE_COMMIT
+    assert observe_verdict(false, 0, cfg) == OBSERVE_WAIT
+    assert observe_verdict(false, 12000, cfg) == OBSERVE_WAIT
+    assert observe_verdict(false, 29999, cfg) == OBSERVE_WAIT
+    assert observe_verdict(false, 30000, cfg) == OBSERVE_ROLLBACK
+    assert observe_verdict(false, 40000, cfg) == OBSERVE_ROLLBACK
+    let fast = UpdateCfg { interval_h: 6, observe_ms: 1000 }
+    assert observe_verdict(false, 999, fast) == OBSERVE_WAIT
+    assert observe_verdict(false, 1000, fast) == OBSERVE_ROLLBACK
+    // Non-positive window -> an unhealthy signal rolls back immediately.
+    assert observe_verdict(false, 0, UpdateCfg { interval_h: 6, observe_ms: 0 }) == OBSERVE_ROLLBACK
+}
+
+test "update_flow verdict maps to next phase" {
+    assert verdict_phase(OBSERVE_WAIT) == ST_OBSERVING
+    assert verdict_phase(OBSERVE_COMMIT) == ST_IDLE
+    assert verdict_phase(OBSERVE_ROLLBACK) == ST_FAILED
+    assert verdict_phase(99) == ST_FAILED
+    assert verdict_phase(-1) == ST_FAILED
+    assert can_transition(ST_OBSERVING, verdict_phase(OBSERVE_COMMIT))
+    assert can_transition(ST_OBSERVING, verdict_phase(OBSERVE_ROLLBACK))
+    assert !can_transition(ST_OBSERVING, verdict_phase(OBSERVE_WAIT))
+}
+
+test "update_flow download gate requires both sha256 and size" {
+    assert after_download(true, true) == ST_STAGED
+    assert after_download(false, true) == ST_FAILED
+    assert after_download(true, false) == ST_FAILED
+    assert after_download(false, false) == ST_FAILED
+    assert can_transition(ST_DOWNLOADING, after_download(true, true))
+    assert can_transition(ST_DOWNLOADING, after_download(false, true))
+    assert can_transition(ST_DOWNLOADING, after_download(true, false))
+    assert can_transition(ST_DOWNLOADING, after_download(false, false))
+    assert !can_transition(ST_DOWNLOADING, ST_HANDOVER)
+}
+
+test "update_flow handover gate requires swap and launch" {
+    assert after_handover(true, true) == ST_OBSERVING
+    assert after_handover(false, true) == ST_FAILED
+    assert after_handover(true, false) == ST_FAILED
+    assert after_handover(false, false) == ST_FAILED
+    assert can_transition(ST_HANDOVER, after_handover(true, true))
+    assert can_transition(ST_HANDOVER, after_handover(false, true))
+    assert can_transition(ST_HANDOVER, after_handover(true, false))
+    assert can_transition(ST_HANDOVER, after_handover(false, false))
+    assert !can_transition(ST_HANDOVER, ST_STAGED)
+}
+
+test "update_flow concurrency guards refuse duplicate operations" {
+    assert can_start_check(ST_IDLE) && can_start_check(ST_FAILED)
+    assert !can_start_check(ST_CHECKING) && !can_start_check(ST_DOWNLOADING)
+    assert !can_start_check(ST_STAGED) && !can_start_check(ST_HANDOVER) && !can_start_check(ST_OBSERVING)
+    assert !can_start_check(-1) && !can_start_check(99)
+    assert can_start_download(ST_CHECKING)
+    assert !can_start_download(ST_IDLE) && !can_start_download(ST_DOWNLOADING)
+    assert !can_start_download(ST_STAGED) && !can_start_download(ST_HANDOVER)
+    assert !can_start_download(ST_OBSERVING) && !can_start_download(ST_FAILED)
+    assert can_start_handover(ST_STAGED, true)
+    assert !can_start_handover(ST_STAGED, false)
+    assert !can_start_handover(ST_IDLE, true) && !can_start_handover(ST_CHECKING, true)
+    assert !can_start_handover(ST_HANDOVER, true) && !can_start_handover(ST_OBSERVING, true)
+    assert !can_start_handover(ST_FAILED, true)
+}
+
+test "update_flow never auto restarts without explicit user approval" {
+    let cfg = default_cfg()
+    let p: i32 = 0
+    while p <= 6 {
+        assert !should_auto_restart(cfg, false)
+        assert !can_auto_restart(p, true, cfg, false)
+        assert !can_auto_restart(p, false, cfg, true)
+        if p != ST_STAGED {
+            assert !can_auto_restart(p, true, cfg, true)
+        }
+        p += 1
+    }
+    assert should_auto_restart(cfg, true)
+    assert can_auto_restart(ST_STAGED, true, cfg, true)
+    assert can_auto_restart(ST_STAGED, true, cfg, true)
+    // A disabled observation window blocks handover/restart.
+    assert !should_auto_restart(UpdateCfg { interval_h: 6, observe_ms: 0 }, true)
+    assert !should_auto_restart(UpdateCfg { interval_h: 6, observe_ms: -100 }, true)
+    assert !can_auto_restart(ST_STAGED, true, UpdateCfg { interval_h: 6, observe_ms: 0 }, true)
+    assert !can_auto_restart(ST_STAGED, true, UpdateCfg { interval_h: 6, observe_ms: 0 }, false)
+    // Downloading is opt-in as well.
+    assert !should_auto_download(false)
+    assert should_auto_download(true)
+}
+
+test "update_flow scheduled check interval and due rules" {
+    assert interval_ms(default_cfg()) == 21600000
+    assert interval_ms(UpdateCfg { interval_h: 1, observe_ms: 30000 }) == 3600000
+    assert interval_ms(UpdateCfg { interval_h: 24, observe_ms: 30000 }) == 86400000
+    assert interval_ms(UpdateCfg { interval_h: 0, observe_ms: 30000 }) == 0
+    assert interval_ms(UpdateCfg { interval_h: -3, observe_ms: 30000 }) == 0
+    let cfg = default_cfg()
+    assert !check_due(0, cfg)
+    assert !check_due(21600000 - 1, cfg)
+    assert check_due(21600000, cfg)
+    assert check_due(21600000 + 1, cfg)
+    assert !check_due(-1, cfg)
+    assert !check_due(999999999, UpdateCfg { interval_h: 0, observe_ms: 30000 })
+    assert check_due(3600000, UpdateCfg { interval_h: 1, observe_ms: 30000 })
+    assert !check_due(3599999, UpdateCfg { interval_h: 1, observe_ms: 30000 })
+}
+
+test "update_flow compare_versions sign contract" {
+    assert compare_versions("1.0.0", "1.0.0") == 0
+    assert compare_versions("0.1.0", "0.2.0") == -1
+    assert compare_versions("0.2.0", "0.1.0") == 1
+    assert compare_versions("1.2.0", "1.10.0") == -1
+    assert compare_versions("1.10.0", "1.2.0") == 1
+    assert compare_versions("abc", "abd") == -1
+    assert compare_versions("abd", "abc") == 1
+    assert compare_versions("abc", "abc") == 0
+    assert compare_versions("", "0") == -1
+    assert compare_versions("0", "") == 1
+}
+
+test "update_flow simulated happy update completes commit within observe window" {
+    let cfg = default_cfg()
+    let phase = ST_IDLE
+    assert can_start_check(phase)
+    assert can_transition(phase, ST_CHECKING)
+    phase = ST_CHECKING
+    assert is_newer_version("0.1.0", "0.2.0")
+    assert can_start_download(phase) && should_auto_download(true)
+    assert can_transition(phase, ST_DOWNLOADING)
+    phase = ST_DOWNLOADING
+    let next1 = after_download(true, true)
+    assert next1 == ST_STAGED && can_transition(phase, next1)
+    phase = next1
+    assert can_start_handover(phase, true)
+    assert can_auto_restart(phase, true, cfg, true)
+    assert can_transition(phase, ST_HANDOVER)
+    phase = ST_HANDOVER
+    let next2 = after_handover(true, true)
+    assert next2 == ST_OBSERVING && can_transition(phase, next2)
+    phase = next2
+    // New build paints its first frame and reports a healthy heartbeat at 12 s.
+    let verdict = observe_verdict(true, 12000, cfg)
+    assert verdict == OBSERVE_COMMIT
+    let done = verdict_phase(verdict)
+    assert done == ST_IDLE && can_transition(phase, done)
+    phase = done
+    assert phase == ST_IDLE && !is_busy(phase)
+}
+
+test "update_flow simulated crash rolls back after thirty seconds and allows retry" {
+    let cfg = default_cfg()
+    let phase = ST_STAGED
+    assert can_transition(phase, ST_HANDOVER)
+    let after_ho = after_handover(true, true)
+    assert after_ho == ST_OBSERVING && can_transition(ST_HANDOVER, after_ho)
+    phase = after_ho
+    // Crash detected at 5 s: not yet at the deadline, keep observing.
+    let v1 = observe_verdict(false, 5000, cfg)
+    assert v1 == OBSERVE_WAIT && verdict_phase(v1) == ST_OBSERVING
+    // Still no healthy signal at the 30 s deadline -> rollback.
+    let v2 = observe_verdict(false, 30000, cfg)
+    assert v2 == OBSERVE_ROLLBACK
+    let failed = verdict_phase(v2)
+    assert failed == ST_FAILED && can_transition(phase, failed)
+    phase = failed
+    assert is_busy(phase) == false
+    // After the host rolls back and relaunches the old version, a retry is allowed.
+    assert can_start_check(phase)
+    assert can_transition(phase, ST_CHECKING)
+    phase = ST_CHECKING
+    assert can_transition(phase, ST_IDLE)
+    phase = ST_IDLE
+    assert phase == ST_IDLE
+}
+
+test "update_flow failed download never reaches staged or handover" {
+    let cfg = default_cfg()
+    // Bad SHA-256 (size matches): must fail and never allow handover.
+    let bad_hash = after_download(false, true)
+    assert bad_hash == ST_FAILED
+    assert !can_start_handover(bad_hash, true)
+    assert !can_auto_restart(bad_hash, true, cfg, true)
+    assert can_transition(ST_DOWNLOADING, bad_hash)
+    // Size mismatch with a good digest: same rejection.
+    let bad_size = after_download(true, false)
+    assert bad_size == ST_FAILED
+    assert !can_start_handover(bad_size, true)
+    // Swap failure keeps the old exe; launch failure rolls back; both end in FAILED.
+    assert after_handover(false, false) == ST_FAILED
+    assert after_handover(true, false) == ST_FAILED
+    // From FAILED the next allowed moves are acknowledge (IDLE) or retry (CHECKING).
+    assert can_transition(ST_FAILED, ST_IDLE)
+    assert can_transition(ST_FAILED, ST_CHECKING)
+    assert !can_transition(ST_FAILED, ST_HANDOVER)
+}
+
+test "update_flow version_line and health heartbeat helpers" {
+    assert version_line("0.1.0") == "Tidebar 0.1.0"
+    assert version_line("  0.2.0  ") == "Tidebar 0.2.0"
+    assert version_line("") == "Tidebar unknown"
+    assert version_line("   ") == "Tidebar unknown"
+    let cfg = default_cfg()
+    assert is_healthy_heartbeat(true, 0, cfg)
+    assert is_healthy_heartbeat(true, 15000, cfg)
+    assert !is_healthy_heartbeat(false, 0, cfg)
+    assert !is_healthy_heartbeat(false, 29999, cfg)
+    assert !is_healthy_heartbeat(false, 30000, cfg)
+    // A zero observation window only accepts an already-healthy signal.
+    let zero = UpdateCfg { interval_h: 6, observe_ms: 0 }
+    assert is_healthy_heartbeat(true, 0, zero)
+    assert !is_healthy_heartbeat(false, 0, zero)
+}
