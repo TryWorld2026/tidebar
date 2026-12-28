@@ -1,0 +1,474 @@
+namespace tidebar.preview_fluid
+
+// PRD-ID: A-06
+// Pure model for the remaining A-06 items: configurable hover-preview dwell delay and the
+// liquid bridge geometry drawn between a hovered bar slot and the preview island.
+// No extern services, no drawing, no host state: the host passes numbers in.
+//
+// Dwell delay mapping (matches main.blood's current 320 ms default so pref 0 is
+// behaviour-identical to today):
+//   0 / invalid (auto, standard) -> default_ms (DELAY_DEFAULT_MS = 320 ms)
+//   1 (fast)                     -> 120 ms
+//   2 (slow)                     -> 600 ms
+// All delays clamp to 50..1500 ms. NOTE: two mappings were mentioned in the task brief
+// (pref 2 = standard / pref 3 = 550 vs pref 0 = standard / 1 = fast 120 / 2 = slow 600);
+// this module follows the concrete delay_ms_for_pref() specification: 0 = default,
+// 1 = fast 120, 2 = slow 600, everything else = default. Persisted prefs clamp to 0..2.
+//
+// Liquid bridge: the host provides the slot edge facing the preview (slot_top_y: bottom
+// dock = bar pill top; top dock = bar pill bottom) and the preview edge facing the bar
+// (prev_bottom_y: bottom dock = preview grid bottom; top dock = preview grid top). The
+// direction is inferred from the sign, so the same function handles a preview above the
+// bar (bottom dock) and below it (top dock). Up to 3 stacked rounded rects (n_segs=
+// 3 default) grow from the slot edge toward the preview edge by open_t (0..1):
+//   slot-end segment  : centre slot_cx, width slot_w * 0.55  (bottom dock: spatial bottom)
+//   middle segment    : centre (slot_cx + prev_cx) / 2, width min(slot_w, prev_w) * 0.72
+//   preview-end segment: centre prev_cx, width prev_w * 0.55 (bottom dock: spatial top)
+// Each segment's corner radius is width * 0.25 and its height is cur_h / n_segs.
+// General n_segs 1..16 interpolates the same piecewise-linear width / centre profile.
+// Empty Vec when open_t <= 0, the gap is < 2 DIP, or a width is non-positive.
+
+// ---- configurable preview dwell delay ----
+
+pub const DELAY_DEFAULT_MS: i32 = 320 // exact default in main.blood today (dwell_ms >= 320)
+pub const DELAY_FAST_MS: i32 = 120
+pub const DELAY_SLOW_MS: i32 = 600
+pub const DELAY_MIN_MS: i32 = 50
+pub const DELAY_MAX_MS: i32 = 1500
+
+// ---- liquid bridge geometry ----
+
+pub const BRIDGE_SEGS_DEFAULT: i32 = 3
+pub const BRIDGE_SEG_MIN: i32 = 1
+pub const BRIDGE_SEG_MAX: i32 = 16
+pub const BRIDGE_MIN_GAP: f32 = 2.0
+
+@derive(Copy) pub struct BridgeSeg {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    r: f32
+}
+
+@derive(std.Json) pub struct PrefFile {
+    hover_preview_delay: i32
+}
+
+priv fn absf(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    absf(a - b) < 0.01
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn clamp_delay_ms(v: i32) -> i32 {
+    if v < DELAY_MIN_MS { DELAY_MIN_MS } else if v > DELAY_MAX_MS { DELAY_MAX_MS } else { v }
+}
+
+// Maps a preference to a dwell delay in ms:
+//   pref 1 -> DELAY_FAST_MS (120), pref 2 -> DELAY_SLOW_MS (600);
+//   pref 0 or any other value -> default_ms (host passes DELAY_DEFAULT_MS = 320).
+// The result always clamps to 50..1500 ms.
+pub fn delay_ms_for_pref(pref: i32, default_ms: i32) -> i32 {
+    let d = clamp_delay_ms(default_ms)
+    if pref == 1 { return clamp_delay_ms(DELAY_FAST_MS) }
+    if pref == 2 { return clamp_delay_ms(DELAY_SLOW_MS) }
+    d
+}
+
+// Convenience with the current main.blood default (pref 0 == 320 ms, behaviour unchanged).
+pub fn delay_from_pref(pref: i32) -> i32 {
+    delay_ms_for_pref(pref, DELAY_DEFAULT_MS)
+}
+
+// True when the dwell timer has reached the (clamped) delay and auto-open is enabled.
+// enabled == 0 disables hover previews completely (never auto-opens); negative elapsed
+// never triggers; elapsed >= delay triggers (delay is clamped to 50..1500).
+pub fn dwell_ready(elapsed_ms: i32, delay_ms: i32, enabled: i32) -> bool {
+    if enabled == 0 { return false }
+    if elapsed_ms < 0 { return false }
+    elapsed_ms >= clamp_delay_ms(delay_ms)
+}
+
+priv fn clamp_pref(pref: i32) -> i32 {
+    if pref <= 0 { 0 } else if pref >= 2 { 2 } else { pref }
+}
+
+// Persists the preference as {"hover_preview_delay":N}; out-of-range values clamp to 0..2.
+pub fn pref_to_json(pref: i32) -> str {
+    std.json.encode(PrefFile { hover_preview_delay: clamp_pref(pref) })
+}
+
+// Parses persisted JSON; bad text/shape yields the default pref 0, values clamp to 0..2.
+pub fn pref_from_json(s: str) -> i32 {
+    let t = std.text.trim(s)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") { return 0 }
+    let decoded = std.json.decode<PrefFile>(t) catch {
+        std.json.Bad { .. } => { return 0 }
+    }
+    clamp_pref(decoded.hover_preview_delay)
+}
+
+priv fn clamp_segs(n: i32) -> i32 {
+    if n < BRIDGE_SEG_MIN { BRIDGE_SEG_MIN } else if n > BRIDGE_SEG_MAX { BRIDGE_SEG_MAX } else { n }
+}
+
+// Builds the liquid bridge segments from the slot edge (slot_cx, slot_top_y) to the preview
+// edge (prev_cx, prev_bottom_y), grown by clamp(open_t, 0, 1). See the header for the
+// geometric contract; returns an empty Vec when nothing should be drawn.
+pub fn bridge_rects(slot_cx: f32, slot_top_y: f32, slot_w: f32, prev_cx: f32, prev_bottom_y: f32,
+                    prev_w: f32, open_t: f32, n_segs: i32) -> Vec<BridgeSeg> {
+    let out: Vec<BridgeSeg> = Vec.new()
+    let y_start = slot_top_y
+    let y_end = prev_bottom_y
+    let delta = y_end - y_start
+    let gap = absf(delta)
+    if gap < BRIDGE_MIN_GAP { return out }
+    let t = clamp01(open_t)
+    if t <= 0.0 { return out }
+    if slot_w <= 0.0 || prev_w <= 0.0 { return out }
+    let cur_h = gap * t
+    if cur_h <= 0.0 { return out }
+
+    let n = clamp_segs(n_segs)
+    let nf = n.to_f32()
+    let w_slot = slot_w * 0.55
+    let w_prev = prev_w * 0.55
+    let w_mid = (if slot_w < prev_w { slot_w } else { prev_w }) * 0.72
+
+    let k: i32 = 0
+    while k < n {
+        let kf = k.to_f32()
+        // f: 0 at the slot end, 1 at the preview end (a single segment sits in the middle).
+        let f: f32 = if n <= 1 { 0.5 } else { kf / (n - 1).to_f32() }
+        let cx = lerp(slot_cx, prev_cx, f)
+        let w: f32 = if f <= 0.5 {
+            lerp(w_slot, w_mid, f * 2.0)
+        } else {
+            lerp(w_mid, w_prev, (f - 0.5) * 2.0)
+        }
+        let r = w * 0.25
+        let a = y_start + delta * t * (kf / nf)
+        let b = y_start + delta * t * ((kf + 1.0) / nf)
+        let y = if a < b { a } else { b }
+        let h = absf(b - a)
+        out.push(BridgeSeg { x: cx - w * 0.5, y: y, w: w, h: h, r: r })
+        k += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+test "delay constants mirror main.blood default 320 and stay in range" {
+    assert DELAY_DEFAULT_MS == 320
+    assert DELAY_FAST_MS == 120 && DELAY_SLOW_MS == 600
+    assert DELAY_MIN_MS == 50 && DELAY_MAX_MS == 1500
+    assert delay_from_pref(0) == DELAY_DEFAULT_MS
+    assert delay_from_pref(1) == 120
+    assert delay_from_pref(2) == 600
+    // unsupported prefs fall back to the current default -> behaviour unchanged
+    assert delay_from_pref(3) == 320
+    assert delay_from_pref(-1) == 320
+    assert delay_from_pref(99) == 320
+}
+
+test "delay_ms_for_pref honours custom default and falls back for unknown prefs" {
+    assert delay_ms_for_pref(0, 400) == 400
+    assert delay_ms_for_pref(1, 400) == 120
+    assert delay_ms_for_pref(2, 400) == 600
+    assert delay_ms_for_pref(3, 400) == 400
+    assert delay_ms_for_pref(-7, 250) == 250
+    assert delay_ms_for_pref(77, 250) == 250
+    // zero/negative default is clamped into the valid window rather than returned raw
+    assert delay_ms_for_pref(0, 0) == DELAY_MIN_MS
+    assert delay_ms_for_pref(0, -20) == DELAY_MIN_MS
+    assert delay_ms_for_pref(0, 9999) == DELAY_MAX_MS
+    assert delay_ms_for_pref(9, 9999) == DELAY_MAX_MS
+}
+
+test "clamp_delay_ms clamps to 50..1500" {
+    assert clamp_delay_ms(-500) == 50
+    assert clamp_delay_ms(0) == 50
+    assert clamp_delay_ms(49) == 50
+    assert clamp_delay_ms(50) == 50
+    assert clamp_delay_ms(120) == 120
+    assert clamp_delay_ms(320) == 320
+    assert clamp_delay_ms(600) == 600
+    assert clamp_delay_ms(1500) == 1500
+    assert clamp_delay_ms(1501) == 1500
+    assert clamp_delay_ms(100000) == 1500
+}
+
+test "dwell_ready fires exactly at the delay boundary" {
+    assert !dwell_ready(319, 320, 1)
+    assert dwell_ready(320, 320, 1)
+    assert dwell_ready(321, 320, 1)
+    assert dwell_ready(9999, 320, 1)
+    // fast tier
+    assert !dwell_ready(119, 120, 1)
+    assert dwell_ready(120, 120, 1)
+    // slow tier
+    assert !dwell_ready(599, 600, 1)
+    assert dwell_ready(600, 600, 1)
+}
+
+test "dwell_ready never fires when previews are disabled" {
+    assert !dwell_ready(0, 320, 0)
+    assert !dwell_ready(319, 320, 0)
+    assert !dwell_ready(1000000, 320, 0)
+    assert !dwell_ready(1000000, 50, 0)
+    assert !dwell_ready(-5, 320, 0)
+    // any non-zero enabled flag counts as enabled
+    assert dwell_ready(320, 320, 1)
+    assert dwell_ready(320, 320, 2)
+}
+
+test "dwell_ready rejects negative elapsed and clamps the delay" {
+    assert !dwell_ready(-1, 320, 1)
+    assert !dwell_ready(-10000, 120, 1)
+    assert !dwell_ready(0, 50, 1)
+    assert dwell_ready(50, 50, 1)
+    // delay below the minimum is treated as 50 ms
+    assert !dwell_ready(49, 10, 1)
+    assert dwell_ready(50, 10, 1)
+    assert !dwell_ready(49, 0, 1)
+    assert dwell_ready(50, 0, 1)
+    // delay above the maximum is treated as 1500 ms
+    assert !dwell_ready(1499, 5000, 1)
+    assert dwell_ready(1500, 5000, 1)
+}
+
+test "pref json round-trips 0 1 2 and clamps out-of-range values" {
+    assert pref_from_json(pref_to_json(0)) == 0
+    assert pref_from_json(pref_to_json(1)) == 1
+    assert pref_from_json(pref_to_json(2)) == 2
+    let j1 = pref_to_json(1)
+    assert std.text.starts_with(j1, "{") && std.text.contains(j1, "hover_preview_delay")
+    // out-of-range prefs clamp to 0..2 when saved / loaded
+    assert pref_from_json(pref_to_json(99)) == 2
+    assert pref_from_json(pref_to_json(-4)) == 0
+    assert pref_from_json("{\"hover_preview_delay\":7}") == 2
+    assert pref_from_json("{\"hover_preview_delay\":-7}") == 0
+    assert pref_from_json("{\"hover_preview_delay\":0}") == 0
+    assert pref_from_json("{\"hover_preview_delay\":1}") == 1
+    assert pref_from_json("{\"hover_preview_delay\":2}") == 2
+}
+
+test "pref_from_json returns default 0 for junk or wrong shapes" {
+    assert pref_from_json("") == 0
+    assert pref_from_json("not json") == 0
+    assert pref_from_json("[1,2]") == 0
+    assert pref_from_json("{}") == 0
+    assert pref_from_json("{\"other\":1}") == 0
+    assert pref_from_json("{\"hover_preview_delay\":\"fast\"}") == 0
+}
+
+test "bridge returns empty when closed too narrow or zero width" {
+    let closed = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 0.0, 3)
+    assert closed.len() == 0
+    let neg = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, -0.5, 3)
+    assert neg.len() == 0
+    // touching anchors / gap under 2 DIP -> nothing to bridge
+    assert bridge_rects(300.0, 400.0, 100.0, 500.0, 400.0, 200.0, 1.0, 3).len() == 0
+    assert bridge_rects(300.0, 400.0, 100.0, 500.0, 398.2, 200.0, 1.0, 3).len() == 0
+    // exactly 2 DIP is allowed and still splits into 3 positive segments
+    let thin = bridge_rects(300.0, 400.0, 100.0, 500.0, 398.0, 200.0, 1.0, 3)
+    assert thin.len() == 3 && thin[0].h > 0.0 && thin[1].h > 0.0 && thin[2].h > 0.0
+    // zero or negative widths give no bridge
+    assert bridge_rects(300.0, 400.0, 0.0, 500.0, 250.0, 200.0, 1.0, 3).len() == 0
+    assert bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 0.0, 1.0, 3).len() == 0
+    assert bridge_rects(300.0, 400.0, -10.0, 500.0, 250.0, 200.0, 1.0, 3).len() == 0
+}
+
+test "bottom-dock bridge at open_t 1 spans the full gap continuously" {
+    // preview above the bar: prev bottom 250, slot top 400 (gap 150)
+    let segs = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 3)
+    assert segs.len() == 3
+    // each segment is 150 / 3 = 50 DIP tall and stacked without gaps
+    assert near(segs[0].h, 50.0) && near(segs[1].h, 50.0) && near(segs[2].h, 50.0)
+    // seg 0 sits at the slot edge (bar top 400), seg 2 reaches the preview edge (250)
+    assert near(segs[0].y + segs[0].h, 400.0)
+    assert near(segs[1].y + segs[1].h, segs[0].y)
+    assert near(segs[2].y + segs[2].h, segs[1].y)
+    assert near(segs[2].y, 250.0)
+    // the union covers [250, 400] with no gaps and nothing outside the anchors
+    let lo = segs[2].y
+    let hi = segs[0].y + segs[0].h
+    assert near(hi - lo, 150.0)
+    assert lo >= 249.99 && hi <= 400.01
+    // every segment has positive size and a sane corner radius (width * 0.25)
+    let i: u64 = 0
+    while i < segs.len() {
+        assert segs[i].w > 0.0 && segs[i].h > 0.0
+        assert near(segs[i].r, segs[i].w * 0.25)
+        assert segs[i].y >= 249.99 && segs[i].y + segs[i].h <= 400.01
+        i += 1
+    }
+}
+
+test "bridge grows from the slot edge as open_t rises and clamps above 1" {
+    // open_t = 0.5 -> half the gap (75 DIP) grown upward from the slot at 400 to 325
+    let half = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 0.5, 3)
+    assert half.len() == 3
+    assert near(half[0].h, 25.0) && near(half[1].h, 25.0) && near(half[2].h, 25.0)
+    assert near(half[0].y + half[0].h, 400.0)
+    assert near(half[2].y, 325.0)
+    // open_t beyond 1 clamps to the full gap
+    let over = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 2.5, 3)
+    assert over.len() == 3 && near(over[2].y, 250.0) && near(over[0].y + over[0].h, 400.0)
+    // a tiny open_t still yields 3 thin, positive segments inside the anchors
+    let tiny = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 0.01, 3)
+    assert tiny.len() == 3 && tiny[0].h > 0.0 && tiny[2].y >= 400.0 - 1.51
+}
+
+test "three-layer widths centers and radii follow the slot-to-preview profile" {
+    // slot width 100 at cx 300, preview width 200 at cx 500
+    let segs = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 3)
+    // seg 0 = slot end: width slot_w * 0.55 = 55, centered on slot_cx
+    assert near(segs[0].w, 55.0)
+    assert near(segs[0].x + segs[0].w * 0.5, 300.0)
+    assert near(segs[0].r, 55.0 * 0.25)
+    // seg 1 = middle: width min(100, 200) * 0.72 = 72, centered between the anchors
+    assert near(segs[1].w, 72.0)
+    assert near(segs[1].x + segs[1].w * 0.5, 400.0)
+    assert near(segs[1].r, 72.0 * 0.25)
+    // seg 2 = preview end: width prev_w * 0.55 = 110, centered on prev_cx
+    assert near(segs[2].w, 110.0)
+    assert near(segs[2].x + segs[2].w * 0.5, 500.0)
+    assert near(segs[2].r, 110.0 * 0.25)
+}
+
+test "narrower preview swaps the min-width layer and keeps centers interpolated" {
+    let segs = bridge_rects(500.0, 400.0, 200.0, 300.0, 250.0, 100.0, 1.0, 3)
+    assert segs.len() == 3
+    assert near(segs[0].w, 200.0 * 0.55) // slot side
+    assert near(segs[1].w, 100.0 * 0.72) // min(slot, preview)
+    assert near(segs[2].w, 100.0 * 0.55) // preview side
+    // centres move monotonically from slot_cx (500) to prev_cx (300)
+    let c0 = segs[0].x + segs[0].w * 0.5
+    let c1 = segs[1].x + segs[1].w * 0.5
+    let c2 = segs[2].x + segs[2].w * 0.5
+    assert near(c0, 500.0) && near(c1, 400.0) && near(c2, 300.0)
+    assert c0 > c1 && c1 > c2
+}
+
+test "top-dock direction bridges downward from the bar bottom to the preview top" {
+    // top dock: bar bottom 100 (slot anchor), preview top 250 (preview anchor)
+    let segs = bridge_rects(300.0, 100.0, 100.0, 500.0, 250.0, 200.0, 1.0, 3)
+    assert segs.len() == 3
+    // seg 0 starts at the bar edge (100) and seg 2 reaches the preview edge (250)
+    assert near(segs[0].y, 100.0)
+    assert near(segs[0].y + segs[0].h, segs[1].y)
+    assert near(segs[1].y + segs[1].h, segs[2].y)
+    assert near(segs[2].y + segs[2].h, 250.0)
+    assert near(segs[0].h, 50.0) && near(segs[2].h, 50.0)
+    let i: u64 = 0
+    while i < segs.len() {
+        assert segs[i].y >= 99.99 && segs[i].y + segs[i].h <= 250.01
+        i += 1
+    }
+}
+
+test "top-dock partial growth extends down from the slot and stays inside anchors" {
+    let segs = bridge_rects(300.0, 100.0, 100.0, 500.0, 250.0, 200.0, 0.5, 3)
+    assert segs.len() == 3
+    assert near(segs[0].y, 100.0)
+    assert near(segs[2].y + segs[2].h, 175.0)
+    let lo = segs[0].y
+    assert near(lo, 100.0)
+    let hi = segs[2].y + segs[2].h
+    assert near(hi - lo, 75.0)
+    assert hi <= 250.01
+}
+
+test "n_segs clamps to 1..16 and keeps coverage continuous" {
+    // below the minimum -> a single mid-width segment covering the whole grown height
+    let one = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 0)
+    assert one.len() == 1
+    assert near(one[0].w, 72.0)
+    assert near(one[0].x + one[0].w * 0.5, 400.0)
+    assert near(one[0].y, 250.0) && near(one[0].h, 150.0)
+    assert near(one[0].r, 18.0)
+    let neg = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, -5)
+    assert neg.len() == 1
+    // explicit 3 matches the default layering
+    let three = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 3)
+    assert three.len() == 3
+    // maximum 16 and beyond -> 16 contiguous segments covering the whole gap
+    let many = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 16)
+    assert many.len() == 16
+    let capped = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 99)
+    assert capped.len() == 16
+    let i: u64 = 1
+    while i < many.len() {
+        let prev = many[i - 1]
+        let cur = many[i]
+        assert near(prev.y, cur.y + cur.h)
+        i += 1
+    }
+    assert near(many[0].y + many[0].h, 400.0) && near(many[15].y, 250.0)
+}
+
+test "two and four segment layouts interpolate centers and widths monotonically" {
+    let two = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 2)
+    assert two.len() == 2 && near(two[0].h, 75.0) && near(two[1].h, 75.0)
+    assert near(two[0].x + two[0].w * 0.5, 300.0) && near(two[1].x + two[1].w * 0.5, 500.0)
+    assert near(two[0].w, 55.0) && near(two[1].w, 110.0)
+    let four = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, 1.0, 4)
+    assert four.len() == 4
+    let i: u64 = 1
+    while i < four.len() {
+        let c0 = four[i - 1].x + four[i - 1].w * 0.5
+        let c1 = four[i].x + four[i].w * 0.5
+        assert c1 > c0
+        assert near(four[i - 1].y, four[i].y + four[i].h)
+        assert four[i].w > 0.0 && near(four[i].r, four[i].w * 0.25)
+        i += 1
+    }
+}
+
+test "aligned columns still bridge with identical centers and varying widths" {
+    let segs = bridge_rects(400.0, 400.0, 100.0, 400.0, 250.0, 200.0, 1.0, 3)
+    assert segs.len() == 3
+    let i: u64 = 0
+    while i < segs.len() {
+        assert near(segs[i].x + segs[i].w * 0.5, 400.0)
+        assert segs[i].w > 0.0 && segs[i].h > 0.0
+        i += 1
+    }
+    assert near(segs[0].w, 55.0) && near(segs[1].w, 72.0) && near(segs[2].w, 110.0)
+}
+
+test "bridge coverage stays inside the anchors across open_t values in both directions" {
+    let t: i32 = 0
+    while t <= 10 {
+        let ot = t.to_f32() / 10.0
+        let up = bridge_rects(300.0, 400.0, 100.0, 500.0, 250.0, 200.0, ot, 3)
+        let down = bridge_rects(300.0, 100.0, 100.0, 500.0, 250.0, 200.0, ot, 3)
+        if ot <= 0.0 {
+            assert up.len() == 0 && down.len() == 0
+        } else {
+            assert up.len() == 3 && down.len() == 3
+            let i: u64 = 0
+            while i < 3 {
+                assert up[i].y >= 249.99 && up[i].y + up[i].h <= 400.01
+                assert down[i].y >= 99.99 && down[i].y + down[i].h <= 250.01
+                // grown height follows open_t exactly
+                assert near(up[i].h, 150.0 * ot / 3.0)
+                i += 1
+            }
+        }
+        t += 1
+    }
+}
