@@ -1,0 +1,576 @@
+namespace tidebar.verify_code
+
+// PRD-ID: C-05
+// Pure one-time-login-code recognition model. No file access, no clipboard access, no
+// logging: callers hand in notification/clipboard text and get back at most one short
+// digit code. `Dedup` is the only state and lives purely in memory.
+//
+// Rules (PRD C-05 anti-false-positive):
+//   * Default candidate = a 4..8 digit ASCII run.
+//   * A candidate needs a context keyword within 40 bytes or in the same sentence
+//     (Chinese: 验证码/校验码/动态码/登录码/安全码..., English: verification code,
+//     verify code, security code, OTP, passcode, code...), case-insensitive ASCII.
+//   * Exception: the whole trimmed text is exactly 6 digits -> accepted as-is.
+//   * Rejected: phones (11 digits starting with 1, or their spaced/dashed fragments),
+//     times/dates (`:` `-` `/` adjacent digits), decimals/amounts (`.` adjacent digits,
+//     currency symbols right before digits), digit runs of 9+ chars (never cut apart).
+//   * Multiple candidates: nearest keyword wins; ties go to the later candidate.
+//   * UTF-8 safe: scanning is byte-wise over ASCII digits; C1 keywords are matched as
+//     whole UTF-8 byte sequences so multi-byte code points are never split.
+
+pub const MIN_DIGITS: u64 = 4
+pub const MAX_DIGITS: u64 = 8
+pub const BARE_DIGITS: u64 = 6
+pub const CONTEXT_BYTES: u64 = 40
+pub const DEDUP_MIN: i32 = 10
+
+// In-memory throttle state for the central pill: the same code must not re-trigger
+// within DEDUP_MIN minutes. Never persisted, never logged.
+pub struct Dedup {
+    last_code: str
+    last_min: i32
+}
+
+pub fn new_dedup() -> Dedup {
+    Dedup { last_code: "", last_min: 0 }
+}
+
+// Return true when `code` should be pushed to the pill; empty codes never push.
+// Same code within DEDUP_MIN minutes is suppressed; a different code, or the same code
+// at/after the window, pushes and refreshes the memory state.
+pub fn should_push(mut d: Dedup, code: str, now_min: i32) -> bool {
+    if code == "" { return false }
+    if code == d.last_code && now_min >= d.last_min && now_min - d.last_min < DEDUP_MIN {
+        return false
+    }
+    d.last_code = code.clone()
+    d.last_min = now_min
+    true
+}
+
+// Display form for the capsule: 6 digits are grouped 3+3 ("482 913"); anything else is
+// returned unchanged. copy_payload is always the raw code.
+pub fn format_spaced(code: str) -> str {
+    if code.len() == 6 && all_digits(code) {
+        return "${code[0..3]} ${code[3..6]}"
+    }
+    code.clone()
+}
+
+pub fn copy_payload(code: str) -> str {
+    code.clone()
+}
+
+// ---------------------------------------------------------------------------
+// internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn all_digits(s: str) -> bool {
+    let n = std.text.len(s)
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        if !is_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// ASCII case-insensitive match of `needle` (UTF-8 bytes) starting at byte p.
+priv fn match_ci_at(t: str, p: u64, needle: str) -> bool {
+    let n = std.text.len(t)
+    let m = std.text.len(needle)
+    if m == 0 || p + m > n { return false }
+    let i: u64 = 0
+    while i < m {
+        if lower_byte(t.byte(p + i)) != lower_byte(needle.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// Whole-word ASCII keyword ("otp", "code"): not glued to letters on the left, and on the
+// right only end/punctuation/digits or a plural "s" (so "barcode" / "postcode" do not
+// anchor, while "OTP482913" and "codes: 482913" do). Returns matched byte length, 0 = no.
+priv fn match_word_at(t: str, p: u64, word: str) -> u64 {
+    let n = std.text.len(t)
+    let m = std.text.len(word)
+    if m == 0 || p + m > n { return 0 }
+    if p > 0 && is_alpha_byte(t.byte(p - 1)) { return 0 }
+    let i: u64 = 0
+    while i < m {
+        if lower_byte(t.byte(p + i)) != lower_byte(word.byte(i)) { return 0 }
+        i += 1
+    }
+    let e = p + m
+    if e < n {
+        let nb = t.byte(e)
+        if is_alpha_byte(nb) {
+            // allow a trailing plural s, e.g. "verification codes"
+            let s_ok = (nb == 115 || nb == 83) && (e + 1 >= n || !is_alpha_byte(t.byte(e + 1)))
+            if s_ok { return m + 1 }
+            return 0
+        }
+    }
+    m
+}
+
+priv fn kw_span(t: str, p: u64, kw: str) -> u64 {
+    if match_ci_at(t, p, kw) { std.text.len(kw) } else { 0 }
+}
+
+// Longest context keyword starting at byte p, 0 when none. C1 keywords are matched as full
+// UTF-8 byte sequences; the short ASCII words use whole-word boundaries.
+priv fn kw_len_at(t: str, p: u64) -> u64 {
+    let best: u64 = 0
+    let r1 = kw_span(t, p, "验证码")
+    if r1 > best { best = r1 }
+    let r2 = kw_span(t, p, "校验码")
+    if r2 > best { best = r2 }
+    let r3 = kw_span(t, p, "动态码")
+    if r3 > best { best = r3 }
+    let r4 = kw_span(t, p, "登录码")
+    if r4 > best { best = r4 }
+    let r5 = kw_span(t, p, "安全码")
+    if r5 > best { best = r5 }
+    let r6 = kw_span(t, p, "确认码")
+    if r6 > best { best = r6 }
+    let r7 = kw_span(t, p, "动态密码")
+    if r7 > best { best = r7 }
+    let r8 = kw_span(t, p, "一次性密码")
+    if r8 > best { best = r8 }
+    let r9 = kw_span(t, p, "verification code")
+    if r9 > best { best = r9 }
+    let r10 = kw_span(t, p, "verify code")
+    if r10 > best { best = r10 }
+    let r11 = kw_span(t, p, "security code")
+    if r11 > best { best = r11 }
+    let r12 = kw_span(t, p, "authentication code")
+    if r12 > best { best = r12 }
+    let r13 = kw_span(t, p, "auth code")
+    if r13 > best { best = r13 }
+    let r14 = kw_span(t, p, "login code")
+    if r14 > best { best = r14 }
+    let r15 = kw_span(t, p, "sign in code")
+    if r15 > best { best = r15 }
+    let r16 = kw_span(t, p, "sign-in code")
+    if r16 > best { best = r16 }
+    let r17 = kw_span(t, p, "sms code")
+    if r17 > best { best = r17 }
+    let r18 = kw_span(t, p, "confirmation code")
+    if r18 > best { best = r18 }
+    let r19 = kw_span(t, p, "one-time code")
+    if r19 > best { best = r19 }
+    let r20 = kw_span(t, p, "one time code")
+    if r20 > best { best = r20 }
+    let r21 = kw_span(t, p, "one-time password")
+    if r21 > best { best = r21 }
+    let r22 = kw_span(t, p, "one time password")
+    if r22 > best { best = r22 }
+    let r23 = kw_span(t, p, "verification")
+    if r23 > best { best = r23 }
+    let r24 = kw_span(t, p, "passcode")
+    if r24 > best { best = r24 }
+    let w1 = match_word_at(t, p, "otp")
+    if w1 > best { best = w1 }
+    let w2 = match_word_at(t, p, "code")
+    if w2 > best { best = w2 }
+    best
+}
+
+// Byte length of a sentence terminator at i (ASCII . ! ? \n, C1 。！？), else 0.
+priv fn terminator_len_at(t: str, i: u64) -> u64 {
+    let n = std.text.len(t)
+    let b = t.byte(i)
+    if b == 46 || b == 33 || b == 63 || b == 10 { return 1 }
+    if b == 0xE3 && i + 2 < n && t.byte(i + 1) == 0x80 && t.byte(i + 2) == 0x82 { return 3 } // 。
+    if b == 0xEF && i + 2 < n && t.byte(i + 1) == 0xBC
+        && (t.byte(i + 2) == 0x81 || t.byte(i + 2) == 0x9F) { return 3 } // ！ ？
+    0
+}
+
+priv fn gap_has_terminator(t: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        let l = terminator_len_at(t, i)
+        if l > 0 { return true }
+        i += 1
+    }
+    false
+}
+
+// Smallest byte gap between candidate [s,e) and an anchoring keyword occurrence.
+// Anchored when the gap is <= CONTEXT_BYTES or contains no sentence terminator
+// (same sentence). Returns -1 when no keyword anchors the candidate.
+priv fn keyword_dist(t: str, s: u64, e: u64) -> i64 {
+    let n = std.text.len(t)
+    let best: i64 = -1
+    let p: u64 = 0
+    while p < n {
+        let kl = kw_len_at(t, p)
+        if kl > 0 {
+            let kend = p + kl
+            let gap: u64 = if kend <= s { s - kend } else if p >= e { p - e } else { 0 }
+            let ga = if kend <= s { kend } else { e }
+            let gb = if kend <= s { s } else { p }
+            let same_sentence = if p >= e && kend > s { !gap_has_terminator(t, e, p) }
+                else { !gap_has_terminator(t, ga, gb) }
+            if gap <= CONTEXT_BYTES || same_sentence {
+                let d = gap.to_i64()
+                if best < 0 || d < best { best = d }
+            }
+        }
+        p += 1
+    }
+    best
+}
+
+// Currency symbol directly before the run: $ ¥ ￥ € £.
+priv fn prev_is_currency(t: str, s: u64) -> bool {
+    if s == 0 { return false }
+    let b = t.byte(s - 1)
+    if b == 36 { return true } // $
+    if b == 0xA5 && s >= 2 && t.byte(s - 2) == 0xC2 { return true } // ¥
+    if b == 0xA3 && s >= 2 && t.byte(s - 2) == 0xC2 { return true } // £
+    if b == 0xAC && s >= 3 && t.byte(s - 2) == 0x82 && t.byte(s - 3) == 0xE2 { return true } // €
+    if b == 0xA5 && s >= 3 && t.byte(s - 2) == 0xBF && t.byte(s - 3) == 0xEF { return true } // ￥
+    false
+}
+
+// Spaced/dashed phone fragment: expand across single spaces/dashes and reject when the
+// region holds exactly 11 digits starting with 1 and no digit group is longer than 5
+// (mobile forms like 138 0013 8000 / 138-0013-8000). Contiguous 11-digit runs never
+// become candidates anyway because runs of 9+ digits are ignored.
+priv fn in_separated_phone(t: str, s: u64, e: u64) -> bool {
+    let n = std.text.len(t)
+    let lo = s
+    while lo > 0 {
+        let b = t.byte(lo - 1)
+        if is_digit(b) || b == 45 || b == 32 { lo -= 1 } else { break }
+    }
+    let hi = e
+    while hi < n {
+        let b = t.byte(hi)
+        if is_digit(b) || b == 45 || b == 32 { hi += 1 } else { break }
+    }
+    let digits: i32 = 0
+    let first: u8 = 0
+    let group: i32 = 0
+    let max_group: i32 = 0
+    let i = lo
+    while i < hi {
+        let b = t.byte(i)
+        if is_digit(b) {
+            if digits == 0 { first = b }
+            digits += 1
+            group += 1
+            if group > max_group { max_group = group }
+        } else {
+            group = 0
+        }
+        i += 1
+    }
+    digits == 11 && first == 49 && max_group <= 5
+}
+
+priv fn candidate_ok(t: str, s: u64, e: u64) -> bool {
+    let n = std.text.len(t)
+    if s > 0 {
+        let pb = t.byte(s - 1)
+        // ':' is a time separator only when it sits between digits (13:00); a colon after
+        // a keyword ("OTP:482913") is a normal label separator.
+        if pb == 58 && s >= 2 && is_digit(t.byte(s - 2)) { return false }
+        if pb == 45 || pb == 47 { return false } // '-' '/' date segment
+        if pb == 46 { return false } // '.' decimal
+        if prev_is_currency(t, s) { return false }
+    }
+    if e < n {
+        let nb = t.byte(e)
+        if nb == 58 && e + 1 < n && is_digit(t.byte(e + 1)) { return false } // 13:00
+        if nb == 45 || nb == 47 { return false } // '-' '/' date segment
+        if nb == 46 && e + 1 < n && is_digit(t.byte(e + 1)) { return false } // 12.34
+    }
+    if in_separated_phone(t, s, e) { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// public API
+// ---------------------------------------------------------------------------
+
+// Extract the most likely login/verification code from `text`; "" when nothing is
+// trustworthy. Whole-string 6-digit input is accepted without context; otherwise a
+// context keyword and negative filters are required.
+pub fn find_code(text: str) -> str {
+    let trimmed = std.text.trim(text)
+    let tn = std.text.len(trimmed)
+    if tn == BARE_DIGITS && all_digits(trimmed) {
+        return trimmed.clone()
+    }
+    let n = std.text.len(text)
+    if n < MIN_DIGITS { return "" }
+    let best = ""
+    let best_dist: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        if !is_digit(text.byte(i)) {
+            i += 1
+        } else {
+            let s = i
+            let e = i
+            while e < n && is_digit(text.byte(e)) { e += 1 }
+            i = e
+            let run_len = e - s
+            if run_len >= MIN_DIGITS && run_len <= MAX_DIGITS {
+                if candidate_ok(text, s, e) {
+                    let d = keyword_dist(text, s, e)
+                    if d >= 0 && (best_dist < 0 || d <= best_dist) {
+                        best_dist = d
+                        best = text[s..e].clone()
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "chinese sms login verification code" {
+    assert find_code("【Tidebar】您的登录验证码为 482913，5分钟内有效。") == "482913"
+    assert find_code("验证码：1234") == "1234"
+    assert find_code("校验码 5678，请勿泄露") == "5678"
+    assert find_code("动态码是647382") == "647382"
+    assert find_code("登录码 9021") == "9021"
+    assert find_code("安全码 8848") == "8848"
+    assert find_code("确认码为 2468") == "2468"
+}
+
+test "chinese dynamic password keywords anchor too" {
+    assert find_code("动态密码 482913") == "482913"
+    assert find_code("一次性密码：778899") == "778899"
+    assert find_code("短信验证码482913") == "482913"
+}
+
+test "english email verification code" {
+    assert find_code("Your verification code is 482913. It expires in 10 minutes.") == "482913"
+    assert find_code("Verify code: 7788") == "7788"
+    assert find_code("Security code 551234") == "551234"
+    assert find_code("Your OTP is 908172") == "908172"
+    assert find_code("OTP:482913") == "482913"
+    assert find_code("Your passcode is 4321") == "4321"
+}
+
+test "english keyword matching is case insensitive" {
+    assert find_code("VERIFICATION CODE: 482913") == "482913"
+    assert find_code("Your oTp is 908172") == "908172"
+    assert find_code("Code: 482913") == "482913"
+    assert find_code("Login Code - 551234") == "551234"
+    assert find_code("Auth code 8877") == "8877"
+}
+
+test "keyword immediately followed by code without separator" {
+    assert find_code("验证码482913") == "482913"
+    assert find_code("OTP482913") == "482913"
+    assert find_code("code:123456") == "123456"
+    assert find_code("login code482913") == "482913"
+}
+
+test "bare six digit string is accepted without keyword" {
+    assert find_code("482913") == "482913"
+    assert find_code("  482913 \n") == "482913"
+    assert find_code("048291") == "048291"
+}
+
+test "bare four and five digit numbers are rejected without keyword" {
+    assert find_code("2026") == ""
+    assert find_code("1234") == ""
+    assert find_code("12345") == ""
+    assert find_code(" 1234 ") == ""
+    assert find_code("收到 1234 条消息") == ""
+}
+
+test "bare seven and eight digit numbers are rejected without keyword" {
+    assert find_code("4829130") == ""
+    assert find_code("12345678") == ""
+    assert find_code("订单 482913 已发货") == ""
+}
+
+test "empty and digitless input yields empty" {
+    assert find_code("") == ""
+    assert find_code("   \n\t ") == ""
+    assert find_code("您的验证码已发送") == ""
+    assert find_code("no digits here") == ""
+}
+
+test "date with dashes is never mistaken for a code" {
+    assert find_code("您的验证码将于 2026-12-29 过期") == ""
+    assert find_code("验证码有效期至 2026-12-29") == ""
+    assert find_code("验证码 2026-12-29") == ""
+    assert find_code("2026-12-29 验证码 482913") == "482913"
+}
+
+test "date with slashes is never mistaken for a code" {
+    assert find_code("验证码有效期 2026/12/29") == ""
+    assert find_code("验证码 12/29") == ""
+}
+
+test "times with colons are never mistaken for a code" {
+    assert find_code("验证码发送时间 13:00") == ""
+    assert find_code("验证码 12:30") == ""
+    assert find_code("验证码 13:00:25 已发送") == ""
+    assert find_code("13:00 登录验证码 482913") == "482913"
+}
+
+test "phone numbers are rejected with and without keyword" {
+    assert find_code("手机号 10000000000") == ""
+    assert find_code("验证码发送至 10000000000") == ""
+    assert find_code("验证码 10000000000") == ""
+    assert find_code("手机号 10000000000 验证码 482913") == "482913"
+    assert find_code("手机号 100-0000-0000 验证码 482913") == "482913"
+    assert find_code("验证码发送至 100-0000-0000") == ""
+    assert find_code("验证码发送至 100 0000 0000") == ""
+}
+
+test "amounts and decimals are rejected" {
+    assert find_code("余额 ¥6,800") == ""
+    assert find_code("验证码扣费 ￥6800") == ""
+    assert find_code("验证码 $1234") == ""
+    assert find_code("验证码 ¥482913") == ""
+    assert find_code("金额 12.34 验证码 482913") == "482913"
+    assert find_code("验证码 48.2913") == ""
+    assert find_code("验证码 482913.99") == ""
+    assert find_code("验证码.482913") == ""
+}
+
+test "long digit runs are never truncated into a code" {
+    assert find_code("验证码 2026122900012345") == ""
+    assert find_code("订单号 2026122900012345 验证码 482913") == "482913"
+    assert find_code("身份证 110101199001011234") == ""
+    assert find_code("验证码 123456789") == ""
+    assert find_code("订单 482913 验证码 482913") == "482913"
+}
+
+test "nearest keyword candidate wins" {
+    assert find_code("验证码 1111，订单号 482913") == "1111"
+    assert find_code("旧验证码 482913，新验证码 778899") == "778899"
+    assert find_code("482913 是旧验证码，新验证码 778899") == "778899"
+}
+
+test "equal distance candidates pick the later one" {
+    assert find_code("482913 验证码 778899") == "778899"
+    assert find_code("验证码 482913 1111 778899") == "482913"
+}
+
+test "same sentence anchor reaches past 40 bytes" {
+    let s = "Here is your verification code and this sentence keeps going with many extra words before the number finally appears 482913"
+    assert find_code(s) == "482913"
+}
+
+test "sentence boundary blocks far unanchored digits" {
+    let s = "Verification code. This is a separate and very long sentence with plenty of padding words that pushes the number far away 482913"
+    assert find_code(s) == ""
+}
+
+test "cjk sentence terminator blocks far unanchored digits" {
+    let s = "验证码已过期。这是一段很长的说明文字用来凑足超过四十个字节的距离从而让后面的数字不再被同一句话锚定 482913"
+    assert find_code(s) == ""
+}
+
+test "cjk punctuation around code is accepted" {
+    assert find_code("验证码（482913）") == "482913"
+    assert find_code("【验证码】482913，请查收。") == "482913"
+    assert find_code("验证码：482913。") == "482913"
+}
+
+test "trailing sentence period after english code is accepted" {
+    assert find_code("Your code is 482913.") == "482913"
+    assert find_code("Use OTP 482913!") == "482913"
+    assert find_code("Code 482913?") == "482913"
+}
+
+test "utf8 text around code stays intact" {
+    let t = "尊敬的用户，您的账户正在新设备登录，验证码为482913，5分钟内有效。请勿转发。"
+    assert find_code(t) == "482913"
+    let u = "您的校验码是 9021，请尽快使用"
+    assert find_code(u) == "9021"
+    assert find_code("验证码字母穿插 12ab34 不识别") == ""
+}
+
+test "word boundary avoids barcode and postcode false anchors" {
+    assert find_code("barcode 482913") == ""
+    assert find_code("postcode 1234") == ""
+    assert find_code("decode 12345") == ""
+    assert find_code("verification codes: 482913") == "482913"
+}
+
+test "long code with keyword accepted eight digits and seven digits" {
+    assert find_code("验证码 12345678") == "12345678"
+    assert find_code("OTP 1234567") == "1234567"
+}
+
+test "dedup suppresses same code within ten minutes" {
+    let d = new_dedup()
+    assert should_push(mut d, "482913", 100)
+    assert !should_push(mut d, "482913", 100)
+    assert !should_push(mut d, "482913", 109)
+    assert should_push(mut d, "482913", 110)
+    assert !should_push(mut d, "482913", 111)
+    assert d.last_min == 110
+}
+
+test "dedup lets different codes and empty codes behave correctly" {
+    let d = new_dedup()
+    assert !should_push(mut d, "", 5)
+    assert d.last_code == ""
+    assert should_push(mut d, "111111", 5)
+    assert should_push(mut d, "222222", 5)
+    assert should_push(mut d, "111111", 5)
+    assert d.last_code == "111111"
+    assert !should_push(mut d, "111111", 14)
+    assert should_push(mut d, "111111", 15)
+}
+
+test "should_push handles backwards clock without suppressing" {
+    let d = new_dedup()
+    assert should_push(mut d, "482913", 100)
+    assert should_push(mut d, "482913", 90)
+    assert d.last_min == 90
+}
+
+test "format_spaced groups six digits and leaves others alone" {
+    assert format_spaced("482913") == "482 913"
+    assert format_spaced("123456") == "123 456"
+    assert format_spaced("1234") == "1234"
+    assert format_spaced("12345678") == "12345678"
+    assert format_spaced("") == ""
+}
+
+test "copy_payload returns the raw original code" {
+    assert copy_payload("482913") == "482913"
+    assert copy_payload(" 482913 ") == " 482913 "
+    assert copy_payload("") == ""
+}
+
+test "find_code followed by format_spaced and copy_payload end to end" {
+    let text = "【Tidebar】您的登录验证码为 482913，请勿泄露。"
+    let code = find_code(text)
+    assert code == "482913"
+    assert format_spaced(code) == "482 913"
+    assert copy_payload(code) == "482913"
+}
