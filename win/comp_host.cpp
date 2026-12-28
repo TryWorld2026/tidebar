@@ -181,7 +181,7 @@ bool g_bar_visible = true;
 // 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
 // 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05),
 // 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow).
-int g_menu_state[16] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1};
+int g_menu_state[21] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1759,7 +1759,8 @@ __declspec(dllexport) int32_t tb_prompt_hex_color(int32_t initial) { return tben
 __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
                                              int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
                                              int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap,
-                                             int32_t motion, int32_t speed, int32_t accent, int32_t accent_hex) {
+                                             int32_t motion, int32_t speed, int32_t accent, int32_t accent_hex,
+                                             int32_t pal0, int32_t pal1, int32_t pal2, int32_t pal3, int32_t pal4) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1776,6 +1777,11 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[13] = speed;
     g_menu_state[14] = accent;
     g_menu_state[15] = accent_hex;
+    g_menu_state[16] = pal0;
+    g_menu_state[17] = pal1;
+    g_menu_state[18] = pal2;
+    g_menu_state[19] = pal3;
+    g_menu_state[20] = pal4;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1909,6 +1915,19 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         for (const auto& pl : pals) {
             bool on = pl.id == 240 ? (amode == 1 || (amode == 4 && ahex == 0x6366F1)) : (amode == 4 && ahex == static_cast<int>(pl.rgb));
             AppendMenuW(mac, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), pl.id, pl.name);
+        }
+        // F-04 ⑧: up to five dominant wallpaper colours (0 = no sample available).
+        AppendMenuW(mac, MF_SEPARATOR, 0, nullptr);
+        for (int i = 0; i < 5; ++i) {
+            int col = g_menu_state[16 + i] & 0xFFFFFF;
+            wchar_t lb[64]{};
+            if (col != 0) {
+                swprintf(lb, 64, L"壁纸主色 %d（#%06X）", i + 1, static_cast<unsigned>(col));
+            } else {
+                swprintf(lb, 64, L"壁纸主色 %d（无采样）", i + 1);
+            }
+            bool won = amode == 5 && col != 0 && ahex == col;
+            AppendMenuW(mac, MF_STRING | (won ? MF_CHECKED : MF_UNCHECKED) | (col == 0 ? MF_GRAYED : 0), 250 + i, lb);
         }
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mac), L"强调色");
     }

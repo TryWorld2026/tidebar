@@ -19,6 +19,9 @@
 1h. Runs tools/verify-accent.py (F-04 accent sources: palette presets, follow-Windows DWM colour,
    wallpaper-derived accent, full-screen eyedropper pick, custom hex dialog with validation/cancel,
    settings.json hot-reload, restart persistence, and CLI overrides that leave the file untouched).
+1i. Runs tools/verify-palette.py (F-04 wallpaper palette: five 壁纸主色 swatches ordered by
+   population and matching an independent Python port, pick persists accent=5 + raw hex, badge hue
+   follows vivid(swatch), restart + preset + hot-reload switching).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -294,6 +297,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-accent.log").write_text(acc_log, encoding="utf-8")
     record_run("tools/verify-accent.py", acc_rc, "M0", "docs/verify/m0/verify-accent.log")
     record("verify_accent_regression", acc_rc == 0, f"exit={acc_rc}")
+
+    # 1i. verify-palette.py
+    pal_rc, pal_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-palette.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        pal_rc = p.returncode
+        pal_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        pal_log = repr(exc)
+    (VERIFY_DIR / "verify-palette.log").write_text(pal_log, encoding="utf-8")
+    record_run("tools/verify-palette.py", pal_rc, "M0", "docs/verify/m0/verify-palette.log")
+    record("verify_palette_regression", pal_rc == 0, f"exit={pal_rc}")
 
     # 2. License check
     try:
