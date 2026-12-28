@@ -1,0 +1,610 @@
+namespace tidebar.ai_remind
+
+// PRD-ID: F-01, F-02
+// Pure reminder state for AI plan limits:
+//   * per-account alert state (independent for every account key);
+//   * warns once when usage reaches a high threshold (default 85%), escalates once to
+//     exhausted (default 100%), re-arms only after usage falls back, and emits one
+//     "recovered" notice when a previously alerted window resets below 75%;
+//   * a configurable minimum interval (default 60 s) throttles alerts;
+//   * multi-account update helper with stable FNV-1a 32-bit account keys;
+//   * Chinese notification copy (title, body) for the local pill / local toast.
+//
+// No extern service / no I/O / no GUI here. The host feeds already-parsed account usage
+// values (five_pct / week_pct from tidebar.ai_usage.AccountUsage); this module never reads
+// files or the network and never sends a Windows notification.
+
+// Action / event codes returned by check / update_all.
+pub const ACT_NONE: i32 = 0
+pub const ACT_WARN: i32 = 1      // usage reached the warning threshold (once per window)
+pub const ACT_EXHAUSTED: i32 = 2 // usage reached the exhausted threshold (once, higher priority)
+pub const ACT_RECOVER: i32 = 3   // a previously alerted window reset below the recover threshold
+
+// Default thresholds (percent of used quota).
+pub const WARN_PCT: i32 = 85
+pub const RECOVER_PCT: i32 = 75
+pub const EXHAUSTED_PCT: i32 = 100
+pub const EXHAUSTED_REARM_PCT: i32 = 90
+pub const DEFAULT_MIN_INTERVAL_MS: i64 = 60 * 1000
+
+// Per-account alert state (all scalar -> Copy; store many in a Vec<AcctAlert>).
+@derive(Copy) pub struct AcctAlert {
+    acct_key: u32            // stable FNV-1a hash of the account label (acct_key_of)
+    used_warn_armed: bool    // true while a warn/exhausted alert may fire again
+    exhausted_armed: bool    // true while an exhausted alert may fire again
+    recover_armed: bool      // true after a warn/exhausted -> a fall below rec_pct emits recover
+    last_warn_ms: i64        // timestamp of the last emitted alert (any kind), -1 = never
+}
+
+pub fn alert_new(acct_key: u32) -> AcctAlert {
+    AcctAlert {
+        acct_key: acct_key,
+        used_warn_armed: true,
+        exhausted_armed: true,
+        recover_armed: false,
+        last_warn_ms: -1,
+    }
+}
+
+// Stable FNV-1a 32-bit hash of a UTF-8 account label ("Claude Code · work" etc).
+// Known vectors: "" -> 0x811C9DC5, "a" -> 0xE40C292C, "foobar" -> 0xBF9CF968.
+pub fn acct_key_of(label: str) -> u32 {
+    let h: u64 = 2166136261
+    let n = std.text.len(label)
+    let i: u64 = 0
+    while i < n {
+        h = std.u64.wrapping_mul(h ^ std.text.byte(label, i).to_u64(), 16777619)
+        h = h & 0xFFFFFFFF
+        i += 1
+    }
+    h.to_u32()
+}
+
+// Last-alert throttle consistent with focus_link.once_reminder_due: never alerted (-1)
+// is due; a backwards clock is not; non-positive interval is always due; otherwise at
+// least `min_interval_ms` must have elapsed.
+pub fn alert_due(last_ms: i64, now_ms: i64, min_interval_ms: i64) -> bool {
+    if last_ms < 0 { return true }
+    if now_ms < last_ms { return false }
+    if min_interval_ms <= 0 { return true }
+    now_ms - last_ms >= min_interval_ms
+}
+
+// Effective used pct across the 5-hour and weekly windows: the more urgent (larger) one.
+// A negative value means "no data" for that window: week_pct < 0 ignores the weekly window,
+// five_pct < 0 ignores the 5h window; both absent -> -1 (no alert).
+pub fn effective_pct(five_pct: i32, week_pct: i32) -> i32 {
+    if five_pct < 0 && week_pct < 0 { return -1 }
+    if five_pct < 0 { return week_pct }
+    if week_pct < 0 { return five_pct }
+    if five_pct >= week_pct { five_pct } else { week_pct }
+}
+
+fn clamp_pct(v: i32, fb: i32) -> i32 {
+    if v < 0 { fb } else if v > 200 { 200 } else { v }
+}
+
+// Core transition with fully explicit thresholds and throttle interval.
+//   * Low zone: `pct < EXHAUSTED_REARM_PCT(90)` re-arms exhausted; `pct < rec_pct` emits
+//     ACT_RECOVER once if a prior warn/exhausted set `recover_armed`, then re-arms all;
+//     otherwise it merely re-arms (a normal usage drop without a prior alert stays silent).
+//   * High zone: `pct >= exhausted_pct` fires ACT_EXHAUSTED once (and suppresses warn; an
+//     already-exhausted window never downgrades to warn); else `pct >= warn_pct` fires
+//     ACT_WARN once.
+//   * Throttle: every alert kind requires alert_due(last_warn_ms, now_ms, min_interval_ms);
+//     a throttled attempt leaves the armed flags intact so the alert can still fire once
+//     the interval passes while the condition persists.
+pub fn check_one_cfg(mut st: AcctAlert, five_pct: i32, week_pct: i32, now_ms: i64,
+                     warn_pct: i32, rec_pct: i32, exhausted_pct: i32, min_interval_ms: i64) -> i32 {
+    let pct = effective_pct(five_pct, week_pct)
+    if pct < 0 { return ACT_NONE }
+
+    let mut_wp = clamp_pct(warn_pct, WARN_PCT)
+    let mut_rp = clamp_pct(rec_pct, RECOVER_PCT)
+    let mut_ep = clamp_pct(exhausted_pct, EXHAUSTED_PCT)
+    if mut_rp >= mut_wp { mut_rp = if mut_wp > 0 { mut_wp - 1 } else { 0 } }
+    if mut_ep < mut_wp { mut_ep = mut_wp }
+
+    // ---- low zone: re-arm + one-shot recovery notice ----
+    if pct < EXHAUSTED_REARM_PCT { st.exhausted_armed = true }
+    if pct < mut_rp {
+        if st.recover_armed {
+            if !alert_due(st.last_warn_ms, now_ms, min_interval_ms) { return ACT_NONE }
+            st.used_warn_armed = true
+            st.exhausted_armed = true
+            st.recover_armed = false
+            st.last_warn_ms = now_ms
+            return ACT_RECOVER
+        }
+        st.used_warn_armed = true
+        st.exhausted_armed = true
+        return ACT_NONE
+    }
+
+    // ---- high zone: exhausted (2) > warn (1); never downgrade after exhausted ----
+    if pct >= mut_ep {
+        if st.exhausted_armed {
+            if !alert_due(st.last_warn_ms, now_ms, min_interval_ms) { return ACT_NONE }
+            st.exhausted_armed = false
+            st.used_warn_armed = false
+            st.recover_armed = true
+            st.last_warn_ms = now_ms
+            return ACT_EXHAUSTED
+        }
+        return ACT_NONE
+    }
+    if pct >= mut_wp && st.used_warn_armed {
+        if !alert_due(st.last_warn_ms, now_ms, min_interval_ms) { return ACT_NONE }
+        st.used_warn_armed = false
+        st.recover_armed = true
+        st.last_warn_ms = now_ms
+        return ACT_WARN
+    }
+    ACT_NONE
+}
+
+// Default thresholds (85 warn / 75 recover / 100 exhausted) + 60 s throttle.
+pub fn check(mut st: AcctAlert, five_pct: i32, week_pct: i32, now_ms: i64) -> i32 {
+    check_with_cfg(mut st, five_pct, week_pct, now_ms, WARN_PCT, RECOVER_PCT)
+}
+
+// Custom warn / recover thresholds (exhausted stays 100, throttle stays 60 s).
+pub fn check_with_cfg(mut st: AcctAlert, five_pct: i32, week_pct: i32, now_ms: i64,
+                      warn_pct: i32, rec_pct: i32) -> i32 {
+    check_one_cfg(mut st, five_pct, week_pct, now_ms, warn_pct, rec_pct, EXHAUSTED_PCT, DEFAULT_MIN_INTERVAL_MS)
+}
+
+// Named alias of check_with_cfg (same signature as the PRD task text).
+pub fn check_one(mut st: AcctAlert, five_pct: i32, week_pct: i32, now_ms: i64,
+                 warn_pct: i32, rec_pct: i32) -> i32 {
+    check_with_cfg(mut st, five_pct, week_pct, now_ms, warn_pct, rec_pct)
+}
+
+// -------- multi-account parallel management --------
+
+pub fn index_of(states: Vec<AcctAlert>, acct_key: u32) -> i32 {
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].acct_key == acct_key { return i.to_i32() }
+        i += 1
+    }
+    -1
+}
+
+// Updates one state per key in parallel (creates missing states, reuses existing ones;
+// account order is preserved and unrelated states are untouched). Returns the updated
+// states and one action code per key (0/1/2/3). Missing p5/pw entries behave as -1 (no data).
+pub fn update_all_cfg(states: Vec<AcctAlert>, keys: Vec<u32>, p5: Vec<i32>, pw: Vec<i32>,
+                      now_ms: i64, warn_pct: i32, rec_pct: i32) -> (Vec<AcctAlert>, Vec<i32>) {
+    let out_states: Vec<AcctAlert> = Vec.new()
+    let c: u64 = 0
+    while c < states.len() {
+        out_states.push(states[c])
+        c += 1
+    }
+    let events: Vec<i32> = Vec.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let five = if i < p5.len() { p5[i] } else { -1 }
+        let week = if i < pw.len() { pw[i] } else { -1 }
+        let mut_idx: i64 = -1
+        let j: u64 = 0
+        while j < out_states.len() {
+            if out_states[j].acct_key == k {
+                mut_idx = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if mut_idx < 0 {
+            out_states.push(alert_new(k))
+            mut_idx = (out_states.len() - 1).to_i64()
+        }
+        let idx = mut_idx.to_u64()
+        let st = out_states[idx]
+        let ev = check_with_cfg(mut st, five, week, now_ms, warn_pct, rec_pct)
+        out_states[idx] = st
+        events.push(ev)
+        i += 1
+    }
+    (out_states, events)
+}
+
+pub fn update_all(states: Vec<AcctAlert>, keys: Vec<u32>, p5: Vec<i32>, pw: Vec<i32>,
+                  now_ms: i64) -> (Vec<AcctAlert>, Vec<i32>) {
+    update_all_cfg(states, keys, p5, pw, now_ms, WARN_PCT, RECOVER_PCT)
+}
+
+// -------- local notification copy --------
+
+// (title, body) for the local pill / local toast. Unknown kind -> ("", "").
+// Only local in-memory usage numbers are used; never a system notification or network call.
+pub fn alert_text(kind: i32, label: str, pct: i32) -> (str, str) {
+    let l = std.text.trim(label)
+    let who = if std.text.len(l) > 0 { l } else { "AI 账户" }
+    let p = if pct < 0 { 0 } else { pct }
+    if kind == ACT_WARN {
+        return ("AI 额度提醒", "${who} 5 小时/周窗口已用 ${p}%，请留意剩余额度")
+    }
+    if kind == ACT_EXHAUSTED {
+        return ("AI 额度已用尽", "${who} 5 小时/周窗口已用 ${p}%，已用尽或即将耗尽")
+    }
+    if kind == ACT_RECOVER {
+        return ("AI 额度已恢复", "${who} 额度窗口已重置（当前已用 ${p}%），可继续使用")
+    }
+    ("", "")
+}
+
+// ---------- tests ----------
+
+test "ai_remind defaults and fresh account state" {
+    assert WARN_PCT == 85 && RECOVER_PCT == 75
+    assert EXHAUSTED_PCT == 100 && EXHAUSTED_REARM_PCT == 90
+    assert DEFAULT_MIN_INTERVAL_MS == 60000
+    assert ACT_NONE == 0 && ACT_WARN == 1 && ACT_EXHAUSTED == 2 && ACT_RECOVER == 3
+    let s = alert_new(7)
+    assert s.acct_key == 7
+    assert s.used_warn_armed && s.exhausted_armed
+    assert !s.recover_armed
+    assert s.last_warn_ms == -1
+}
+
+test "ai_remind acct_key_of is stable FNV-1a 32-bit" {
+    assert acct_key_of("") == 0x811C9DC5u32
+    assert acct_key_of("a") == 0xE40C292Cu32
+    assert acct_key_of("foobar") == 0xBF9CF968u32
+    assert acct_key_of("Claude Code · work") == acct_key_of("Claude Code · work")
+    assert acct_key_of("Claude Code · work") != acct_key_of("Claude Code · personal")
+    assert acct_key_of("codex") != acct_key_of("Codex")
+    assert acct_key_of("账户 甲") == acct_key_of("账户 甲")
+    assert acct_key_of("账户 甲") != acct_key_of("账户 乙")
+}
+
+test "ai_remind effective_pct picks the more urgent valid window" {
+    assert effective_pct(40, 60) == 60
+    assert effective_pct(70, 30) == 70
+    assert effective_pct(86, -1) == 86
+    assert effective_pct(-1, 91) == 91
+    assert effective_pct(-1, -1) == -1
+    assert effective_pct(-5, -2) == -1
+    assert effective_pct(0, 0) == 0
+    assert effective_pct(120, 40) == 120
+}
+
+test "ai_remind warn threshold boundary 84 vs 85 and one-shot latch" {
+    let s = alert_new(1)
+    assert check(mut s, 84, -1, 1000) == ACT_NONE
+    assert s.used_warn_armed && !s.recover_armed && s.last_warn_ms == -1
+    assert check(mut s, 85, -1, 2000) == ACT_WARN
+    assert !s.used_warn_armed && s.recover_armed
+    assert s.exhausted_armed
+    assert s.last_warn_ms == 2000
+    // Still above the threshold later: no repeated warning (even after the interval).
+    assert check(mut s, 86, 40, 100000) == ACT_NONE
+    assert check(mut s, 99, 60, 200000) == ACT_NONE
+    assert s.last_warn_ms == 2000
+}
+
+test "ai_remind exhausted has priority over warn at 100" {
+    let s = alert_new(2)
+    assert check(mut s, 100, -1, 1000) == ACT_EXHAUSTED
+    assert !s.exhausted_armed && !s.used_warn_armed && s.recover_armed
+    assert s.last_warn_ms == 1000
+    // Staying at/above 100 does not downgrade to warn or repeat.
+    assert check(mut s, 100, 100, 200000) == ACT_NONE
+    assert check(mut s, 110, -1, 300000) == ACT_NONE
+    assert s.last_warn_ms == 1000
+}
+
+test "ai_remind 99 warns then 100 escalates after the throttle window" {
+    let s = alert_new(3)
+    assert check(mut s, 99, -1, 1000) == ACT_WARN
+    // Exhausted within 60 s is throttled, state stays armed for retry.
+    assert check(mut s, 100, -1, 20000) == ACT_NONE
+    assert s.exhausted_armed
+    assert check(mut s, 100, -1, 61000) == ACT_EXHAUSTED
+    assert !s.exhausted_armed && !s.used_warn_armed
+    assert s.last_warn_ms == 61000
+}
+
+test "ai_remind re-arms only after falling below recover threshold" {
+    let s = alert_new(4)
+    assert check(mut s, 86, -1, 1000) == ACT_WARN
+    // 76 is still >= 75: no recover, and still disarmed for warn.
+    assert check(mut s, 76, -1, 100000) == ACT_NONE
+    assert !s.used_warn_armed && s.recover_armed
+    assert s.last_warn_ms == 1000
+    // Below 75: one recover notice, all flags re-armed.
+    assert check(mut s, 74, -1, 200000) == ACT_RECOVER
+    assert s.used_warn_armed && s.exhausted_armed && !s.recover_armed
+    assert s.last_warn_ms == 200000
+    // Repeated recover is impossible without a new alert.
+    assert check(mut s, 60, -1, 400000) == ACT_NONE
+    // A new climb warns again.
+    assert check(mut s, 85, -1, 500000) == ACT_WARN
+    assert s.last_warn_ms == 500000
+}
+
+test "ai_remind normal usage drop without prior alert never emits recover" {
+    let s = alert_new(5)
+    assert check(mut s, 50, -1, 1000) == ACT_NONE
+    assert check(mut s, 20, -1, 100000) == ACT_NONE
+    assert check(mut s, 0, 0, 200000) == ACT_NONE
+    assert !s.recover_armed && s.used_warn_armed && s.exhausted_armed
+    assert s.last_warn_ms == -1
+}
+
+test "ai_remind recovery honours the minimum interval and retries later" {
+    let s = alert_new(6)
+    assert check(mut s, 86, -1, 1000) == ACT_WARN
+    // Drop below 75 only 10 s later: throttled, recover stays pending.
+    assert check(mut s, 70, -1, 11000) == ACT_NONE
+    assert s.recover_armed && !s.used_warn_armed
+    assert s.last_warn_ms == 1000
+    // Exactly 60 s after the warn: recover is delivered and re-arms.
+    assert check(mut s, 70, -1, 61000) == ACT_RECOVER
+    assert !s.recover_armed && s.used_warn_armed && s.exhausted_armed
+    assert s.last_warn_ms == 61000
+}
+
+test "ai_remind exhausted re-arms only below 90" {
+    let s = alert_new(7)
+    assert check(mut s, 100, -1, 1000) == ACT_EXHAUSTED
+    // 90 is not below 90: exhausted stays disarmed and warn does not downgrade.
+    assert check(mut s, 90, -1, 100000) == ACT_NONE
+    assert !s.exhausted_armed
+    assert check(mut s, 100, -1, 200000) == ACT_NONE
+    // 89 re-arms exhausted; a new 100 fires again after the interval.
+    assert check(mut s, 89, -1, 300000) == ACT_NONE
+    assert s.exhausted_armed && !s.used_warn_armed
+    assert check(mut s, 100, -1, 400000) == ACT_EXHAUSTED
+    assert s.last_warn_ms == 400000
+}
+
+test "ai_remind exhausted then 80 re-arms exhausted but waits for <75 to recover" {
+    let s = alert_new(8)
+    assert check(mut s, 100, -1, 1000) == ACT_EXHAUSTED
+    assert check(mut s, 80, -1, 100000) == ACT_NONE
+    assert s.exhausted_armed && !s.used_warn_armed && s.recover_armed
+    assert check(mut s, 100, -1, 200000) == ACT_EXHAUSTED
+    assert check(mut s, 74, -1, 300000) == ACT_RECOVER
+    assert s.used_warn_armed && s.exhausted_armed && !s.recover_armed
+}
+
+test "ai_remind warn then exhausted lifecycle never repeats warn" {
+    let s = alert_new(9)
+    assert check(mut s, 86, -1, 1000) == ACT_WARN
+    assert check(mut s, 100, -1, 70000) == ACT_EXHAUSTED
+    assert !s.used_warn_armed && !s.exhausted_armed && s.recover_armed
+    // Still high: nothing.
+    assert check(mut s, 100, -1, 200000) == ACT_NONE
+    assert check(mut s, 95, -1, 300000) == ACT_NONE
+    // Reset below 75: one recover; then the next cycle warns normally.
+    assert check(mut s, 50, -1, 400000) == ACT_RECOVER
+    assert s.used_warn_armed && s.exhausted_armed && !s.recover_armed
+    assert check(mut s, 86, -1, 500000) == ACT_WARN
+}
+
+test "ai_remind week window absence and weekly max handling" {
+    // Week absent (-1): only the 5h window counts.
+    let a = alert_new(10)
+    assert check(mut a, 86, -1, 1000) == ACT_WARN
+    // 5h absent: only the weekly window counts.
+    let b = alert_new(11)
+    assert check(mut b, -1, 86, 1000) == ACT_WARN
+    // Both absent: no alert at all.
+    let c = alert_new(12)
+    assert check(mut c, -1, -1, 1000) == ACT_NONE
+    assert c.used_warn_armed && !c.recover_armed && c.last_warn_ms == -1
+    // Weekly is higher than 5h: weekly triggers the warning.
+    let d = alert_new(13)
+    assert check(mut d, 40, 90, 1000) == ACT_WARN
+    // Exhausted from weekly only.
+    let e = alert_new(14)
+    assert check(mut e, 10, 100, 1000) == ACT_EXHAUSTED
+}
+
+test "ai_remind custom warn/recover thresholds 70/50" {
+    let s = alert_new(15)
+    assert check_with_cfg(mut s, 69, -1, 1000, 70, 50) == ACT_NONE
+    assert check_with_cfg(mut s, 70, -1, 2000, 70, 50) == ACT_WARN
+    assert check_with_cfg(mut s, 60, -1, 100000, 70, 50) == ACT_NONE
+    assert check_with_cfg(mut s, 50, -1, 200000, 70, 50) == ACT_NONE // 50 is not < 50
+    assert check_with_cfg(mut s, 49, -1, 300000, 70, 50) == ACT_RECOVER
+    assert s.used_warn_armed && s.exhausted_armed && !s.recover_armed
+    assert check_with_cfg(mut s, 70, -1, 400000, 70, 50) == ACT_WARN
+    // check_one alias behaves the same.
+    let s2 = alert_new(16)
+    assert check_one(mut s2, 70, -1, 1000, 70, 50) == ACT_WARN
+}
+
+test "ai_remind custom thresholds are sanitised against bad input" {
+    // Negative thresholds fall back to defaults; recover >= warn is pulled below warn.
+    let a = alert_new(17)
+    assert check_with_cfg(mut a, 84, -1, 1000, -5, -5) == ACT_NONE
+    assert check_with_cfg(mut a, 85, -1, 2000, -5, -5) == ACT_WARN
+    let b = alert_new(18)
+    // warn=70, recover=90 -> recover clamped to 69, so 70 warns and 68 recovers.
+    assert check_with_cfg(mut b, 70, -1, 1000, 70, 90) == ACT_WARN
+    assert check_with_cfg(mut b, 69, -1, 100000, 70, 90) == ACT_NONE
+    assert check_with_cfg(mut b, 68, -1, 200000, 70, 90) == ACT_RECOVER
+}
+
+test "ai_remind minimum interval is configurable via check_one_cfg" {
+    let s = alert_new(19)
+    // 10 s interval: warn, recover, warn again within 10 s is throttled, then allowed.
+    assert check_one_cfg(mut s, 86, -1, 1000, 85, 75, 100, 10000) == ACT_WARN
+    assert check_one_cfg(mut s, 70, -1, 5000, 85, 75, 100, 10000) == ACT_NONE
+    assert check_one_cfg(mut s, 70, -1, 11000, 85, 75, 100, 10000) == ACT_RECOVER
+    assert check_one_cfg(mut s, 86, -1, 15000, 85, 75, 100, 10000) == ACT_NONE
+    assert check_one_cfg(mut s, 86, -1, 21000, 85, 75, 100, 10000) == ACT_WARN
+    // Zero interval disables throttling.
+    let z = alert_new(20)
+    assert check_one_cfg(mut z, 86, -1, 1000, 85, 75, 100, 0) == ACT_WARN
+    assert check_one_cfg(mut z, 70, -1, 1001, 85, 75, 100, 0) == ACT_RECOVER
+    assert check_one_cfg(mut z, 86, -1, 1002, 85, 75, 100, 0) == ACT_WARN
+}
+
+test "ai_remind alert_due helper matches focus_link throttle semantics" {
+    assert alert_due(-1, 1000, 60000)
+    assert !alert_due(1000, 1000, 60000)
+    assert !alert_due(1000, 60999, 60000)
+    assert alert_due(1000, 61000, 60000)
+    assert alert_due(1000, 70000, 60000)
+    assert !alert_due(5000, 4000, 60000)
+    assert alert_due(1000, 1000, 0)
+    assert alert_due(1000, 1000, -5)
+}
+
+test "ai_remind clock rollback keeps pending arming without spamming" {
+    let s = alert_new(21)
+    assert check(mut s, 86, -1, 100000) == ACT_WARN
+    assert s.last_warn_ms == 100000
+    // Clock jumped backwards: no recover, and the pending state is not lost.
+    assert check(mut s, 70, -1, 50000) == ACT_NONE
+    assert s.recover_armed && !s.used_warn_armed
+    assert s.last_warn_ms == 100000
+    assert check(mut s, 70, -1, 160000) == ACT_RECOVER
+}
+
+test "ai_remind update_all runs three accounts independently" {
+    let states: Vec<AcctAlert> = Vec.new()
+    let keys: Vec<u32> = Vec.new()
+    keys.push(acct_key_of("claude-work"))
+    keys.push(acct_key_of("claude-personal"))
+    keys.push(acct_key_of("codex"))
+    let p5: Vec<i32> = Vec.new()
+    p5.push(86)
+    p5.push(20)
+    p5.push(100)
+    let pw: Vec<i32> = Vec.new()
+    pw.push(-1)
+    pw.push(30)
+    pw.push(-1)
+    let (st2, ev) = update_all(states, keys, p5, pw, 1000)
+    assert ev.len() == 3
+    assert ev[0] == ACT_WARN && ev[1] == ACT_NONE && ev[2] == ACT_EXHAUSTED
+    assert st2.len() == 3
+    assert st2[0].acct_key == keys[0] && !st2[0].used_warn_armed && st2[0].exhausted_armed
+    assert st2[1].acct_key == keys[1] && st2[1].used_warn_armed && st2[1].last_warn_ms == -1
+    assert st2[2].acct_key == keys[2] && !st2[2].exhausted_armed && st2[2].last_warn_ms == 1000
+    // Same values again: no repeat alerts.
+    let (st3, ev2) = update_all(st2, keys, p5, pw, 200000)
+    assert ev2[0] == ACT_NONE && ev2[1] == ACT_NONE && ev2[2] == ACT_NONE
+    assert st3.len() == 3
+    // Only account 0 recovers; account 2 still exhausted; account 1 never alerted.
+    let p5b: Vec<i32> = Vec.new()
+    p5b.push(60)
+    p5b.push(20)
+    p5b.push(80)
+    let (st4, ev3) = update_all(st3, keys, p5b, pw, 300000)
+    assert ev3[0] == ACT_RECOVER && ev3[1] == ACT_NONE && ev3[2] == ACT_NONE
+    assert st4[0].used_warn_armed && st4[0].exhausted_armed
+    assert st4[2].exhausted_armed && st4[2].recover_armed && !st4[2].used_warn_armed
+    assert st4[1].last_warn_ms == -1
+}
+
+test "ai_remind update_all reuses existing states and preserves order" {
+    let states: Vec<AcctAlert> = Vec.new()
+    states.push(alert_new(42))
+    let keys: Vec<u32> = Vec.new()
+    keys.push(7)
+    keys.push(42)
+    let p5: Vec<i32> = Vec.new()
+    p5.push(86)
+    p5.push(20)
+    let pw: Vec<i32> = Vec.new()
+    pw.push(-1)
+    pw.push(-1)
+    let (st2, ev) = update_all(states, keys, p5, pw, 1000)
+    assert ev[0] == ACT_WARN && ev[1] == ACT_NONE
+    assert st2.len() == 2
+    assert st2[0].acct_key == 42 && st2[0].last_warn_ms == -1
+    assert st2[1].acct_key == 7 && st2[1].last_warn_ms == 1000
+    assert index_of(st2, 7) == 1 && index_of(st2, 42) == 0 && index_of(st2, 99) == -1
+}
+
+test "ai_remind update_all handles empty and ragged inputs" {
+    let (s0, e0) = update_all(Vec.new(), Vec.new(), Vec.new(), Vec.new(), 1000)
+    assert s0.len() == 0 && e0.len() == 0
+    // Shorter p5/pw arrays behave as missing windows (-1).
+    let keys: Vec<u32> = Vec.new()
+    keys.push(1)
+    keys.push(2)
+    let p5: Vec<i32> = Vec.new()
+    p5.push(86)
+    let pw: Vec<i32> = Vec.new()
+    let (st, ev) = update_all(Vec.new(), keys, p5, pw, 1000)
+    assert ev[0] == ACT_WARN && ev[1] == ACT_NONE
+    assert st.len() == 2
+    // Duplicate keys in one batch update the same state; second call sees disarmed state.
+    let dkeys: Vec<u32> = Vec.new()
+    dkeys.push(5)
+    dkeys.push(5)
+    let dp5: Vec<i32> = Vec.new()
+    dp5.push(86)
+    dp5.push(86)
+    let dpw: Vec<i32> = Vec.new()
+    dpw.push(-1)
+    dpw.push(-1)
+    let (dst, dev) = update_all(Vec.new(), dkeys, dp5, dpw, 1000)
+    assert dst.len() == 1
+    assert dev[0] == ACT_WARN && dev[1] == ACT_NONE
+}
+
+test "ai_remind update_all supports custom thresholds" {
+    let keys: Vec<u32> = Vec.new()
+    keys.push(acct_key_of("acct"))
+    let p5: Vec<i32> = Vec.new()
+    p5.push(72)
+    let pw: Vec<i32> = Vec.new()
+    pw.push(-1)
+    let (st, ev) = update_all_cfg(Vec.new(), keys, p5, pw, 1000, 70, 50)
+    assert ev[0] == ACT_WARN
+    assert !st[0].used_warn_armed && st[0].last_warn_ms == 1000
+}
+
+test "ai_remind alert_text covers warn exhausted recovered and unknown kinds" {
+    let (t1, b1) = alert_text(ACT_WARN, "Claude Code · work", 86)
+    assert t1 == "AI 额度提醒"
+    assert std.text.contains(b1, "Claude Code · work")
+    assert std.text.contains(b1, "86%")
+    assert std.text.contains(b1, "已用")
+    let (t2, b2) = alert_text(ACT_EXHAUSTED, "Codex", 100)
+    assert t2 == "AI 额度已用尽"
+    assert std.text.contains(b2, "Codex") && std.text.contains(b2, "100%")
+    assert t2 != t1
+    let (t3, b3) = alert_text(ACT_RECOVER, "T3 Code", 10)
+    assert t3 == "AI 额度已恢复"
+    assert std.text.contains(b3, "T3 Code") && std.text.contains(b3, "已重置")
+    assert std.text.contains(b3, "10%")
+    let (t4, b4) = alert_text(ACT_NONE, "x", 50)
+    assert t4 == "" && b4 == ""
+    let (t5, b5) = alert_text(99, "x", 50)
+    assert t5 == "" && b5 == ""
+    // Empty / whitespace labels fall back to a generic local label.
+    let (t6, b6) = alert_text(ACT_WARN, "   ", 86)
+    assert t6 == "AI 额度提醒"
+    assert std.text.contains(b6, "AI 账户")
+    let (_, b7) = alert_text(ACT_RECOVER, "", -5)
+    assert std.text.contains(b7, "0%")
+}
+
+test "ai_remind full multi-cycle lifecycle" {
+    let s = alert_new(77)
+    // Cycle 1: warn at 86, no spam, recover at 70, re-arm.
+    assert check(mut s, 86, 40, 1000) == ACT_WARN
+    assert check(mut s, 90, 40, 100000) == ACT_NONE
+    assert check(mut s, 70, 20, 200000) == ACT_RECOVER
+    // Cycle 2: warn again, escalate to exhausted, recover, then warn once more.
+    assert check(mut s, 85, 30, 300000) == ACT_WARN
+    assert check(mut s, 100, 50, 400000) == ACT_EXHAUSTED
+    assert check(mut s, 100, 50, 500000) == ACT_NONE
+    assert check(mut s, 60, 30, 600000) == ACT_RECOVER
+    assert check(mut s, 88, -1, 700000) == ACT_WARN
+    // Exhausted re-arm path: drop to 89 then hit 100 again after the interval.
+    assert check(mut s, 89, -1, 800000) == ACT_NONE
+    assert check(mut s, 100, -1, 900000) == ACT_EXHAUSTED
+    assert s.recover_armed && !s.exhausted_armed && !s.used_warn_armed
+}
