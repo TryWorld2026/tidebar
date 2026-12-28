@@ -1,0 +1,936 @@
+namespace tidebar.steam_dock
+
+// PRD-ID: A-08 (Steam game discovery + dock integration + fullscreen-game avoidance)
+// Pure model over tidebar.steam's VDF/appmanifest parsers:
+//   * merge_games / library_roots   — pure VDF + manifest text merge with appid dedupe
+//   * launch_uri / uninstall_uri    — steam://rungameid/<id> / steam://uninstall/<id>
+//   * game_for_window / is_game_window / should_auto_hide_bar — fullscreen-game avoidance
+//     heuristic (browsers / notepad / steam.exe are never games; heuristic exe stems only
+//     count when an installed game matches by title or VDF exe/install_dir)
+//   * steam_uninstall_plan / steam_apps — bridge into tidebar.shortcuts' uninstall matcher
+//   * menu_cmd / appid_for_cmd / menu_names_text — Dock "游戏" submenu cmd 360..459
+//   * scan_installed_games  — thin std.sys.Fs wrapper (only this function touches disk;
+//     tests never call it)
+// All state/IO is read-only; nothing launches or uninstalls anything.
+
+pub const CMD_STEAM_BASE: i32 = 360
+pub const CMD_STEAM_MAX: i32 = 459
+pub const MAX_MENU_GAMES: i32 = 100
+pub const SCAN_INTERVAL_MS: i32 = 60000
+
+// One installed Steam game. `install_dir` is the ACF `installdir` folder name.
+// `library_index` is the index into libraryfolders.vdf libraries (-1 when the appid is
+// not listed in any library block, e.g. after a pure merge or a legacy VDF).
+pub struct Game {
+    appid: i32
+    name: str
+    install_dir: str
+    size_gb: i32
+    size_mb: i64
+    library_index: i32
+}
+
+// ---------- byte / text helpers ----------
+
+fn ascii_lower_byte(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn i32_str(v: i32) -> str {
+    let out = ""
+    let a = v
+    if v < 0 {
+        out.push("-")
+        a = -v
+    }
+    std.text.push_i64(mut out, a.to_i64())
+    out
+}
+
+fn sub(s: str, a: u64, b: u64) -> str {
+    let n = std.text.len(s)
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else if b < lo { lo } else { b }
+    let bs = Vec.new<u8>()
+    let i = lo
+    while i < hi {
+        bs.push(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bs)
+}
+
+// ASCII lowercase, preserving all other UTF-8 bytes (CJK safe).
+fn lower_copy(s: str) -> str {
+    let n = std.text.len(s)
+    let bs = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 { bs.push(b + 32) } else { bs.push(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(bs)
+}
+
+fn collapse_ws(s: str) -> str {
+    let b = std.text.Builder.new()
+    let started = false
+    let gap = false
+    for ch in std.text.chars(s) {
+        let c = ch.to_i32()
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started { gap = true }
+        } else {
+            if gap {
+                b.push_scalar(32)
+                gap = false
+            }
+            b.push_scalar(ch)
+            started = true
+        }
+    }
+    b.finish()
+}
+
+fn normalize_title(s: str) -> str {
+    collapse_ws(lower_copy(std.text.trim(s)))
+}
+
+fn contains_ci(hay: str, needle: str) -> bool {
+    let hn = std.text.len(hay)
+    let nn = std.text.len(needle)
+    if nn == 0 { return true }
+    if hn < nn { return false }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let eq = true
+        let j: u64 = 0
+        while j < nn && eq {
+            let a = ascii_lower_byte(std.text.byte(hay, i + j).to_i32())
+            let b = ascii_lower_byte(std.text.byte(needle, j).to_i32())
+            if a != b { eq = false }
+            j += 1
+        }
+        if eq { return true }
+        i += 1
+    }
+    false
+}
+
+fn str_less_ci(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    let m = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < m {
+        let ca = ascii_lower_byte(std.text.byte(a, i).to_i32())
+        let cb = ascii_lower_byte(std.text.byte(b, i).to_i32())
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    na < nb
+}
+
+// ---------- conversions ----------
+
+pub fn size_gb_of(size_mb: i64) -> i32 {
+    if size_mb <= 0 { return 0 }
+    let gb = (size_mb + 512) / 1024
+    if gb > 2000000 { 2000000 } else { gb.to_i32() }
+}
+
+pub fn game_from_steam(g: tidebar.steam.SteamGame, library_index: i32) -> Game {
+    Game {
+        appid: g.appid,
+        name: g.name.clone(),
+        install_dir: g.installdir.clone(),
+        size_gb: size_gb_of(g.size_mb),
+        size_mb: g.size_mb,
+        library_index: library_index,
+    }
+}
+
+pub fn to_steam_game(g: Game) -> tidebar.steam.SteamGame {
+    tidebar.steam.SteamGame {
+        appid: g.appid,
+        name: g.name.clone(),
+        installdir: g.install_dir.clone(),
+        size_mb: g.size_mb,
+    }
+}
+
+fn clone_game(g: Game) -> Game {
+    Game {
+        appid: g.appid,
+        name: g.name.clone(),
+        install_dir: g.install_dir.clone(),
+        size_gb: g.size_gb,
+        size_mb: g.size_mb,
+        library_index: g.library_index,
+    }
+}
+
+// ---------- URI / path / icon helpers ----------
+
+// steam://rungameid/<appid> ("" for non-positive appids).
+pub fn launch_uri(appid: i32) -> str {
+    tidebar.steam.launch_url(appid)
+}
+
+// steam://uninstall/<appid> ("" for non-positive appids). Never executed here.
+pub fn uninstall_uri(appid: i32) -> str {
+    if appid <= 0 { return "" }
+    "steam://uninstall/${i32_str(appid)}"
+}
+
+pub fn game_exe_candidates(lib_path: str, g: Game) -> Vec<str> {
+    tidebar.steam.exe_candidates(lib_path, to_steam_game(g))
+}
+
+pub fn game_icon_candidates(steam_root: str, lib_path: str, g: Game) -> Vec<str> {
+    tidebar.steam.icon_candidates(steam_root, lib_path, to_steam_game(g))
+}
+
+// ---------- VDF + manifest merge ----------
+
+fn library_index_of(libs: Vec<tidebar.steam.SteamLibrary>, appid: i32) -> i32 {
+    let i: u64 = 0
+    while i < libs.len() {
+        let apps_n = libs[i].appids.len()
+        let j: u64 = 0
+        while j < apps_n {
+            if libs[i].appids[j] == appid { return i.to_i32() }
+            j += 1
+        }
+        i += 1
+    }
+    -1
+}
+
+// Library roots declared by libraryfolders.vdf, backslash-normalised.
+pub fn library_roots(libraryfolders_vdf: str) -> Vec<str> {
+    let raw = tidebar.steam.library_paths(libraryfolders_vdf)
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let p = tidebar.steam.normalize_slashes(raw[i].clone())
+        if std.text.len(p) > 0 { out.push(p) }
+        i += 1
+    }
+    out
+}
+
+fn game_less(a: Game, b: Game) -> bool {
+    if str_less_ci(a.name, b.name) { return true }
+    if str_less_ci(b.name, a.name) { return false }
+    a.appid < b.appid
+}
+
+// Ascending by case-insensitive display name, then appid.
+fn sort_games(games: Vec<Game>) -> Vec<Game> {
+    let n = games.len()
+    let used = Vec.filled(n, false)
+    let out: Vec<Game> = Vec.new()
+    let pushed: u64 = 0
+    while pushed < n {
+        let best: i64 = -1
+        let i: u64 = 0
+        while i < n {
+            if !used[i] {
+                if best < 0 {
+                    best = i.to_i64()
+                } else if game_less(games[i], games[best.to_u64()]) {
+                    best = i.to_i64()
+                }
+            }
+            i += 1
+        }
+        if best >= 0 {
+            let bi = best.to_u64()
+            used[bi] = true
+            out.push(clone_game(games[bi]))
+        }
+        pushed += 1
+    }
+    out
+}
+
+// Inserts `g` into `out`, deduping by appid: a duplicate with a larger size_mb replaces
+// the earlier entry; equal/lower sizes keep the first occurrence.
+fn merge_into(mut out: Vec<Game>, g: Game) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].appid == g.appid {
+            if g.size_mb > out[i].size_mb {
+                out[i] = clone_game(g)
+            }
+            return
+        }
+        i += 1
+    }
+    out.push(clone_game(g))
+}
+
+// Pure merge: parse libraryfolders.vdf (for library indices) and every appmanifest text,
+// dedupe by appid (larger SizeOnDisk wins), and sort by name. Malformed inputs are skipped;
+// never touches the disk.
+pub fn merge_games(libraryfolders_vdf: str, appmanifests: Vec<str>) -> Vec<Game> {
+    let libs = tidebar.steam.parse_libraries(libraryfolders_vdf)
+    let parsed = tidebar.steam.parse_games(appmanifests)
+    let out: Vec<Game> = Vec.new()
+    let i: u64 = 0
+    while i < parsed.len() {
+        let sg = parsed[i]
+        let li = library_index_of(libs, sg.appid)
+        let g = game_from_steam(sg, li)
+        merge_into(mut out, g)
+        i += 1
+    }
+    sort_games(out)
+}
+
+// ---------- fullscreen game / avoidance heuristic ----------
+
+pub fn normalize_exe(path: str) -> str {
+    let t = std.text.trim(path)
+    let n = std.text.len(t)
+    if n >= 2 && std.text.byte(t, 0) == 34 && std.text.byte(t, n - 1) == 34 {
+        t = std.text.trim(sub(t, 1, n - 1))
+    }
+    if std.text.len(t) == 0 { return "" }
+    let base = tidebar.steam.exe_basename(t)
+    let low = lower_copy(std.text.trim(base))
+    let m = std.text.len(low)
+    if m > 4 && std.text.ends_with(low, ".exe") {
+        return sub(low, 0, m - 4)
+    }
+    low
+}
+
+// Stems that never represent a game even when the window title mentions a game
+// (browsers, notepad, explorer, terminals, steam.exe itself, ...).
+pub fn is_non_game_exe(stem: str) -> bool {
+    if stem == "chrome" || stem == "msedge" || stem == "edge" || stem == "firefox" { return true }
+    if stem == "brave" || stem == "opera" || stem == "vivaldi" || stem == "iexplore" { return true }
+    if stem == "explorer" || stem == "notepad" || stem == "notepad++" { return true }
+    if stem == "steam" || stem == "steamwebhelper" { return true }
+    if stem == "code" || stem == "cmd" || stem == "powershell" || stem == "pwsh" { return true }
+    if stem == "windowsterminal" || stem == "wt" || stem == "taskmgr" || stem == "regedit" { return true }
+    false
+}
+
+// Exe stems that look game-like but only count with an installed-game match.
+pub fn game_like_stem(stem: str) -> bool {
+    stem == "cs2" || stem == "csgo" || stem == "dota2" || stem == "valorant" || stem == "game"
+}
+
+fn title_has_browser_marker(title: str) -> bool {
+    let t = normalize_title(title)
+    if contains_ci(t, " - google chrome") || contains_ci(t, " - microsoft edge") { return true }
+    if contains_ci(t, " - mozilla firefox") || contains_ci(t, " - brave") { return true }
+    if contains_ci(t, " - opera") || contains_ci(t, " - vivaldi") { return true }
+    false
+}
+
+fn is_title_sep(b: u8) -> bool {
+    b == 45 || b == 58 || b == 40 || b == 91 || b == 124 || b == 47 || b == 44 || b == 46
+        || b == 33 || b == 63 || b == 95
+}
+
+fn starts_with_bytes(t: str, key: str) -> bool {
+    let nk = std.text.len(key)
+    if nk == 0 || std.text.len(t) < nk { return false }
+    let i: u64 = 0
+    while i < nk {
+        if std.text.byte(t, i) != std.text.byte(key, i) { return false }
+        i += 1
+    }
+    true
+}
+
+// t starts with key and the remainder is empty or starts with a separator (after spaces).
+// Rejects "hades ii" against "hades" while accepting "hades", "hades - menu", "hades (64)".
+fn title_key_match(t: str, key: str) -> bool {
+    if t == key { return true }
+    if !starts_with_bytes(t, key) { return false }
+    let nt = std.text.len(t)
+    let nk = std.text.len(key)
+    let i = nk
+    while i < nt && std.text.byte(t, i) == 32 { i += 1 }
+    if i >= nt { return true }
+    is_title_sep(std.text.byte(t, i))
+}
+
+fn title_matches_game(t: str, g: Game) -> bool {
+    if std.text.len(t) == 0 { return false }
+    let gn = normalize_title(g.name)
+    if std.text.len(gn) > 0 && title_key_match(t, gn) { return true }
+    let gi = normalize_title(g.install_dir)
+    if std.text.len(gi) > 0 && title_key_match(t, gi) { return true }
+    false
+}
+
+fn exe_matches_game(stem: str, g: Game) -> bool {
+    let names = tidebar.steam.game_exe_names(to_steam_game(g))
+    let i: u64 = 0
+    while i < names.len() {
+        if normalize_exe(names[i]) == stem { return true }
+        i += 1
+    }
+    false
+}
+
+// Fuzzy exe-stem -> installed game for cs2/csgo/dota2/valorant only ("game" gets none).
+fn heuristic_appid(stem: str, games: Vec<Game>) -> i32 {
+    if stem == "cs2" || stem == "csgo" {
+        let i: u64 = 0
+        while i < games.len() {
+            let g = games[i]
+            if contains_ci(g.name, "counter-strike") || contains_ci(g.install_dir, "counter-strike")
+                || contains_ci(g.install_dir, "cs2") || contains_ci(g.install_dir, "csgo") {
+                return g.appid
+            }
+            i += 1
+        }
+        return 0
+    }
+    if stem == "dota2" {
+        let i: u64 = 0
+        while i < games.len() {
+            let g = games[i]
+            if contains_ci(g.name, "dota") || contains_ci(g.install_dir, "dota") { return g.appid }
+            i += 1
+        }
+        return 0
+    }
+    if stem == "valorant" {
+        let i: u64 = 0
+        while i < games.len() {
+            let g = games[i]
+            if contains_ci(g.name, "valorant") || contains_ci(g.install_dir, "valorant") { return g.appid }
+            i += 1
+        }
+        return 0
+    }
+    0
+}
+
+// Returns the appid of the installed game owning the foreground window, or 0 when the
+// window is not a recognized game. Never classifies browsers / notepad / explorer /
+// steam.exe as games, and heuristic stems (cs2/csgo/dota2/valorant/game) only count when
+// they match an installed game by exe name, window title or install folder.
+pub fn game_for_window(front_title: str, front_exe: str, games: Vec<Game>) -> i32 {
+    let stem = normalize_exe(front_exe)
+    if std.text.len(stem) > 0 && is_non_game_exe(stem) { return 0 }
+    if title_has_browser_marker(front_title) { return 0 }
+
+    // 1) exact VDF-derived exe names (<installdir>.exe / <name>.exe)
+    if std.text.len(stem) > 0 {
+        let i: u64 = 0
+        while i < games.len() {
+            let g = games[i]
+            if exe_matches_game(stem, g) { return g.appid }
+            i += 1
+        }
+    }
+
+    // 2) window title matches an installed game's name or install folder
+    let t = normalize_title(front_title)
+    if std.text.len(t) > 0 {
+        let j: u64 = 0
+        while j < games.len() {
+            let g = games[j]
+            if title_matches_game(t, g) { return g.appid }
+            j += 1
+        }
+    }
+
+    // 3) heuristic stems need an installed-game match (never fire on an empty library)
+    if std.text.len(stem) > 0 && game_like_stem(stem) {
+        let h = heuristic_appid(stem, games)
+        if h != 0 { return h }
+    }
+    0
+}
+
+pub fn is_game_window(front_title: str, front_exe: str, games: Vec<Game>) -> bool {
+    game_for_window(front_title, front_exe, games) != 0
+}
+
+// Game-aware auto-hide gate for the host's smart mode: true when auto-hide is enabled
+// (smart_hide) and the foreground window belongs to an installed Steam game. The host ORs
+// this with its geometry probe (`dock_covered()`), so normal windows never trigger it.
+pub fn should_auto_hide_bar(front_title: str, front_exe: str, games: Vec<Game>, smart_hide: bool) -> bool {
+    if !smart_hide { return false }
+    is_game_window(front_title, front_exe, games)
+}
+
+// ---------- uninstall matcher integration ----------
+
+// Steam-game row for tidebar.shortcuts.plan_uninstall(..., steam_apps) so a name like
+// "Dota 2" resolves to a confirmed `steam://uninstall/570` plan.
+pub fn to_steam_app(g: Game) -> tidebar.shortcuts.SteamApp {
+    tidebar.shortcuts.SteamApp { appid: g.appid, name: g.name.clone() }
+}
+
+pub fn steam_apps(games: Vec<Game>) -> Vec<tidebar.shortcuts.SteamApp> {
+    let out: Vec<tidebar.shortcuts.SteamApp> = Vec.new()
+    let i: u64 = 0
+    while i < games.len() {
+        let g = games[i]
+        if g.appid > 0 {
+            out.push(tidebar.shortcuts.SteamApp { appid: g.appid, name: g.name.clone() })
+        }
+        i += 1
+    }
+    out
+}
+
+// Direct Steam uninstall plan (kind = UN_STEAM, needs_confirm = true, target carries the
+// steam://uninstall/<appid> URI). Invalid game -> UN_NONE.
+pub fn steam_uninstall_plan(g: Game) -> tidebar.shortcuts.UninstallPlan {
+    if g.appid <= 0 {
+        return tidebar.shortcuts.UninstallPlan {
+            kind: tidebar.shortcuts.UN_NONE,
+            target: "",
+            confirm_text: g.name.clone(),
+            needs_confirm: false,
+            ambiguous: false,
+            matched_index: -1,
+            steam_appid: 0,
+        }
+    }
+    tidebar.shortcuts.UninstallPlan {
+        kind: tidebar.shortcuts.UN_STEAM,
+        target: uninstall_uri(g.appid),
+        confirm_text: g.name.clone(),
+        needs_confirm: true,
+        ambiguous: false,
+        matched_index: -1,
+        steam_appid: g.appid,
+    }
+}
+
+// ---------- Dock "游戏" submenu (cmd 360..459) ----------
+
+pub fn menu_cmd(index: i32) -> i32 {
+    if index < 0 || index >= MAX_MENU_GAMES { return 0 }
+    CMD_STEAM_BASE + index
+}
+
+pub fn appid_for_cmd(cmd: i32, games: Vec<Game>) -> i32 {
+    if cmd < CMD_STEAM_BASE || cmd > CMD_STEAM_MAX { return 0 }
+    let idx = cmd - CMD_STEAM_BASE
+    if idx < 0 || idx >= games.len().to_i32() { return 0 }
+    let g = games[idx.to_u64()]
+    if g.appid > 0 { g.appid } else { 0 }
+}
+
+// Newline-separated menu labels for win/comp_host's `tb_set_steam_games`, one line per
+// game (index i -> cmd 360 + i), capped at MAX_MENU_GAMES. Empty names fall back to the
+// install folder; newlines inside a name become spaces so the line count stays exact.
+pub fn menu_names_text(games: Vec<Game>) -> str {
+    let out = ""
+    let n = games.len()
+    let lim = if n > MAX_MENU_GAMES.to_u64() { MAX_MENU_GAMES.to_u64() } else { n }
+    let i: u64 = 0
+    while i < lim {
+        let g = games[i]
+        let raw = if std.text.len(g.name) > 0 { g.name.clone() } else { g.install_dir.clone() }
+        if i > 0 { out.push("\n") }
+        let m = std.text.len(raw)
+        let k: u64 = 0
+        while k < m {
+            let b = std.text.byte(raw, k)
+            if b == 10 || b == 13 {
+                out.push(" ")
+            } else {
+                out.push(sub(raw, k, k + 1))
+            }
+            k += 1
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- disk scan (only this wrapper touches std.sys.Fs; tests never call it) ----------
+
+// Splits a user-supplied Steam root list (";" / "," / newline / CR separated), trimmed.
+pub fn split_roots(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = std.text.len(text)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 59 || b == 44 || b == 10 || b == 13 {
+            let t = std.text.trim(sub(text, start, i))
+            if std.text.len(t) > 0 { out.push(t) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = std.text.trim(sub(text, start, n))
+    if std.text.len(tail) > 0 { out.push(tail) }
+    out
+}
+
+fn scan_root(root: str) -> Vec<Game> needs { std.sys.Fs } {
+    let out: Vec<Game> = Vec.new()
+    if std.text.len(root) == 0 { return out }
+    let libs = tidebar.steam.read_library_paths(root)
+    let li: u64 = 0
+    while li < libs.len() {
+        let apps_dir = tidebar.steam.join_path(libs[li], "steamapps")
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(apps_dir) ?? Vec.new()
+        let k: u64 = 0
+        while k < entries.len() {
+            let nm = entries[k].name
+            if std.text.starts_with(nm, "appmanifest_") && std.text.ends_with(nm, ".acf") {
+                let path = tidebar.steam.join_path(apps_dir, nm)
+                let text = std.sys.Fs.read_text(path) ?? ""
+                if std.text.len(text) > 0 {
+                    match tidebar.steam.parse_acf(text) {
+                        .Some(sg) => {
+                            let g = game_from_steam(sg, li.to_i32())
+                            merge_into(mut out, g)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            k += 1
+        }
+        li += 1
+    }
+    sort_games(out)
+}
+
+// Reads every library root (extra_roots plus the default C:\Program Files (x86)\Steam and
+// C:\Steam candidates), lists `<lib>/steamapps/appmanifest_*.acf` and parses them. Returns
+// an empty vector when Steam is not installed. Host calls this at most once per 60 s;
+// never call it inside draw or per frame.
+pub fn scan_installed_games(extra_roots_text: str) -> Vec<Game> needs { std.sys.Fs } {
+    let roots = split_roots(extra_roots_text)
+    let defaults = tidebar.steam.default_candidates("")
+    let di: u64 = 0
+    while di < defaults.len() {
+        roots.push(defaults[di].clone())
+        di += 1
+    }
+    let root = tidebar.steam.find_root(roots)
+    if std.text.len(root) == 0 { return Vec.new() }
+    scan_root(root)
+}
+
+// ---------- tests (pure strings/structs only; never touches the disk) ----------
+
+fn sg(appid: i32, name: str, installdir: str, size_mb: i64) -> tidebar.steam.SteamGame {
+    tidebar.steam.SteamGame { appid: appid, name: name.clone(), installdir: installdir.clone(), size_mb: size_mb }
+}
+
+fn game(appid: i32, name: str, install_dir: str, size_mb: i64) -> Game {
+    Game {
+        appid: appid,
+        name: name.clone(),
+        install_dir: install_dir.clone(),
+        size_gb: size_gb_of(size_mb),
+        size_mb: size_mb,
+        library_index: -1,
+    }
+}
+
+fn manifest(appid: i32, name: str, installdir: str, size_mb: i64) -> str {
+    let bytes = size_mb * 1048576
+    "\"AppState\" { \"appid\" \"${i32_str(appid)}\" \"name\" \"${name}\" \"installdir\" \"${installdir}\" \"SizeOnDisk\" \"${bytes}\" }"
+}
+
+fn sample_vdf() -> str {
+    "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Program Files (x86)\\\\Steam\" \"apps\" { \"730\" \"1\" \"10\" \"1\" } } \"1\" { \"path\" \"D:/SteamLibrary\" \"apps\" { \"570\" \"1\" \"20\" \"1\" } } }"
+}
+
+fn sample_games() -> Vec<Game> {
+    let v: Vec<Game> = Vec.new()
+    v.push(game(730, "Counter-Strike 2", "Counter-Strike Global Offensive", 40000))
+    v.push(game(570, "Dota 2", "dota 2 beta", 30000))
+    v.push(game(1145360, "Hades", "Hades", 12000))
+    v
+}
+
+test "steam_dock library roots parse from multi library vdf" {
+    let roots = library_roots(sample_vdf())
+    assert roots.len() == 2
+    assert roots[0] == "C:\\Program Files (x86)\\Steam"
+    assert roots[1] == "D:\\SteamLibrary"
+    assert library_roots("").len() == 0
+    assert library_roots("not a vdf {").len() == 0
+    let legacy = "\"LibraryFolders\" { \"1\" \"E:\\\\Games\\\\Steam\" \"2\" \"F:/SteamLib\" }"
+    let lr = library_roots(legacy)
+    assert lr.len() == 2 && lr[1] == "F:\\SteamLib"
+}
+
+test "steam_dock merge games multi library with library index" {
+    let texts: Vec<str> = Vec.new()
+    texts.push(manifest(730, "Counter-Strike 2", "Counter-Strike Global Offensive", 40000))
+    texts.push(manifest(570, "Dota 2", "dota 2 beta", 30000))
+    texts.push(manifest(20, "哈迪斯", "Hades", 5120))
+    texts.push(manifest(10, "Legacy Tool", "LegacyTool", 100))
+    texts.push(manifest(999, "Unlisted Game", "Unlisted", 2048))
+    let games = merge_games(sample_vdf(), texts)
+    assert games.len() == 5
+    // Sorted ascending by name: ASCII names first (case-insensitive), then UTF-8 哈迪斯.
+    assert games[0].name == "Counter-Strike 2" && games[0].appid == 730
+    assert games[0].library_index == 0
+    assert games[0].size_mb == 40000 && games[0].size_gb == 39
+    assert games[1].name == "Dota 2" && games[1].appid == 570 && games[1].library_index == 1
+    assert games[2].name == "Legacy Tool" && games[2].appid == 10 && games[2].library_index == 0
+    assert games[3].name == "Unlisted Game" && games[3].appid == 999 && games[3].library_index == -1
+    assert games[4].name == "哈迪斯" && games[4].appid == 20 && games[4].library_index == 1
+    assert games[4].size_gb == 5
+    assert games[4].install_dir == "Hades"
+}
+
+test "steam_dock merge games dedupes appid keeping larger size" {
+    let texts: Vec<str> = Vec.new()
+    texts.push(manifest(730, "Counter-Strike 2", "cs2", 50))
+    texts.push(manifest(730, "Counter-Strike 2", "cs2", 4000))
+    texts.push(manifest(730, "Counter-Strike 2", "cs2", 30))
+    let games = merge_games(sample_vdf(), texts)
+    assert games.len() == 1
+    assert games[0].appid == 730 && games[0].size_mb == 4000 && games[0].size_gb == 4
+    // Equal sizes keep the first occurrence (name from the first manifest).
+    let texts2: Vec<str> = Vec.new()
+    texts2.push(manifest(570, "Dota 2", "dota 2 beta", 30000))
+    texts2.push(manifest(570, "Dota Two Duplicate", "dota 2 beta", 30000))
+    let g2 = merge_games(sample_vdf(), texts2)
+    assert g2.len() == 1 && g2[0].name == "Dota 2"
+}
+
+test "steam_dock merge games tolerates malformed and legacy inputs" {
+    let empty: Vec<str> = Vec.new()
+    assert merge_games("", empty).len() == 0
+    let bad: Vec<str> = Vec.new()
+    bad.push("\"AppState\" { \"appid\" \"nope\" \"name\" \"Broken\" }")
+    bad.push("")
+    bad.push("\"Other\" { \"appid\" \"5\" \"name\" \"Wrong Root\" }")
+    assert merge_games("not a vdf {", bad).len() == 0
+    let ok: Vec<str> = Vec.new()
+    ok.push(manifest(42, "Alpha", "Alpha", 1024))
+    let legacy = "\"LibraryFolders\" { \"1\" \"D:\\\\SteamLib\" }"
+    let g = merge_games(legacy, ok)
+    assert g.len() == 1 && g[0].appid == 42 && g[0].library_index == -1 && g[0].size_gb == 1
+}
+
+test "steam_dock launch and uninstall uri helpers" {
+    assert launch_uri(730) == "steam://rungameid/730"
+    assert launch_uri(0) == ""
+    assert launch_uri(-5) == ""
+    assert uninstall_uri(730) == "steam://uninstall/730"
+    assert uninstall_uri(570) == "steam://uninstall/570"
+    assert uninstall_uri(0) == ""
+    assert uninstall_uri(-1) == ""
+}
+
+test "steam_dock game conversion keeps sizes and exe icon candidates" {
+    assert size_gb_of(0) == 0
+    assert size_gb_of(-10) == 0
+    assert size_gb_of(511) == 0
+    assert size_gb_of(512) == 1
+    assert size_gb_of(1536) == 2
+    assert size_gb_of(3072) == 3
+    let g = game_from_steam(sg(730, "Counter-Strike 2", "Counter-Strike Global Offensive", 4096), 1)
+    assert g.appid == 730 && g.name == "Counter-Strike 2"
+    assert g.install_dir == "Counter-Strike Global Offensive"
+    assert g.size_gb == 4 && g.size_mb == 4096 && g.library_index == 1
+    let back = to_steam_game(g)
+    assert back.appid == 730 && back.name == "Counter-Strike 2" && back.installdir == "Counter-Strike Global Offensive"
+    let exes = game_exe_candidates("D:\\SteamLibrary", g)
+    assert exes.len() == 2
+    assert exes[0] == "D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive\\Counter-Strike Global Offensive.exe"
+    let icons = game_icon_candidates("C:\\Steam", "D:\\SteamLibrary", g)
+    assert icons.len() == 3
+    assert icons[0] == "C:\\Steam\\appcache\\librarycache\\730_icon.jpg"
+}
+
+test "steam_dock window matches installed game by title" {
+    let games = sample_games()
+    assert game_for_window("Counter-Strike 2", "", games) == 730
+    assert game_for_window("Dota 2", "", games) == 570
+    assert game_for_window("Hades", "", games) == 1145360
+    assert game_for_window("Hades - Main Menu", "", games) == 1145360
+    assert game_for_window("  dota 2  ", "", games) == 570
+    assert is_game_window("Hades", "", games)
+    assert !is_game_window("Some random document", "", games)
+    assert game_for_window("Hades", "", Vec.new()) == 0
+}
+
+test "steam_dock window matches installed game by exe and heuristics" {
+    let games = sample_games()
+    assert game_for_window("Untitled", "D:\\Games\\Hades\\Hades.exe", games) == 1145360
+    assert game_for_window("Untitled", "D:/Games/Other/unknown.exe", games) == 0
+    assert game_for_window("Untitled", "dota2.exe", games) == 570 // heuristic stem vs installed Dota 2
+    assert game_for_window("Untitled", "cs2.exe", games) == 730   // heuristic stem vs installed CS2
+    let v: Vec<Game> = Vec.new()
+    v.push(game(318370, "Valorant", "VALORANT", 30000))
+    assert game_for_window("Untitled", "valorant.exe", v) == 318370
+    assert game_for_window("VALORANT", "", v) == 318370
+    // Exe matching is case-insensitive and tolerates quoted paths.
+    assert game_for_window("Untitled", "\"C:\\Games\\HADES.EXE\"", games) == 1145360
+}
+
+test "steam_dock window title boundaries reject uninstalled sequels" {
+    let games = sample_games()
+    // "Hades II" is a different, uninstalled game: the space + letter must not count as a boundary.
+    assert game_for_window("Hades II", "", games) == 0
+    assert game_for_window("Playing Hades", "", games) == 0
+    assert game_for_window("Hades(R)", "", games) == 1145360
+    assert game_for_window("Hades: Director Cut", "", games) == 1145360
+    assert game_for_window("Hades - 2024", "", games) == 1145360
+    // Installed-dir matching uses the same boundary rule.
+    assert game_for_window("dota 2 beta", "", games) == 570
+    assert game_for_window("dota 2 betamax", "", games) == 0
+}
+
+test "steam_dock browser notepad and steam exe are never games" {
+    let games = sample_games()
+    assert game_for_window("Dota 2 - Google Chrome", "", games) == 0
+    assert game_for_window("Hades - Microsoft Edge", "", games) == 0
+    assert game_for_window("Hades - Mozilla Firefox", "", games) == 0
+    assert game_for_window("Counter-Strike 2", "chrome.exe", games) == 0
+    assert game_for_window("Hades", "msedge.exe", games) == 0
+    assert game_for_window("Hades", "firefox.exe", games) == 0
+    assert game_for_window("Hades", "notepad.exe", games) == 0
+    assert game_for_window("Hades", "explorer.exe", games) == 0
+    assert game_for_window("Hades", "steam.exe", games) == 0
+    assert game_for_window("Steam", "steam.exe", games) == 0
+    assert game_for_window("Hades", "code.exe", games) == 0
+    assert game_for_window("Hades", "windowsterminal.exe", games) == 0
+    assert game_for_window("Some Notes - Notepad", "notepad.exe", games) == 0
+}
+
+test "steam_dock heuristic stems need an installed game match" {
+    let empty: Vec<Game> = Vec.new()
+    assert game_for_window("Counter-Strike 2", "cs2.exe", empty) == 0
+    assert game_for_window("Untitled", "cs2.exe", empty) == 0
+    assert game_for_window("Untitled", "valorant.exe", empty) == 0
+    assert game_for_window("Untitled", "game.exe", empty) == 0
+    let games = sample_games()
+    // game.exe alone is not enough even with an installed library.
+    assert game_for_window("Untitled", "game.exe", games) == 0
+    assert game_for_window("Hades", "game.exe", games) == 1145360
+    // cs2.exe with an unrelated title still resolves through the installed CS2 name.
+    assert game_for_window("My Desktop", "cs2.exe", games) == 730
+    assert game_like_stem("cs2") && game_like_stem("csgo") && game_like_stem("dota2")
+    assert game_like_stem("valorant") && game_like_stem("game")
+    assert !game_like_stem("hades") && !game_like_stem("chrome")
+}
+
+test "steam_dock should auto hide bar respects smart flag" {
+    let games = sample_games()
+    assert !should_auto_hide_bar("Hades", "", games, false)
+    assert !should_auto_hide_bar("Counter-Strike 2", "cs2.exe", games, false)
+    assert should_auto_hide_bar("Hades", "", games, true)
+    assert should_auto_hide_bar("Counter-Strike 2", "cs2.exe", games, true)
+    assert !should_auto_hide_bar("Untitled - Notepad", "notepad.exe", games, true)
+    assert !should_auto_hide_bar("Dota 2 - Google Chrome", "chrome.exe", games, true)
+    assert !should_auto_hide_bar("Hades", "", Vec.new(), true)
+    assert !should_auto_hide_bar("", "", games, true)
+}
+
+test "steam_dock utf8 game names match titles and exes" {
+    let v: Vec<Game> = Vec.new()
+    v.push(game(20, "哈迪斯", "Hades", 5120))
+    assert game_for_window("哈迪斯", "", v) == 20
+    assert game_for_window("哈迪斯 - 主菜单", "", v) == 20
+    assert game_for_window("Untitled", "哈迪斯.exe", v) == 20
+    assert !is_non_game_exe("哈迪斯")
+    assert game_for_window("哈迪斯 II", "", v) == 0
+}
+
+test "steam_dock steam uninstall plan is confirmed steam uri" {
+    let g = game(570, "Dota 2", "dota 2 beta", 30000)
+    let p = steam_uninstall_plan(g)
+    assert p.kind == tidebar.shortcuts.UN_STEAM
+    assert p.target == "steam://uninstall/570"
+    assert p.confirm_text == "Dota 2"
+    assert p.needs_confirm == true
+    assert p.ambiguous == false
+    assert p.matched_index == -1
+    assert p.steam_appid == 570
+    // Invalid game -> UN_NONE, never a stray URI.
+    let bad = steam_uninstall_plan(game(0, "", "", 0))
+    assert bad.kind == tidebar.shortcuts.UN_NONE && bad.target == ""
+    assert bad.needs_confirm == false && bad.steam_appid == 0
+}
+
+test "steam_dock shortcuts matcher resolves steam app names" {
+    let games = sample_games()
+    let sa = steam_apps(games)
+    assert sa.len() == 3
+    let installed: Vec<tidebar.shortcuts.InstalledApp> = Vec.new()
+    let p = tidebar.shortcuts.plan_uninstall("Dota 2", "", installed, sa)
+    assert p.kind == tidebar.shortcuts.UN_STEAM
+    assert p.target == "steam://uninstall/570"
+    assert p.confirm_text == "Dota 2" && p.needs_confirm == true && p.steam_appid == 570
+    // Version-decorated display names still resolve to the Steam plan.
+    let p2 = tier_uninst("Hades 1.0.0", sa)
+    assert p2.kind == tidebar.shortcuts.UN_STEAM && p2.target == "steam://uninstall/1145360"
+    assert p2.confirm_text == "Hades" && p2.needs_confirm == true
+    // Unknown names fall back to the Windows settings page instead of guessing.
+    let p3 = tier_uninst("Not Installed Game", sa)
+    assert p3.kind == tidebar.shortcuts.UN_SETTINGS && p3.needs_confirm == false
+}
+
+fn tier_uninst(name: str, sa: Vec<tidebar.shortcuts.SteamApp>) -> tidebar.shortcuts.UninstallPlan {
+    let installed: Vec<tidebar.shortcuts.InstalledApp> = Vec.new()
+    tidebar.shortcuts.plan_uninstall(name, "", installed, sa)
+}
+
+test "steam_dock menu cmd range 360 to 459 maps game indices" {
+    assert CMD_STEAM_BASE == 360 && CMD_STEAM_MAX == 459 && MAX_MENU_GAMES == 100
+    // Disjoint from Hub 292..313 and S3 power 350..354.
+    assert CMD_STEAM_BASE > 354 && CMD_STEAM_MAX == CMD_STEAM_BASE + MAX_MENU_GAMES - 1
+    assert menu_cmd(0) == 360
+    assert menu_cmd(99) == 459
+    assert menu_cmd(100) == 0
+    assert menu_cmd(-1) == 0
+    let games = sample_games()
+    assert appid_for_cmd(360, games) == 730
+    assert appid_for_cmd(361, games) == 570
+    assert appid_for_cmd(362, games) == 1145360
+    assert appid_for_cmd(363, games) == 0
+    assert appid_for_cmd(359, games) == 0
+    assert appid_for_cmd(460, games) == 0
+    assert appid_for_cmd(360, Vec.new()) == 0
+}
+
+test "steam_dock menu names text is one line per game" {
+    let games = sample_games()
+    let text = menu_names_text(games)
+    assert text == "Counter-Strike 2\nDota 2\nHades"
+    // Newlines embedded in a name become spaces; empty names fall back to install_dir.
+    let v: Vec<Game> = Vec.new()
+    v.push(game(1, "Line\nBreak", "dir", 0))
+    v.push(game(2, "", "OnlyDir", 0))
+    assert menu_names_text(v) == "Line Break\nOnlyDir"
+    // Empty list -> empty text.
+    assert menu_names_text(Vec.new()) == ""
+}
+
+test "steam_dock split roots and normalize exe helpers" {
+    let roots = split_roots("D:\\SteamLibrary; E:\\Games\\Steam, F:\\Steam\nG:\\Steam\r\n")
+    assert roots.len() == 4
+    assert roots[0] == "D:\\SteamLibrary" && roots[1] == "E:\\Games\\Steam"
+    assert roots[2] == "F:\\Steam" && roots[3] == "G:\\Steam"
+    assert split_roots("   ").len() == 0
+    assert split_roots("C:\\Steam").len() == 1
+    assert normalize_exe("\"C:\\Program Files\\Game\\CS2.EXE\"") == "cs2"
+    assert normalize_exe("D:/Games/Hades.exe") == "hades"
+    assert normalize_exe("  steam.exe  ") == "steam"
+    assert normalize_exe("") == ""
+    assert normalize_exe("myserver") == "myserver"
+    assert is_non_game_exe("steam") && is_non_game_exe("chrome") && is_non_game_exe("notepad")
+    assert !is_non_game_exe("hades") && !is_non_game_exe("cs2")
+}
