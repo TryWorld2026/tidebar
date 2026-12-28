@@ -1,0 +1,534 @@
+namespace tidebar.onboarding
+
+// PRD-ID: A-10, F-05, X-02
+// First-run onboarding wizard model (A-10 first launch + blood-bar "tick islands -> drag/sort"
+// onboarding behavior; F-05 settings can replay it; right-click menu "首启向导…" reopens it).
+//
+// Pure state machine and configuration generator:
+//   STEP_WELCOME  (0) concise welcome: local-first / offline by default / permissions off
+//   STEP_ISLANDS  (1) tick which islands to show (5 options; at least 1 must stay enabled)
+//   STEP_ORDER    (2) reorder the enabled islands with move up / move down
+//   STEP_TAKEOVER (3) taskbar mode: coexist (default, recommended) or replace (needs an explicit
+//                     second confirmation flag `confirm_takeover` before it can take effect)
+//   STEP_DONE     (4) finished; finish_plan() yields the settings to apply
+//
+// Safety defaults: coexist mode, local-first privacy_offline=1, timer/network permissions off,
+// and finish_plan() forces taskbar_mode=0 unless the user explicitly chose replace AND ticked
+// the confirmation box. Nothing in this module performs I/O, spawns processes or hides the
+// taskbar; main.blood owns persistence (settings.json + optional onboarding.json) and any
+// taskbar takeover (which still goes through the existing recovery.json/guard path).
+
+pub const STEP_WELCOME: i32 = 0
+pub const STEP_ISLANDS: i32 = 1
+pub const STEP_ORDER: i32 = 2
+pub const STEP_TAKEOVER: i32 = 3
+pub const STEP_DONE: i32 = 4
+pub const STEP_COUNT: i32 = 5
+pub const PROGRESS_COUNT: i32 = 4 // progress indicators cover steps 0..3 (DONE lights all)
+
+pub const ISLAND_COUNT: i32 = 5
+pub const ISLE_APPS: i32 = 0   // 应用岛 -> settings.json apps
+pub const ISLE_CLOCK: i32 = 1  // 时钟   -> settings.json clock
+pub const ISLE_DESK: i32 = 2   // 显示桌面按钮 -> settings.json show_desk
+pub const ISLE_SYS: i32 = 3    // 系统信息 -> settings.json sys
+pub const ISLE_EXTRA: i32 = 4  // 中央胶囊 / 托盘（占位，默认关闭；宿主可忽略）
+
+pub const MODE_COEXIST: i32 = 0
+pub const MODE_REPLACE: i32 = 1
+
+pub const PRIVACY_LOCAL_FIRST: i32 = 1
+pub const ONBOARD_VERSION: i32 = 1
+
+pub struct Wizard {
+    step: i32
+    enabled: Vec<bool>        // parallel to ISLE_* (length ISLAND_COUNT)
+    order: Vec<i32>           // enabled island ids in display order
+    mode: i32                 // MODE_COEXIST (default) or MODE_REPLACE
+    confirm_takeover: bool    // second confirmation for replace mode (reset on mode change)
+    privacy_offline: i32      // 1 = local-first, network features off by default
+    done: bool                // true once STEP_DONE is entered
+}
+
+// Result of finish_plan(): everything the host needs to apply the wizard choices.
+// Defaults (state_new + immediate finish): all four real islands on, coexist mode, offline.
+pub struct Plan {
+    show_clock: bool
+    show_apps: bool
+    show_desk: bool
+    show_sys: bool
+    taskbar_mode: i32         // 0 coexist (forced unless replace + confirm), 1 replace
+    privacy_offline: i32      // 1 local-first offline default
+    extra_island: bool        // placeholder island ticked (future pill/tray; host may ignore)
+    order: Vec<i32>           // enabled islands in chosen display order
+}
+
+// ---- state ----
+
+pub fn state_new() -> Wizard {
+    let enabled: Vec<bool> = Vec.new()
+    enabled.push(true)   // apps
+    enabled.push(true)   // clock
+    enabled.push(true)   // show desktop
+    enabled.push(true)   // sys
+    enabled.push(false)  // extra placeholder (media / pill / tray — off by default)
+    let order: Vec<i32> = Vec.new()
+    order.push(ISLE_APPS)
+    order.push(ISLE_CLOCK)
+    order.push(ISLE_DESK)
+    order.push(ISLE_SYS)
+    Wizard {
+        step: STEP_WELCOME,
+        enabled: enabled,
+        order: order,
+        mode: MODE_COEXIST,
+        confirm_takeover: false,
+        privacy_offline: PRIVACY_LOCAL_FIRST,
+        done: false,
+    }
+}
+
+pub fn step_valid(step: i32) -> bool {
+    step >= STEP_WELCOME && step < STEP_COUNT
+}
+
+pub fn island_valid(idx: i32) -> bool {
+    idx >= 0 && idx < ISLAND_COUNT
+}
+
+pub fn island_enabled(w: Wizard, idx: i32) -> bool {
+    if !island_valid(idx) { return false }
+    w.enabled[idx.to_u64()]
+}
+
+pub fn enabled_count(w: Wizard) -> i32 {
+    let n: i32 = 0
+    let i: i32 = 0
+    while i < ISLAND_COUNT {
+        if w.enabled[i.to_u64()] { n += 1 }
+        i += 1
+    }
+    n
+}
+
+// ---- copy / labels ----
+
+pub fn island_label(idx: i32) -> str {
+    if idx == ISLE_APPS { return "应用岛" }
+    if idx == ISLE_CLOCK { return "时钟" }
+    if idx == ISLE_DESK { return "显示桌面按钮" }
+    if idx == ISLE_SYS { return "系统信息" }
+    if idx == ISLE_EXTRA { return "中央胶囊 / 托盘" }
+    ""
+}
+
+pub fn island_desc(idx: i32) -> str {
+    if idx == ISLE_APPS { return "正在运行的应用窗口（固定 / 排序 / 悬停预览）" }
+    if idx == ISLE_CLOCK { return "时间与日期；点击可切换外观预设" }
+    if idx == ISLE_DESK { return "一键最小化 / 还原全部窗口" }
+    if idx == ISLE_SYS { return "CPU · 内存 · 网络 · 磁盘 实时胶囊" }
+    if idx == ISLE_EXTRA { return "即将推出：媒体 / 胶囊 / 托盘图标（占位，默认不启用）" }
+    ""
+}
+
+// settings.json field name this island maps to ("" for the placeholder island).
+pub fn island_config_key(idx: i32) -> str {
+    if idx == ISLE_APPS { return "apps" }
+    if idx == ISLE_CLOCK { return "clock" }
+    if idx == ISLE_DESK { return "show_desk" }
+    if idx == ISLE_SYS { return "sys" }
+    ""
+}
+
+// ---- island toggles / ordering ----
+
+priv fn order_index(order: Vec<i32>, id: i32) -> i64 {
+    let i: u64 = 0
+    while i < order.len() {
+        if order[i] == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+// Toggle island `idx`; returns the new enabled state (false for invalid index without change).
+// Turning an island on appends it to `order`; turning it off removes it from `order`.
+pub fn toggle_island(mut w: Wizard, idx: i32) -> bool {
+    if !island_valid(idx) { return false }
+    let iu = idx.to_u64()
+    let now = !w.enabled[iu]
+    w.enabled[iu] = now
+    if now {
+        if order_index(w.order, idx) < 0 { w.order.push(idx) }
+    } else {
+        let oi = order_index(w.order, idx)
+        if oi >= 0 { let _ = w.order.try_remove(oi.to_u64()) }
+    }
+    now
+}
+
+// Move the island at `pos` inside `order` one slot up (dir<0) or down (dir>0).
+// Boundaries are clamped: returns false and leaves the order untouched when the move is
+// out of range (pos 0 up, last down, invalid pos or dir == 0).
+pub fn move_island(mut w: Wizard, pos: i32, dir: i32) -> bool {
+    let n = w.order.len().to_i32()
+    if pos < 0 || pos >= n { return false }
+    if dir == 0 { return false }
+    let dst = if dir < 0 { pos - 1 } else { pos + 1 }
+    if dst < 0 || dst >= n { return false }
+    let a = pos.to_u64()
+    let b = dst.to_u64()
+    let tmp = w.order[a]
+    w.order[a] = w.order[b]
+    w.order[b] = tmp
+    true
+}
+
+// ---- taskbar mode ----
+
+// 0 = coexist (default, recommended), 1 = replace. Changing the mode always resets the
+// second confirmation flag; calling set_mode with the current mode is a no-op (returns false).
+pub fn set_mode(mut w: Wizard, mode: i32) -> bool {
+    let m = if mode == MODE_REPLACE { MODE_REPLACE } else { MODE_COEXIST }
+    if m == w.mode { return false }
+    w.mode = m
+    w.confirm_takeover = false
+    true
+}
+
+// Explicit second confirmation for replace mode; only takes effect while mode == replace.
+pub fn set_confirm_takeover(mut w: Wizard, on: bool) -> bool {
+    if w.mode != MODE_REPLACE {
+        w.confirm_takeover = false
+        return false
+    }
+    w.confirm_takeover = on
+    on
+}
+
+pub fn toggle_confirm_takeover(mut w: Wizard) -> bool {
+    if w.mode != MODE_REPLACE {
+        w.confirm_takeover = false
+        return false
+    }
+    w.confirm_takeover = !w.confirm_takeover
+    w.confirm_takeover
+}
+
+// ---- step navigation ----
+
+// Whether the "next / finish" button may advance from the current step.
+pub fn can_next(w: Wizard) -> bool {
+    if w.step >= STEP_DONE { return false }
+    if w.step == STEP_ISLANDS { return enabled_count(w) >= 1 }
+    if w.step == STEP_TAKEOVER {
+        if w.mode == MODE_REPLACE { return w.confirm_takeover }
+        return true
+    }
+    true
+}
+
+// Advance one step. Refuses at STEP_DONE and while the current step is not valid (e.g. every
+// island disabled, or replace mode without the second confirmation).
+pub fn next(mut w: Wizard) -> bool {
+    if w.step >= STEP_DONE { return false }
+    if !can_next(w) { return false }
+    w.step = w.step + 1
+    if w.step == STEP_DONE { w.done = true }
+    true
+}
+
+// Go back one step. Refuses at STEP_WELCOME; backing out of STEP_DONE clears `done`.
+pub fn back(mut w: Wizard) -> bool {
+    if w.step <= STEP_WELCOME { return false }
+    w.step = w.step - 1
+    if w.step != STEP_DONE { w.done = false }
+    true
+}
+
+// ---- configuration output ----
+
+// Build the settings to apply. taskbar_mode is forced to coexist unless the user explicitly
+// selected replace AND confirmed it; privacy_offline defaults to 1 (local-first / offline).
+pub fn finish_plan(w: Wizard) -> Plan {
+    let order: Vec<i32> = Vec.new()
+    let i: u64 = 0
+    while i < w.order.len() {
+        order.push(w.order[i])
+        i += 1
+    }
+    let replace_ok = w.mode == MODE_REPLACE && w.confirm_takeover
+    Plan {
+        show_clock: w.enabled[ISLE_CLOCK.to_u64()],
+        show_apps: w.enabled[ISLE_APPS.to_u64()],
+        show_desk: w.enabled[ISLE_DESK.to_u64()],
+        show_sys: w.enabled[ISLE_SYS.to_u64()],
+        taskbar_mode: if replace_ok { MODE_REPLACE } else { MODE_COEXIST },
+        privacy_offline: if w.privacy_offline == 0 { 0 } else { PRIVACY_LOCAL_FIRST },
+        extra_island: w.enabled[ISLE_EXTRA.to_u64()],
+        order: order,
+    }
+}
+
+// Deterministic JSON marker for %APPDATA%\Tidebar\onboarding.json (or for a future
+// settings.json field). Uses only booleans/ints so std.json-compatible readers can decode it.
+pub fn wizard_done_json(done: bool, lang: i32) -> str {
+    let d = if done { "true" } else { "false" }
+    let l = if lang < 0 { 0 } else { lang }
+    "{\"version\":${ONBOARD_VERSION},\"onboarded\":${d},\"lang\":${tidebar.draw.num(l)}}"
+}
+
+// First-run auto-popup policy (PURE; host reads env / filesystem and calls this):
+// only a brand-new install with no settings.json, not launched with --reset (so automated
+// verifies that use --reset never get an unexpected wizard), and no TIDEBAR_NO_ONBOARD=1.
+// Existing users with settings.json are never interrupted; the dock menu "首启向导…" and
+// Settings > 通用 > 重播首次欢迎 reopen it manually.
+pub fn auto_open_allowed(settings_json_exists: bool, reset_flag: bool, env_no_onboard: bool) -> bool {
+    !settings_json_exists && !reset_flag && !env_no_onboard
+}
+
+// ---- tests ----
+
+test "onboarding state_new defaults are safe: welcome step, four islands, coexist, offline" {
+    let w = state_new()
+    assert w.step == STEP_WELCOME && !w.done
+    assert w.enabled.len().to_i32() == ISLAND_COUNT
+    assert enabled_count(w) == 4
+    assert w.enabled[0] && w.enabled[1] && w.enabled[2] && w.enabled[3] && !w.enabled[4]
+    assert w.order.len().to_i32() == 4
+    assert w.order[0] == ISLE_APPS && w.order[1] == ISLE_CLOCK
+    assert w.order[2] == ISLE_DESK && w.order[3] == ISLE_SYS
+    assert w.mode == MODE_COEXIST && !w.confirm_takeover
+    assert w.privacy_offline == PRIVACY_LOCAL_FIRST
+    assert STEP_COUNT == 5 && PROGRESS_COUNT == 4
+    assert step_valid(STEP_WELCOME) && step_valid(STEP_DONE) && !step_valid(-1) && !step_valid(5)
+    assert island_valid(0) && island_valid(4) && !island_valid(-1) && !island_valid(5)
+}
+
+test "onboarding happy path walks welcome -> islands -> order -> takeover -> done" {
+    let w = state_new()
+    assert can_next(w)
+    assert next(mut w) && w.step == STEP_ISLANDS && !w.done
+    assert can_next(w)
+    assert next(mut w) && w.step == STEP_ORDER
+    assert next(mut w) && w.step == STEP_TAKEOVER
+    assert can_next(w)
+    assert next(mut w)
+    assert w.step == STEP_DONE && w.done
+    assert !can_next(w)
+    assert !next(mut w) // done never advances
+    assert w.step == STEP_DONE && w.done
+}
+
+test "onboarding back stops at welcome and leaving done clears the done flag" {
+    let w = state_new()
+    assert !back(mut w) // welcome has no back
+    assert w.step == STEP_WELCOME
+    assert next(mut w) && next(mut w) && next(mut w) && next(mut w)
+    assert w.step == STEP_DONE && w.done
+    assert back(mut w)
+    assert w.step == STEP_TAKEOVER && !w.done
+    assert back(mut w) && w.step == STEP_ORDER && !w.done
+    assert next(mut w) && w.step == STEP_TAKEOVER
+    assert next(mut w) && w.step == STEP_DONE && w.done
+}
+
+test "onboarding toggle_island updates enabled flags and order together" {
+    let w = state_new()
+    // Turning off removes from order; turning back on appends at the end.
+    assert !toggle_island(mut w, ISLE_CLOCK)
+    assert !w.enabled[ISLE_CLOCK.to_u64()]
+    assert w.order.len().to_i32() == 3
+    assert w.order[0] == ISLE_APPS && w.order[1] == ISLE_DESK && w.order[2] == ISLE_SYS
+    assert toggle_island(mut w, ISLE_CLOCK)
+    assert w.enabled[ISLE_CLOCK.to_u64()]
+    assert w.order.len().to_i32() == 4 && w.order[3] == ISLE_CLOCK
+    // Placeholder extra island: off by default, can be ticked on and off again.
+    assert toggle_island(mut w, ISLE_EXTRA)
+    assert w.enabled[ISLE_EXTRA.to_u64()] && w.order.len().to_i32() == 5 && w.order[4] == ISLE_EXTRA
+    assert !toggle_island(mut w, ISLE_EXTRA)
+    assert !w.enabled[ISLE_EXTRA.to_u64()] && w.order.len().to_i32() == 4
+    // Invalid indexes are ignored without changing anything.
+    let before_n = enabled_count(w)
+    assert !toggle_island(mut w, -1) && !toggle_island(mut w, ISLAND_COUNT)
+    assert enabled_count(w) == before_n && w.order.len().to_i32() == 4
+}
+
+test "onboarding refuses next when every island is switched off" {
+    let w = state_new()
+    assert next(mut w) && w.step == STEP_ISLANDS
+    toggle_island(mut w, ISLE_APPS)
+    toggle_island(mut w, ISLE_CLOCK)
+    toggle_island(mut w, ISLE_DESK)
+    toggle_island(mut w, ISLE_SYS)
+    assert enabled_count(w) == 0 && w.order.len() == 0
+    assert !can_next(w)
+    assert !next(mut w)
+    assert w.step == STEP_ISLANDS
+    // Re-enabling any single island makes the step valid again.
+    assert toggle_island(mut w, ISLE_SYS)
+    assert enabled_count(w) == 1 && w.order.len().to_i32() == 1 && w.order[0] == ISLE_SYS
+    assert can_next(w)
+    assert next(mut w) && w.step == STEP_ORDER
+}
+
+test "onboarding move_island swaps neighbours and clamps at both boundaries" {
+    let w = state_new()
+    // [apps, clock, desk, sys]
+    assert move_island(mut w, 0, 1) // apps down -> [clock, apps, desk, sys]
+    assert w.order[0] == ISLE_CLOCK && w.order[1] == ISLE_APPS
+    assert move_island(mut w, 3, -1) // sys up -> [clock, apps, sys, desk]
+    assert w.order[2] == ISLE_SYS && w.order[3] == ISLE_DESK
+    assert move_island(mut w, 2, 1) // sys down -> [clock, apps, desk, sys]
+    assert w.order[2] == ISLE_DESK && w.order[3] == ISLE_SYS
+    // Boundary no-ops.
+    assert !move_island(mut w, 0, -1)
+    assert !move_island(mut w, 3, 1)
+    assert w.order[0] == ISLE_CLOCK && w.order[3] == ISLE_SYS
+    // Invalid position / zero direction no-ops.
+    assert !move_island(mut w, -1, 1) && !move_island(mut w, 4, 1)
+    assert !move_island(mut w, 1, 0)
+    assert w.order[1] == ISLE_APPS && w.order[2] == ISLE_DESK
+}
+
+test "onboarding move_island only moves enabled islands present in order" {
+    let w = state_new()
+    assert !toggle_island(mut w, ISLE_APPS) // order = [clock, desk, sys]
+    assert !toggle_island(mut w, ISLE_DESK) // order = [clock, sys]
+    assert move_island(mut w, 0, 1) // [sys, clock]
+    assert w.order[0] == ISLE_SYS && w.order[1] == ISLE_CLOCK
+    // Toggling apps back on appends it after the reordered ones.
+    assert toggle_island(mut w, ISLE_APPS)
+    assert w.order.len().to_i32() == 3 && w.order[2] == ISLE_APPS
+    assert !move_island(mut w, 2, 1) // last stays last
+}
+
+test "onboarding takeover mode defaults to coexist and replace requires confirmation" {
+    let w = state_new()
+    assert w.mode == MODE_COEXIST
+    assert next(mut w) && next(mut w) && next(mut w)
+    assert w.step == STEP_TAKEOVER
+    assert can_next(w) // coexist: always allowed
+    // Selecting replace does NOT enable next until the second confirmation is ticked.
+    assert set_mode(mut w, MODE_REPLACE)
+    assert w.mode == MODE_REPLACE && !w.confirm_takeover
+    assert !can_next(w)
+    assert !next(mut w) && w.step == STEP_TAKEOVER && !w.done
+    assert set_confirm_takeover(mut w, true)
+    assert w.confirm_takeover && can_next(w)
+    assert next(mut w) && w.step == STEP_DONE && w.done
+}
+
+test "onboarding switching modes resets the confirmation; same-mode set_mode is a no-op" {
+    let w = state_new()
+    assert !set_mode(mut w, MODE_COEXIST) // already coexist
+    assert next(mut w) && next(mut w) && next(mut w) && w.step == STEP_TAKEOVER
+    assert set_mode(mut w, MODE_REPLACE)
+    assert !set_mode(mut w, MODE_REPLACE) // same mode: keep current confirm state
+    assert set_confirm_takeover(mut w, true) && w.confirm_takeover
+    assert !set_mode(mut w, MODE_REPLACE) && w.confirm_takeover
+    // Back to coexist clears the confirmation; replacing again needs a fresh confirm.
+    assert set_mode(mut w, MODE_COEXIST)
+    assert w.mode == MODE_COEXIST && !w.confirm_takeover
+    assert set_mode(mut w, MODE_REPLACE)
+    assert !w.confirm_takeover && !can_next(w)
+    // Invalid mode clamps to coexist.
+    assert set_mode(mut w, 7)
+    assert w.mode == MODE_COEXIST && !w.confirm_takeover
+    // Confirmation cannot be set while in coexist mode.
+    assert !set_confirm_takeover(mut w, true) && !w.confirm_takeover
+}
+
+test "onboarding toggle_confirm_takeover only works in replace mode" {
+    let w = state_new()
+    assert !toggle_confirm_takeover(mut w) // coexist: refused, flag stays false
+    assert !w.confirm_takeover
+    set_mode(mut w, MODE_REPLACE)
+    assert toggle_confirm_takeover(mut w) && w.confirm_takeover
+    assert !toggle_confirm_takeover(mut w) && !w.confirm_takeover
+    assert toggle_confirm_takeover(mut w) && w.confirm_takeover
+}
+
+test "onboarding finish_plan defaults: coexist, offline, all four real islands in default order" {
+    let w = state_new()
+    let p = finish_plan(w)
+    assert p.show_apps && p.show_clock && p.show_desk && p.show_sys
+    assert !p.extra_island
+    assert p.taskbar_mode == MODE_COEXIST
+    assert p.privacy_offline == PRIVACY_LOCAL_FIRST
+    assert p.order.len().to_i32() == 4
+    assert p.order[0] == ISLE_APPS && p.order[1] == ISLE_CLOCK
+    assert p.order[2] == ISLE_DESK && p.order[3] == ISLE_SYS
+}
+
+test "onboarding finish_plan reflects toggled islands and reordered list" {
+    let w = state_new()
+    assert !toggle_island(mut w, ISLE_CLOCK)
+    assert !toggle_island(mut w, ISLE_DESK)
+    assert toggle_island(mut w, ISLE_EXTRA) // [apps, sys, extra]
+    assert move_island(mut w, 2, -1) // [apps, extra, sys]
+    assert move_island(mut w, 0, 1) // [extra, apps, sys]
+    let p = finish_plan(w)
+    assert p.show_apps && p.show_sys
+    assert !p.show_clock && !p.show_desk
+    assert p.extra_island
+    assert p.order.len().to_i32() == 3
+    assert p.order[0] == ISLE_EXTRA && p.order[1] == ISLE_APPS && p.order[2] == ISLE_SYS
+    assert p.taskbar_mode == MODE_COEXIST && p.privacy_offline == 1
+}
+
+test "onboarding finish_plan forces coexist unless replace is confirmed" {
+    let w = state_new()
+    set_mode(mut w, MODE_REPLACE)
+    let unconfirmed = finish_plan(w)
+    assert unconfirmed.taskbar_mode == MODE_COEXIST // safe default: never take over silently
+    w.confirm_takeover = true
+    let confirmed = finish_plan(w)
+    assert confirmed.taskbar_mode == MODE_REPLACE
+    // Coexist with a stale confirm flag still yields coexist.
+    w.mode = MODE_COEXIST
+    let stale = finish_plan(w)
+    assert stale.taskbar_mode == MODE_COEXIST
+}
+
+test "onboarding finish_plan order is an independent copy" {
+    let w = state_new()
+    let p = finish_plan(w)
+    assert move_island(mut w, 0, 1)
+    assert p.order[0] == ISLE_APPS && p.order[1] == ISLE_CLOCK // snapshot unchanged
+    assert w.order[0] == ISLE_CLOCK && w.order[1] == ISLE_APPS
+}
+
+test "onboarding labels and config keys cover all five islands and reject bad indexes" {
+    let i: i32 = 0
+    while i < ISLAND_COUNT {
+        assert std.text.len(island_label(i)) > 0
+        assert std.text.len(island_desc(i)) > 0
+        assert island_enabled(state_new(), i) == (i < ISLE_EXTRA)
+        i += 1
+    }
+    assert island_label(ISLE_APPS) == "应用岛" && island_label(ISLE_CLOCK) == "时钟"
+    assert island_label(ISLE_DESK) == "显示桌面按钮" && island_label(ISLE_SYS) == "系统信息"
+    assert island_label(ISLE_EXTRA) != ""
+    assert island_config_key(ISLE_APPS) == "apps" && island_config_key(ISLE_CLOCK) == "clock"
+    assert island_config_key(ISLE_DESK) == "show_desk" && island_config_key(ISLE_SYS) == "sys"
+    assert island_config_key(ISLE_EXTRA) == ""
+    assert island_label(-1) == "" && island_desc(99) == "" && island_config_key(-2) == ""
+    assert !island_enabled(state_new(), -1) && !island_enabled(state_new(), ISLAND_COUNT)
+}
+
+test "onboarding wizard_done_json is deterministic and json-shaped" {
+    assert wizard_done_json(true, 0) == "{\"version\":1,\"onboarded\":true,\"lang\":0}"
+    assert wizard_done_json(false, 2) == "{\"version\":1,\"onboarded\":false,\"lang\":2}"
+    assert wizard_done_json(true, 15) == "{\"version\":1,\"onboarded\":true,\"lang\":15}"
+    assert wizard_done_json(true, -3) == "{\"version\":1,\"onboarded\":true,\"lang\":0}"
+    assert ONBOARD_VERSION == 1
+}
+
+test "onboarding auto_open_allowed only pops for a fresh non-reset install" {
+    assert auto_open_allowed(false, false, false) // brand-new install
+    assert !auto_open_allowed(true, false, false) // existing settings: never interrupt
+    assert !auto_open_allowed(false, true, false) // --reset (tests/verifies) stays quiet
+    assert !auto_open_allowed(false, false, true) // TIDEBAR_NO_ONBOARD=1
+    assert !auto_open_allowed(true, true, true)
+    assert !auto_open_allowed(false, true, true)
+}
