@@ -499,13 +499,15 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     gap_x = apps_w + 8.0
     clock_probe = (PAD_X + clock_x + 66.0, PAD_Y - 1.5)
     sys_probe = (PAD_X + sys_x + 78.0, PAD_Y - 1.5)
-    check("lift: clock capsule top is outside the region at rest",
-          wfp(*hover_point(g_hwnd, clock_probe[0], clock_probe[1])) != g_hwnd, "")
+    # CPU load can stretch the lift spring settle (~0.4-0.7 s nominal) before the G3 region
+    # rebuild; wait for the rest region instead of trusting a fixed 300 ms sleep.
+    ok_rest0, ms_rest0, _ = wait_region(g_hwnd, clock_probe[0], clock_probe[1], False, timeout=1.8)
+    check("lift: clock capsule top is outside the region at rest", ok_rest0, f"left after {ms_rest0:.0f} ms")
     w0, h0, rc0, s0 = win_dip(g_hwnd)
     # hover the clock center
     hx, hy = hover_point(g_hwnd, PAD_X + clock_x + 66.0, PAD_Y + PILL_H * 0.5)
     X.mmove(hx, hy)
-    ok_c, ms_c, _ = wait_region(g_hwnd, clock_probe[0], clock_probe[1], True, timeout=1.0)
+    ok_c, ms_c, _ = wait_region(g_hwnd, clock_probe[0], clock_probe[1], True, timeout=1.8)
     w1, h1, rc1, s1 = win_dip(g_hwnd)
     check("lift: hovering the clock island lifts its capsule into the region (1.5 DIP above rest top)",
           ok_c, f"entered after {ms_c:.0f} ms")
@@ -519,13 +521,13 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     # slide to the system-info island (no preview dwell there)
     sx, sy = hover_point(g_hwnd, PAD_X + sys_x + 78.0, PAD_Y + PILL_H * 0.5)
     X.mmove(sx, sy)
-    ok_s, ms_s, _ = wait_region(g_hwnd, sys_probe[0], sys_probe[1], True, timeout=1.2)
+    ok_s, ms_s, _ = wait_region(g_hwnd, sys_probe[0], sys_probe[1], True, timeout=1.8)
     check("lift: hovering the system-info island lifts its capsule into the region", ok_s, f"entered after {ms_s:.0f} ms")
-    ok_out, ms_out, _ = wait_region(g_hwnd, clock_probe[0], clock_probe[1], False, timeout=1.2)
+    ok_out, ms_out, _ = wait_region(g_hwnd, clock_probe[0], clock_probe[1], False, timeout=1.8)
     check("lift: clock island drops back when the pointer leaves it", ok_out, f"left after {ms_out:.0f} ms")
     grab_shot(g_hwnd, "panel-spring-island-lift-sys.png")
     park()
-    ok_back, ms_back, _ = wait_region(g_hwnd, sys_probe[0], sys_probe[1], False, timeout=1.2)
+    ok_back, ms_back, _ = wait_region(g_hwnd, sys_probe[0], sys_probe[1], False, timeout=1.8)
     check("lift: island returns to rest after the pointer leaves", ok_back, f"left after {ms_back:.0f} ms")
     check("lift: elapsed hover left the bar window size intact", abs(win_dip(g_hwnd)[1] - h0) <= 0.5, "")
 

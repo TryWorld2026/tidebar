@@ -2148,6 +2148,7 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpn, MF_STRING, 289, L"AI 用量");
         AppendMenuW(mpn, MF_STRING, 290, L"系统托盘");
         AppendMenuW(mpn, MF_STRING, 291, L"通知中心");
+        AppendMenuW(mpn, MF_STRING, 310, L"音频混音器");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
         // A-03/X-11: safety & taskbar replacement submenu (cmd 300..302). Default coexist;
         // hiding requires an explicit in-app confirmation and writes recovery.json first.
@@ -2160,6 +2161,16 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
         AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        // S3: power submenu (top-level next to settings folder / quit, NOT inside 面板与工具).
+        // cmd 350..354: avoids 292–309 (Hub), 310–313 (audio/calendar/stash/pill) and the
+        // 300–331 window-switch ids.
+        HMENU mpw = CreatePopupMenu();
+        AppendMenuW(mpw, MF_STRING, 350, L"锁定屏幕");
+        AppendMenuW(mpw, MF_STRING, 351, L"睡眠");
+        AppendMenuW(mpw, MF_STRING, 352, L"重启");
+        AppendMenuW(mpw, MF_STRING, 353, L"关机");
+        AppendMenuW(mpw, MF_STRING, 354, L"注销");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpw), L"电源");
         AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
         AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
