@@ -72,7 +72,7 @@ N_VIS = 14
 OV_COUNT = 2
 PAD_X, PAD_Y, PILL_H = 40.0, 30.0, 56.0
 APPS_W = 99.0 + 52.0 * N_VIS          # 827
-BAR_W = APPS_W + 16.0 + 56.0 + 16.0 + 132.0 + 16.0 + 56.0   # 1119
+BAR_W = APPS_W + 16.0 + 56.0 + 16.0 + 132.0 + 16.0 + 56.0 + 16.0 + 156.0   # 1291 (incl. E-01 sys capsule)
 WIN_W = BAR_W + PAD_X * 2.0           # 1199
 CLOSED_H = PILL_H + PAD_Y * 2.0       # 116
 OV_EXTRA = 40.0 + 10.0 * 2.0 + 12.0   # 1-row popup (60) + 12 gap = 72

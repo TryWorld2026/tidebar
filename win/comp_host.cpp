@@ -180,8 +180,9 @@ float g_shadow = 1.0f;
 bool g_bar_visible = true;
 // 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
 // 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05),
-// 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow).
-int g_menu_state[22] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0, 64};
+// 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow),
+// 21 glass strength percent, 22 E-01 system-info island toggle.
+int g_menu_state[23] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0, 64, 1};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -226,7 +227,7 @@ CompositionColorBrush g_transparentBrush{nullptr};
 CompositionColorBrush g_solidBrush{nullptr};
 CompositionSurfaceBrush g_wpBrush{nullptr};
 SpriteVisual g_shadowVis[TB_MAX_SURFACES]{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 ID3D11Device* g_d3d = nullptr;
 IDXGIDevice* g_dxgi = nullptr;
@@ -1761,7 +1762,7 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
                                              int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap,
                                              int32_t motion, int32_t speed, int32_t accent, int32_t accent_hex,
                                              int32_t pal0, int32_t pal1, int32_t pal2, int32_t pal3, int32_t pal4,
-                                             int32_t strength_pct) {
+                                             int32_t strength_pct, int32_t show_sys) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1784,6 +1785,7 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[19] = pal3;
     g_menu_state[20] = pal4;
     g_menu_state[21] = strength_pct;
+    g_menu_state[22] = show_sys;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1859,12 +1861,13 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 1 ? MF_CHECKED : MF_UNCHECKED), 141, L"顶部");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpos), L"位置");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        // X-02: the four bar-content switches live in one submenu instead of four top-level rows.
+        // X-02/E-01: the bar-content switches live in one submenu instead of top-level rows.
         HMENU mbar = CreatePopupMenu();
         AppendMenuW(mbar, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
         AppendMenuW(mbar, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
         AppendMenuW(mbar, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
         AppendMenuW(mbar, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
+        AppendMenuW(mbar, MF_STRING | (g_menu_state[22] ? MF_CHECKED : MF_UNCHECKED), 154, L"显示系统信息");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mbar), L"Bar 上显示的内容");
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";

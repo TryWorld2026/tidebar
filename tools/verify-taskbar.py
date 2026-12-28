@@ -177,11 +177,11 @@ def scale_of(hwnd) -> float:
 
 def layout_for(n: int):
     # Mirrors src/layout.blood at the default tier (pitch 52, apps_pad 49.5, clock 132, desk 56,
-    # group_gap 16) plus the 40 DIP window pad on each side: full window width = apps_w + 300.
+    # sys 156, group_gap 16) plus the 40 DIP window pad on each side: full window width = apps_w + 472.
     slots = max(1, min(14, n))
     apps_w = 99.0 + 52.0 * slots
     clock_x = apps_w + 16.0
-    bar_w = apps_w + 220.0 + 80.0
+    bar_w = apps_w + 220.0 + 16.0 + 156.0 + 80.0
     return apps_w, clock_x, bar_w
 
 

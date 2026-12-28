@@ -56,7 +56,7 @@ u.GetMenuState.restype = wintypes.UINT
 
 # ---- layout.blood geometry mirrored for 2 groups, default tier (standard), bottom position ----
 PAD_X, PAD_Y, PILL_H = 40.0, 30.0, 56.0
-PITCH, GAP, CLOCK_W = 52.0, 16.0, 132.0
+PITCH, GAP, CLOCK_W, SYS_W = 52.0, 16.0, 132.0, 156.0
 APPS2 = 99.0 + PITCH * 2.0   # 203
 APPS1 = 99.0 + PITCH * 1.0   # 151
 
@@ -69,6 +69,8 @@ def win_w(apps_n, clock, desk):
         bar += (GAP if bar > 0.0 else 0.0) + CLOCK_W
     if desk:
         bar += (GAP if bar > 0.0 else 0.0) + PILL_H
+    if bar > 0.0:
+        bar += GAP + SYS_W
     return bar + PAD_X * 2.0
 
 
@@ -78,7 +80,7 @@ W_CLOCK_DESK = win_w(0, True, True)  # 284.33
 W_CLOCK_ONLY = win_w(0, True, False)  # 212.33
 W_APPS_CLOCK = win_w(2, True, False)  # 431.33
 
-TOGGLES = ["显示时钟", "24 小时制", "显示应用岛", "显示桌面按钮"]
+TOGGLES = ["显示时钟", "24 小时制", "显示应用岛", "显示桌面按钮", "显示系统信息"]
 SUBMENU = "Bar 上显示的内容"
 
 results = []

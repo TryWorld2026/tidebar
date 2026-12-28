@@ -60,7 +60,7 @@ u.GetMenuState.restype = wintypes.UINT
 # ---- layout.blood geometry mirrored for 2 groups, default tier (standard), bottom position ----
 PAD_X, PITCH = 40.0, 52.0
 APPS2 = 99.0 + PITCH * 2.0   # 203
-W_ALL = APPS2 + 16.0 + 132.0 + 16.0 + 56.0 + PAD_X * 2.0  # 503.33
+W_ALL = APPS2 + 16.0 + 132.0 + 16.0 + 56.0 + 16.0 + 156.0 + PAD_X * 2.0  # 675.33 (incl. E-01 sys capsule)
 
 FEEL_SUB = "动效手感"
 SPEED_SUB = "速度"

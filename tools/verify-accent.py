@@ -70,7 +70,7 @@ u.SetProcessDPIAware()
 N_SLOTS = 1
 PAD_X = 40.0
 APPS_W = 99.0 + 52.0 * N_SLOTS            # 151
-WIN_W = APPS_W + 16.0 + 132.0 + 16.0 + 56.0 + PAD_X * 2.0  # 451.33
+WIN_W = APPS_W + 16.0 + 132.0 + 16.0 + 56.0 + 16.0 + 156.0 + PAD_X * 2.0  # 623.33 (incl. E-01 sys capsule)
 WIN_H = 116.0
 SLOT0_CX = 115.5
 ICON_MID_Y = 58.0

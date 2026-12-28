@@ -35,7 +35,7 @@
 | D-01 | 未开始 | 未建 | - | - | M4 启动器/应用启动增强。 |
 | D-02 | Spike 待定 | 未建（M3 先实测蓝牙 Radio、电源计划与 IPolicyConfig CLSID/IID） | - | - | M3 Spike 实测未公开/硬件接口，M6 按结论实现快捷设置岛。 |
 | D-03 | Spike 待定 | 未建（M3 先写 tray_fixture.exe 实测 Shell_NotifyIcon 消息重定向） | - | - | M3 Spike 决定托盘托管边界，严禁注入 Explorer；M6 实现托盘交互矩阵。 |
-| E-01 | 未开始 | 未建 | - | - | M6 快捷设置岛与音量/亮度 OSD 胶囊。 |
+| E-01 | 进行中 | `win/sysinfo.cpp` `win/comp_host.cpp` `win/native.h` `src/layout.blood` `src/main.blood` `src/settings.blood` `src/bridge.blood` | `blood test` `tools/verify-sysinfo.py` `tools/verify-taskbar.py` | `docs/verify/m1/e01-sysinfo-capsule.png` `docs/verify/m0/verify-sysinfo.log` | E-01 首切片：Bar 末尾新增独立系统信息玻璃胶囊（surface 10，156 DIP，随尺寸档缩放），上行实时 CPU%/内存%（`GetSystemTimes` 差分 + `GlobalMemoryStatusEx`），下行网络速率（`GetIfTable2` 差分 ↓/↑）与 C: 可用空间（`GetDiskFreeSpaceExW`），1s 惰性采样仅在变化时重绘；Dock 菜单「Bar 上显示的内容」新增「显示系统信息」开关（cmd 154，`settings.json` 的 `sys` 字段，合并热重载）与 `--sys/--no-sys` CLI；岛间拖拽排序与四个独立岛的展开 Top 进程/磁盘清理/详情面板在 M6 继续。 |
 | E-02 | 进行中 | `src/clock.blood` `win/content.cpp` `src/main.blood` `src/settings.blood` | `blood test` `tools/verify-taskbar.py` | `docs/verify/m0/liquid-rest.png` | S2：时钟胶囊显示 12/24h 与日期副行，滚轮/双击切换 12h/24h，Dock 菜单可开关显示时钟与 24 小时制并持久化；电池 20%/10% 提醒与 Open-Meteo 天气（默认关、CC BY 4.0 署名）在 M6 完成。 |
 | E-03 | 未开始 | 未建 | - | - | M6 备忘录/便签岛与电池状态提醒整合。 |
 | E-04 | 未开始 | 未建 | - | - | M5 截图框选、窗口识别、飞入胶囊涂鸦与历史拖出。 |

@@ -757,7 +757,8 @@ def main():
 
         # ---- 7. Dock menu restores the hidden app ----
         wcur, _, _, _, s = wdip(g_hwnd)
-        desk_cx = wcur - 40.0 - 28.0
+        # E-01: the system-info capsule (156 DIP + 16 gap) now trails the desk button.
+        desk_cx = wcur - 40.0 - 28.0 - 16.0 - 156.0
         ms = []
         for _ in range(4):
             ms = open_menu_pt(g_hwnd, desk_cx)

@@ -18,7 +18,7 @@
 #include <string>
 
 constexpr int TB_MAX_GROUPS = 32;
-constexpr int TB_MAX_SURFACES = 10;
+constexpr int TB_MAX_SURFACES = 11;
 constexpr int TB_WP_W = 48;
 constexpr int TB_WP_H = 27;
 

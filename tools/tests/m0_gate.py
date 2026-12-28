@@ -24,6 +24,8 @@
    follows vivid(swatch), restart + preset + hot-reload switching).
 1j. Runs tools/verify-strength.py (A-01 glass strength presets: dock 玻璃强度 submenu with five
    levels, radio check sync, visible tint opacity change, persistence, hot reload, CLI override).
+1k. Runs tools/verify-sysinfo.py (E-01 system-info capsule: default 623.3 DIP bar with live CPU /
+   memory / net / disk text, five-toggle Bar submenu, toggle shrink/persist/restart, --no-sys CLI).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -325,6 +327,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-strength.log").write_text(str_log, encoding="utf-8")
     record_run("tools/verify-strength.py", str_rc, "M0", "docs/verify/m0/verify-strength.log")
     record("verify_strength_regression", str_rc == 0, f"exit={str_rc}")
+
+    # 1k. verify-sysinfo.py
+    sinfo_rc, sinfo_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-sysinfo.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        sinfo_rc = p.returncode
+        sinfo_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        sinfo_log = repr(exc)
+    (VERIFY_DIR / "verify-sysinfo.log").write_text(sinfo_log, encoding="utf-8")
+    record_run("tools/verify-sysinfo.py", sinfo_rc, "M0", "docs/verify/m0/verify-sysinfo.log")
+    record("verify_sysinfo_regression", sinfo_rc == 0, f"exit={sinfo_rc}")
 
     # 2. License check
     try:

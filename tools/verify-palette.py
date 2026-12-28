@@ -46,7 +46,7 @@ u = ctypes.windll.user32
 u.SetProcessDPIAware()
 
 # ---- layout.blood mirrored: 1 group / 1 slot, default tier, bottom position ----
-WIN_W = 451.33
+WIN_W = 623.33
 WIN_H = 116.0
 PAL_RE = re.compile(r"壁纸主色\s*(\d).*?[（(]#([0-9A-Fa-f]{6})[）)]")
 HEX_RE = re.compile(r"（#([0-9A-Fa-f]{6})）")

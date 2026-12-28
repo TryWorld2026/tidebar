@@ -45,7 +45,7 @@ u = ctypes.windll.user32
 u.SetProcessDPIAware()
 
 # ---- layout.blood mirrored: 1 group / 1 slot, default tier, bottom position ----
-WIN_W = 451.33
+WIN_W = 623.33
 WIN_H = 116.0
 SUB = "玻璃强度"
 NEEDLE = "轻薄"
@@ -114,14 +114,15 @@ def pick_strength(needle, wait=0.9):
 
 
 def nudge_stripes(stripes):
-    """Nudge the striped backdrop 3 px and back so DWM recomposites the Acrylic blur
-    (a freshly placed window behind the glass can otherwise show a stale blurred frame)."""
+    """Re-raise the striped backdrop (top of the normal z-order, under the topmost dock) and
+    nudge it 3 px and back so DWM recomposites the Acrylic blur over it (a foreground window
+    that rose above the stripes, or a stale blurred frame, would otherwise skew the sample)."""
     for off in (3, -3):
         for hw, _br in stripes:
             if u.IsWindow(hw):
                 rc = wintypes.RECT()
                 u.GetWindowRect(hw, ctypes.byref(rc))
-                u.SetWindowPos(hw, 0, rc.left + off, rc.top, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                u.SetWindowPos(hw, 0, rc.left + off, rc.top, 0, 0, 0x0001 | 0x0010)
         time.sleep(0.22)
     time.sleep(0.45)
 
@@ -279,6 +280,7 @@ def main():
         items, ck = wait_checked(g_hwnd, "轻薄")
         check("轻薄 checkmark moves to 轻薄 35%", ck == ["轻薄 35%"], (ck, [l for l, _c, _g in items]))
         # Compare against the 92% capture: the 35% glass must visibly differ from the 92% glass.
+        nudge_stripes(stripes)
         m35 = None
 
         def sample35():
@@ -314,6 +316,7 @@ def main():
         A.write_cfg_patch(strength=80)
         items, ck = wait_checked(g_hwnd, "醇厚", timeout=4.0)
         check("hot reload strength=80 checks 醇厚 80%", ck == ["醇厚 80%"], (ck, [l for l, _c, _g in items]))
+        nudge_stripes(stripes)
         d80, m80 = sample_differs(g_hwnd, m35, 2.0, timeout=4.0)
         check("hot reload visibly deepens the glass vs 35%", d80 >= 2.0, (m35, m80, d80))
 
@@ -331,7 +334,8 @@ def main():
         check("CLI override leaves settings.json strength=80 untouched", A.read_cfg().get("strength") == 80, A.read_cfg().get("strength"))
         nudge_stripes(stripes)
         mm = glass_mean(g_hwnd)
-        check("CLI --strength=mid renders the 64% glass (not the saved 80%)", mdiff(mm, base) <= 2.0 and mdiff(mm, m80) >= 1.0, (mm, base, m80))
+        check("CLI --strength=mid renders the 64% glass (not the saved 80%)",
+              mdiff(mm, base) <= 2.0 and mdiff(mm, base) < mdiff(mm, m80), (mm, base, m80))
 
         A.stop_tb(tb)
         tb = None

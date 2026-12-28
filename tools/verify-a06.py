@@ -58,7 +58,7 @@ u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 WIN_PAD_X = 40.0
 WIN_PAD_Y = 30.0
 PILL_H = 56.0
-BAR_W = 371.0           # apps 151 + gap 16 + clock 132 + gap 16 + desk 56
+BAR_W = 543.0           # apps 151 + gap 16 + clock 132 + gap 16 + desk 56 + gap 16 + sys 156
 SLOT_RX = 75.5          # apps_pad 49.5 + pitch/2 26
 PREV_MAX = 4
 CARD_W, CARD_PAD, THUMB_W, THUMB_H, TITLE_H, CARD_H, CARD_GAP = 224.0, 8.0, 208.0, 117.0, 24.0, 153.0, 8.0
@@ -66,7 +66,7 @@ GRID_W = CARD_W * 2 + CARD_GAP      # 456
 GRID_H = CARD_H * 2 + CARD_GAP      # 314
 PREV_GAP = 12.0
 EXTRA_H = GRID_H + PREV_GAP         # 326
-WIN_W = GRID_W + WIN_PAD_X * 2      # 536
+WIN_W = BAR_W + WIN_PAD_X * 2       # 623 (bar wider than the 456 DIP card grid)
 WIN_H = EXTRA_H + PILL_H + WIN_PAD_Y * 2  # 442
 GRID_Y = WIN_PAD_Y                  # pos 0 (bottom): cards above the pill
 GRID_X = 40.0                       # clamp(ox + slot_rx - GRID_W/2, padx, win_w - padx - grid_w)
@@ -235,7 +235,7 @@ def open_preview(g):
     pump()
     w0, h0, l, t, s = wdip(g)
     mmove(l + 115.5 * s, t + 58.0 * s)
-    ok = wait_for(lambda: wdip(g)[0] > 500.0, 2.2, 0.05)
+    ok = wait_for(lambda: wdip(g)[1] > 300.0, 2.2, 0.05)
     time.sleep(0.2)
     pump()
     return ok
@@ -304,7 +304,7 @@ def main():
         l0, t0, r0, b0 = wrect(g_hwnd)
         n_total = group_n_from_width(r0 - l0, s)
         check("one group holds the five dummy windows", n_total == 1, f"n_total={n_total}, barW={w0:.1f} DIP")
-        check("bar rests at the single-slot width", abs(w0 - 451.0) < 2.0, round(w0, 2))
+        check("bar rests at the single-slot width", abs(w0 - 623.0) < 2.0, round(w0, 2))
 
         # ---- 1. Hover preview for the 5-window group ----
         ok = open_preview(g_hwnd)
