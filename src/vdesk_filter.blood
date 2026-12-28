@@ -1,0 +1,277 @@
+namespace tidebar.vdesk_filter
+
+// PRD-ID: D-01 / X-07 (S3f): pure virtual-desktop filtering policy for the Alt+Tab switcher.
+//
+// The native bridge (tidebar.bridge_vdesk) returns a per-window state:
+//   1  = window is on the current virtual desktop
+//   0  = window is definitely on another virtual desktop
+//  -1  = unknown (interface unavailable, invalid HWND, COM failure)
+//
+// Policies:
+//   VD_ALL (0, default)          keep every window -> identical to the existing Alt+Tab
+//                                behaviour (all virtual desktops, unknown included)
+//   VD_CURRENT_ONLY (1)          hide only windows that are DEFINITELY on another desktop
+//
+// Safety rule (important): with VD_CURRENT_ONLY a window is hidden only when the native
+// query returned a definite 0 (another desktop). State 1 (current) and state -1 (unknown)
+// both stay visible, so a COM failure or an old Windows build never makes the user's
+// windows disappear from Alt+Tab.
+//
+// Composition with the text filter (tidebar.switcher.filter_indices):
+//   Both filters preserve original indices. Compute the desktop-kept ORIGINAL indices
+//   first with vdesk_keep_indices(vd_states, policy); the host then keeps those original
+//   indices whose titles match the query (tidebar.switcher.matches(titles[oi], query)).
+//   Every index in the final `filtered` list is still an original 0..n-1 index, so
+//   titles[entry] and bridge_sw.hwnd(entry) stay aligned with no Vec<str> ownership moves.
+
+pub const VD_ALL: i32 = 0          // default: all virtual desktops (existing behaviour)
+pub const VD_CURRENT_ONLY: i32 = 1 // only windows on the current virtual desktop
+
+// Per-window native query states (mirror of tb_vd_is_on_current).
+pub const VD_OTHER: i32 = 0
+pub const VD_CURRENT: i32 = 1
+pub const VD_UNKNOWN: i32 = -1
+
+// Normalizes any stored value to 0/1 (anything except 1 -> VD_ALL).
+pub fn clamp_policy(p: i32) -> i32 {
+    if p == VD_CURRENT_ONLY { VD_CURRENT_ONLY } else { VD_ALL }
+}
+
+// Policy value accepted by the persistence layer ("0" / "1"); invalid values -> VD_ALL.
+pub fn policy_to_json(p: i32) -> str {
+    if clamp_policy(p) == VD_CURRENT_ONLY { "1" } else { "0" }
+}
+
+// Parses a persisted policy ("0"/"1", trimmed); anything else falls back to VD_ALL.
+pub fn policy_from_json(s: str) -> i32 {
+    let t = std.text.trim(s)
+    if t == "1" { VD_CURRENT_ONLY } else { VD_ALL }
+}
+
+// Short label for menus / confirmations (the menu itself uses its own Chinese label).
+pub fn policy_label(p: i32) -> str {
+    if clamp_policy(p) == VD_CURRENT_ONLY { "仅当前虚拟桌面" } else { "所有虚拟桌面" }
+}
+
+// Whether a window with native state `vd_state` should be shown under `policy`.
+// Unknown policies behave like VD_ALL. Only a definite VD_OTHER (0) is hidden, and only
+// under VD_CURRENT_ONLY; 1 and -1 always stay visible.
+pub fn should_include(vd_state: i32, policy: i32) -> bool {
+    if clamp_policy(policy) != VD_CURRENT_ONLY { return true }
+    vd_state != VD_OTHER
+}
+
+// Original indices (ascending, original order) kept by `policy`.
+pub fn filter_indices(vd_states: Vec<i32>, policy: i32) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let n = vd_states.len()
+    let i: u64 = 0
+    while i < n {
+        if should_include(vd_states[i], policy) {
+            out.push(i.to_i32())
+        }
+        i += 1
+    }
+    out
+}
+
+// Contract-facing alias for filter_indices: the desktop-kept ORIGINAL indices that the
+// host combines with the text filter (see the header note on composition).
+pub fn vdesk_keep_indices(vd_states: Vec<i32>, policy: i32) -> Vec<i32> {
+    filter_indices(vd_states, policy)
+}
+
+// ---------- tests ----------
+
+fn states5() -> Vec<i32> {
+    let v: Vec<i32> = Vec.new()
+    v.push(VD_CURRENT)
+    v.push(VD_OTHER)
+    v.push(VD_UNKNOWN)
+    v.push(VD_OTHER)
+    v.push(VD_CURRENT)
+    v
+}
+
+fn make_states(items: [i32]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        v.push(items[i])
+        i += 1
+    }
+    v
+}
+
+fn ids_eq(v: Vec<i32>, a: [i32]) -> bool {
+    if v.len() != a.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if v[i] != a[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "vdesk_filter policy constants and defaults" {
+    assert VD_ALL == 0 && VD_CURRENT_ONLY == 1
+    assert VD_OTHER == 0 && VD_CURRENT == 1 && VD_UNKNOWN == -1
+    assert clamp_policy(0) == VD_ALL
+    assert clamp_policy(1) == VD_CURRENT_ONLY
+    assert clamp_policy(2) == VD_ALL
+    assert clamp_policy(-1) == VD_ALL
+    assert clamp_policy(99) == VD_ALL
+    assert policy_label(VD_ALL) == "所有虚拟桌面"
+    assert policy_label(VD_CURRENT_ONLY) == "仅当前虚拟桌面"
+    assert policy_label(99) == "所有虚拟桌面"
+}
+
+test "vdesk_filter VD_ALL keeps every window including unknown" {
+    let s = states5()
+    let kept = filter_indices(s, VD_ALL)
+    assert ids_eq(kept, [0, 1, 2, 3, 4])
+    assert should_include(VD_CURRENT, VD_ALL)
+    assert should_include(VD_OTHER, VD_ALL)
+    assert should_include(VD_UNKNOWN, VD_ALL)
+    assert should_include(0, VD_ALL)
+}
+
+test "vdesk_filter CURRENT_ONLY hides definite other desktops" {
+    let s = states5()
+    let kept = filter_indices(s, VD_CURRENT_ONLY)
+    assert ids_eq(kept, [0, 2, 4]) // current, unknown, current
+    assert should_include(VD_CURRENT, VD_CURRENT_ONLY)
+    assert !should_include(VD_OTHER, VD_CURRENT_ONLY)
+    assert should_include(VD_UNKNOWN, VD_CURRENT_ONLY)
+}
+
+test "vdesk_filter CURRENT_ONLY keeps unknown windows as a safe fallback" {
+    let only_unknown = make_states([-1, -1, -1])
+    assert ids_eq(vdesk_keep_indices(only_unknown, VD_CURRENT_ONLY), [0, 1, 2])
+    let mixed = make_states([-1, -1, 0, -1])
+    assert ids_eq(vdesk_keep_indices(mixed, VD_CURRENT_ONLY), [0, 1, 3])
+    let unknown_only = make_states([-1])
+    assert ids_eq(filter_indices(unknown_only, VD_CURRENT_ONLY), [0])
+}
+
+test "vdesk_filter empty input stays empty" {
+    let none: Vec<i32> = Vec.new()
+    assert filter_indices(none, VD_ALL).len() == 0
+    assert filter_indices(none, VD_CURRENT_ONLY).len() == 0
+    assert vdesk_keep_indices(none, VD_ALL).len() == 0
+}
+
+test "vdesk_filter single window cases" {
+    assert filter_indices(make_states([0]), VD_ALL).len() == 1
+    assert filter_indices(make_states([0]), VD_CURRENT_ONLY).len() == 0
+    assert ids_eq(filter_indices(make_states([1]), VD_CURRENT_ONLY), [0])
+    assert ids_eq(filter_indices(make_states([-1]), VD_CURRENT_ONLY), [0])
+    assert ids_eq(filter_indices(make_states([1]), VD_ALL), [0])
+}
+
+test "vdesk_filter preserves original order and indices" {
+    let s = make_states([0, 1, 0, 1, 1, 0])
+    assert ids_eq(filter_indices(s, VD_CURRENT_ONLY), [1, 3, 4])
+    assert ids_eq(filter_indices(s, VD_ALL), [0, 1, 2, 3, 4, 5])
+}
+
+test "vdesk_filter all other desktop yields empty list" {
+    let s = make_states([0, 0, 0, 0])
+    assert filter_indices(s, VD_CURRENT_ONLY).len() == 0
+    assert filter_indices(s, VD_ALL).len() == 4
+}
+
+test "vdesk_filter all current desktop keeps all" {
+    let s = make_states([1, 1, 1, 1, 1])
+    assert ids_eq(filter_indices(s, VD_CURRENT_ONLY), [0, 1, 2, 3, 4])
+}
+
+test "vdesk_filter unknown policy value behaves like VD_ALL" {
+    let s = states5()
+    assert ids_eq(filter_indices(s, 2), [0, 1, 2, 3, 4])
+    assert ids_eq(filter_indices(s, -1), [0, 1, 2, 3, 4])
+    assert ids_eq(filter_indices(s, 99), [0, 1, 2, 3, 4])
+    assert should_include(VD_OTHER, 99)
+    assert should_include(VD_OTHER, -5)
+}
+
+test "vdesk_filter unexpected state values are kept under CURRENT_ONLY" {
+    // Only a definite 0 is hidden; any other integer is treated as "not definitely other".
+    let s = make_states([2, -3, 0, 7, -1, 1])
+    assert ids_eq(filter_indices(s, VD_CURRENT_ONLY), [0, 1, 3, 4, 5])
+    assert should_include(2, VD_CURRENT_ONLY)
+    assert should_include(-5, VD_CURRENT_ONLY)
+}
+
+test "vdesk_filter policy json roundtrip" {
+    assert policy_to_json(VD_ALL) == "0"
+    assert policy_to_json(VD_CURRENT_ONLY) == "1"
+    assert policy_from_json("0") == VD_ALL
+    assert policy_from_json("1") == VD_CURRENT_ONLY
+    assert policy_from_json(" 1 ") == VD_CURRENT_ONLY
+    assert policy_from_json("0\n") == VD_ALL
+    assert policy_from_json(policy_to_json(VD_ALL)) == VD_ALL
+    assert policy_from_json(policy_to_json(VD_CURRENT_ONLY)) == VD_CURRENT_ONLY
+}
+
+test "vdesk_filter policy json invalid falls back to all" {
+    assert policy_from_json("") == VD_ALL
+    assert policy_from_json("   ") == VD_ALL
+    assert policy_from_json("2") == VD_ALL
+    assert policy_from_json("-1") == VD_ALL
+    assert policy_from_json("true") == VD_ALL
+    assert policy_from_json("current") == VD_ALL
+    assert policy_from_json("01") == VD_ALL
+}
+
+test "vdesk_filter policy to json clamps invalid values to all" {
+    assert policy_to_json(2) == "0"
+    assert policy_to_json(-1) == "0"
+    assert policy_to_json(99) == "0"
+    assert policy_to_json(1) == "1"
+    assert policy_to_json(0) == "0"
+}
+
+test "vdesk_filter keep alias matches filter_indices" {
+    let s = make_states([1, 0, -1, 0, 1, 1, -1])
+    let a = filter_indices(s, VD_CURRENT_ONLY)
+    let b = vdesk_keep_indices(s, VD_CURRENT_ONLY)
+    assert ids_eq(a, [0, 2, 4, 5, 6])
+    assert ids_eq(b, [0, 2, 4, 5, 6])
+    let c = filter_indices(s, VD_ALL)
+    let d = vdesk_keep_indices(s, VD_ALL)
+    assert ids_eq(c, [0, 1, 2, 3, 4, 5, 6])
+    assert ids_eq(d, [0, 1, 2, 3, 4, 5, 6])
+}
+
+test "vdesk_filter mixed runtime window sequence" {
+    let s = make_states([1, 0, 1, -1, 0, 0, 1, 1])
+    assert ids_eq(filter_indices(s, VD_CURRENT_ONLY), [0, 2, 3, 6, 7])
+    assert filter_indices(s, VD_ALL).len() == 8
+    // After closing window 0 the host re-reads titles/hwnds and recomputes states; the
+    // returned indices are always into the NEW original list.
+    let s2 = make_states([0, 1, -1, 0, 0, 1, 1])
+    assert ids_eq(filter_indices(s2, VD_CURRENT_ONLY), [1, 2, 5, 6])
+}
+
+test "vdesk_filter safety table over state x policy matrix" {
+    let st: i32 = -3
+    while st <= 3 {
+        assert should_include(st, VD_ALL)
+        if st == 0 {
+            assert !should_include(st, VD_CURRENT_ONLY)
+        } else {
+            assert should_include(st, VD_CURRENT_ONLY)
+        }
+        st += 1
+    }
+}
+
+test "vdesk_filter empty titles edge with unknown states keeps all" {
+    let s = make_states([-1, -1, -1, -1, -1, -1])
+    let kept = vdesk_keep_indices(s, VD_CURRENT_ONLY)
+    assert kept.len() == 6 && kept[0] == 0 && kept[5] == 5
+    // A single definite-other window is the only one dropped.
+    let s2 = make_states([-1, 0, -1])
+    assert ids_eq(vdesk_keep_indices(s2, VD_CURRENT_ONLY), [0, 2])
+}
