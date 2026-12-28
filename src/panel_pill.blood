@@ -1,0 +1,2055 @@
+namespace tidebar.panel_pill
+
+// PRD-ID: C-01 — central liquid capsule (surface 13) view: geometry, hit-testing and painting.
+//
+// The state machine lives in tidebar.pill (pure, deterministic); this module turns a `Pill`
+// into a minimal capsule (196 x 48) that grows like a droplet into a rich card (380 x ch),
+// plus the hit map and click actions for the host loop. Everything is drawn in panel-local
+// DIPs (top-left of the pill surface = 0,0), so the host only has to call
+//   set_surface(13, x, y, cur_w, cur_h, current_radius(cur_w, cur_h), 1)
+// and then draw(x, y, cur_w, cur_h, p, pill, mins, accent_override) inside the draw session.
+//
+// Design rules:
+//  * Capsule and card are two distinct layouts (is_capsule = w < 240 && h < 64); during the
+//    expand/collapse spring the active layout is centred in the current surface and every
+//    painted shape/text centre is clamped into the surface rect, so D2D's centre lookup always
+//    lands on surface 13 and the glass clip reveals the card from its middle.
+//  * Every interactive rect has one pure source of truth (hit() and draw() call the same
+//    functions), so the hit map can never drift from the painted geometry.
+//  * Surfaces use the Smooth tokens from docs/QUALITY-TOKENS.md (card = white 6.5% / light
+//    white 46%, track = white 12% / light black 8%). No emoji glyphs: all icons are vector bars,
+//    circles and arcs.
+//  * No clock and no FFI reads: `mins` and the Pill are passed in by the host.
+
+// ---------------------------------------------------------------------------
+// Geometry constants
+// ---------------------------------------------------------------------------
+
+// Resting capsule.
+pub const BASE_W: f32 = 196.0
+pub const BASE_H: f32 = 48.0
+// Expanded card width; height depends on the current kind (card_h).
+pub const CARD_W: f32 = 380.0
+// Largest corner radius of the liquid capsule / card (h / 2 below that).
+pub const RADIUS_MAX: f32 = 22.0
+// A surface below both limits paints the capsule layout; otherwise the card layout.
+pub const CAPSULE_W_MAX: f32 = 240.0
+pub const CAPSULE_H_MAX: f32 = 64.0
+
+pub const CARD_H_IDLE: f32 = 96.0
+pub const CARD_H_MUSIC: f32 = 150.0
+pub const CARD_H_VOLUME: f32 = 110.0
+pub const CARD_H_TIMER: f32 = 130.0
+pub const CARD_H_CLIPBOARD: f32 = 128.0
+pub const CARD_H_CODE: f32 = 132.0
+pub const CARD_H_NOTIFICATION: f32 = 122.0
+
+// Gap between the bar and the floating pill frame (matches layout.PREV_GAP).
+pub const PILL_GAP: f32 = 12.0
+
+// ---------------------------------------------------------------------------
+// Element ids (returned by hit) and host action codes (returned by click_action)
+// ---------------------------------------------------------------------------
+
+pub const ID_NONE: i32 = -1
+// Capsule body, card background, idle card, digits/preview areas handled as body.
+pub const ID_OPEN_HOME: i32 = 1
+// Primary copy button (clipboard "复制", code "复制验证码") and clickable preview/code.
+pub const ID_COPY: i32 = 10
+// Music transport (id space mirrors panel_home: 300/301/302).
+pub const ID_MUSIC_PREV: i32 = 300
+pub const ID_MUSIC_TOGGLE: i32 = 301
+pub const ID_MUSIC_NEXT: i32 = 302
+// Timer chips.
+pub const ID_TIMER_PLUS5: i32 = 310
+// Top-right close chip on every event card.
+pub const ID_DISMISS: i32 = 320
+// Timer "跳过" chip (dismisses like × but keeps its own hit id).
+pub const ID_TIMER_SKIP: i32 = 321
+
+// Host instruction codes returned by click_action.
+pub const ACT_NONE: i32 = 0
+pub const ACT_OPEN_HOME: i32 = 1     // host opens the Home panel
+pub const ACT_COPY_TEXT: i32 = 2     // host copies tidebar.pill.pill_text(pill)
+pub const ACT_MEDIA_TOGGLE: i32 = 3  // bridge_media.Native.control(CMD_TOGGLE = 2)
+pub const ACT_MEDIA_PREV: i32 = 4    // bridge_media.Native.control(CMD_PREV = 4)
+pub const ACT_MEDIA_NEXT: i32 = 5    // bridge_media.Native.control(CMD_NEXT = 3)
+pub const ACT_DISMISS: i32 = 6       // local pill_dismiss already done; host repaints
+pub const ACT_TIMER_PLUS5: i32 = 7   // host extends the countdown by 5 min, then dismisses
+
+// ---------------------------------------------------------------------------
+// Surface tokens (docs/QUALITY-TOKENS.md)
+// ---------------------------------------------------------------------------
+
+// Keeps the RGB of an ARGB colour and clamps the alpha byte to 0..255.
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+// Inner card / row fill: dark white x 6.5 %, light white x 46 %.
+pub fn card_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 16) } else { 0x78FFFFFFu32 }
+}
+
+// Track / rail fill: dark white x 12 %, light black x 8 %.
+pub fn track_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 30) } else { with_alpha(p.text, 20) }
+}
+
+// Hairline divider / chip outline: dark white x 9 %, light black x 8 %.
+pub fn line_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 23) } else { with_alpha(p.text, 20) }
+}
+
+// ---------------------------------------------------------------------------
+// Small value helpers
+// ---------------------------------------------------------------------------
+
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// Approximate width of one scalar at `size` DIP: whitespace ~0.30 em, CJK/fullwidth 1 em,
+// general punctuation ~0.62 em, Latin/narrow ~0.56 em (same heuristic as the other panels).
+fn glyph_w(c: i32, size: f32) -> f32 {
+    if c == 9 || c == 10 || c == 13 || c == 32 { return size * 0.30 }
+    if c >= 11896 { return size }
+    if c >= 8192 { return size * 0.62 }
+    size * 0.56
+}
+
+// Approximate rendered width of `s` at `size` DIP.
+pub fn text_width(s: str, size: f32) -> f32 {
+    let w: f32 = 0.0
+    for ch in std.text.chars(s) {
+        w += glyph_w(ch.to_i32(), size)
+    }
+    w
+}
+
+// Trims, flattens newlines/tabs to spaces and truncates with "…" so the text stays inside
+// `max_width` DIP (draw_text does not clip, so every label is fitted here).
+pub fn fit_text(s: str, max_width: f32, size: f32) -> str {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 || size <= 0.0 || max_width <= 0.0 { return "" }
+    let total: f32 = 0.0
+    for ch in std.text.chars(t) {
+        total += glyph_w(ch.to_i32(), size)
+    }
+    let trunc = total > max_width
+    let limit = max_width
+    if trunc {
+        limit = max_width - size * 0.62
+        if limit < 0.0 { limit = 0.0 }
+    }
+    let b = std.text.Builder.new()
+    let used: f32 = 0.0
+    let full = false
+    let last_space = false
+    for ch in std.text.chars(t) {
+        if !full {
+            let c = ch.to_i32()
+            let ws = c == 9 || c == 10 || c == 13 || c == 32
+            if ws && last_space { continue }
+            let w = glyph_w(c, size)
+            if used + w > limit {
+                full = true
+            } else {
+                used += w
+                if ws {
+                    b.push_scalar(32)
+                    last_space = true
+                } else {
+                    b.push_scalar(ch)
+                    last_space = false
+                }
+            }
+        }
+    }
+    if trunc { b.push_scalar(0x2026) }
+    b.finish()
+}
+
+// Byte index of the last ASCII space in `s`, or -1.
+priv fn last_space_byte(s: str) -> i64 {
+    let i = std.text.len(s)
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 32 { return i.to_i64() }
+    }
+    -1
+}
+
+// Word-aware two-line wrap: line 1 plus line 2 truncated with "…" when more text remains.
+// Short text returns ("text", ""); whitespace runs collapse to single spaces.
+pub fn two_lines(s: str, max_width: f32, size: f32) -> (str, str) {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 || max_width <= 0.0 || size <= 0.0 { return ("", "") }
+    let l1 = ""
+    let l2 = ""
+    let u1: f32 = 0.0
+    let u2: f32 = 0.0
+    let pend = false
+    let phase: i32 = 0
+    let overflow = false
+    for ch in std.text.chars(t) {
+        if phase < 2 {
+            let c = ch.to_i32()
+            if c == 9 || c == 10 || c == 13 || c == 32 {
+                if std.text.len(l1) > 0 || std.text.len(l2) > 0 { pend = true }
+            } else {
+                let w = glyph_w(c, size)
+                if phase == 0 {
+                    let sp = if pend && std.text.len(l1) > 0 { glyph_w(32, size) } else { 0.0 }
+                    if std.text.len(l1) > 0 && u1 + sp + w > max_width {
+                        // Carry the trailing word after the last space onto line 2.
+                        let spb = last_space_byte(l1)
+                        if spb > 0 {
+                            let n = std.text.len(l1)
+                            l2 = l1[spb.to_u64()..n].clone()
+                            l1 = std.text.trim(l1[0..spb.to_u64()]).clone()
+                        }
+                        u2 = text_width(l2, size)
+                        pend = std.text.len(l2) > 0
+                        phase = 1
+                    } else {
+                        if sp > 0.0 {
+                            std.text.push(mut l1, " ")
+                            u1 += sp
+                        }
+                        pend = false
+                        let cb = std.text.Builder.new()
+                        cb.push_scalar(ch)
+                        std.text.push(mut l1, cb.finish())
+                        u1 += w
+                        continue
+                    }
+                }
+                if phase == 1 {
+                    let sp2 = if pend && std.text.len(l2) > 0 { glyph_w(32, size) } else { 0.0 }
+                    if std.text.len(l2) > 0 && u2 + sp2 + w > max_width {
+                        phase = 2
+                        overflow = true
+                    } else {
+                        if sp2 > 0.0 {
+                            std.text.push(mut l2, " ")
+                            u2 += sp2
+                        }
+                        pend = false
+                        let cb = std.text.Builder.new()
+                        cb.push_scalar(ch)
+                        std.text.push(mut l2, cb.finish())
+                        u2 += w
+                    }
+                }
+            }
+        }
+    }
+    if overflow { l2 = fit_text(l2, max_width, size) }
+    (l1, l2)
+}
+
+// Digits of a verification code grouped for a wide, monospaced feel ("482913" -> "4 8 2 9 1 3").
+// At most 8 scalars; whitespace is dropped.
+pub fn spaced_code(s: str) -> str {
+    let t = std.text.trim(s)
+    let out = ""
+    let n: i32 = 0
+    for ch in std.text.chars(t) {
+        let c = ch.to_i32()
+        if c == 9 || c == 10 || c == 13 || c == 32 { continue }
+        if n >= 8 { break }
+        if n > 0 { out.push(" ") }
+        let cb = std.text.Builder.new()
+        cb.push_scalar(ch)
+        out.push(cb.finish())
+        n += 1
+    }
+    out
+}
+
+// Last integer in `s` clamped to 0..100 ("音量 42%" -> 42, "65" -> 65), or -1 when no digit
+// appears ("静音" -> -1).
+pub fn parse_percent(s: str) -> i32 {
+    let t = std.text.trim(s)
+    let cur: i32 = 0
+    let has = false
+    let found: i32 = -1
+    for ch in std.text.chars(t) {
+        let c = ch.to_i32()
+        if c >= 48 && c <= 57 {
+            if cur < 1000 { cur = cur * 10 + (c - 48) }
+            has = true
+        } else {
+            if has { found = cur }
+            cur = 0
+            has = false
+        }
+    }
+    if has { found = cur }
+    if found < 0 { return -1 }
+    if found > 100 { 100 } else { found }
+}
+
+fn two_digit(n: i32) -> str {
+    let v = if n < 0 { 0 } else if n > 99 { 99 } else { n }
+    if v < 10 { return "0${tidebar.draw.num(v)}" }
+    tidebar.draw.num(v)
+}
+
+// Countdown label: "MM:SS" (two-digit minutes) under an hour, "h:mm:ss" above it.
+pub fn fmt_mmss(ms: i32) -> str {
+    if ms <= 0 { return "00:00" }
+    let total = ms / 1000
+    if total >= 3600 { return tidebar.media.fmt_ms(ms.to_i64()) }
+    "${two_digit(total / 60)}:${two_digit(total % 60)}"
+}
+
+// "HH:MM" for minutes since midnight (wraps around a day).
+pub fn clock_label(mins: i32) -> str {
+    let m = mins % 1440
+    let mm = if m < 0 { m + 1440 } else { m }
+    "${two_digit(mm / 60)}:${two_digit(mm % 60)}"
+}
+
+// Queue badge text: "" when empty, "+N" capped at "+99".
+pub fn pending_text(n: i32) -> str {
+    if n <= 0 { return "" }
+    let v = if n > 99 { 99 } else { n }
+    "+${tidebar.draw.num(v)}"
+}
+
+// Count of UTF-8 scalars in the trimmed text (clipboard meta "128 字").
+pub fn char_count(s: str) -> i32 {
+    let t = std.text.trim(s)
+    let n: i32 = 0
+    for ch in std.text.chars(t) {
+        n += 1
+    }
+    n
+}
+
+// Auto-hide hint: "2.4s 后收起" under 10 s, "12s 后收起" from 10 s; "" when idle.
+pub fn auto_hide_text(p: tidebar.pill.Pill) -> str {
+    let show = tidebar.pill.pill_show_ms(p)
+    let rem = tidebar.pill.pill_remaining_ms(p)
+    if show <= 0 || rem <= 0 { return "" }
+    if rem < 10000 {
+        let tenths = (rem + 50) / 100
+        return "${tenths / 10}.${tenths % 10}s 后收起"
+    }
+    "${rem / 1000}s 后收起"
+}
+
+// ---------------------------------------------------------------------------
+// View model (pure): sizes, radius, visibility, placement
+// ---------------------------------------------------------------------------
+
+// Card height for a kind; unknown kinds fall back to the idle detail height.
+pub fn card_h(kind: i32) -> f32 {
+    if kind == tidebar.pill.KIND_MUSIC { CARD_H_MUSIC }
+    else if kind == tidebar.pill.KIND_VOLUME { CARD_H_VOLUME }
+    else if kind == tidebar.pill.KIND_TIMER { CARD_H_TIMER }
+    else if kind == tidebar.pill.KIND_CLIPBOARD { CARD_H_CLIPBOARD }
+    else if kind == tidebar.pill.KIND_CODE { CARD_H_CODE }
+    else if kind == tidebar.pill.KIND_NOTIFICATION { CARD_H_NOTIFICATION }
+    else { CARD_H_IDLE }
+}
+
+// Full expanded card size for a kind: (CARD_W, card_h(kind)).
+pub fn card_size(kind: i32) -> (f32, f32) {
+    (CARD_W, card_h(kind))
+}
+
+// Capsule -> card geometry for the current kind, interpolated by the pill's expand_t.
+// Endpoints are exact (pill_geom) and monotonic in pill_expand: at rest (base_w, base_h),
+// fully expanded (card_w, card_h(kind)). Uses the idle detail height while hovering idle.
+pub fn target_size(p: tidebar.pill.Pill, base_w: f32, base_h: f32, card_w: f32) -> (f32, f32) {
+    let ch = card_h(tidebar.pill.pill_current(p))
+    tidebar.pill.pill_geom(p, base_w, base_h, card_w, ch)
+}
+
+// Same as target_size with an explicit card height (see latched_card_h for collapse).
+pub fn target_size_h(p: tidebar.pill.Pill, base_w: f32, base_h: f32, card_w: f32, ch_in: f32) -> (f32, f32) {
+    tidebar.pill.pill_geom(p, base_w, base_h, card_w, ch_in)
+}
+
+// Card height to animate toward when the host remembers the last non-idle kind
+// (`last_kind`, updated whenever pill_current(p) != KIND_IDLE). While the pill collapses
+// back to idle after a dismiss pill_current is already KIND_IDLE but expand_t is still > 0;
+// keeping the dismissed card's height makes the card shrink from its own size instead of
+// snapping to the shorter idle height on the first frame.
+pub fn latched_card_h(p: tidebar.pill.Pill, last_kind: i32) -> f32 {
+    let k = tidebar.pill.pill_current(p)
+    if k == tidebar.pill.KIND_IDLE && !tidebar.pill.pill_expanded(p) && tidebar.pill.pill_expand(p) > 0.0 && last_kind != tidebar.pill.KIND_IDLE {
+        card_h(last_kind)
+    } else {
+        card_h(k)
+    }
+}
+
+// Liquid corner radius: half the height for a capsule, capped at RADIUS_MAX for cards.
+pub fn current_radius(_cur_w: f32, cur_h: f32) -> f32 {
+    if cur_h <= 0.0 { return 0.0 }
+    let r = cur_h * 0.5
+    if r > RADIUS_MAX { RADIUS_MAX } else { r }
+}
+
+// Capsule layout while the surface is still capsule-sized; the card layout otherwise.
+pub fn is_capsule(w: f32, h: f32) -> bool {
+    w < CAPSULE_W_MAX && h < CAPSULE_H_MAX
+}
+
+// True while the host should show surface 13: an event is showing, the pointer hovers the
+// pill, or the collapse animation has not finished yet.
+pub fn should_show(p: tidebar.pill.Pill) -> bool {
+    tidebar.pill.pill_expanded(p) || tidebar.pill.pill_expand(p) > 0.0
+}
+
+// Remaining fraction of the pill's own display time (1 at start, drains to 0): drives the
+// timer ring, the music progress bar, the volume? no: the bottom auto-hide line.
+pub fn progress_ratio(p: tidebar.pill.Pill) -> f32 {
+    let show = tidebar.pill.pill_show_ms(p)
+    if show <= 0 { return 0.0 }
+    let rem = tidebar.pill.pill_remaining_ms(p)
+    if rem <= 0 { return 0.0 }
+    clampf(rem.to_f32() / show.to_f32(), 0.0, 1.0)
+}
+
+// Window placement for the floating pill surface. Mirrors layout.prev_frame / panel_frame:
+// the window grows by extra_h = cur_h + PILL_GAP, so the bar stays exactly where it was on
+// screen. pos 0 (bottom dock): the pill sits above the bar (window grows upward);
+// pos 1 (top dock): the bar stays at pady and the pill hangs below it.
+@derive(Copy) pub struct Placement {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    extra_h: f32
+    win_w: f32
+    ox: f32
+    pill_y: f32
+}
+
+pub fn placement(pos: i32, padx: f32, pady: f32, pill_h: f32, bar_w: f32, anchor_x_bar: f32, cur_w: f32, cur_h: f32) -> Placement {
+    let cw = if cur_w < 0.0 { 0.0 } else { cur_w }
+    let chh = if cur_h < 0.0 { 0.0 } else { cur_h }
+    let extra = chh + PILL_GAP
+    let wide = if bar_w > cw { bar_w } else { cw }
+    let win_w = wide + padx * 2.0
+    let ox = (win_w - bar_w) * 0.5
+    let pill_y = if pos == 1 { pady } else { pady + extra }
+    let lo = padx
+    let hi = win_w - padx - cw
+    let want = ox + anchor_x_bar - cw * 0.5
+    let px = if hi < lo { lo } else if want < lo { lo } else if want > hi { hi } else { want }
+    let py = if pos == 1 { pady + pill_h + PILL_GAP } else { pady }
+    Placement { x: px, y: py, w: cw, h: chh, extra_h: extra, win_w: win_w, ox: ox, pill_y: pill_y }
+}
+
+// Surface 13 rect (window DIPs) for the current pill size.
+pub fn surface_rect(pos: i32, padx: f32, pady: f32, pill_h: f32, bar_w: f32, anchor_x_bar: f32, cur_w: f32, cur_h: f32) -> Rect {
+    let pl = placement(pos, padx, pady, pill_h, bar_w, anchor_x_bar, cur_w, cur_h)
+    Rect { x: pl.x, y: pl.y, w: pl.w, h: pl.h }
+}
+
+// ---------------------------------------------------------------------------
+// Text content per kind (defaults keep every card readable even when the host passes "")
+// ---------------------------------------------------------------------------
+
+priv fn trim_clone(s: str) -> str {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 { return "" }
+    t.clone()
+}
+
+pub fn music_title(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_text(p))
+    if std.text.len(t) == 0 { return "正在播放" }
+    t
+}
+
+pub fn music_sub(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "媒体播放" }
+    t
+}
+
+// Big timer label: host-supplied countdown text, or the pill's remaining time as MM:SS.
+pub fn timer_value(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_text(p))
+    if std.text.len(t) > 0 { return t }
+    fmt_mmss(tidebar.pill.pill_remaining_ms(p))
+}
+
+pub fn timer_caption(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "计时器" }
+    t
+}
+
+pub fn clipboard_caption(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "剪贴板" }
+    t
+}
+
+pub fn code_caption(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "验证码" }
+    t
+}
+
+pub fn notify_title(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_text(p))
+    if std.text.len(t) == 0 { return "新通知" }
+    t
+}
+
+pub fn notify_body(p: tidebar.pill.Pill) -> str {
+    trim_clone(tidebar.pill.pill_sub(p))
+}
+
+pub fn volume_caption(p: tidebar.pill.Pill) -> str {
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "音量" }
+    t
+}
+
+// Big volume label: "NN%" when a percent can be parsed from the text, else the text itself.
+pub fn volume_value(p: tidebar.pill.Pill) -> str {
+    let raw = tidebar.pill.pill_text(p)
+    let pct = parse_percent(raw)
+    if pct >= 0 { return "${pct}%" }
+    let t = trim_clone(raw)
+    if std.text.len(t) == 0 { return "音量" }
+    t
+}
+
+// Capsule main line.
+pub fn capsule_title(p: tidebar.pill.Pill, mins: i32) -> str {
+    let kind = tidebar.pill.pill_current(p)
+    if kind == tidebar.pill.KIND_IDLE { return clock_label(mins) }
+    if kind == tidebar.pill.KIND_MUSIC { return music_title(p) }
+    if kind == tidebar.pill.KIND_TIMER { return timer_value(p) }
+    if kind == tidebar.pill.KIND_VOLUME { return volume_value(p) }
+    if kind == tidebar.pill.KIND_CLIPBOARD {
+        let t = trim_clone(tidebar.pill.pill_text(p))
+        if std.text.len(t) == 0 { return "已复制" }
+        return t
+    }
+    if kind == tidebar.pill.KIND_CODE {
+        let t = trim_clone(tidebar.pill.pill_text(p))
+        if std.text.len(t) == 0 { return "验证码" }
+        return t
+    }
+    notify_title(p)
+}
+
+// Capsule secondary line.
+pub fn capsule_sub(p: tidebar.pill.Pill, _mins: i32) -> str {
+    let kind = tidebar.pill.pill_current(p)
+    let pend = tidebar.pill.pill_pending(p)
+    if kind == tidebar.pill.KIND_IDLE {
+        if pend > 0 { return "${pend} 项排队" }
+        return "轻点查看"
+    }
+    if kind == tidebar.pill.KIND_MUSIC { return music_sub(p) }
+    if kind == tidebar.pill.KIND_TIMER { return timer_caption(p) }
+    if kind == tidebar.pill.KIND_VOLUME { return volume_caption(p) }
+    if kind == tidebar.pill.KIND_CLIPBOARD { return clipboard_caption(p) }
+    if kind == tidebar.pill.KIND_CODE {
+        let t = trim_clone(tidebar.pill.pill_sub(p))
+        if std.text.len(t) == 0 { return "点击查看" }
+        return t
+    }
+    let t = trim_clone(tidebar.pill.pill_sub(p))
+    if std.text.len(t) == 0 { return "通知" }
+    t
+}
+
+// Capsule right-side decoration: music equalizer, volume mini bar, notification dot.
+pub fn cap_has_decor(kind: i32, p: tidebar.pill.Pill) -> bool {
+    if kind == tidebar.pill.KIND_MUSIC { return true }
+    if kind == tidebar.pill.KIND_VOLUME { return parse_percent(tidebar.pill.pill_text(p)) >= 0 }
+    if kind == tidebar.pill.KIND_NOTIFICATION { return true }
+    false
+}
+
+// Width of the capsule text column (fits between the seat and the decor / queue badge).
+pub fn cap_text_w(kind: i32, p: tidebar.pill.Pill) -> f32 {
+    let pending = tidebar.pill.pill_pending(p)
+    if pending > 0 {
+        let br = cap_badge_rect(pending, BASE_W, BASE_H)
+        let w = br.x - 6.0 - 52.0
+        if w < 40.0 { return 40.0 }
+        return w
+    }
+    if cap_has_decor(kind, p) { 156.0 - 52.0 } else { 184.0 - 52.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Rect helpers + pure geometry (one source of truth for draw() and hit())
+// ---------------------------------------------------------------------------
+
+@derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+pub fn in_rect(x: f32, y: f32, r: Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+// True when the rect's centre lies inside the surface [0,w] x [0,h].
+pub fn center_inside(r: Rect, w: f32, h: f32) -> bool {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    cx >= 0.0 && cx <= w && cy >= 0.0 && cy <= h
+}
+
+// True when the whole rect lies inside the surface [0,w] x [0,h].
+pub fn rect_inside(r: Rect, w: f32, h: f32) -> bool {
+    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w && r.y + r.h <= h
+}
+
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0
+        && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+// Shifts `r` so its centre stays inside the frame [fx, fx+fw] x [fy, fy+fh].
+pub fn fit_in(r: Rect, fx: f32, fy: f32, fw: f32, fh: f32) -> Rect {
+    if fw <= 0.0 || fh <= 0.0 { return r }
+    let cx = clampf(r.x + r.w * 0.5, fx, fx + fw)
+    let cy = clampf(r.y + r.h * 0.5, fy, fy + fh)
+    Rect { x: cx - r.w * 0.5, y: cy - r.h * 0.5, w: r.w, h: r.h }
+}
+
+// Capsule layout box (nominal 196 x 48 coordinates), centred in the current surface and
+// clamped so its centre stays inside [0,fw] x [0,fh].
+pub fn cap_rect(nx: f32, ny: f32, nw: f32, nh: f32, fw: f32, fh: f32) -> Rect {
+    if fw <= 0.0 || fh <= 0.0 { return rect(0.0, 0.0, 0.0, 0.0) }
+    let ox = (fw - BASE_W) * 0.5
+    let oy = (fh - BASE_H) * 0.5
+    fit_in(rect(ox + nx, oy + ny, nw, nh), 0.0, 0.0, fw, fh)
+}
+
+// Capsule point (nominal 196 x 48), centred and clamped into the surface.
+pub fn cap_pt(nx: f32, ny: f32, fw: f32, fh: f32) -> (f32, f32) {
+    let ox = (fw - BASE_W) * 0.5
+    let oy = (fh - BASE_H) * 0.5
+    (clampf(ox + nx, 0.0, fw), clampf(oy + ny, 0.0, fh))
+}
+
+// Card layout box (nominal CARD_W x card_h(kind)), centred in the current surface and
+// clamped so its centre stays inside [0,fw] x [0,fh]. At full size this is the nominal box.
+pub fn card_rect(kind: i32, nx: f32, ny: f32, nw: f32, nh: f32, fw: f32, fh: f32) -> Rect {
+    if fw <= 0.0 || fh <= 0.0 { return rect(0.0, 0.0, 0.0, 0.0) }
+    let ox = (fw - CARD_W) * 0.5
+    let oy = (fh - card_h(kind)) * 0.5
+    fit_in(rect(ox + nx, oy + ny, nw, nh), 0.0, 0.0, fw, fh)
+}
+
+// Card point (nominal CARD_W x card_h(kind)), centred and clamped into the surface.
+pub fn card_pt(kind: i32, nx: f32, ny: f32, fw: f32, fh: f32) -> (f32, f32) {
+    let ox = (fw - CARD_W) * 0.5
+    let oy = (fh - card_h(kind)) * 0.5
+    (clampf(ox + nx, 0.0, fw), clampf(oy + ny, 0.0, fh))
+}
+
+// ---- card element boxes (nominal DIPs inside 380 x card_h) ----
+
+// Top-right × chip on every event card; zero rect on the idle detail card.
+pub fn dismiss_rect(kind: i32, fw: f32, fh: f32) -> Rect {
+    if kind == tidebar.pill.KIND_IDLE { return rect(0.0, 0.0, 0.0, 0.0) }
+    card_rect(kind, 336.0, 14.0, 26.0, 26.0, fw, fh)
+}
+
+// Queue badge on cards: "+N" pill left of the × chip; zero rect when pending <= 0.
+pub fn pending_rect(kind: i32, pending: i32, fw: f32, fh: f32) -> Rect {
+    if pending <= 0 { return rect(0.0, 0.0, 0.0, 0.0) }
+    let bw: f32 = if pending < 10 { 30.0 } else { 38.0 }
+    card_rect(kind, 328.0 - bw, 16.0, bw, 22.0, fw, fh)
+}
+
+// Capsule queue badge ("+N") at the right end; zero rect when pending <= 0.
+pub fn cap_badge_rect(pending: i32, fw: f32, fh: f32) -> Rect {
+    if pending <= 0 { return rect(0.0, 0.0, 0.0, 0.0) }
+    let bw: f32 = if pending < 10 { 26.0 } else { 32.0 }
+    cap_rect(186.0 - bw, 14.0, bw, 20.0, fw, fh)
+}
+
+// Bottom auto-hide progress line.
+pub fn card_progress_rect(kind: i32, fw: f32, fh: f32) -> Rect {
+    card_rect(kind, 18.0, card_h(kind) - 8.0, 344.0, 3.0, fw, fh)
+}
+
+// Music card.
+pub fn music_cover_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 18.0, 16.0, 56.0, 56.0, fw, fh) }
+pub fn music_title_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 86.0, 18.0, 200.0, 22.0, fw, fh) }
+pub fn music_sub_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 86.0, 41.0, 206.0, 17.0, fw, fh) }
+pub fn music_bar_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 86.0, 66.0, 206.0, 5.0, fw, fh) }
+pub fn music_prev_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 115.0, 93.0, 34.0, 34.0, fw, fh) }
+pub fn music_play_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 169.0, 89.0, 42.0, 42.0, fw, fh) }
+pub fn music_next_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 231.0, 93.0, 34.0, 34.0, fw, fh) }
+pub fn music_hint_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_MUSIC, 270.0, 100.0, 92.0, 20.0, fw, fh) }
+
+// Timer card.
+pub fn timer_caption_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_TIMER, 104.0, 20.0, 184.0, 18.0, fw, fh) }
+pub fn timer_big_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_TIMER, 102.0, 40.0, 184.0, 42.0, fw, fh) }
+pub fn timer_plus5_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_TIMER, 232.0, 88.0, 64.0, 30.0, fw, fh) }
+pub fn timer_skip_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_TIMER, 304.0, 88.0, 58.0, 30.0, fw, fh) }
+
+// Clipboard card.
+pub fn clipboard_seat_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 18.0, 16.0, 36.0, 36.0, fw, fh) }
+pub fn clipboard_caption_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 64.0, 14.0, 220.0, 16.0, fw, fh) }
+pub fn clipboard_line1_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 64.0, 36.0, 270.0, 20.0, fw, fh) }
+pub fn clipboard_line2_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 64.0, 56.0, 270.0, 20.0, fw, fh) }
+pub fn clipboard_preview_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 64.0, 36.0, 270.0, 40.0, fw, fh) }
+pub fn clipboard_meta_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CLIPBOARD, 64.0, 78.0, 140.0, 16.0, fw, fh) }
+pub fn copy_btn_rect(kind: i32, fw: f32, fh: f32) -> Rect { card_rect(kind, 232.0, 84.0, 130.0, 34.0, fw, fh) }
+
+// Code card.
+pub fn code_seat_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CODE, 18.0, 24.0, 44.0, 44.0, fw, fh) }
+pub fn code_caption_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CODE, 76.0, 12.0, 212.0, 16.0, fw, fh) }
+pub fn code_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CODE, 72.0, 30.0, 214.0, 44.0, fw, fh) }
+pub fn code_hint_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_CODE, 20.0, 88.0, 200.0, 26.0, fw, fh) }
+
+// Notification card.
+pub fn notify_badge_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_NOTIFICATION, 20.0, 22.0, 40.0, 40.0, fw, fh) }
+pub fn notify_title_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_NOTIFICATION, 72.0, 18.0, 216.0, 22.0, fw, fh) }
+pub fn notify_body1_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_NOTIFICATION, 72.0, 43.0, 278.0, 18.0, fw, fh) }
+pub fn notify_body2_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_NOTIFICATION, 72.0, 61.0, 278.0, 18.0, fw, fh) }
+
+// Volume card.
+pub fn volume_seat_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_VOLUME, 18.0, 30.0, 44.0, 44.0, fw, fh) }
+pub fn volume_caption_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_VOLUME, 76.0, 16.0, 212.0, 16.0, fw, fh) }
+pub fn volume_big_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_VOLUME, 74.0, 32.0, 212.0, 44.0, fw, fh) }
+pub fn volume_bar_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_VOLUME, 76.0, 84.0, 286.0, 10.0, fw, fh) }
+
+// Idle detail card.
+pub fn idle_seat_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_IDLE, 18.0, 26.0, 44.0, 44.0, fw, fh) }
+pub fn idle_caption_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_IDLE, 76.0, 14.0, 200.0, 16.0, fw, fh) }
+pub fn idle_clock_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_IDLE, 72.0, 30.0, 150.0, 44.0, fw, fh) }
+pub fn idle_hint_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_IDLE, 232.0, 42.0, 130.0, 20.0, fw, fh) }
+pub fn idle_sub_rect(fw: f32, fh: f32) -> Rect { card_rect(tidebar.pill.KIND_IDLE, 76.0, 70.0, 240.0, 16.0, fw, fh) }
+
+// Every layout box of the current view at the given surface size (tests use this to prove
+// all painted element centres stay inside the surface).
+pub fn layout_rects(kind: i32, pending: i32, fw: f32, fh: f32) -> Vec<Rect> {
+    let v: Vec<Rect> = Vec.new()
+    if fw <= 0.0 || fh <= 0.0 { return v }
+    if is_capsule(fw, fh) {
+        v.push(cap_rect(12.0, 9.0, 30.0, 30.0, fw, fh))
+        v.push(cap_rect(52.0, 8.0, 100.0, 20.0, fw, fh))
+        v.push(cap_rect(52.0, 27.0, 100.0, 15.0, fw, fh))
+        if pending > 0 { v.push(cap_badge_rect(pending, fw, fh)) }
+        else { v.push(cap_rect(160.0, 17.0, 24.0, 14.0, fw, fh)) }
+        return v
+    }
+    if kind != tidebar.pill.KIND_IDLE {
+        v.push(dismiss_rect(kind, fw, fh))
+        if pending > 0 { v.push(pending_rect(kind, pending, fw, fh)) }
+        v.push(card_progress_rect(kind, fw, fh))
+    } else if pending > 0 {
+        v.push(pending_rect(kind, pending, fw, fh))
+    }
+    if kind == tidebar.pill.KIND_MUSIC {
+        v.push(music_cover_rect(fw, fh))
+        v.push(music_title_rect(fw, fh))
+        v.push(music_sub_rect(fw, fh))
+        v.push(music_bar_rect(fw, fh))
+        v.push(music_prev_rect(fw, fh))
+        v.push(music_play_rect(fw, fh))
+        v.push(music_next_rect(fw, fh))
+        v.push(music_hint_rect(fw, fh))
+    } else if kind == tidebar.pill.KIND_TIMER {
+        v.push(card_rect(kind, 21.0, 27.0, 70.0, 70.0, fw, fh))
+        v.push(timer_caption_rect(fw, fh))
+        v.push(timer_big_rect(fw, fh))
+        v.push(timer_plus5_rect(fw, fh))
+        v.push(timer_skip_rect(fw, fh))
+    } else if kind == tidebar.pill.KIND_CLIPBOARD {
+        v.push(clipboard_seat_rect(fw, fh))
+        v.push(clipboard_caption_rect(fw, fh))
+        v.push(clipboard_preview_rect(fw, fh))
+        v.push(clipboard_meta_rect(fw, fh))
+        v.push(copy_btn_rect(kind, fw, fh))
+    } else if kind == tidebar.pill.KIND_CODE {
+        v.push(code_seat_rect(fw, fh))
+        v.push(code_caption_rect(fw, fh))
+        v.push(code_rect(fw, fh))
+        v.push(code_hint_rect(fw, fh))
+        v.push(copy_btn_rect(kind, fw, fh))
+    } else if kind == tidebar.pill.KIND_NOTIFICATION {
+        v.push(notify_badge_rect(fw, fh))
+        v.push(notify_title_rect(fw, fh))
+        v.push(notify_body1_rect(fw, fh))
+        v.push(notify_body2_rect(fw, fh))
+    } else if kind == tidebar.pill.KIND_VOLUME {
+        v.push(volume_seat_rect(fw, fh))
+        v.push(volume_caption_rect(fw, fh))
+        v.push(volume_big_rect(fw, fh))
+        v.push(volume_bar_rect(fw, fh))
+    } else {
+        v.push(idle_seat_rect(fw, fh))
+        v.push(idle_caption_rect(fw, fh))
+        v.push(idle_clock_rect(fw, fh))
+        v.push(idle_hint_rect(fw, fh))
+        v.push(idle_sub_rect(fw, fh))
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Hit-testing and click actions (pure)
+// ---------------------------------------------------------------------------
+
+// Element id under a surface-local point (x,y in DIPs from the pill top-left) for the
+// current surface size (w,h). Uses the same rects draw() paints.
+pub fn hit(x: f32, y: f32, w: f32, h: f32, p: tidebar.pill.Pill) -> i32 {
+    if w <= 0.0 || h <= 0.0 { return ID_NONE }
+    if x < 0.0 || y < 0.0 || x > w || y > h { return ID_NONE }
+    let kind = tidebar.pill.pill_current(p)
+    if is_capsule(w, h) { return ID_OPEN_HOME }
+    if kind == tidebar.pill.KIND_IDLE { return ID_OPEN_HOME }
+    if in_rect(x, y, dismiss_rect(kind, w, h)) { return ID_DISMISS }
+    if kind == tidebar.pill.KIND_MUSIC {
+        if in_rect(x, y, music_play_rect(w, h)) { return ID_MUSIC_TOGGLE }
+        if in_rect(x, y, music_prev_rect(w, h)) { return ID_MUSIC_PREV }
+        if in_rect(x, y, music_next_rect(w, h)) { return ID_MUSIC_NEXT }
+        return ID_OPEN_HOME
+    }
+    if kind == tidebar.pill.KIND_TIMER {
+        if in_rect(x, y, timer_plus5_rect(w, h)) { return ID_TIMER_PLUS5 }
+        if in_rect(x, y, timer_skip_rect(w, h)) { return ID_TIMER_SKIP }
+        return ID_OPEN_HOME
+    }
+    if kind == tidebar.pill.KIND_CLIPBOARD {
+        if in_rect(x, y, copy_btn_rect(kind, w, h)) { return ID_COPY }
+        if in_rect(x, y, clipboard_preview_rect(w, h)) { return ID_COPY }
+        return ID_OPEN_HOME
+    }
+    if kind == tidebar.pill.KIND_CODE {
+        if in_rect(x, y, copy_btn_rect(kind, w, h)) { return ID_COPY }
+        if in_rect(x, y, code_rect(w, h)) { return ID_COPY }
+        return ID_OPEN_HOME
+    }
+    // Volume and Notification cards only carry the close chip; the rest opens Home.
+    ID_OPEN_HOME
+}
+
+// Apply a click on element `id`. Dismissal is performed locally on the Pill (pill_dismiss
+// moves the highest-priority queued event into the current slot, or returns to Idle); the
+// host receives one of the ACT_* codes:
+//   ACT_NONE / ACT_OPEN_HOME / ACT_COPY_TEXT / ACT_MEDIA_TOGGLE / ACT_MEDIA_PREV /
+//   ACT_MEDIA_NEXT / ACT_DISMISS / ACT_TIMER_PLUS5
+// ACT_COPY_TEXT: the host copies tidebar.pill.pill_text(p) (event text is unchanged).
+// ACT_TIMER_PLUS5: the host adds five minutes to the timer, then dismisses the event.
+pub fn click_action(id: i32, mut p: tidebar.pill.Pill) -> i32 {
+    if id == ID_OPEN_HOME { return ACT_OPEN_HOME }
+    if id == ID_COPY { return ACT_COPY_TEXT }
+    if id == ID_MUSIC_TOGGLE { return ACT_MEDIA_TOGGLE }
+    if id == ID_MUSIC_PREV { return ACT_MEDIA_PREV }
+    if id == ID_MUSIC_NEXT { return ACT_MEDIA_NEXT }
+    if id == ID_TIMER_PLUS5 { return ACT_TIMER_PLUS5 }
+    if id == ID_DISMISS || id == ID_TIMER_SKIP {
+        let _ = tidebar.pill.pill_dismiss(mut p)
+        return ACT_DISMISS
+    }
+    ACT_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Paint helpers (clamped into the surface so D2D's centre lookup lands on surface 13)
+// ---------------------------------------------------------------------------
+
+priv fn s_rr(f: Rect, el: Rect, rad: f32, col: u32) needs { tidebar.bridge.Win } {
+    let c = fit_in(el, 0.0, 0.0, f.w, f.h)
+    tidebar.draw.rr(f.x + c.x, f.y + c.y, c.w, c.h, rad, col)
+}
+
+priv fn s_rrs(f: Rect, el: Rect, rad: f32, th: f32, col: u32) needs { tidebar.bridge.Win } {
+    let c = fit_in(el, 0.0, 0.0, f.w, f.h)
+    tidebar.draw.rrs(f.x + c.x, f.y + c.y, c.w, c.h, rad, th, col)
+}
+
+priv fn s_label(f: Rect, text: str, el: Rect, size: f32, col: u32, align: i32, weight: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let c = fit_in(el, 0.0, 0.0, f.w, f.h)
+    tidebar.draw.label(text, f.x + c.x, f.y + c.y, c.w, c.h, size, col, align, weight)
+}
+
+priv fn s_circle(f: Rect, nx: f32, ny: f32, rad: f32, col: u32) needs { tidebar.bridge.Win } {
+    let cx = clampf(nx, 0.0, f.w)
+    let cy = clampf(ny, 0.0, f.h)
+    tidebar.draw.circle(f.x + cx, f.y + cy, rad, col)
+}
+
+priv fn s_glow(f: Rect, nx: f32, ny: f32, rad: f32, col: u32) needs { tidebar.bridge.Win } {
+    let cx = clampf(nx, 0.0, f.w)
+    let cy = clampf(ny, 0.0, f.h)
+    tidebar.draw.glow(f.x + cx, f.y + cy, rad, col)
+}
+
+priv fn s_arc(f: Rect, nx: f32, ny: f32, rad: f32, a0: f32, a1: f32, th: f32, col: u32)
+    needs { tidebar.bridge.Win } {
+    let cx = clampf(nx, 0.0, f.w)
+    let cy = clampf(ny, 0.0, f.h)
+    tidebar.draw.arc(f.x + cx, f.y + cy, rad, a0, a1, th, col)
+}
+
+// ---- vector glyphs (no symbol fonts / emoji) ----
+
+// Beamed music note: head, stem and flag.
+priv fn glyph_note(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_circle(f, cx - 2.6 * s, cy + 4.4 * s, 3.2 * s, col)
+    s_rr(f, rect(cx + 0.2 * s, cy - 7.4 * s, 1.8 * s, 12.0 * s), 0.9 * s, col)
+    s_rr(f, rect(cx + 0.2 * s, cy - 7.4 * s, 5.6 * s, 2.2 * s), 1.1 * s, col)
+    s_rr(f, rect(cx + 4.0 * s, cy - 6.6 * s, 1.8 * s, 5.2 * s), 0.9 * s, col)
+}
+
+// Speaker with two sound arcs.
+priv fn glyph_speaker(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_rr(f, rect(cx - 7.4 * s, cy - 2.2 * s, 3.8 * s, 4.4 * s), 1.2 * s, col)
+    s_rr(f, rect(cx - 4.8 * s, cy - 4.2 * s, 4.4 * s, 8.4 * s), 2.0 * s, col)
+    s_arc(f, cx + 0.8 * s, cy, 3.4 * s, 42.0, 138.0, 1.5 * s, col)
+    s_arc(f, cx + 0.8 * s, cy, 5.8 * s, 42.0, 138.0, 1.5 * s, col)
+}
+
+// Clipboard with a top clip and two text lines.
+priv fn glyph_clip(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_rrs(f, rect(cx - 5.4 * s, cy - 5.2 * s, 10.8 * s, 12.8 * s), 2.8 * s, 1.6 * s, col)
+    s_rr(f, rect(cx - 2.4 * s, cy - 7.6 * s, 4.8 * s, 3.0 * s), 1.2 * s, col)
+    s_rr(f, rect(cx - 2.6 * s, cy - 1.8 * s, 5.2 * s, 1.4 * s), 0.7 * s, col)
+    s_rr(f, rect(cx - 2.6 * s, cy + 1.4 * s, 4.0 * s, 1.4 * s), 0.7 * s, col)
+}
+
+// Padlock: shackle arc, body outline and keyhole.
+priv fn glyph_lock(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_arc(f, cx, cy - 1.0 * s, 3.0 * s, 270.0, 450.0, 1.8 * s, col)
+    s_rrs(f, rect(cx - 4.6 * s, cy - 0.6 * s, 9.2 * s, 7.4 * s), 2.2 * s, 1.7 * s, col)
+    s_circle(f, cx, cy + 2.5 * s, 1.5 * s, col)
+}
+
+// Bell: dome arc, base bar, top knob and clapper.
+priv fn glyph_bell(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_circle(f, cx, cy - 5.2 * s, 1.3 * s, col)
+    s_arc(f, cx, cy + 1.2 * s, 5.4 * s, 270.0, 450.0, 1.8 * s, col)
+    s_rr(f, rect(cx - 6.6 * s, cy + 1.0 * s, 13.2 * s, 1.8 * s), 0.9 * s, col)
+    s_circle(f, cx, cy + 4.2 * s, 1.6 * s, col)
+}
+
+// Clock face with hands.
+priv fn glyph_clock(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    let r = 8.4 * s
+    s_rrs(f, rect(cx - r, cy - r, r * 2.0, r * 2.0), r, 1.5 * s, col)
+    s_rr(f, rect(cx - 0.75 * s, cy - r * 0.62, 1.5 * s, r * 0.72 + 0.75 * s), 0.75 * s, col)
+    s_rr(f, rect(cx, cy - 0.75 * s, r * 0.55, 1.5 * s), 0.75 * s, col)
+}
+
+// Play triangle (apex right).
+priv fn glyph_play(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    let i: i32 = 0
+    while i < 12 {
+        let t = i.to_f32() / 11.0
+        let ax = cx - 5.5 * s + 12.0 * s * t
+        let half = 7.0 * s * (1.0 - t)
+        if half > 0.4 {
+            let rr_ = if half < 0.75 * s { half } else { 0.75 * s }
+            s_rr(f, rect(ax, cy - half, 1.5 * s, half * 2.0), rr_, col)
+        }
+        i += 1
+    }
+}
+
+// Two pause bars.
+priv fn glyph_pause(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_rr(f, rect(cx - 6.5 * s, cy - 7.0 * s, 4.5 * s, 14.0 * s), 2.25 * s, col)
+    s_rr(f, rect(cx + 2.0 * s, cy - 7.0 * s, 4.5 * s, 14.0 * s), 2.25 * s, col)
+}
+
+// Previous track: left bar plus left-pointing triangle.
+priv fn glyph_prev(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_rr(f, rect(cx - 7.8 * s, cy - 6.2 * s, 2.2 * s, 12.4 * s), 1.1 * s, col)
+    let i: i32 = 0
+    while i < 10 {
+        let t = i.to_f32() / 9.0
+        let ax = cx - 3.6 * s + 8.2 * s * t
+        let half = 6.2 * s * t
+        if half > 0.4 {
+            let rr_ = if half < 0.75 * s { half } else { 0.75 * s }
+            s_rr(f, rect(ax, cy - half, 1.5 * s, half * 2.0), rr_, col)
+        }
+        i += 1
+    }
+}
+
+// Next track: right bar plus right-pointing triangle.
+priv fn glyph_next(f: Rect, cx: f32, cy: f32, s: f32, col: u32) needs { tidebar.bridge.Win } {
+    s_rr(f, rect(cx + 5.6 * s, cy - 6.2 * s, 2.2 * s, 12.4 * s), 1.1 * s, col)
+    let i: i32 = 0
+    while i < 10 {
+        let t = i.to_f32() / 9.0
+        let ax = cx + 3.6 * s - 8.2 * s * t
+        let half = 6.2 * s * t
+        if half > 0.4 {
+            let rr_ = if half < 0.75 * s { half } else { 0.75 * s }
+            s_rr(f, rect(ax, cy - half, 1.5 * s, half * 2.0), rr_, col)
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capsule layout (196 x 48): [seat / ring] title + sub [decor | +N badge]
+// ---------------------------------------------------------------------------
+
+priv fn draw_capsule(fx: f32, fy: f32, fw: f32, fh: f32, p: tidebar.palette.Palette, acc: u32,
+                     pill: tidebar.pill.Pill, mins: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let f = Rect { x: fx, y: fy, w: fw, h: fh }
+    let kind = tidebar.pill.pill_current(pill)
+    let pending = tidebar.pill.pill_pending(pill)
+    let ratio = progress_ratio(pill)
+
+    // Left slot: timer ring, or a tinted seat with the kind glyph.
+    if kind == tidebar.pill.KIND_TIMER {
+        let (cx, cy) = cap_pt(27.0, 24.0, fw, fh)
+        s_glow(f, cx, cy, 16.0, with_alpha(acc, 54))
+        s_arc(f, cx, cy, 10.5, 0.0, 360.0, 3.0, track_bg(p))
+        if ratio > 0.0 {
+            s_arc(f, cx, cy, 10.5, 0.0, ratio * 360.0, 3.0, acc)
+        }
+        s_rr(f, rect(cx - 0.8, cy - 5.0, 1.6, 5.6), 0.8, acc)
+        s_rr(f, rect(cx, cy - 0.8, 4.2, 1.6), 0.8, acc)
+    } else {
+        let seat = cap_rect(12.0, 9.0, 30.0, 30.0, fw, fh)
+        s_rr(f, seat, 10.0, with_alpha(acc, 44))
+        let (cx, cy) = cap_pt(27.0, 24.0, fw, fh)
+        if kind == tidebar.pill.KIND_IDLE {
+            s_glow(f, cx, cy, 15.0, with_alpha(acc, 110))
+            s_circle(f, cx, cy, 4.4, acc)
+        } else if kind == tidebar.pill.KIND_MUSIC {
+            glyph_note(f, cx, cy, 0.82, acc)
+        } else if kind == tidebar.pill.KIND_VOLUME {
+            glyph_speaker(f, cx, cy, 0.70, acc)
+        } else if kind == tidebar.pill.KIND_CLIPBOARD {
+            glyph_clip(f, cx, cy, 0.72, acc)
+        } else if kind == tidebar.pill.KIND_CODE {
+            glyph_lock(f, cx, cy, 0.78, acc)
+        } else if kind == tidebar.pill.KIND_NOTIFICATION {
+            glyph_bell(f, cx, cy, 0.72, acc)
+        } else {
+            s_circle(f, cx, cy, 4.0, acc)
+        }
+    }
+
+    // Right side: queue badge wins over the kind decoration.
+    if pending > 0 {
+        let br = cap_badge_rect(pending, fw, fh)
+        s_rr(f, br, br.h * 0.5, with_alpha(acc, 64))
+        s_label(f, pending_text(pending), br, 10.5, p.text, 1, 1)
+    } else if cap_has_decor(kind, pill) {
+        if kind == tidebar.pill.KIND_MUSIC {
+            // Three rising equalizer bars.
+            s_rr(f, cap_rect(160.0, 20.5, 4.0, 7.0, fw, fh), 2.0, with_alpha(acc, 200))
+            s_rr(f, cap_rect(168.0, 17.5, 4.0, 13.0, fw, fh), 2.0, acc)
+            s_rr(f, cap_rect(176.0, 19.5, 4.0, 9.0, fw, fh), 2.0, with_alpha(acc, 230))
+        } else if kind == tidebar.pill.KIND_VOLUME {
+            let pct = parse_percent(tidebar.pill.pill_text(pill))
+            let tr = cap_rect(158.0, 21.0, 26.0, 6.0, fw, fh)
+            s_rr(f, tr, 3.0, track_bg(p))
+            if pct > 0 {
+                let w = tr.w * pct.to_f32() / 100.0
+                let w2 = if w < 6.0 { 6.0 } else { w }
+                s_rr(f, fit_in(rect(tr.x, tr.y, w2, tr.h), 0.0, 0.0, fw, fh), 3.0, acc)
+            }
+        } else if kind == tidebar.pill.KIND_NOTIFICATION {
+            let (dx, dy) = cap_pt(175.0, 24.0, fw, fh)
+            s_glow(f, dx, dy, 12.0, with_alpha(acc, 90))
+            s_circle(f, dx, dy, 3.6, acc)
+        }
+    }
+
+    // Text column.
+    let tw = cap_text_w(kind, pill)
+    let msize: f32 = if kind == tidebar.pill.KIND_IDLE || kind == tidebar.pill.KIND_TIMER { 15.0 } else { 13.5 }
+    let t1 = cap_rect(52.0, 8.0, tw, 20.0, fw, fh)
+    s_label(f, fit_text(capsule_title(pill, mins), tw, msize), t1, msize, p.text, 0, 1)
+    let sub = capsule_sub(pill, mins)
+    if std.text.len(sub) > 0 {
+        let t2 = cap_rect(52.0, 27.0, tw, 15.0, fw, fh)
+        s_label(f, fit_text(sub, tw, 10.5), t2, 10.5, p.dim, 0, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Card layouts (380 x card_h)
+// ---------------------------------------------------------------------------
+
+priv fn draw_card(fx: f32, fy: f32, fw: f32, fh: f32, p: tidebar.palette.Palette, acc: u32,
+                  pill: tidebar.pill.Pill, mins: i32, playing: bool)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let f = Rect { x: fx, y: fy, w: fw, h: fh }
+    let kind = tidebar.pill.pill_current(pill)
+    let pending = tidebar.pill.pill_pending(pill)
+
+    // Bottom auto-hide line (events only; the idle hover card has no countdown).
+    if tidebar.pill.pill_show_ms(pill) > 0 {
+        let pr = card_progress_rect(kind, fw, fh)
+        s_rr(f, pr, 1.5, with_alpha(p.text, 24))
+        let r = progress_ratio(pill)
+        if r > 0.0 {
+            let fwd = pr.w * r
+            let w2 = if fwd < 3.0 { 3.0 } else { fwd }
+            s_rr(f, rect(pr.x, pr.y, w2, pr.h), 1.5, with_alpha(acc, 210))
+        }
+    }
+
+    if kind == tidebar.pill.KIND_MUSIC {
+        draw_music(f, p, acc, pill, playing)
+    } else if kind == tidebar.pill.KIND_TIMER {
+        draw_timer(f, p, acc, pill)
+    } else if kind == tidebar.pill.KIND_CLIPBOARD {
+        draw_clipboard(f, p, acc, pill)
+    } else if kind == tidebar.pill.KIND_CODE {
+        draw_code(f, p, acc, pill)
+    } else if kind == tidebar.pill.KIND_NOTIFICATION {
+        draw_notification(f, p, acc, pill)
+    } else if kind == tidebar.pill.KIND_VOLUME {
+        draw_volume(f, p, acc, pill)
+    } else {
+        draw_idle_detail(f, p, acc, pill, mins)
+    }
+
+    // Queue badge: "+N" left of the × chip.
+    if pending > 0 {
+        let br = pending_rect(kind, pending, fw, fh)
+        s_rr(f, br, br.h * 0.5, with_alpha(acc, 60))
+        s_rrs(f, rect(br.x + 0.6, br.y + 0.6, br.w - 1.2, br.h - 1.2), br.h * 0.5 - 0.6, 1.0, with_alpha(acc, 170))
+        s_label(f, pending_text(pending), br, 11.0, p.text, 1, 1)
+    }
+
+    // Close chip on event cards.
+    if kind != tidebar.pill.KIND_IDLE {
+        let dr = dismiss_rect(kind, fw, fh)
+        s_rr(f, dr, dr.w * 0.5, with_alpha(p.text, 22))
+        s_label(f, "×", dr, 15.0, p.dim, 1, 1)
+    }
+}
+
+priv fn draw_music(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill, playing: bool)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_MUSIC
+
+    // Cover placeholder: accent wash, soft glow and a vector note.
+    let cover = music_cover_rect(fw, fh)
+    s_rr(f, cover, 14.0, with_alpha(acc, 56))
+    let (gx, gy) = card_pt(kind, 46.0, 44.0, fw, fh)
+    s_glow(f, gx, gy, 28.0, with_alpha(acc, 96))
+    s_circle(f, gx + 15.0, gy - 15.0, 14.0, with_alpha(p.text, 16))
+    glyph_note(f, gx, gy, 1.15, p.text)
+
+    s_label(f, fit_text(music_title(pill), 200.0, 16.0), music_title_rect(fw, fh), 16.0, p.text, 0, 1)
+    s_label(f, fit_text(music_sub(pill), 206.0, 12.0), music_sub_rect(fw, fh), 12.0, p.dim, 0, 0)
+
+    // Remaining-time bar with a small knob.
+    let bar = music_bar_rect(fw, fh)
+    s_rr(f, bar, 2.5, track_bg(p))
+    let ratio = progress_ratio(pill)
+    if ratio > 0.0 {
+        let fwd = bar.w * ratio
+        let w2 = if fwd < 5.0 { 5.0 } else { fwd }
+        s_rr(f, rect(bar.x, bar.y, w2, bar.h), 2.5, acc)
+        if fwd >= 5.0 {
+            s_circle(f, bar.x + fwd, bar.y + bar.h * 0.5, 4.2, acc)
+            s_circle(f, bar.x + fwd, bar.y + bar.h * 0.5, 1.6, p.on_accent)
+        }
+    }
+
+    // Transport: prev / play-pause / next.
+    let pr = music_prev_rect(fw, fh)
+    let pcx = pr.x + pr.w * 0.5
+    let pcy = pr.y + pr.h * 0.5
+    s_rr(f, pr, pr.w * 0.5, card_bg(p))
+    glyph_prev(f, pcx, pcy, 0.9, p.text)
+    let nr = music_next_rect(fw, fh)
+    let ncx = nr.x + nr.w * 0.5
+    let ncy = nr.y + nr.h * 0.5
+    s_rr(f, nr, nr.w * 0.5, card_bg(p))
+    glyph_next(f, ncx, ncy, 0.9, p.text)
+    let mr = music_play_rect(fw, fh)
+    let mcx = mr.x + mr.w * 0.5
+    let mcy = mr.y + mr.h * 0.5
+    s_glow(f, mcx, mcy, 28.0, with_alpha(acc, 74))
+    s_circle(f, mcx, mcy, 21.0, acc)
+    if playing { glyph_pause(f, mcx, mcy, 0.9, p.on_accent) }
+    else { glyph_play(f, mcx, mcy, 0.9, p.on_accent) }
+
+    let hint = auto_hide_text(pill)
+    if std.text.len(hint) > 0 {
+        s_label(f, hint, music_hint_rect(fw, fh), 10.5, p.dim, 2, 0)
+    }
+}
+
+priv fn draw_timer(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_TIMER
+
+    // Ring gauge (centre 56, 62 nominal; radius 30).
+    let (cx, cy) = card_pt(kind, 56.0, 62.0, fw, fh)
+    let radius: f32 = 30.0
+    let ratio = progress_ratio(pill)
+    s_glow(f, cx, cy, 46.0, with_alpha(acc, 40))
+    s_arc(f, cx, cy, radius, 0.0, 360.0, 5.5, track_bg(p))
+    if ratio > 0.0 {
+        s_arc(f, cx, cy, radius, 0.0, ratio * 360.0, 5.5, acc)
+        if ratio < 0.995 {
+            let a = ratio * 360.0 * 0.0174533
+            let kx = cx + radius * a.sin()
+            let ky = cy - radius * a.cos()
+            s_circle(f, kx, ky, 4.6, acc)
+            s_circle(f, kx, ky, 1.8, p.on_accent)
+        }
+    }
+    glyph_clock(f, cx, cy, 1.15, p.dim)
+
+    s_label(f, fit_text(timer_caption(pill), 184.0, 11.5), timer_caption_rect(fw, fh), 11.5, p.dim, 0, 0)
+    s_label(f, fit_text(timer_value(pill), 184.0, 28.0), timer_big_rect(fw, fh), 28.0, p.text, 0, 2)
+
+    // "+5 分" (accent) and "跳过" (neutral) chips.
+    let r5 = timer_plus5_rect(fw, fh)
+    s_rr(f, r5, r5.h * 0.5, with_alpha(acc, 48))
+    s_rrs(f, rect(r5.x + 0.75, r5.y + 0.75, r5.w - 1.5, r5.h - 1.5), r5.h * 0.5 - 0.75, 1.0, with_alpha(acc, 160))
+    s_label(f, "+5 分", r5, 12.5, p.text, 1, 1)
+    let rs = timer_skip_rect(fw, fh)
+    s_rr(f, rs, rs.h * 0.5, card_bg(p))
+    s_rrs(f, rect(rs.x + 0.75, rs.y + 0.75, rs.w - 1.5, rs.h - 1.5), rs.h * 0.5 - 0.75, 1.0, line_bg(p))
+    s_label(f, "跳过", rs, 12.5, p.text, 1, 1)
+}
+
+priv fn draw_clipboard(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_CLIPBOARD
+
+    s_rr(f, clipboard_seat_rect(fw, fh), 12.0, with_alpha(acc, 46))
+    let (sx, sy) = card_pt(kind, 36.0, 34.0, fw, fh)
+    glyph_clip(f, sx, sy, 0.92, acc)
+    s_label(f, fit_text(clipboard_caption(pill), 220.0, 11.5), clipboard_caption_rect(fw, fh), 11.5, p.dim, 0, 0)
+
+    let (l1, l2) = two_lines(tidebar.pill.pill_text(pill), 270.0, 13.5)
+    s_label(f, l1, clipboard_line1_rect(fw, fh), 13.5, p.text, 0, 1)
+    if std.text.len(l2) > 0 {
+        s_label(f, l2, clipboard_line2_rect(fw, fh), 13.5, p.dim, 0, 0)
+    }
+    let cnt = char_count(tidebar.pill.pill_text(pill))
+    if cnt > 0 {
+        s_label(f, "${cnt} 字", clipboard_meta_rect(fw, fh), 10.5, p.dim, 0, 0)
+    }
+
+    let br = copy_btn_rect(kind, fw, fh)
+    s_glow(f, br.x + br.w * 0.5, br.y + br.h * 0.5, 42.0, with_alpha(acc, 56))
+    s_rr(f, br, br.h * 0.5, acc)
+    s_label(f, "复制", br, 13.0, p.on_accent, 1, 1)
+}
+
+priv fn draw_code(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_CODE
+
+    s_rr(f, code_seat_rect(fw, fh), 14.0, with_alpha(acc, 46))
+    let (sx, sy) = card_pt(kind, 40.0, 46.0, fw, fh)
+    glyph_lock(f, sx, sy, 1.12, acc)
+    s_label(f, fit_text(code_caption(pill), 212.0, 11.5), code_caption_rect(fw, fh), 11.5, p.dim, 0, 0)
+
+    // Big, letter-spaced code digits (28-32 pt bold accent): the PRD C-05 entry point.
+    let code = spaced_code(tidebar.pill.pill_text(pill))
+    let shown = if std.text.len(code) > 0 { fit_text(code, 214.0, 32.0) } else { "—" }
+    s_label(f, shown, code_rect(fw, fh), 32.0, acc, 0, 2)
+
+    s_label(f, "点击数字即可复制", code_hint_rect(fw, fh), 11.0, p.dim, 0, 0)
+    let br = copy_btn_rect(kind, fw, fh)
+    s_glow(f, br.x + br.w * 0.5, br.y + br.h * 0.5, 44.0, with_alpha(acc, 62))
+    s_rr(f, br, br.h * 0.5, acc)
+    s_label(f, "复制验证码", br, 13.0, p.on_accent, 1, 1)
+}
+
+priv fn draw_notification(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_NOTIFICATION
+
+    let (bx, by) = card_pt(kind, 40.0, 42.0, fw, fh)
+    s_glow(f, bx, by, 30.0, with_alpha(acc, 42))
+    s_circle(f, bx, by, 20.0, with_alpha(acc, 46))
+    glyph_bell(f, bx, by, 1.0, acc)
+
+    s_label(f, fit_text(notify_title(pill), 216.0, 14.5), notify_title_rect(fw, fh), 14.5, p.text, 0, 1)
+    let (l1, l2) = two_lines(notify_body(pill), 278.0, 12.0)
+    if std.text.len(l1) > 0 {
+        s_label(f, l1, notify_body1_rect(fw, fh), 12.0, p.dim, 0, 0)
+    }
+    if std.text.len(l2) > 0 {
+        s_label(f, l2, notify_body2_rect(fw, fh), 12.0, p.dim, 0, 0)
+    }
+}
+
+priv fn draw_volume(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_VOLUME
+
+    s_rr(f, volume_seat_rect(fw, fh), 14.0, with_alpha(acc, 46))
+    let (sx, sy) = card_pt(kind, 40.0, 52.0, fw, fh)
+    glyph_speaker(f, sx, sy, 1.02, acc)
+    s_label(f, fit_text(volume_caption(pill), 212.0, 11.5), volume_caption_rect(fw, fh), 11.5, p.dim, 0, 0)
+    s_label(f, fit_text(volume_value(pill), 212.0, 32.0), volume_big_rect(fw, fh), 32.0, p.text, 0, 2)
+
+    let bar = volume_bar_rect(fw, fh)
+    s_rr(f, bar, bar.h * 0.5, track_bg(p))
+    let pct = parse_percent(tidebar.pill.pill_text(pill))
+    if pct >= 0 {
+        let fwd = bar.w * pct.to_f32() / 100.0
+        let cy = bar.y + bar.h * 0.5
+        if fwd > 0.0 {
+            let w2 = if fwd < bar.h { bar.h } else { fwd }
+            s_rr(f, rect(bar.x, bar.y, w2, bar.h), bar.h * 0.5, acc)
+            let kx = bar.x + (if fwd < bar.h * 0.5 { bar.h * 0.5 } else { fwd })
+            s_circle(f, kx, cy, 7.0, acc)
+            s_circle(f, kx, cy, 2.4, p.on_accent)
+        }
+    }
+}
+
+priv fn draw_idle_detail(f: Rect, p: tidebar.palette.Palette, acc: u32, pill: tidebar.pill.Pill, mins: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let fw = f.w
+    let fh = f.h
+    let kind = tidebar.pill.KIND_IDLE
+
+    s_rr(f, idle_seat_rect(fw, fh), 14.0, with_alpha(acc, 46))
+    let (sx, sy) = card_pt(kind, 40.0, 48.0, fw, fh)
+    glyph_clock(f, sx, sy, 1.22, acc)
+    s_label(f, "现在时间", idle_caption_rect(fw, fh), 11.5, p.dim, 0, 0)
+    s_label(f, clock_label(mins), idle_clock_rect(fw, fh), 28.0, p.text, 0, 2)
+    s_label(f, "点击打开 Home", idle_hint_rect(fw, fh), 12.0, p.dim, 2, 0)
+    let pend = tidebar.pill.pill_pending(pill)
+    let sub = if pend > 0 { "${pend} 项事件排队中" } else { "今日概览" }
+    s_label(f, sub, idle_sub_rect(fw, fh), 11.0, p.dim, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Public paint entry points
+// ---------------------------------------------------------------------------
+
+// Paint the pill into surface 13 at window DIPs (x, y) with the current animated size (w, h).
+// `pill` drives the view (capsule vs card, kind, remaining time, queue); `mins` (minutes
+// since midnight) feeds the Idle clock; `accent_override` 0 keeps palette.accent, any nonzero
+// ARGB replaces it for this paint (e.g. per-app notification colour). Assumes media playing.
+pub fn draw(x: f32, y: f32, w: f32, h: f32, p: tidebar.palette.Palette, pill: tidebar.pill.Pill,
+            mins: i32, accent_override: u32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    draw_state(x, y, w, h, p, pill, mins, accent_override, true)
+}
+
+// Same as draw with the real GSMTC playing flag (tidebar.media.is_playing(status)); the
+// Music card shows Pause while playing, Play while paused.
+pub fn draw_state(x: f32, y: f32, w: f32, h: f32, p: tidebar.palette.Palette, pill: tidebar.pill.Pill,
+                  mins: i32, accent_override: u32, media_playing: bool)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    if w <= 0.5 || h <= 0.5 { return }
+    let acc = if accent_override != 0 { accent_override } else { p.accent }
+    if is_capsule(w, h) {
+        draw_capsule(x, y, w, h, p, acc, pill, mins)
+    } else {
+        draw_card(x, y, w, h, p, acc, pill, mins, media_playing)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure: no bridge needed)
+// ---------------------------------------------------------------------------
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+test "panel_pill card sizes cover every kind within sensible ranges" {
+    let idle = card_size(tidebar.pill.KIND_IDLE)
+    let music = card_size(tidebar.pill.KIND_MUSIC)
+    let vol = card_size(tidebar.pill.KIND_VOLUME)
+    let timer = card_size(tidebar.pill.KIND_TIMER)
+    let clip = card_size(tidebar.pill.KIND_CLIPBOARD)
+    let code = card_size(tidebar.pill.KIND_CODE)
+    let notif = card_size(tidebar.pill.KIND_NOTIFICATION)
+    assert idle.0 == CARD_W && idle.1 == 96.0
+    assert music.0 == CARD_W && music.1 == 150.0
+    assert vol.0 == CARD_W && vol.1 == 110.0
+    assert timer.0 == CARD_W && timer.1 == 130.0
+    assert clip.0 == CARD_W && clip.1 == 128.0
+    assert code.0 == CARD_W && code.1 == 132.0
+    assert notif.0 == CARD_W && notif.1 == 122.0
+    assert music.1 > code.1 && code.1 > timer.1 && timer.1 > clip.1
+    assert clip.1 >= notif.1 && notif.1 >= vol.1 && vol.1 > idle.1
+    assert music.1 >= 110.0 && music.1 <= 160.0
+    assert card_h(777) == CARD_H_IDLE
+    assert BASE_W == 196.0 && BASE_H == 48.0 && CARD_W == 380.0
+}
+
+test "panel_pill target size interpolates capsule to card monotonically" {
+    let p = tidebar.pill.pill_new()
+    let (w0, h0) = target_size(p, BASE_W, BASE_H, CARD_W)
+    assert w0 == BASE_W && h0 == BASE_H
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "artist", 0))
+    let (ws, hs) = target_size(p, BASE_W, BASE_H, CARD_W)
+    assert ws == BASE_W && hs == BASE_H
+    let prev_w: f32 = ws
+    let prev_h: f32 = hs
+    let i: i32 = 0
+    while i < 6 {
+        let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 6)
+        let (w, h) = target_size(p, BASE_W, BASE_H, CARD_W)
+        assert w >= prev_w && h >= prev_h
+        assert w >= BASE_W && w <= CARD_W
+        assert h >= BASE_H && h <= CARD_H_MUSIC
+        prev_w = w
+        prev_h = h
+        i += 1
+    }
+    let (wf, hf) = target_size(p, BASE_W, BASE_H, CARD_W)
+    assert wf == CARD_W && hf == CARD_H_MUSIC
+    // collapse after dismiss: size returns to the capsule endpoints as expand_t drains
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    let (wm, hm) = target_size(p, BASE_W, BASE_H, CARD_W)
+    assert wm > BASE_W && wm < CARD_W
+    assert hm > BASE_H && hm < CARD_H_MUSIC
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    let (wb, hb) = target_size(p, BASE_W, BASE_H, CARD_W)
+    assert wb == BASE_W && hb == BASE_H
+    // explicit card height variant matches target_size for the same height
+    let q = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut q, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "123456", "", 0))
+    let _ = tidebar.pill.pill_tick(mut q, 90)
+    let (a1, a2) = target_size(q, BASE_W, BASE_H, CARD_W)
+    let (b1, b2) = target_size_h(q, BASE_W, BASE_H, CARD_W, CARD_H_CODE)
+    assert near(a1, b1, 0.0001) && near(a2, b2, 0.0001)
+}
+
+test "panel_pill latched card height keeps the dismissed kind while collapsing" {
+    let p = tidebar.pill.pill_new()
+    assert latched_card_h(p, 0) == CARD_H_IDLE
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "", 0))
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS)
+    assert latched_card_h(p, tidebar.pill.KIND_MUSIC) == CARD_H_MUSIC
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    // cur is already IDLE; expand_t is still 1, so the latched height is the music card
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_IDLE
+    assert latched_card_h(p, tidebar.pill.KIND_MUSIC) == CARD_H_MUSIC
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS)
+    assert tidebar.pill.pill_expand(p) == 0.0
+    assert latched_card_h(p, tidebar.pill.KIND_MUSIC) == CARD_H_IDLE
+    // hovering idle expands the idle detail card, not the latched event card
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "", 0))
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    tidebar.pill.pill_set_hover(mut p, true)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    assert latched_card_h(p, tidebar.pill.KIND_CODE) == CARD_H_IDLE
+    // unknown latched kind never leaks a zero height
+    let q = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut q, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "05:00", "", 0))
+    let _ = tidebar.pill.pill_dismiss(mut q)
+    assert latched_card_h(q, 99) == CARD_H_IDLE
+}
+
+test "panel_pill current radius clamps at half height and 22" {
+    assert current_radius(196.0, 48.0) == 22.0
+    assert current_radius(380.0, 150.0) == 22.0
+    assert current_radius(100.0, 30.0) == 15.0
+    assert current_radius(100.0, 44.0) == 22.0
+    assert current_radius(100.0, 0.0) == 0.0
+    assert current_radius(100.0, -10.0) == 0.0
+    let prev: f32 = 0.0
+    let h: f32 = 0.0
+    while h <= 160.0 {
+        let r = current_radius(300.0, h)
+        assert r >= prev && r <= RADIUS_MAX
+        prev = r
+        h += 4.0
+    }
+}
+
+test "panel_pill capsule classification switches at 240 x 64" {
+    assert is_capsule(BASE_W, BASE_H)
+    assert is_capsule(196.0, 48.0)
+    assert is_capsule(239.9, 63.9)
+    assert !is_capsule(240.0, 48.0)
+    assert !is_capsule(200.0, 64.0)
+    assert !is_capsule(300.0, 60.0)
+    assert !is_capsule(380.0, 96.0)
+}
+
+test "panel_pill placement grows the window above the bottom dock bar" {
+    // bottom dock: padx 30, pady 30, pill_h 56, bar 520 wide, anchor at bar centre
+    let pl = placement(0, 30.0, 30.0, 56.0, 520.0, 260.0, 380.0, 150.0)
+    assert pl.extra_h == 162.0
+    assert pl.win_w == 580.0
+    assert pl.ox == 30.0
+    assert pl.pill_y == 192.0
+    assert pl.x == 100.0 && pl.y == 30.0 && pl.w == 380.0 && pl.h == 150.0
+    // pill floats 12 DIP above the bar and inside the window padding
+    assert pl.pill_y - (pl.y + pl.h) == PILL_GAP
+    assert pl.x >= 30.0 && pl.x + pl.w <= pl.win_w - 30.0
+    let win_h = 56.0 + 30.0 * 2.0 + pl.extra_h
+    assert pl.y + pl.h + PILL_GAP + 56.0 <= win_h
+    // base capsule is centred on the bar centre too
+    let c = placement(0, 30.0, 30.0, 56.0, 520.0, 260.0, BASE_W, BASE_H)
+    assert c.extra_h == BASE_H + PILL_GAP
+    assert c.x == 30.0 + 260.0 - BASE_W * 0.5
+    assert c.y == 30.0
+    // growing the card keeps the pill's bottom edge fixed relative to the window top
+    let tall = placement(0, 30.0, 30.0, 56.0, 520.0, 260.0, 380.0, 190.0)
+    assert tall.extra_h == 202.0 && tall.pill_y == 232.0
+    assert tall.y == 30.0
+}
+
+test "panel_pill placement mirrors above for the top dock and clamps wide pills" {
+    // top dock: bar stays at pady, pill hangs below it
+    let pl = placement(1, 30.0, 30.0, 56.0, 520.0, 260.0, 380.0, 150.0)
+    assert pl.pill_y == 30.0
+    assert pl.y == 30.0 + 56.0 + PILL_GAP
+    assert pl.extra_h == 162.0
+    assert pl.x == 100.0
+    // pill wider than the bar widens the window and stays centred
+    let wide = placement(0, 30.0, 30.0, 56.0, 320.0, 160.0, 380.0, 132.0)
+    assert wide.win_w == 380.0 + 60.0
+    assert wide.ox == (wide.win_w - 320.0) * 0.5
+    assert wide.x == 30.0
+    assert wide.x + wide.w <= wide.win_w - 30.0
+    // zero / negative sizes collapse without NaN or negative gaps
+    let z = placement(0, 30.0, 30.0, 56.0, 520.0, 260.0, 0.0, -5.0)
+    assert z.w == 0.0 && z.h == 0.0 && z.extra_h == PILL_GAP
+    assert z.pill_y == 30.0 + PILL_GAP
+    let sr = surface_rect(0, 30.0, 30.0, 56.0, 520.0, 260.0, 380.0, 150.0)
+    assert sr.x == 100.0 && sr.y == 30.0 && sr.w == 380.0 && sr.h == 150.0
+}
+
+test "panel_pill capsule hit returns open home inside and none outside" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "artist", 0))
+    assert hit(1.0, 1.0, BASE_W, BASE_H, p) == ID_OPEN_HOME
+    assert hit(BASE_W * 0.5, BASE_H * 0.5, BASE_W, BASE_H, p) == ID_OPEN_HOME
+    assert hit(BASE_W - 1.0, BASE_H - 1.0, BASE_W, BASE_H, p) == ID_OPEN_HOME
+    assert hit(-1.0, BASE_H * 0.5, BASE_W, BASE_H, p) == ID_NONE
+    assert hit(BASE_W + 1.0, BASE_H * 0.5, BASE_W, BASE_H, p) == ID_NONE
+    assert hit(BASE_W * 0.5, -0.5, BASE_W, BASE_H, p) == ID_NONE
+    assert hit(BASE_W * 0.5, BASE_H + 0.5, BASE_W, BASE_H, p) == ID_NONE
+    assert hit(10.0, 10.0, 0.0, 0.0, p) == ID_NONE
+    // idle capsule is clickable too
+    let q = tidebar.pill.pill_new()
+    assert hit(100.0, 24.0, BASE_W, BASE_H, q) == ID_OPEN_HOME
+}
+
+test "panel_pill card hit maps dismiss and music controls" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "artist", 0))
+    let w = CARD_W
+    let h = CARD_H_MUSIC
+    let dr = dismiss_rect(tidebar.pill.KIND_MUSIC, w, h)
+    assert hit(dr.x + dr.w * 0.5, dr.y + dr.h * 0.5, w, h, p) == ID_DISMISS
+    let pr = music_prev_rect(w, h)
+    let mr = music_play_rect(w, h)
+    let nr = music_next_rect(w, h)
+    assert hit(pr.x + pr.w * 0.5, pr.y + pr.h * 0.5, w, h, p) == ID_MUSIC_PREV
+    assert hit(mr.x + mr.w * 0.5, mr.y + mr.h * 0.5, w, h, p) == ID_MUSIC_TOGGLE
+    assert hit(nr.x + nr.w * 0.5, nr.y + nr.h * 0.5, w, h, p) == ID_MUSIC_NEXT
+    assert hit(mr.x + 1.0, mr.y + 1.0, w, h, p) == ID_MUSIC_TOGGLE
+    assert hit(nr.x + nr.w - 1.0, nr.y + nr.h - 1.0, w, h, p) == ID_MUSIC_NEXT
+    // gaps and the title area fall back to opening Home
+    assert hit(mr.x - 10.0, mr.y + mr.h * 0.5, w, h, p) == ID_OPEN_HOME
+    assert hit(150.0, 30.0, w, h, p) == ID_OPEN_HOME
+    assert hit(-2.0, 30.0, w, h, p) == ID_NONE
+    assert hit(w + 2.0, 30.0, w, h, p) == ID_NONE
+    // all four music ids are distinct
+    assert ID_MUSIC_PREV != ID_MUSIC_TOGGLE && ID_MUSIC_TOGGLE != ID_MUSIC_NEXT
+    assert ID_DISMISS != ID_MUSIC_PREV && ID_OPEN_HOME != ID_MUSIC_PREV
+}
+
+test "panel_pill timer chips hit plus5 and skip" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "05:00", "专注结束", 0))
+    let w = CARD_W
+    let h = CARD_H_TIMER
+    let r5 = timer_plus5_rect(w, h)
+    let rs = timer_skip_rect(w, h)
+    assert hit(r5.x + r5.w * 0.5, r5.y + r5.h * 0.5, w, h, p) == ID_TIMER_PLUS5
+    assert hit(rs.x + rs.w * 0.5, rs.y + rs.h * 0.5, w, h, p) == ID_TIMER_SKIP
+    assert hit(r5.x + 1.0, r5.y + 1.0, w, h, p) == ID_TIMER_PLUS5
+    assert hit(rs.x + rs.w - 1.0, rs.y + rs.h - 1.0, w, h, p) == ID_TIMER_SKIP
+    assert hit(r5.x + r5.w + 4.0, r5.y + r5.h * 0.5, w, h, p) == ID_OPEN_HOME
+    assert hit(150.0, 60.0, w, h, p) == ID_OPEN_HOME
+    let dr = dismiss_rect(tidebar.pill.KIND_TIMER, w, h)
+    assert hit(dr.x + dr.w * 0.5, dr.y + dr.h * 0.5, w, h, p) == ID_DISMISS
+    assert !rects_overlap(dr, r5) && !rects_overlap(dr, rs) && !rects_overlap(r5, rs)
+}
+
+test "panel_pill clipboard and code hit copy buttons and previews" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CLIPBOARD, "剪贴板里的第一行内容", "来源", 0))
+    let w = CARD_W
+    let h = CARD_H_CLIPBOARD
+    let br = copy_btn_rect(tidebar.pill.KIND_CLIPBOARD, w, h)
+    assert hit(br.x + br.w * 0.5, br.y + br.h * 0.5, w, h, p) == ID_COPY
+    assert hit(br.x + 2.0, br.y + 2.0, w, h, p) == ID_COPY
+    let pv = clipboard_preview_rect(w, h)
+    assert hit(pv.x + pv.w * 0.5, pv.y + pv.h * 0.5, w, h, p) == ID_COPY
+    assert hit(30.0, 40.0, w, h, p) == ID_OPEN_HOME
+    assert hit(300.0, 20.0, w, h, p) == ID_OPEN_HOME
+    let _ = tidebar.pill.pill_dismiss(mut p)
+
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "登录 GitHub", 0))
+    let hc = CARD_H_CODE
+    let cb = copy_btn_rect(tidebar.pill.KIND_CODE, w, hc)
+    assert hit(cb.x + cb.w * 0.5, cb.y + cb.h * 0.5, w, hc, p) == ID_COPY
+    let cr = code_rect(w, hc)
+    assert hit(cr.x + cr.w * 0.5, cr.y + cr.h * 0.5, w, hc, p) == ID_COPY
+    assert hit(cr.x + 2.0, cr.y + 2.0, w, hc, p) == ID_COPY
+    assert hit(40.0, 100.0, w, hc, p) == ID_OPEN_HOME
+    let dr = dismiss_rect(tidebar.pill.KIND_CODE, w, hc)
+    assert hit(dr.x + dr.w * 0.5, dr.y + dr.h * 0.5, w, hc, p) == ID_DISMISS
+    assert !rects_overlap(dr, cr) && !rects_overlap(cr, cb) && !rects_overlap(dr, cb)
+}
+
+test "panel_pill notification volume and idle cards fall back to body or close" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_NOTIFICATION, "来自 Chrome 的通知", "这是一段较长的通知正文，需要折成两行显示", 0))
+    let wn = CARD_W
+    let hn = CARD_H_NOTIFICATION
+    let dr = dismiss_rect(tidebar.pill.KIND_NOTIFICATION, wn, hn)
+    assert hit(dr.x + dr.w * 0.5, dr.y + dr.h * 0.5, wn, hn, p) == ID_DISMISS
+    assert hit(100.0, 50.0, wn, hn, p) == ID_OPEN_HOME
+    assert hit(40.0, 42.0, wn, hn, p) == ID_OPEN_HOME
+    let _ = tidebar.pill.pill_dismiss(mut p)
+
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_VOLUME, "65%", "扬声器", 0))
+    let wv = CARD_W
+    let hv = CARD_H_VOLUME
+    let dv = dismiss_rect(tidebar.pill.KIND_VOLUME, wv, hv)
+    assert hit(dv.x + dv.w * 0.5, dv.y + dv.h * 0.5, wv, hv, p) == ID_DISMISS
+    assert hit(200.0, 55.0, wv, hv, p) == ID_OPEN_HOME
+    let _ = tidebar.pill.pill_dismiss(mut p)
+
+    // idle detail card: no dismiss chip, the whole card opens Home
+    tidebar.pill.pill_set_hover(mut p, true)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS)
+    assert hit(10.0, 10.0, CARD_W, CARD_H_IDLE, p) == ID_OPEN_HOME
+    assert hit(349.0, 27.0, CARD_W, CARD_H_IDLE, p) == ID_OPEN_HOME
+    assert dismiss_rect(tidebar.pill.KIND_IDLE, CARD_W, CARD_H_IDLE).w == 0.0
+    assert hit(-1.0, 20.0, CARD_W, CARD_H_IDLE, p) == ID_NONE
+}
+
+test "panel_pill click_action maps ids to host actions and dismisses locally" {
+    let p = tidebar.pill.pill_new()
+    assert click_action(ID_NONE, mut p) == ACT_NONE
+    assert click_action(99999, mut p) == ACT_NONE
+    assert click_action(ID_OPEN_HOME, mut p) == ACT_OPEN_HOME
+    assert click_action(ID_COPY, mut p) == ACT_COPY_TEXT
+    assert click_action(ID_MUSIC_TOGGLE, mut p) == ACT_MEDIA_TOGGLE
+    assert click_action(ID_MUSIC_PREV, mut p) == ACT_MEDIA_PREV
+    assert click_action(ID_MUSIC_NEXT, mut p) == ACT_MEDIA_NEXT
+    assert click_action(ID_TIMER_PLUS5, mut p) == ACT_TIMER_PLUS5
+    assert ACT_NONE == 0 && ACT_OPEN_HOME == 1 && ACT_COPY_TEXT == 2
+    assert ACT_MEDIA_TOGGLE == 3 && ACT_MEDIA_PREV == 4 && ACT_MEDIA_NEXT == 5 && ACT_DISMISS == 6
+    // action codes and element ids live in separate spaces and never collide by accident
+    assert ID_NONE == -1 && ID_OPEN_HOME == 1 && ID_COPY == 10
+    assert ID_MUSIC_PREV == 300 && ID_MUSIC_TOGGLE == 301 && ID_MUSIC_NEXT == 302
+    assert ID_TIMER_PLUS5 == 310 && ID_DISMISS == 320 && ID_TIMER_SKIP == 321
+}
+
+test "panel_pill dismiss rotates to the highest priority queued event" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "", 6000))
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_NOTIFICATION, "n", "", 0))
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "05:00", "", 0))
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "", 0))
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_CODE
+    assert tidebar.pill.pill_pending(p) == 3
+    assert click_action(ID_DISMISS, mut p) == ACT_DISMISS
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_TIMER
+    assert tidebar.pill.pill_pending(p) == 2
+    // the timer "跳过" chip dismisses the same way
+    assert click_action(ID_TIMER_SKIP, mut p) == ACT_DISMISS
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_MUSIC
+    assert tidebar.pill.pill_pending(p) == 1
+    assert click_action(ID_DISMISS, mut p) == ACT_DISMISS
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_NOTIFICATION
+    assert click_action(ID_DISMISS, mut p) == ACT_DISMISS
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_IDLE
+    assert click_action(ID_DISMISS, mut p) == ACT_DISMISS
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_IDLE
+}
+
+test "panel_pill copy click returns copy and keeps the event text" {
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "登录 GitHub", 0))
+    let w = CARD_W
+    let h = CARD_H_CODE
+    let id = hit(200.0, 50.0, w, h, p)
+    assert id == ID_COPY
+    assert click_action(id, mut p) == ACT_COPY_TEXT
+    // the module does not touch the event: the host still reads the code from pill_text
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_CODE
+    assert tidebar.pill.pill_text(p) == "482913"
+    assert tidebar.pill.pill_sub(p) == "登录 GitHub"
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CLIPBOARD, "hello world", "", 0))
+    assert click_action(ID_COPY, mut p) == ACT_COPY_TEXT
+    assert tidebar.pill.pill_text(p) == "hello world"
+}
+
+test "panel_pill pending badge text and geometry stay inside" {
+    assert pending_text(0) == ""
+    assert pending_text(-3) == ""
+    assert pending_text(1) == "+1"
+    assert pending_text(9) == "+9"
+    assert pending_text(10) == "+10"
+    assert pending_text(42) == "+42"
+    assert pending_text(99) == "+99"
+    assert pending_text(150) == "+99"
+    let one = cap_badge_rect(1, BASE_W, BASE_H)
+    let two = cap_badge_rect(12, BASE_W, BASE_H)
+    let none = cap_badge_rect(0, BASE_W, BASE_H)
+    assert none.w == 0.0
+    assert rect_inside(one, BASE_W, BASE_H) && rect_inside(two, BASE_W, BASE_H)
+    assert two.w > one.w
+    assert one.x + one.w == 186.0 && two.x + two.w == 186.0
+    // card badge sits left of the dismiss chip with a gap
+    let k = tidebar.pill.KIND_CODE
+    let b1 = pending_rect(k, 3, CARD_W, CARD_H_CODE)
+    let b2 = pending_rect(k, 23, CARD_W, CARD_H_CODE)
+    let dr = dismiss_rect(k, CARD_W, CARD_H_CODE)
+    assert rect_inside(b1, CARD_W, CARD_H_CODE) && rect_inside(b2, CARD_W, CARD_H_CODE)
+    assert !rects_overlap(b1, dr) && !rects_overlap(b2, dr)
+    assert b2.w > b1.w && b1.x + b1.w == 328.0 && b2.x + b2.w == 328.0
+    assert pending_rect(k, 0, CARD_W, CARD_H_CODE).w == 0.0
+    // capsule text column narrows when the queue badge is present
+    let p = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "artist", 0))
+    let tw0 = cap_text_w(tidebar.pill.KIND_MUSIC, p)
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "05:00", "", 0))
+    let tw1 = cap_text_w(tidebar.pill.KIND_MUSIC, p)
+    assert tw1 < tw0 && tw1 >= 40.0
+}
+
+test "panel_pill layout rects stay inside the surface at full size" {
+    let kinds: Vec<i32> = Vec.new()
+    kinds.push(tidebar.pill.KIND_IDLE)
+    kinds.push(tidebar.pill.KIND_MUSIC)
+    kinds.push(tidebar.pill.KIND_VOLUME)
+    kinds.push(tidebar.pill.KIND_TIMER)
+    kinds.push(tidebar.pill.KIND_CLIPBOARD)
+    kinds.push(tidebar.pill.KIND_CODE)
+    kinds.push(tidebar.pill.KIND_NOTIFICATION)
+    let ki: u64 = 0
+    while ki < kinds.len() {
+        let k = kinds[ki]
+        let w = CARD_W
+        let h = card_h(k)
+        // pending 0 and pending 23 (two-digit badge)
+        let pi: i32 = 0
+        while pi < 2 {
+            let pend = if pi == 0 { 0 } else { 23 }
+            let rs = layout_rects(k, pend, w, h)
+            assert rs.len() > 0
+            let i: u64 = 0
+            while i < rs.len() {
+                let r = rs[i]
+                assert rect_inside(r, w, h)
+                i += 1
+            }
+            pi += 1
+        }
+        // capsule layout at the base size
+        let cs = layout_rects(k, 0, BASE_W, BASE_H)
+        let ci: u64 = 0
+        while ci < cs.len() {
+            assert rect_inside(cs[ci], BASE_W, BASE_H)
+            ci += 1
+        }
+        let cs2 = layout_rects(k, 5, BASE_W, BASE_H)
+        let cj: u64 = 0
+        while cj < cs2.len() {
+            assert rect_inside(cs2[cj], BASE_W, BASE_H)
+            cj += 1
+        }
+        ki += 1
+    }
+}
+
+test "panel_pill layout rects stay centred during the expand animation" {
+    let kinds: Vec<i32> = Vec.new()
+    kinds.push(tidebar.pill.KIND_IDLE)
+    kinds.push(tidebar.pill.KIND_MUSIC)
+    kinds.push(tidebar.pill.KIND_TIMER)
+    kinds.push(tidebar.pill.KIND_CODE)
+    kinds.push(tidebar.pill.KIND_NOTIFICATION)
+    // intermediate card sizes (still card mode: w >= 240 || h >= 64) and capsule sizes
+    let ki: u64 = 0
+    while ki < kinds.len() {
+        let k = kinds[ki]
+        let rs = layout_rects(k, 7, 262.0, 68.0)
+        let i: u64 = 0
+        while i < rs.len() {
+            assert center_inside(rs[i], 262.0, 68.0)
+            i += 1
+        }
+        let rs2 = layout_rects(k, 0, 300.0, 90.0)
+        let j: u64 = 0
+        while j < rs2.len() {
+            assert center_inside(rs2[j], 300.0, 90.0)
+            j += 1
+        }
+        // mid-collapse capsule (narrower than base)
+        let rs3 = layout_rects(k, 3, 120.0, 34.0)
+        let m: u64 = 0
+        while m < rs3.len() {
+            assert center_inside(rs3[m], 120.0, 34.0)
+            m += 1
+        }
+        ki += 1
+    }
+    // the full-size card is exactly the nominal layout (no shifting at rest)
+    let full = music_play_rect(CARD_W, CARD_H_MUSIC)
+    assert full.x == 169.0 && full.y == 89.0 && full.w == 42.0 && full.h == 42.0
+    let dr = dismiss_rect(tidebar.pill.KIND_MUSIC, CARD_W, CARD_H_MUSIC)
+    assert dr.x == 336.0 && dr.y == 14.0
+    let cap_seat = cap_rect(12.0, 9.0, 30.0, 30.0, BASE_W, BASE_H)
+    assert cap_seat.x == 12.0 && cap_seat.y == 9.0
+}
+
+test "panel_pill interactive rects do not overlap and ids are distinct" {
+    let w = CARD_W
+    // music: prev / play / next / dismiss never overlap, pending badge clears dismiss
+    let hp = CARD_H_MUSIC
+    assert !rects_overlap(music_prev_rect(w, hp), music_play_rect(w, hp))
+    assert !rects_overlap(music_play_rect(w, hp), music_next_rect(w, hp))
+    assert !rects_overlap(music_next_rect(w, hp), music_hint_rect(w, hp))
+    assert !rects_overlap(music_hint_rect(w, hp), dismiss_rect(tidebar.pill.KIND_MUSIC, w, hp))
+    assert !rects_overlap(pending_rect(tidebar.pill.KIND_MUSIC, 78, w, hp), dismiss_rect(tidebar.pill.KIND_MUSIC, w, hp))
+    assert !rects_overlap(music_title_rect(w, hp), pending_rect(tidebar.pill.KIND_MUSIC, 78, w, hp))
+    // timer: chips clear the ring, the caption and the dismiss chip
+    let ht = CARD_H_TIMER
+    assert !rects_overlap(timer_plus5_rect(w, ht), timer_skip_rect(w, ht))
+    assert !rects_overlap(timer_plus5_rect(w, ht), dismiss_rect(tidebar.pill.KIND_TIMER, w, ht))
+    assert !rects_overlap(timer_skip_rect(w, ht), dismiss_rect(tidebar.pill.KIND_TIMER, w, ht))
+    assert !rects_overlap(timer_plus5_rect(w, ht), timer_big_rect(w, ht))
+    // clipboard / code: copy button clears preview, hint and the dismiss chip
+    let hc = CARD_H_CLIPBOARD
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CLIPBOARD, w, hc), clipboard_preview_rect(w, hc))
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CLIPBOARD, w, hc), clipboard_meta_rect(w, hc))
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CLIPBOARD, w, hc), dismiss_rect(tidebar.pill.KIND_CLIPBOARD, w, hc))
+    let hcode = CARD_H_CODE
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CODE, w, hcode), code_rect(w, hcode))
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CODE, w, hcode), code_hint_rect(w, hcode))
+    assert !rects_overlap(copy_btn_rect(tidebar.pill.KIND_CODE, w, hcode), dismiss_rect(tidebar.pill.KIND_CODE, w, hcode))
+    assert !rects_overlap(code_rect(w, hcode), pending_rect(tidebar.pill.KIND_CODE, 78, w, hcode))
+    assert !rects_overlap(code_caption_rect(w, hcode), pending_rect(tidebar.pill.KIND_CODE, 78, w, hcode))
+    // notification: title clears the badge and the ×
+    let hn = CARD_H_NOTIFICATION
+    assert !rects_overlap(notify_title_rect(w, hn), pending_rect(tidebar.pill.KIND_NOTIFICATION, 78, w, hn))
+    assert !rects_overlap(notify_title_rect(w, hn), dismiss_rect(tidebar.pill.KIND_NOTIFICATION, w, hn))
+    assert !rects_overlap(notify_body1_rect(w, hn), dismiss_rect(tidebar.pill.KIND_NOTIFICATION, w, hn))
+    // distinct element ids across kinds
+    assert ID_MUSIC_PREV != ID_MUSIC_TOGGLE && ID_MUSIC_TOGGLE != ID_MUSIC_NEXT
+    assert ID_TIMER_PLUS5 != ID_TIMER_SKIP && ID_TIMER_SKIP != ID_DISMISS && ID_TIMER_PLUS5 != ID_DISMISS
+    assert ID_COPY != ID_OPEN_HOME && ID_COPY != ID_DISMISS && ID_MUSIC_PREV != ID_TIMER_PLUS5
+}
+
+test "panel_pill text helpers format clock mmss and percentages" {
+    assert clock_label(0) == "00:00"
+    assert clock_label(581) == "09:41"
+    assert clock_label(1439) == "23:59"
+    assert clock_label(1440) == "00:00"
+    assert clock_label(1500) == "01:00"
+    assert clock_label(-1) == "23:59"
+    assert fmt_mmss(0) == "00:00"
+    assert fmt_mmss(-500) == "00:00"
+    assert fmt_mmss(999) == "00:00"
+    assert fmt_mmss(1000) == "00:01"
+    assert fmt_mmss(5000) == "00:05"
+    assert fmt_mmss(60000) == "01:00"
+    assert fmt_mmss(300000) == "05:00"
+    assert fmt_mmss(1499000) == "24:59"
+    assert fmt_mmss(3599000) == "59:59"
+    assert fmt_mmss(3600000) == "1:00:00"
+    assert fmt_mmss(3723000) == "1:02:03"
+    assert parse_percent("65%") == 65
+    assert parse_percent("音量 42%") == 42
+    assert parse_percent("65") == 65
+    assert parse_percent("0%") == 0
+    assert parse_percent("100%") == 100
+    assert parse_percent("120%") == 100
+    assert parse_percent("静音") == -1
+    assert parse_percent("") == -1
+    assert parse_percent("  ") == -1
+    assert char_count("  abc  ") == 3
+    assert char_count("你好世界") == 4
+    assert char_count("") == 0
+}
+
+test "panel_pill spaced code groups characters and caps length" {
+    assert spaced_code("482913") == "4 8 2 9 1 3"
+    assert spaced_code("  482913  ") == "4 8 2 9 1 3"
+    assert spaced_code("1 2 3 4") == "1 2 3 4"
+    assert spaced_code("ABCD-EFGH") == "A B C D - E F G"
+    assert spaced_code("ABCD-EFG") == "A B C D - E F G"
+    assert spaced_code("1234567890") == "1 2 3 4 5 6 7 8"
+    assert spaced_code("") == ""
+    assert spaced_code("   ") == ""
+    assert spaced_code("9") == "9"
+    // the full 8-scalar spaced row fits the code box at 32 pt
+    assert text_width(spaced_code("12345678"), 32.0) <= 214.0
+    assert text_width(spaced_code("482913"), 32.0) <= 214.0
+}
+
+test "panel_pill two_lines wraps fills and ellipsizes" {
+    let (a1, a2) = two_lines("短文本", 200.0, 13.5)
+    assert a1 == "短文本" && a2 == ""
+    let (b1, b2) = two_lines("", 200.0, 13.5)
+    assert b1 == "" && b2 == ""
+    let (c1, c2) = two_lines("line one line two", 70.0, 13.5)
+    assert text_width(c1, 13.5) <= 70.0
+    assert text_width(c2, 13.5) <= 70.0
+    assert std.text.len(c1) > 0 && std.text.len(c2) > 0
+    // long CJK wraps into two full lines and ellipsizes the overflow
+    let long_text = "这是一段非常非常长的剪贴板内容需要在胶囊卡片里折成两行并且最后加上省略号才好看"
+    let (d1, d2) = two_lines(long_text, 120.0, 13.5)
+    assert text_width(d1, 13.5) <= 120.0
+    assert text_width(d2, 13.5) <= 120.0
+    assert std.text.len(d1) > 0 && std.text.len(d2) > 0
+    let all = "${d1}${d2}"
+    assert std.text.len(all) < std.text.len(long_text) || d2.ends_with("…")
+    // newlines and tabs collapse to single spaces
+    let (e1, e2) = two_lines("hello\n\tworld", 200.0, 13.5)
+    assert e1 == "hello world" && e2 == ""
+    // a long unbroken token still splits on line 2
+    let (f1, f2) = two_lines("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 80.0, 13.5)
+    assert text_width(f1, 13.5) <= 80.0 && text_width(f2, 13.5) <= 80.0
+    assert std.text.len(f1) > 0 && std.text.len(f2) > 0
+}
+
+test "panel_pill progress ratio drains with remaining time" {
+    let p = tidebar.pill.pill_new()
+    assert progress_ratio(p) == 0.0
+    assert auto_hide_text(p) == ""
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "05:00", "专注结束", 0))
+    assert progress_ratio(p) == 1.0
+    assert auto_hide_text(p) == "3.0s 后收起"
+    let _ = tidebar.pill.pill_tick(mut p, 180)
+    assert near(progress_ratio(p), 2820.0 / 3000.0, 0.001)
+    assert auto_hide_text(p) == "2.8s 后收起"
+    let _ = tidebar.pill.pill_tick(mut p, 1000)
+    assert progress_ratio(p) < 1.0 && progress_ratio(p) > 0.0
+    // hover freezes the countdown and therefore the ratio
+    tidebar.pill.pill_set_hover(mut p, true)
+    let before = progress_ratio(p)
+    let _ = tidebar.pill.pill_tick(mut p, 5000)
+    assert progress_ratio(p) == before
+    tidebar.pill.pill_set_hover(mut p, false)
+    let _ = tidebar.pill.pill_tick(mut p, 5000)
+    assert progress_ratio(p) == 0.0
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_IDLE
+    // custom short duration formats tenths and long durations drop the decimal
+    let q = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut q, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "s", "", 500))
+    assert auto_hide_text(q) == "0.5s 后收起"
+    let r = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut r, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "s", "", 12000))
+    assert auto_hide_text(r) == "12s 后收起"
+    // ratio is monotone non-increasing over a burst of ticks
+    let m = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut m, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "123456", "", 0))
+    let prev: f32 = progress_ratio(m)
+    let i: i32 = 0
+    while i < 40 {
+        let _ = tidebar.pill.pill_tick(mut m, 16)
+        let cur = progress_ratio(m)
+        assert cur <= prev + 0.00001 && cur >= 0.0 && cur <= 1.0
+        prev = cur
+        i += 1
+    }
+}
+
+test "panel_pill capsule and card text use kind defaults" {
+    let p = tidebar.pill.pill_new()
+    assert capsule_title(p, 581) == "09:41"
+    assert capsule_sub(p, 581) == "轻点查看"
+    assert music_title(p) == "正在播放" && music_sub(p) == "媒体播放"
+    assert timer_caption(p) == "计时器" && clipboard_caption(p) == "剪贴板"
+    assert code_caption(p) == "验证码" && notify_title(p) == "新通知"
+    assert volume_caption(p) == "音量" && volume_value(p) == "音量"
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "登录 GitHub", 0))
+    assert capsule_title(p, 581) == "482913"
+    assert capsule_sub(p, 581) == "登录 GitHub"
+    assert code_caption(p) == "登录 GitHub"
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_VOLUME, "音量 42%", "", 0))
+    assert capsule_title(p, 581) == "42%"
+    assert capsule_sub(p, 581) == "音量"
+    assert volume_value(p) == "42%"
+    assert cap_has_decor(tidebar.pill.KIND_VOLUME, p)
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "", "煮茶", 0))
+    assert capsule_title(p, 581) == fmt_mmss(tidebar.pill.pill_remaining_ms(p))
+    assert capsule_sub(p, 581) == "煮茶"
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_NOTIFICATION, "标题", "", 0))
+    assert capsule_title(p, 581) == "标题"
+    assert capsule_sub(p, 581) == "通知"
+    assert cap_has_decor(tidebar.pill.KIND_NOTIFICATION, p)
+    assert !cap_has_decor(tidebar.pill.KIND_CODE, p)
+}
+
+test "panel_pill should_show follows events hover and collapse" {
+    let p = tidebar.pill.pill_new()
+    assert !should_show(p)
+    // hover on idle raises the detail card immediately (expand_t catches up in pill_tick)
+    tidebar.pill.pill_set_hover(mut p, true)
+    assert should_show(p)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS)
+    assert should_show(p) && tidebar.pill.pill_expand(p) == 1.0
+    tidebar.pill.pill_set_hover(mut p, false)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    assert should_show(p) // still mid-collapse
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    assert !should_show(p)
+    // an event shows until it expires, then the collapse frames keep the surface alive
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "", 0))
+    assert should_show(p)
+    let bits = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS)
+    assert (bits & tidebar.pill.CHG_GEOM) != 0
+    assert tidebar.pill.pill_expand(p) == 1.0
+    // dismissing flips the kind to idle right away, but the collapse frames keep it alive
+    let _ = tidebar.pill.pill_dismiss(mut p)
+    assert tidebar.pill.pill_current(p) == tidebar.pill.KIND_IDLE
+    assert should_show(p)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    assert should_show(p)
+    let _ = tidebar.pill.pill_tick(mut p, tidebar.pill.EXPAND_MS / 2)
+    assert !should_show(p)
+}
