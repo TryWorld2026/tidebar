@@ -1,0 +1,473 @@
+namespace tidebar.drag_model
+
+// PRD-ID: X-05, C-09
+// Pure interaction model for dragging clipboard / Stash / screenshot rows out to other
+// programs (OLE IDropSource/IDataObject in win/drag_out.cpp) and for classifying paths
+// dropped into Tidebar. No Windows calls and no dependency on any panel or Stash module:
+// the host feeds pointer events in, executes the returned actions, and owns rendering.
+//
+// Behaviour rules (Smooth parity, behaviour-level re-implementation):
+//   * A press arms the gesture; the drag only starts once the pointer has moved MORE than
+//     8 DIP (Euclidean distance, strictly greater; 8.0 still counts as a click). The first
+//     crossing returns 1 (host starts the OLE drag), further moves return 2.
+//   * Releasing before the drag started is an ordinary click (up() returns 3); releasing
+//     after it started ends the gesture (4). Esc/cancel clears the gesture with no click.
+//   * Only DROPEFFECT_COPY is offered, so a finished drop never removes the source row:
+//     >0 (copy accepted) -> OUT_COPY_DONE; 0 (cancelled/unaccepted) -> OUT_CANCELLED;
+//     <0 (bridge failure) -> OUT_FAILED. The host may fly the pointer picture back on
+//     cancelled/failed outcomes.
+//   * Paths dropped in from Explorer arrive as '\n'-separated UTF-8 text; the host splits,
+//     trims and classifies them (folder / image / other file) to route into Stash or the
+//     clipboard history.
+
+// ---------- drag-out gesture ----------
+
+pub const DRAG_START_DIST: f32 = 8.0
+
+// Where the gesture started.
+pub const SRC_CLIP: i32 = 1 // clipboard history row (KIND_FILES etc.)
+pub const SRC_STASH: i32 = 2 // Stash row
+pub const SRC_SHOT: i32 = 3 // screenshot thumbnail / selection
+
+// move() return codes.
+pub const MOVE_NONE: i32 = 0 // not active or still under the threshold
+pub const MOVE_STARTED: i32 = 1 // just crossed the threshold: host starts the OLE drag
+pub const MOVE_DRAGGING: i32 = 2 // already started, pointer moved
+
+// up() return codes.
+pub const UP_NONE: i32 = 0 // no active gesture
+pub const UP_CLICK: i32 = 3 // released before the threshold: treat as a normal click
+pub const UP_DRAGGED: i32 = 4 // released after the drag started: end the gesture
+
+// drop_outcome() results.
+pub const OUT_COPY_DONE: i32 = 1 // DROPEFFECT_COPY accepted; keep the source row
+pub const OUT_CANCELLED: i32 = 2 // 0: cancelled / target refused; keep the source row
+pub const OUT_FAILED: i32 = 3 // negative: bridge failed; host may fall back to copy
+
+@derive(Copy) pub struct DragGesture {
+    active: bool
+    started: bool
+    start_x: f32
+    start_y: f32
+    cur_x: f32
+    cur_y: f32
+    source_kind: i32
+    src_id: i32
+}
+
+// Idle gesture (no press in progress).
+pub fn idle_gesture() -> DragGesture {
+    DragGesture {
+        active: false,
+        started: false,
+        start_x: 0.0,
+        start_y: 0.0,
+        cur_x: 0.0,
+        cur_y: 0.0,
+        source_kind: 0,
+        src_id: 0,
+    }
+}
+
+// Arms a gesture at (x, y) on the row identified by (kind, id). The drag does not start
+// until move() crosses the threshold, so a click still selects / copies the row.
+pub fn press(x: f32, y: f32, kind: i32, id: i32) -> DragGesture {
+    DragGesture {
+        active: true,
+        started: false,
+        start_x: x,
+        start_y: y,
+        cur_x: x,
+        cur_y: y,
+        source_kind: kind,
+        src_id: id,
+    }
+}
+
+// Updates the pointer position. Returns MOVE_STARTED (1) exactly once when the Euclidean
+// distance from the press point becomes strictly greater than DRAG_START_DIST (8 DIP),
+// MOVE_DRAGGING (2) on every later move while started, and MOVE_NONE (0) otherwise.
+pub fn r#move(mut g: DragGesture, x: f32, y: f32) -> i32 {
+    if !g.active { return MOVE_NONE }
+    g.cur_x = x
+    g.cur_y = y
+    if g.started { return MOVE_DRAGGING }
+    let dx = x - g.start_x
+    let dy = y - g.start_y
+    let d2 = dx * dx + dy * dy
+    let limit = DRAG_START_DIST * DRAG_START_DIST
+    if d2 > limit {
+        g.started = true
+        return MOVE_STARTED
+    }
+    MOVE_NONE
+}
+
+// Ends the gesture on pointer release. Returns UP_CLICK (3) when the drag never started
+// (ordinary click), UP_DRAGGED (4) when it did, or UP_NONE (0) when no gesture is active.
+// `source_kind`, `src_id` and the last coordinates stay readable so the host can act after
+// the call; active/started are cleared.
+pub fn up(mut g: DragGesture) -> i32 {
+    if !g.active { return UP_NONE }
+    let was_started = g.started
+    g.active = false
+    g.started = false
+    if was_started { UP_DRAGGED } else { UP_CLICK }
+}
+
+// Cancels the gesture (Esc, panel closed, pointer capture lost). Never produces a click:
+// a following up() returns UP_NONE. Coordinates/source stay readable for fly-back visuals.
+pub fn cancel(mut g: DragGesture) {
+    g.active = false
+    g.started = false
+}
+
+// True while the pointer is held on the source row (armed, not yet dragging).
+pub fn armed(g: DragGesture) -> bool {
+    g.active && !g.started
+}
+
+// True while the OLE drag is in flight.
+pub fn dragging(g: DragGesture) -> bool {
+    g.active && g.started
+}
+
+// Maps the return value of tidebar.bridge_drag.Native.drag_files() to the host decision:
+//   > 0  -> OUT_COPY_DONE (1): the target accepted the copy; the row stays in the list
+//   == 0 -> OUT_CANCELLED (2): cancelled or not accepted; the row stays, fly back
+//   < 0  -> OUT_FAILED (3): OLE / object construction failed; degrade (e.g. copy to clipboard)
+pub fn drop_outcome(drag_ret: i32) -> i32 {
+    if drag_ret > 0 { return OUT_COPY_DONE }
+    if drag_ret == 0 { return OUT_CANCELLED }
+    OUT_FAILED
+}
+
+// 1 when the outcome means the pointer picture should fly back to its origin (the drop
+// was not accepted); 0 for an accepted copy.
+pub fn outcome_fly_back(outcome: i32) -> i32 {
+    if outcome == OUT_COPY_DONE { 0 } else { 1 }
+}
+
+// ---------- desktop drop-in (newline-separated paths) ----------
+
+// Path classification for dropped entries.
+pub const DROP_NONE: i32 = 0 // empty / unusable path
+pub const DROP_FOLDER: i32 = 1 // folder
+pub const DROP_IMAGE: i32 = 2 // image file by extension
+pub const DROP_FILE: i32 = 3 // any other file / text
+
+// A drop event after C++ decoded CF_HDROP paths to newline-separated UTF-8 text.
+pub struct DropInput {
+    paths: Vec<str>
+    x: f32
+    y: f32
+}
+
+// Splits '\n'-separated UTF-8 paths (CRLF tolerated), trims each line and drops empties.
+// Spaces inside a path are preserved.
+pub fn paths_from_newline_text(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = std.text.len(raw)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || raw.byte(i) == 10 {
+            let piece = raw[start..i]
+            let t = std.text.trim(piece)
+            if std.text.len(t) > 0 {
+                out.push(t.clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+// Builds a DropInput from raw newline paths and panel-local drop coordinates.
+pub fn drop_input(raw: str, x: f32, y: f32) -> DropInput {
+    DropInput { paths: paths_from_newline_text(raw), x: x, y: y }
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ext_is(ext: str, want: str) -> bool {
+    if std.text.len(ext) != std.text.len(want) { return false }
+    let i: u64 = 0
+    while i < std.text.len(ext) {
+        if lower_byte(ext.byte(i)) != lower_byte(want.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_image_ext(ext: str) -> bool {
+    ext_is(ext, "png") || ext_is(ext, "jpg") || ext_is(ext, "jpeg") || ext_is(ext, "gif")
+        || ext_is(ext, "bmp") || ext_is(ext, "webp") || ext_is(ext, "tif") || ext_is(ext, "tiff")
+        || ext_is(ext, "ico") || ext_is(ext, "svg") || ext_is(ext, "heic") || ext_is(ext, "avif")
+}
+
+// Pure string classification of a dropped path (never touches the filesystem):
+//   DROP_FOLDER (1): ends with '\' or '/', or the basename has no dot (e.g. "C:\Docs\Projects")
+//   DROP_IMAGE  (2): basename ends in a known image extension, case-insensitive
+//   DROP_FILE   (3): every other file (multi-dot names use the last extension)
+//   DROP_NONE   (0): empty / whitespace-only
+// A name like ".gitignore" is a file, not a hidden-extension directory. Paths without an
+// extension are assumed to be folders; the host can still stat the path when it cares.
+pub fn classify_drop_path(p: str) -> i32 {
+    let t = std.text.trim(p)
+    let n = std.text.len(t)
+    if n == 0 { return DROP_NONE }
+    let last = t.byte(n - 1)
+    if last == 92 || last == 47 { return DROP_FOLDER }
+    let cut: u64 = 0
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == 92 || b == 47 {
+            cut = i + 1
+            dot = -1
+        } else if b == 46 {
+            dot = i.to_i64()
+        }
+        i += 1
+    }
+    if cut >= n { return DROP_FOLDER }
+    if dot < 0 { return DROP_FOLDER }
+    let du = dot.to_u64()
+    if du == cut || du + 1 >= n { return DROP_FILE }
+    let ext = t[(du + 1)..n]
+    if is_image_ext(ext) { return DROP_IMAGE }
+    DROP_FILE
+}
+
+// Classification for every path of a drop, aligned with the input order.
+pub fn classify_drop_targets(paths: Vec<str>) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let i: u64 = 0
+    while i < paths.len() {
+        out.push(classify_drop_path(paths[i]))
+        i += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+test "drag gesture press arms without starting the drag" {
+    let g = press(10.0, 20.0, SRC_CLIP, 7)
+    assert g.active && !g.started && armed(g) && !dragging(g)
+    assert g.start_x == 10.0 && g.start_y == 20.0 && g.cur_x == 10.0 && g.cur_y == 20.0
+    assert g.source_kind == SRC_CLIP && g.src_id == 7
+    let idle = idle_gesture()
+    assert !idle.active && !idle.started && !armed(idle) && !dragging(idle)
+}
+
+test "move under or exactly at 8 DIP stays under the drag threshold" {
+    let g = press(0.0, 0.0, SRC_STASH, 1)
+    assert r#move(mut g, 7.9, 0.0) == MOVE_NONE
+    assert !g.started && armed(g)
+    assert g.cur_x == 7.9
+    // exactly 8.0 is a click, not a drag (strictly greater than 8 DIP)
+    assert r#move(mut g, 8.0, 0.0) == MOVE_NONE
+    assert !g.started
+    assert up(mut g) == UP_CLICK
+}
+
+test "move just past 8 DIP starts once then reports dragging" {
+    let g = press(100.0, 100.0, SRC_SHOT, 9)
+    assert r#move(mut g, 108.1, 100.0) == MOVE_STARTED
+    assert g.started && dragging(g) && !armed(g)
+    assert g.cur_x == 108.1 && g.cur_y == 100.0
+    assert r#move(mut g, 120.0, 105.0) == MOVE_DRAGGING
+    assert r#move(mut g, 108.1, 100.0) == MOVE_DRAGGING
+    assert g.started && g.cur_x == 108.1 && g.cur_y == 100.0
+}
+
+test "diagonal distance uses euclidean length not per-axis thresholds" {
+    // (6, 6): length 8.485 > 8 -> drag starts even though each axis is under 8
+    let a = press(50.0, 50.0, SRC_CLIP, 2)
+    assert r#move(mut a, 56.0, 56.0) == MOVE_STARTED
+    assert a.started
+    // (5, 6): length 7.81 < 8 -> stays a click
+    let b = press(50.0, 50.0, SRC_CLIP, 3)
+    assert r#move(mut b, 55.0, 56.0) == MOVE_NONE
+    assert !b.started && up(mut b) == UP_CLICK
+    // (0, -8.1): any direction counts
+    let c = press(10.0, 10.0, SRC_CLIP, 4)
+    assert r#move(mut c, 10.0, 1.9) == MOVE_STARTED
+}
+
+test "move in any direction starts the gesture" {
+    let a = press(0.0, 0.0, SRC_STASH, 1)
+    assert r#move(mut a, -8.5, 0.0) == MOVE_STARTED
+    let b = press(0.0, 0.0, SRC_STASH, 2)
+    assert r#move(mut b, 0.0, -8.5) == MOVE_STARTED
+    let c = press(0.0, 0.0, SRC_STASH, 3)
+    assert r#move(mut c, -6.0, -6.0) == MOVE_STARTED
+}
+
+test "up before drag start is a click and preserves the source for the host" {
+    let g = press(20.0, 30.0, SRC_CLIP, 12)
+    assert r#move(mut g, 25.0, 30.0) == MOVE_NONE
+    assert up(mut g) == UP_CLICK
+    assert !g.active && !g.started
+    // host can still read what was clicked after up()
+    assert g.source_kind == SRC_CLIP && g.src_id == 12
+    assert g.cur_x == 25.0 && g.cur_y == 30.0
+    // no second release / move without a new press
+    assert up(mut g) == UP_NONE
+    assert r#move(mut g, 60.0, 60.0) == MOVE_NONE
+}
+
+test "up after drag start reports dragged and keeps the source id" {
+    let g = press(5.0, 5.0, SRC_STASH, 44)
+    assert r#move(mut g, 20.0, 5.0) == MOVE_STARTED
+    assert up(mut g) == UP_DRAGGED
+    assert !g.active && !g.started
+    assert g.source_kind == SRC_STASH && g.src_id == 44
+    assert up(mut g) == UP_NONE
+}
+
+test "cancel clears the gesture and suppresses the click" {
+    let g = press(0.0, 0.0, SRC_SHOT, 6)
+    cancel(mut g)
+    assert !g.active && !g.started
+    assert up(mut g) == UP_NONE
+    assert r#move(mut g, 50.0, 50.0) == MOVE_NONE
+    // cancel during an active drag also ends it
+    let h = press(0.0, 0.0, SRC_SHOT, 7)
+    assert r#move(mut h, 30.0, 0.0) == MOVE_STARTED
+    cancel(mut h)
+    assert !dragging(h) && up(mut h) == UP_NONE
+    assert h.src_id == 7
+}
+
+test "re-arming with a new press resets the previous gesture" {
+    let g = press(0.0, 0.0, SRC_CLIP, 1)
+    assert r#move(mut g, 20.0, 0.0) == MOVE_STARTED
+    g = press(50.0, 50.0, SRC_STASH, 2)
+    assert g.active && !g.started && g.source_kind == SRC_STASH && g.src_id == 2
+    assert g.start_x == 50.0 && g.cur_x == 50.0
+    // exactly 8 from the new origin still does not drag
+    assert r#move(mut g, 58.0, 50.0) == MOVE_NONE
+    assert r#move(mut g, 58.1, 50.0) == MOVE_STARTED
+}
+
+test "drag source kinds stay distinct" {
+    let a = press(0.0, 0.0, SRC_CLIP, 1)
+    let b = press(0.0, 0.0, SRC_STASH, 2)
+    let c = press(0.0, 0.0, SRC_SHOT, 3)
+    assert a.source_kind == 1 && b.source_kind == 2 && c.source_kind == 3
+    assert a.src_id != b.src_id && b.src_id != c.src_id
+    assert SRC_CLIP != SRC_STASH && SRC_STASH != SRC_SHOT
+}
+
+test "drop_outcome maps copy cancel and bridge failure" {
+    assert drop_outcome(1) == OUT_COPY_DONE
+    assert drop_outcome(0x40100) == OUT_COPY_DONE
+    assert drop_outcome(0) == OUT_CANCELLED
+    assert drop_outcome(-1) == OUT_FAILED
+    assert drop_outcome(-2) == OUT_FAILED
+    assert drop_outcome(-5) == OUT_FAILED
+    assert OUT_COPY_DONE == 1 && OUT_CANCELLED == 2 && OUT_FAILED == 3
+    // accepted copy keeps the row and does not fly back; cancel/failure fly back
+    assert outcome_fly_back(OUT_COPY_DONE) == 0
+    assert outcome_fly_back(OUT_CANCELLED) == 1
+    assert outcome_fly_back(OUT_FAILED) == 1
+}
+
+test "paths_from_newline_text splits crlf trims and skips empty lines" {
+    let r = paths_from_newline_text("C:\\a.txt\r\n\r\n  C:\\b c\\d.txt  \n\n")
+    assert r.len() == 2
+    assert r[0] == "C:\\a.txt"
+    assert r[1] == "C:\\b c\\d.txt"
+    // single path without trailing newline
+    let one = paths_from_newline_text("  C:\\用户\\文档\\报告.docx ")
+    assert one.len() == 1 && one[0] == "C:\\用户\\文档\\报告.docx"
+    // internal spaces and tabs survive
+    let tabbed = paths_from_newline_text("C:\\a\tb\\c.txt\nC:\\x y\\z.png")
+    assert tabbed.len() == 2 && tabbed[0] == "C:\\a\tb\\c.txt" && tabbed[1] == "C:\\x y\\z.png"
+}
+
+test "paths_from_newline_text rejects blank input" {
+    assert paths_from_newline_text("").len() == 0
+    assert paths_from_newline_text("   \n\t\r\n  ").len() == 0
+    assert paths_from_newline_text("\n\n\n").len() == 0
+    let trailing = paths_from_newline_text("C:\\only.txt\n")
+    assert trailing.len() == 1 && trailing[0] == "C:\\only.txt"
+}
+
+test "classify_drop_path treats trailing separators and extensionless names as folders" {
+    assert classify_drop_path("C:\\Users\\me\\Documents\\") == DROP_FOLDER
+    assert classify_drop_path("C:/Users/me/Documents/") == DROP_FOLDER
+    assert classify_drop_path("C:\\Users\\me\\Documents") == DROP_FOLDER
+    assert classify_drop_path("C:\\") == DROP_FOLDER
+    assert classify_drop_path("/home/me/Pictures") == DROP_FOLDER
+    // dots in parent folders do not turn a folder into a file
+    assert classify_drop_path("C:\\v1.2\\notes") == DROP_FOLDER
+    assert classify_drop_path("D:\\archive.tar\\folder") == DROP_FOLDER
+    // empty / whitespace only is unusable
+    assert classify_drop_path("") == DROP_NONE
+    assert classify_drop_path("   \t ") == DROP_NONE
+    // dotfile-like names are files, not folders
+    assert classify_drop_path("C:\\repo\\.gitignore") == DROP_FILE
+    assert classify_drop_path("C:\\repo\\name.") == DROP_FILE
+}
+
+test "classify_drop_path recognizes image extensions case-insensitively" {
+    assert classify_drop_path("C:\\pics\\a.png") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.JPG") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.Jpeg") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.gif") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.bmp") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.webp") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.tif") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.TIFF") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.ico") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.svg") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.heic") == DROP_IMAGE
+    assert classify_drop_path("C:\\pics\\a.avif") == DROP_IMAGE
+    // multi-dot names use only the final extension
+    assert classify_drop_path("C:\\pics\\photo.final.PNG") == DROP_IMAGE
+    assert classify_drop_path("C:\\dl\\archive.tar.gz") == DROP_FILE
+    assert classify_drop_path("C:\\dl\\report.pdf") == DROP_FILE
+    assert classify_drop_path("C:\\dl\\notes.txt") == DROP_FILE
+    assert classify_drop_path("C:\\dl\\file.png.txt") == DROP_FILE
+    assert classify_drop_path("C:\\dl\\file.txt.png") == DROP_IMAGE
+}
+
+test "classify_drop_path handles chinese names spaces and forward slashes" {
+    assert classify_drop_path("C:\\用户\\文档\\报告.docx") == DROP_FILE
+    assert classify_drop_path("C:\\图库\\风景 照片.jpeg") == DROP_IMAGE
+    assert classify_drop_path("C:\\资料\\项目") == DROP_FOLDER
+    assert classify_drop_path("C:\\资料\\项目\\") == DROP_FOLDER
+    assert classify_drop_path("C:/图库/截图 2026-12-29.PNG") == DROP_IMAGE
+    assert classify_drop_path("/home/user/Pictures/风景.webp") == DROP_IMAGE
+    assert classify_drop_path("  C:\\temp\\a b.txt  ") == DROP_FILE
+    assert classify_drop_path("  C:\\temp\\folder  ") == DROP_FOLDER
+}
+
+test "classify_drop_targets keeps order and aligns with classify_drop_path" {
+    let paths = paths_from_newline_text("C:\\a\\folder\nC:\\a\\pic.JPG\nC:\\a\\doc.pdf\nC:\\a\\sub\\")
+    let kinds = classify_drop_targets(paths)
+    assert kinds.len() == 4
+    assert kinds[0] == DROP_FOLDER && kinds[1] == DROP_IMAGE
+    assert kinds[2] == DROP_FILE && kinds[3] == DROP_FOLDER
+    let empty = classify_drop_targets(Vec.new())
+    assert empty.len() == 0
+}
+
+test "drop_input bundles parsed paths with drop coordinates" {
+    let d = drop_input("C:\\a\\one.txt\n\nC:\\b\\two.png\n", 123.5, 45.25)
+    assert d.paths.len() == 2
+    assert d.paths[0] == "C:\\a\\one.txt" && d.paths[1] == "C:\\b\\two.png"
+    assert d.x == 123.5 && d.y == 45.25
+    let kinds = classify_drop_targets(d.paths)
+    assert kinds[0] == DROP_FILE && kinds[1] == DROP_IMAGE
+    let blank = drop_input("   \n\n", 0.0, 0.0)
+    assert blank.paths.len() == 0 && blank.x == 0.0 && blank.y == 0.0
+}
