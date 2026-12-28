@@ -1,0 +1,914 @@
+namespace tidebar.privacy_cfg
+
+// PRD-ID: F-05 (Privacy & network permission matrix), F-03, X-10
+// Pure privacy model for Tidebar (no extern service, no IO):
+//
+//   * Network permission matrix: every online feature has its own switch, all OFF by default,
+//     plus a master cut-off ("全部关闭联网"总闸) that overrides every child switch. Turning
+//     the master cut-off off and back on never rewrites the child switches, so the user's
+//     remembered choices come back instead of everything being silently enabled.
+//   * Per-item disclosure: each item has a title and a plain-language description that names
+//     exactly what data leaves the machine and the domain/server it goes to.
+//   * Clipboard: persistence is OFF by default (memory only); source-exe exclusion patterns
+//     protect password managers (KeePass / 1Password / Bitwarden by default). Empty patterns
+//     are ignored so a stray blank entry can never mask the whole clipboard.
+//   * JSON persistence (`%APPDATA%\Tidebar\privacy.json` via the host): corrupt or
+//     unparseable JSON ALWAYS falls back to the conservative default: master_block = 1 (all
+//     networking blocked), every child flag 0, clipboard memory only, default exclusions kept.
+//
+// Never-online data (enforced elsewhere, documented here for the Privacy page): clipboard
+// text/images, verification codes, notification text/avatars, screenshots, screen-time
+// records, window titles, search history and local file indexes are never sent to any server.
+
+// ---- network item ids (all default OFF) ----
+
+pub const NET_UPDATE_CHECK: i32 = 0     // GitHub Releases update check + download
+pub const NET_WEATHER: i32 = 1         // Open-Meteo forecast + geocoding
+pub const NET_GITHUB_FEED: i32 = 2     // github.com/<user>.atom public contributions feed
+pub const NET_ICS_SUB: i32 = 3         // remote https .ics subscription URLs
+pub const NET_AI_CUSTOM_URL: i32 = 4   // user-supplied AI limits https URL
+pub const NET_WEB_SEARCH: i32 = 5      // explicit web search / special-word jump via browser
+pub const NET_AI_ONLINE_QUOTA: i32 = 6 // reserved: online AI quota endpoints (not used yet)
+pub const NET_CRASH_REPORT: i32 = 7    // reserved: crash/feedback upload (not implemented)
+pub const NET_COUNT: i32 = 8
+
+// ---- policy constants ----
+
+// Master cut-off ON value: 1 means "block ALL networking" regardless of child flags; 0 lets
+// the child switches decide. Any non-zero value is normalized to 1 by sanitize().
+pub const MASTER_BLOCK_ON: i32 = 1
+pub const MASTER_BLOCK_OFF: i32 = 0
+pub const MAX_EXCLUSIONS: i32 = 64
+pub const CLIP_MEMORY_ONLY: i32 = 0
+pub const CLIP_PERSIST_ON: i32 = 1
+
+@derive(std.Json) pub struct PrivacyCfg {
+    master_block: i32      // 1 = block all networking (default), 0 = child flags apply
+    flags: Vec<i32>        // indexed by NET_* id (0/1), length NET_COUNT after sanitize()
+    clip_persist: i32      // 0 = clipboard history in memory only (default), 1 = persist
+    exclusions: Vec<str>   // clipboard source-exe substrings to exclude (default protects password managers)
+}
+
+// ---- defaults ----
+
+fn zero_flags() -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < NET_COUNT {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+// Built-in clipboard exclusions: password managers. Matching is ASCII case-insensitive
+// substring against the source executable path/name (e.g. `KeePassXC.exe`).
+pub fn default_exclusions() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("keepass")
+    out.push("1password")
+    out.push("bitwarden")
+    out
+}
+
+// Conservative defaults: master cut-off ON, every network switch OFF, clipboard memory-only,
+// default password-manager exclusions.
+pub fn cfg_default() -> PrivacyCfg {
+    PrivacyCfg {
+        master_block: MASTER_BLOCK_ON,
+        flags: zero_flags(),
+        clip_persist: CLIP_MEMORY_ONLY,
+        exclusions: default_exclusions(),
+    }
+}
+
+// ---- network permission matrix ----
+
+pub fn net_valid(id: i32) -> bool {
+    id >= 0 && id < NET_COUNT
+}
+
+pub fn net_title(id: i32) -> str {
+    if id == NET_UPDATE_CHECK { return "应用更新检查" }
+    if id == NET_WEATHER { return "天气与天气预报" }
+    if id == NET_GITHUB_FEED { return "GitHub 活动 / 贡献" }
+    if id == NET_ICS_SUB { return "在线 .ics 日历订阅" }
+    if id == NET_AI_CUSTOM_URL { return "AI 用量自定义 URL" }
+    if id == NET_WEB_SEARCH { return "Start 网页搜索 / 特殊词搜索" }
+    if id == NET_AI_ONLINE_QUOTA { return "AI 在线额度接口（预留）" }
+    if id == NET_CRASH_REPORT { return "崩溃与反馈上传（预留）" }
+    "未知联网项"
+}
+
+// Plain-language disclosure for the settings page: what leaves the machine and where it goes.
+// Items 6 and 7 are reserved and honestly state that they are not implemented yet.
+pub fn net_description(id: i32) -> str {
+    if id == NET_UPDATE_CHECK {
+        return "发送当前版本号与通用 User-Agent（不含用户名、机器名与配置）到 api.github.com 检查 GitHub Releases 清单，并从 GitHub 下载 CDN 拉取更新包；默认关闭，关闭时手动「立即检查更新」也不会发出任何请求。"
+    }
+    if id == NET_WEATHER {
+        return "把你选择或搜索到的城市经纬度发送到 api.open-meteo.com（天气预报）与 geocoding-api.open-meteo.com（城市名转经纬度）；开启后手填经纬度仍需确认外发；默认关闭，关闭时天气岛隐藏。"
+    }
+    if id == NET_GITHUB_FEED {
+        return "把你在此填写的公开 GitHub 用户名发送到 github.com（读取 github.com/<用户名>.atom 公开 feed）；不发送 token、邮箱或其它本地信息；默认关闭。"
+    }
+    if id == NET_ICS_SUB {
+        return "向你在设置中填写的 https 日历服务器发送该完整订阅 URL（URL 可能自带私人令牌，仅存本机配置）；默认关闭，关闭时只读取本地 .ics 文件与本地新建日程，零请求。"
+    }
+    if id == NET_AI_CUSTOM_URL {
+        return "向你在设置中填写的 https 地址发送 GET 请求（不携带 Cookie，除非你在高级设置里显式粘贴自定义 Header）；默认关闭，关闭时只用本地文件与本地工具输出。"
+    }
+    if id == NET_WEB_SEARCH {
+        return "仅在你主动选择「网页搜索」或点击 yt / gh / wiki 等搜索结果时，把搜索词交给系统默认浏览器发送到所选引擎（Google / Bing / DuckDuckGo）；绝不在键入时后台补全或自动请求；默认关闭，关闭后在设置中隐藏网页搜索项。"
+    }
+    if id == NET_AI_ONLINE_QUOTA {
+        return "预留项：当前 Tidebar 不访问任何在线 AI 额度接口，不发送数据；若未来接入，将向你配置的服务商发送账户标识或令牌与用量查询参数。保持关闭不会产生任何请求。"
+    }
+    if id == NET_CRASH_REPORT {
+        return "预留项：当前 Tidebar 不实现崩溃或反馈上传，不发送数据；若未来接入，仅在你主动确认后把崩溃摘要或反馈文本与应用版本发送到指定 https 端点（默认不含用户名与机器名）。"
+    }
+    ""
+}
+
+// The single gate every network call must consult: the master cut-off always wins; with it
+// off, only the item's own switch counts. Unknown ids are always denied.
+pub fn is_net_allowed(c: PrivacyCfg, net_id: i32) -> bool {
+    if c.master_block != 0 { return false }
+    if !net_valid(net_id) { return false }
+    let i = net_id.to_u64()
+    if i >= c.flags.len() { return false }
+    c.flags[i] != 0
+}
+
+// Value snapshot of a config (a `mut` parameter cannot be returned directly without escaping
+// its borrow, so the setters below mutate in place and return this owned copy).
+fn snapshot(c: PrivacyCfg) -> PrivacyCfg {
+    PrivacyCfg {
+        master_block: c.master_block,
+        flags: c.flags.clone(),
+        clip_persist: c.clip_persist,
+        exclusions: c.exclusions.clone(),
+    }
+}
+
+// Toggles the master cut-off only; child flags are left untouched so remembered choices come
+// back when the cut-off is opened again (never auto-enable everything).
+pub fn set_master_block(mut c: PrivacyCfg, block: i32) -> PrivacyCfg {
+    c.master_block = if block != 0 { MASTER_BLOCK_ON } else { MASTER_BLOCK_OFF }
+    snapshot(c)
+}
+
+// Sets one child switch (0/1) without touching the master cut-off or other switches.
+pub fn set_net(mut c: PrivacyCfg, net_id: i32, on: bool) -> PrivacyCfg {
+    if net_valid(net_id) {
+        let i = net_id.to_u64()
+        while c.flags.len() <= i {
+            c.flags.push(0)
+        }
+        c.flags[i] = if on { 1 } else { 0 }
+    }
+    snapshot(c)
+}
+
+// True when no networking is actually permitted right now (either the master cut-off is on
+// or every child switch is off).
+pub fn all_blocked_now(c: PrivacyCfg) -> bool {
+    if c.master_block != 0 { return true }
+    let i: i32 = 0
+    while i < NET_COUNT {
+        if is_net_allowed(c, i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- clipboard exclusions ----
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// ASCII case-insensitive substring test (non-ASCII bytes compare exactly, so Chinese paths
+// and Chinese patterns still match byte-for-byte). Empty needle never matches.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let hn = std.text.len(hay)
+    let nn = std.text.len(needle)
+    if nn == 0 || nn > hn { return false }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let j: u64 = 0
+        let ok = true
+        while j < nn && ok {
+            if lower_byte(std.text.byte(hay, i + j)) != lower_byte(std.text.byte(needle, j)) {
+                ok = false
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn ci_equal(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    if na != nb { return false }
+    let i: u64 = 0
+    while i < na {
+        if lower_byte(std.text.byte(a, i)) != lower_byte(std.text.byte(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn excl_has_ci(list: Vec<str>, pat: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if ci_equal(std.text.trim(list[i]), pat) { return true }
+        i += 1
+    }
+    false
+}
+
+// True when clipboard capture from `source_exe` must be skipped. Patterns are trimmed and
+// matched as ASCII case-insensitive substrings; empty patterns are ignored so a blank entry
+// can never block every clipboard capture.
+pub fn should_exclude_clip(source_exe: str, patterns: Vec<str>) -> bool {
+    if std.text.len(std.text.trim(source_exe)) == 0 { return false }
+    let i: u64 = 0
+    while i < patterns.len() {
+        let p = std.text.trim(patterns[i])
+        if std.text.len(p) > 0 && contains_ci(source_exe, p) { return true }
+        i += 1
+    }
+    false
+}
+
+// Adds a trimmed, case-insensitively de-duplicated pattern (empty input is a no-op; the list
+// is capped at MAX_EXCLUSIONS).
+pub fn add_exclusion(mut c: PrivacyCfg, pat: str) -> PrivacyCfg {
+    let p = std.text.trim(pat)
+    if std.text.len(p) == 0 { return snapshot(c) }
+    if c.exclusions.len() >= MAX_EXCLUSIONS.to_u64() { return snapshot(c) }
+    if excl_has_ci(c.exclusions, p) { return snapshot(c) }
+    c.exclusions.push(p.clone())
+    snapshot(c)
+}
+
+// Removes every pattern equal to `pat` (trimmed, ASCII case-insensitive); unknown or empty
+// patterns are a no-op.
+pub fn remove_exclusion(mut c: PrivacyCfg, pat: str) -> PrivacyCfg {
+    let p = std.text.trim(pat)
+    if std.text.len(p) == 0 { return snapshot(c) }
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < c.exclusions.len() {
+        let e = std.text.trim(c.exclusions[i])
+        if !ci_equal(e, p) { out.push(e.clone()) }
+        i += 1
+    }
+    c.exclusions = out
+    snapshot(c)
+}
+
+// ---- JSON persistence ----
+
+// Clamp a hand-edited / partially valid config into the legal shape: master cut-off is 0/1,
+// flags become exactly NET_COUNT entries of 0/1, clipboard persistence is 0/1, exclusions are
+// trimmed, non-empty and case-insensitively unique (capped at MAX_EXCLUSIONS).
+pub fn sanitize(raw: PrivacyCfg) -> PrivacyCfg {
+    let mb: i32 = if raw.master_block != 0 { MASTER_BLOCK_ON } else { MASTER_BLOCK_OFF }
+    let flags: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < NET_COUNT {
+        let v: i32 = if i.to_u64() < raw.flags.len() { raw.flags[i.to_u64()] } else { 0 }
+        flags.push(if v != 0 { 1 } else { 0 })
+        i += 1
+    }
+    let cp: i32 = if raw.clip_persist != 0 { CLIP_PERSIST_ON } else { CLIP_MEMORY_ONLY }
+    let excls: Vec<str> = Vec.new()
+    let j: u64 = 0
+    while j < raw.exclusions.len() && excls.len() < MAX_EXCLUSIONS.to_u64() {
+        let p = std.text.trim(raw.exclusions[j])
+        if std.text.len(p) > 0 && !excl_has_ci(excls, p) {
+            excls.push(p.clone())
+        }
+        j += 1
+    }
+    PrivacyCfg {
+        master_block: mb,
+        flags: flags,
+        clip_persist: cp,
+        exclusions: excls,
+    }
+}
+
+pub fn to_json(c: PrivacyCfg) -> str {
+    std.json.encode(sanitize(c))
+}
+
+// Missing, truncated, wrong-typed or otherwise unparseable privacy.json falls back to the
+// most conservative configuration: master cut-off ON, every child switch OFF, clipboard
+// memory-only, built-in password-manager exclusions kept. Valid JSON is sanitized.
+pub fn from_json(s: str) -> PrivacyCfg {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 { return cfg_default() }
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") { return cfg_default() }
+    let decoded = std.json.decode<PrivacyCfg>(t) catch { std.json.Bad { .. } => { return cfg_default() } }
+    sanitize(decoded)
+}
+
+// ---- tests ----
+
+test "privacy_cfg default is locked down: master cut-off on, every switch off, memory-only clip" {
+    let c = cfg_default()
+    assert c.master_block == MASTER_BLOCK_ON && c.master_block == 1
+    assert c.clip_persist == CLIP_MEMORY_ONLY && c.clip_persist == 0
+    assert NET_COUNT >= 7
+    assert c.flags.len() == NET_COUNT.to_u64()
+    let i: i32 = 0
+    while i < NET_COUNT {
+        assert c.flags[i.to_u64()] == 0
+        assert !is_net_allowed(c, i)
+        i += 1
+    }
+    assert all_blocked_now(c)
+    assert c.exclusions.len() == 3
+    assert should_exclude_clip("KeePassXC.exe", c.exclusions)
+    assert should_exclude_clip("C:\\Program Files\\1Password\\1Password.exe", c.exclusions)
+    assert should_exclude_clip("Bitwarden.exe", c.exclusions)
+    assert !should_exclude_clip("notepad.exe", c.exclusions)
+}
+
+test "privacy_cfg net ids are distinct and every id has a non-empty title" {
+    assert NET_UPDATE_CHECK != NET_WEATHER
+    assert NET_WEATHER != NET_GITHUB_FEED
+    assert NET_GITHUB_FEED != NET_ICS_SUB
+    assert NET_ICS_SUB != NET_AI_CUSTOM_URL
+    assert NET_AI_CUSTOM_URL != NET_WEB_SEARCH
+    assert NET_WEB_SEARCH != NET_AI_ONLINE_QUOTA
+    assert NET_AI_ONLINE_QUOTA != NET_CRASH_REPORT
+    let i: i32 = 0
+    while i < NET_COUNT {
+        assert net_valid(i)
+        assert std.text.len(net_title(i)) > 0
+        assert net_title(i) != "未知联网项"
+        i += 1
+    }
+    assert !net_valid(-1) && !net_valid(NET_COUNT) && !net_valid(999)
+    assert net_title(-1) == "未知联网项" && net_title(999) == "未知联网项"
+}
+
+test "privacy_cfg every network item discloses what is sent and where" {
+    assert std.text.contains(net_description(NET_UPDATE_CHECK), "api.github.com")
+    assert std.text.contains(net_description(NET_UPDATE_CHECK), "版本号")
+    assert std.text.contains(net_description(NET_WEATHER), "api.open-meteo.com")
+    assert std.text.contains(net_description(NET_WEATHER), "经纬度")
+    assert std.text.contains(net_description(NET_GITHUB_FEED), "github.com/")
+    assert std.text.contains(net_description(NET_GITHUB_FEED), "用户名")
+    assert std.text.contains(net_description(NET_ICS_SUB), "订阅 URL")
+    assert std.text.contains(net_description(NET_AI_CUSTOM_URL), "GET 请求")
+    assert std.text.contains(net_description(NET_WEB_SEARCH), "Google")
+    assert std.text.contains(net_description(NET_WEB_SEARCH), "Bing")
+    assert std.text.contains(net_description(NET_WEB_SEARCH), "DuckDuckGo")
+    // Reserved items must say they are reserved and do not send anything today.
+    assert std.text.contains(net_description(NET_AI_ONLINE_QUOTA), "预留")
+    assert std.text.contains(net_description(NET_AI_ONLINE_QUOTA), "不发送数据")
+    assert std.text.contains(net_description(NET_CRASH_REPORT), "预留")
+    assert std.text.contains(net_description(NET_CRASH_REPORT), "不发送数据")
+    let i: i32 = 0
+    while i < NET_COUNT {
+        assert std.text.len(net_description(i)) > 0
+        assert std.text.contains(net_description(i), "默认关闭") || std.text.contains(net_description(i), "预留")
+        i += 1
+    }
+    assert net_description(-1) == "" && net_description(999) == ""
+}
+
+test "privacy_cfg master cut-off overrides every enabled child switch" {
+    let c = cfg_default()
+    let i: i32 = 0
+    while i < NET_COUNT {
+        let _ = set_net(mut c, i, true)
+        i += 1
+    }
+    // Every child flag is ticked, but the master cut-off is still ON.
+    assert c.master_block == 1
+    i = 0
+    while i < NET_COUNT {
+        assert c.flags[i.to_u64()] == 1
+        assert !is_net_allowed(c, i)
+        i += 1
+    }
+    assert all_blocked_now(c)
+}
+
+test "privacy_cfg opening the master cut-off allows only ticked switches" {
+    let c = cfg_default()
+    let _ = set_net(mut c, NET_WEATHER, true)
+    let _ = set_net(mut c, NET_GITHUB_FEED, true)
+    let _ = set_master_block(mut c, 0)
+    assert c.master_block == 0
+    assert is_net_allowed(c, NET_WEATHER)
+    assert is_net_allowed(c, NET_GITHUB_FEED)
+    assert !is_net_allowed(c, NET_UPDATE_CHECK)
+    assert !is_net_allowed(c, NET_ICS_SUB)
+    assert !is_net_allowed(c, NET_AI_CUSTOM_URL)
+    assert !is_net_allowed(c, NET_WEB_SEARCH)
+    assert !all_blocked_now(c)
+}
+
+test "privacy_cfg toggling master cut-off remembers child switches (never enables everything)" {
+    let c = cfg_default()
+    let _ = set_net(mut c, NET_WEATHER, true)
+    let _ = set_net(mut c, NET_ICS_SUB, true)
+    // Block all: child flags stay ticked in memory but nothing is allowed.
+    let _ = set_master_block(mut c, 1)
+    assert c.flags[NET_WEATHER.to_u64()] == 1
+    assert c.flags[NET_ICS_SUB.to_u64()] == 1
+    assert !is_net_allowed(c, NET_WEATHER) && !is_net_allowed(c, NET_ICS_SUB)
+    assert all_blocked_now(c)
+    // Re-open: only the two user-ticked items return; the other six stay OFF.
+    let _ = set_master_block(mut c, 0)
+    assert is_net_allowed(c, NET_WEATHER) && is_net_allowed(c, NET_ICS_SUB)
+    assert !is_net_allowed(c, NET_UPDATE_CHECK)
+    assert !is_net_allowed(c, NET_GITHUB_FEED)
+    assert !is_net_allowed(c, NET_AI_CUSTOM_URL)
+    assert !is_net_allowed(c, NET_WEB_SEARCH)
+    assert !is_net_allowed(c, NET_AI_ONLINE_QUOTA)
+    assert !is_net_allowed(c, NET_CRASH_REPORT)
+    // And from a fresh default, toggling master off then on again leaves everything blocked.
+    let d = cfg_default()
+    let _ = set_master_block(mut d, 0)
+    assert all_blocked_now(d)
+    let _ = set_master_block(mut d, 1)
+    assert all_blocked_now(d)
+    let _ = set_master_block(mut d, 0)
+    let j: i32 = 0
+    while j < NET_COUNT {
+        assert !is_net_allowed(d, j)
+        j += 1
+    }
+}
+
+test "privacy_cfg set_master_block normalizes arbitrary integers" {
+    let c = cfg_default()
+    let _ = set_master_block(mut c, 7)
+    assert c.master_block == 1
+    let _ = set_master_block(mut c, -3)
+    assert c.master_block == 1
+    let _ = set_master_block(mut c, 0)
+    assert c.master_block == 0
+    let _ = set_master_block(mut c, 1)
+    assert c.master_block == 1
+}
+
+test "privacy_cfg set_net only changes the target switch" {
+    let c = cfg_default()
+    let _ = set_master_block(mut c, 0)
+    let _ = set_net(mut c, NET_WEATHER, true)
+    assert c.flags[NET_WEATHER.to_u64()] == 1
+    assert c.flags[NET_GITHUB_FEED.to_u64()] == 0
+    assert is_net_allowed(c, NET_WEATHER) && !is_net_allowed(c, NET_GITHUB_FEED)
+    // Disabling clears just that flag.
+    let _ = set_net(mut c, NET_WEATHER, false)
+    assert c.flags[NET_WEATHER.to_u64()] == 0 && !is_net_allowed(c, NET_WEATHER)
+    // Invalid ids are ignored and never resize or corrupt the flags.
+    let before = c.flags.len()
+    let _ = set_net(mut c, -1, true)
+    let _ = set_net(mut c, NET_COUNT, true)
+    let _ = set_net(mut c, 999, true)
+    assert c.flags.len() == before
+    assert all_blocked_now(c)
+    // set_net never changes the master cut-off.
+    let _ = set_net(mut c, NET_WEATHER, true)
+    assert c.master_block == 0
+    let _ = set_master_block(mut c, 1)
+    let _ = set_net(mut c, NET_WEATHER, false)
+    assert c.master_block == 1
+}
+
+test "privacy_cfg all_blocked_now tracks the effective permission state" {
+    let c = cfg_default()
+    assert all_blocked_now(c)
+    let _ = set_master_block(mut c, 0)
+    assert all_blocked_now(c) // master off, but no child switch ticked
+    let _ = set_net(mut c, NET_WEB_SEARCH, true)
+    assert !all_blocked_now(c)
+    let _ = set_net(mut c, NET_WEB_SEARCH, false)
+    assert all_blocked_now(c)
+    let _ = set_net(mut c, NET_CRASH_REPORT, true)
+    assert !all_blocked_now(c)
+    let _ = set_master_block(mut c, 1)
+    assert all_blocked_now(c) // master blocks the ticked child again
+}
+
+test "privacy_cfg unknown ids and short flag vectors are always denied" {
+    let c = cfg_default()
+    let _ = set_master_block(mut c, 0)
+    let _ = set_net(mut c, NET_WEATHER, true)
+    assert !is_net_allowed(c, -1)
+    assert !is_net_allowed(c, NET_COUNT)
+    assert !is_net_allowed(c, 1000)
+    assert !is_net_allowed(c, -2147483647)
+    // A hand-built config whose flags vector is shorter than NET_COUNT denies missing ids.
+    let short = PrivacyCfg {
+        master_block: 0,
+        flags: Vec.new(),
+        clip_persist: 0,
+        exclusions: default_exclusions(),
+    }
+    let i: i32 = 0
+    while i < NET_COUNT {
+        assert !is_net_allowed(short, i)
+        i += 1
+    }
+    let one = PrivacyCfg {
+        master_block: 0,
+        flags: Vec.new(),
+        clip_persist: 0,
+        exclusions: default_exclusions(),
+    }
+    one.flags.push(1)
+    assert is_net_allowed(one, 0)
+    assert !is_net_allowed(one, 1)
+}
+
+test "privacy_cfg clipboard exclusions match source exe paths case-insensitively" {
+    let pats = default_exclusions()
+    assert should_exclude_clip("KeePassXC.exe", pats)
+    assert should_exclude_clip("keepassxc.exe", pats)
+    assert should_exclude_clip("C:\\Program Files\\KeePassXC\\KeePassXC.exe", pats)
+    assert should_exclude_clip("C:\\Program Files\\1Password\\1Password.exe", pats)
+    assert should_exclude_clip("1password.exe", pats)
+    assert should_exclude_clip("C:\\Users\\me\\AppData\\Local\\Bitwarden\\Bitwarden.exe", pats)
+    assert should_exclude_clip("BITWARDEN.EXE", pats)
+    assert !should_exclude_clip("notepad.exe", pats)
+    assert !should_exclude_clip("chrome.exe", pats)
+    assert !should_exclude_clip("C:\\Windows\\System32\\cmd.exe", pats)
+    assert !should_exclude_clip("", pats)
+    assert !should_exclude_clip("   ", pats)
+}
+
+test "privacy_cfg empty exclusion patterns are ignored and never mask the clipboard" {
+    let empty_list: Vec<str> = Vec.new()
+    assert !should_exclude_clip("KeePassXC.exe", empty_list)
+    let blanks: Vec<str> = Vec.new()
+    blanks.push("")
+    blanks.push("   ")
+    blanks.push("\t")
+    assert !should_exclude_clip("notepad.exe", blanks)
+    assert !should_exclude_clip("KeePassXC.exe", blanks)
+    assert !should_exclude_clip("anything.exe", blanks)
+    // A real pattern next to a blank one still works.
+    blanks.push("keepass")
+    assert should_exclude_clip("KeePassXC.exe", blanks)
+    assert !should_exclude_clip("notepad.exe", blanks)
+    // A blank entry can never act as a wildcard.
+    let with_empty: Vec<str> = Vec.new()
+    with_empty.push("")
+    assert !should_exclude_clip("C:\\Windows\\notepad.exe", with_empty)
+}
+
+test "privacy_cfg exclusion matching handles Unicode paths and patterns" {
+    let pats: Vec<str> = Vec.new()
+    pats.push("保险箱")
+    pats.push("keepass")
+    assert should_exclude_clip("C:\\工具\\保险箱\\vault.exe", pats)
+    assert should_exclude_clip("C:\\Program Files\\KeePass\\KeePass.exe", pats)
+    // Non-ASCII pattern that is not present does not match.
+    assert !should_exclude_clip("C:\\工具\\记事本\\notepad.exe", pats)
+    // Case-insensitive ASCII works even in a Chinese directory path.
+    assert should_exclude_clip("C:\\工具\\KeepAss\\KEEPASS.exe", pats)
+    // Full-width / unrelated characters are not matched by accident.
+    assert !should_exclude_clip("C:\\工具\\keypass\\keypass.exe", pats)
+}
+
+test "privacy_cfg add_exclusion trims dedupes and rejects blank input" {
+    let c = cfg_default()
+    let before = c.exclusions.len()
+    let _ = add_exclusion(mut c, "")
+    let _ = add_exclusion(mut c, "   ")
+    let _ = add_exclusion(mut c, "\t")
+    assert c.exclusions.len() == before
+    // Case-insensitive duplicate of an existing default is not added again.
+    let _ = add_exclusion(mut c, "KEEPASS")
+    let _ = add_exclusion(mut c, "Keepass")
+    assert c.exclusions.len() == before
+    // New pattern is trimmed and appended in order.
+    let _ = add_exclusion(mut c, "  MyBank.exe  ")
+    assert c.exclusions.len() == before + 1
+    assert c.exclusions[before] == "MyBank.exe"
+    // Exact re-add is a no-op; different case is also a duplicate.
+    let _ = add_exclusion(mut c, "mybank.exe")
+    assert c.exclusions.len() == before + 1
+    let _ = add_exclusion(mut c, "保险 箱")
+    assert c.exclusions.len() == before + 2
+    assert c.exclusions[before + 1] == "保险 箱"
+    assert should_exclude_clip("C:\\apps\\MyBank.exe", c.exclusions)
+}
+
+test "privacy_cfg remove_exclusion is case-insensitive and ignores unknown or blank" {
+    let c = cfg_default()
+    let _ = add_exclusion(mut c, "MyBank")
+    assert c.exclusions.len() == 4
+    let _ = remove_exclusion(mut c, "")
+    let _ = remove_exclusion(mut c, "   ")
+    let _ = remove_exclusion(mut c, "does-not-exist")
+    assert c.exclusions.len() == 4
+    let _ = remove_exclusion(mut c, "MYBANK")
+    assert c.exclusions.len() == 3
+    assert !should_exclude_clip("MyBank.exe", c.exclusions)
+    // Defaults can be removed too, with any casing.
+    let _ = remove_exclusion(mut c, "KeePass")
+    assert c.exclusions.len() == 2
+    assert !should_exclude_clip("KeePassXC.exe", c.exclusions)
+    assert should_exclude_clip("1Password.exe", c.exclusions)
+    assert should_exclude_clip("Bitwarden.exe", c.exclusions)
+    // Removing everything leaves a valid empty list (all clipboard sources captured).
+    let _ = remove_exclusion(mut c, "1password")
+    let _ = remove_exclusion(mut c, "BITWARDEN")
+    assert c.exclusions.len() == 0
+    assert !should_exclude_clip("KeePassXC.exe", c.exclusions)
+    assert should_exclude_clip("KeePassXC.exe", default_exclusions())
+}
+
+test "privacy_cfg json round-trip keeps defaults" {
+    let c = cfg_default()
+    let json = to_json(c)
+    let back = from_json(json)
+    assert back.master_block == 1
+    assert back.clip_persist == 0
+    assert back.flags.len() == NET_COUNT.to_u64()
+    let i: i32 = 0
+    while i < NET_COUNT {
+        assert back.flags[i.to_u64()] == 0
+        assert !is_net_allowed(back, i)
+        i += 1
+    }
+    assert back.exclusions.len() == 3
+    assert should_exclude_clip("KeePassXC.exe", back.exclusions)
+    assert should_exclude_clip("1Password.exe", back.exclusions)
+    assert should_exclude_clip("Bitwarden.exe", back.exclusions)
+}
+
+test "privacy_cfg json round-trip keeps custom flags master clip persistence and exclusions" {
+    let c = cfg_default()
+    let _ = set_master_block(mut c, 0)
+    let _ = set_net(mut c, NET_WEATHER, true)
+    let _ = set_net(mut c, NET_ICS_SUB, true)
+    let _ = set_net(mut c, NET_WEB_SEARCH, true)
+    let _ = add_exclusion(mut c, "MyBank.exe")
+    let _ = add_exclusion(mut c, "公司 密码")
+    c.clip_persist = CLIP_PERSIST_ON
+    let json = to_json(c)
+    let back = from_json(json)
+    assert back.master_block == 0
+    assert back.clip_persist == 1
+    assert is_net_allowed(back, NET_WEATHER)
+    assert is_net_allowed(back, NET_ICS_SUB)
+    assert is_net_allowed(back, NET_WEB_SEARCH)
+    assert !is_net_allowed(back, NET_UPDATE_CHECK)
+    assert !is_net_allowed(back, NET_GITHUB_FEED)
+    assert !is_net_allowed(back, NET_AI_CUSTOM_URL)
+    assert !is_net_allowed(back, NET_AI_ONLINE_QUOTA)
+    assert !is_net_allowed(back, NET_CRASH_REPORT)
+    assert back.flags.len() == NET_COUNT.to_u64()
+    assert back.exclusions.len() == 5
+    assert should_exclude_clip("C:\\Apps\\MyBank.exe", back.exclusions)
+    assert should_exclude_clip("C:\\公司 密码\\vault.exe", back.exclusions)
+    assert should_exclude_clip("KeePassXC.exe", back.exclusions)
+    // A second round-trip is stable.
+    let back2 = from_json(to_json(back))
+    assert back2.master_block == back.master_block && back2.clip_persist == back.clip_persist
+    assert back2.flags.len() == back.flags.len()
+    assert back2.exclusions.len() == back.exclusions.len()
+}
+
+test "privacy_cfg corrupt json falls back to the conservative all-off default" {
+    let inputs: Vec<str> = Vec.new()
+    inputs.push("")
+    inputs.push("   ")
+    inputs.push("not json at all")
+    inputs.push("{")
+    inputs.push("}")
+    inputs.push("{\"master_block\":")
+    inputs.push("[]")
+    inputs.push("123")
+    inputs.push("null")
+    inputs.push("{\"master_block\":0}") // missing required fields
+    inputs.push("{\"master_block\":0,\"flags\":\"nope\",\"clip_persist\":1,\"exclusions\":[\"x\"]}")
+    inputs.push("{\"master_block\":0,\"flags\":[1,1],\"clip_persist\":1}") // missing exclusions
+    inputs.push("{\"master_block\":0,\"flags\":[1,1],\"clip_persist\":1,\"exclusions\":[123]}")
+    let i: u64 = 0
+    while i < inputs.len() {
+        let c = from_json(inputs[i].clone())
+        assert c.master_block == 1
+        assert c.clip_persist == 0
+        assert c.flags.len() == NET_COUNT.to_u64()
+        let j: i32 = 0
+        while j < NET_COUNT {
+            assert c.flags[j.to_u64()] == 0
+            assert !is_net_allowed(c, j)
+            j += 1
+        }
+        assert all_blocked_now(c)
+        assert c.exclusions.len() == 3
+        assert should_exclude_clip("KeePassXC.exe", c.exclusions)
+        assert should_exclude_clip("1Password.exe", c.exclusions)
+        assert should_exclude_clip("Bitwarden.exe", c.exclusions)
+        i += 1
+    }
+}
+
+test "privacy_cfg sanitize clamps hand-edited values and pads flags" {
+    let raw = PrivacyCfg {
+        master_block: 7,
+        flags: Vec.new(),
+        clip_persist: 9,
+        exclusions: Vec.new(),
+    }
+    raw.flags.push(2)
+    raw.flags.push(-5)
+    raw.flags.push(0)
+    raw.exclusions.push("  keepass  ")
+    raw.exclusions.push("")
+    raw.exclusions.push("   ")
+    raw.exclusions.push("KEEPASS")
+    raw.exclusions.push("MyBank")
+    raw.exclusions.push(" mybank ")
+    let s = sanitize(raw)
+    assert s.master_block == 1
+    assert s.clip_persist == 1
+    assert s.flags.len() == NET_COUNT.to_u64()
+    assert s.flags[0] == 1 && s.flags[1] == 1 && s.flags[2] == 0
+    let k: i32 = 3
+    while k < NET_COUNT {
+        assert s.flags[k.to_u64()] == 0
+        k += 1
+    }
+    assert s.exclusions.len() == 2
+    assert s.exclusions[0] == "keepass" && s.exclusions[1] == "MyBank"
+    assert all_blocked_now(s)
+}
+
+test "privacy_cfg sanitize truncates extra flags and preserves a valid empty exclusion list" {
+    let raw = PrivacyCfg {
+        master_block: 0,
+        flags: Vec.new(),
+        clip_persist: 0,
+        exclusions: Vec.new(),
+    }
+    let i: i32 = 0
+    while i < NET_COUNT + 5 {
+        raw.flags.push(1)
+        i += 1
+    }
+    let s = sanitize(raw)
+    assert s.flags.len() == NET_COUNT.to_u64()
+    assert s.master_block == 0
+    let j: i32 = 0
+    while j < NET_COUNT {
+        assert s.flags[j.to_u64()] == 1
+        assert is_net_allowed(s, j)
+        j += 1
+    }
+    // A user who deliberately removes every exclusion keeps an empty list across JSON.
+    assert s.exclusions.len() == 0
+    let back = from_json(to_json(s))
+    assert back.exclusions.len() == 0
+    assert !should_exclude_clip("KeePassXC.exe", back.exclusions)
+    assert back.master_block == 0 && is_net_allowed(back, NET_WEATHER)
+}
+
+test "privacy_cfg json with short flags pads missing switches as off" {
+    let text = "{\"master_block\":0,\"flags\":[1,1],\"clip_persist\":0,\"exclusions\":[\"keepass\"]}"
+    let c = from_json(text)
+    assert c.master_block == 0
+    assert c.flags.len() == NET_COUNT.to_u64()
+    assert is_net_allowed(c, NET_UPDATE_CHECK)
+    assert is_net_allowed(c, NET_WEATHER)
+    let i: i32 = 2
+    while i < NET_COUNT {
+        assert c.flags[i.to_u64()] == 0
+        assert !is_net_allowed(c, i)
+        i += 1
+    }
+    assert !all_blocked_now(c)
+    assert c.exclusions.len() == 1 && c.exclusions[0] == "keepass"
+}
+
+test "privacy_cfg full user journey: enable -> persist -> block -> reopen remembers" {
+    // 1) fresh profile: everything off
+    let c = cfg_default()
+    assert all_blocked_now(c)
+    // 2) user unticks the master cut-off and enables weather + ICS only, adds a bank exclusion
+    let _ = set_master_block(mut c, 0)
+    let _ = set_net(mut c, NET_WEATHER, true)
+    let _ = set_net(mut c, NET_ICS_SUB, true)
+    let _ = add_exclusion(mut c, "MyBank")
+    c.clip_persist = 1
+    let saved = to_json(c)
+    // 3) restart: reload from JSON
+    let r = from_json(saved)
+    assert is_net_allowed(r, NET_WEATHER) && is_net_allowed(r, NET_ICS_SUB)
+    assert !is_net_allowed(r, NET_GITHUB_FEED) && !is_net_allowed(r, NET_AI_CUSTOM_URL)
+    assert r.clip_persist == 1
+    assert should_exclude_clip("C:\\Bank\\MyBank.exe", r.exclusions)
+    assert should_exclude_clip("Bitwarden.exe", r.exclusions)
+    // 4) one-click blocker: master cut-off on -> nothing allowed, but flags remembered
+    let _ = set_master_block(mut c, 1)
+    let saved_blocked = to_json(c)
+    let rb = from_json(saved_blocked)
+    assert rb.master_block == 1
+    assert all_blocked_now(rb)
+    assert rb.flags[NET_WEATHER.to_u64()] == 1 && rb.flags[NET_ICS_SUB.to_u64()] == 1
+    // 5) reopening restores exactly the remembered two, never all eight
+    let _ = set_master_block(mut c, 0)
+    let ro = from_json(to_json(c))
+    assert is_net_allowed(ro, NET_WEATHER) && is_net_allowed(ro, NET_ICS_SUB)
+    let i: i32 = 0
+    while i < NET_COUNT {
+        if i != NET_WEATHER && i != NET_ICS_SUB {
+            assert !is_net_allowed(ro, i)
+        }
+        i += 1
+    }
+}
+
+test "privacy_cfg master invariant holds for every possible flag combination" {
+    // Enumerate all 2^NET_COUNT flag patterns with the master cut-off on and off.
+    let total: i32 = 1 << NET_COUNT
+    let mask: i32 = 0
+    while mask < total {
+        let c = cfg_default()
+        let i: i32 = 0
+        while i < NET_COUNT {
+            let on = ((mask >> i) & 1) != 0
+            let _ = set_net(mut c, i, on)
+            i += 1
+        }
+        // Master ON (default): never allowed, always all blocked.
+        assert !is_net_allowed(c, NET_WEATHER)
+        assert all_blocked_now(c)
+        // Master OFF: exactly the bits in mask are allowed.
+        let _ = set_master_block(mut c, 0)
+        let any: bool = mask != 0
+        assert all_blocked_now(c) == !any
+        let j: i32 = 0
+        while j < NET_COUNT {
+            assert is_net_allowed(c, j) == (((mask >> j) & 1) != 0)
+            j += 1
+        }
+        // Master back ON again blocks everything without changing child flags.
+        let _ = set_master_block(mut c, 1)
+        assert all_blocked_now(c)
+        mask += 1
+    }
+}
+
+test "privacy_cfg exclusion list cap and stability" {
+    let c = cfg_default()
+    let i: i32 = 0
+    while i < MAX_EXCLUSIONS + 10 {
+        let _ = add_exclusion(mut c, "zz-${i}-zz")
+        i += 1
+    }
+    assert c.exclusions.len() == MAX_EXCLUSIONS.to_u64()
+    // Defaults are still first and the cap drops the overflow silently
+    // (64 - 3 built-ins = the first 61 custom entries survive: zz-0-zz .. zz-60-zz).
+    assert c.exclusions[0] == "keepass"
+    assert should_exclude_clip("C:\\apps\\zz-0-zz.exe", c.exclusions)
+    assert should_exclude_clip("C:\\apps\\zz-60-zz.exe", c.exclusions)
+    assert !should_exclude_clip("C:\\apps\\zz-61-zz.exe", c.exclusions)
+}
+
+test "privacy_cfg contains_ci helper edge cases" {
+    assert contains_ci("KeePassXC.exe", "keepass")
+    assert contains_ci("keepass", "KEEPASS")
+    assert contains_ci("abc", "abc")
+    assert contains_ci("xxabcxx", "abc")
+    assert contains_ci("abcxx", "abc")
+    assert !contains_ci("abc", "abcd")
+    assert !contains_ci("", "a")
+    assert !contains_ci("abc", "")
+    assert !contains_ci("abc", "   ")
+    assert !contains_ci("keypass.exe", "keepass")
+    assert ci_equal("Keepass", "keepass")
+    assert !ci_equal("keepass", "keepassx")
+    assert !ci_equal("", "a")
+    assert ci_equal("", "")
+}
+
+test "privacy_cfg json output is a stable object with all four keys" {
+    let json = to_json(cfg_default())
+    assert std.text.starts_with(json, "{")
+    assert std.text.ends_with(json, "}")
+    assert std.text.contains(json, "\"master_block\"")
+    assert std.text.contains(json, "\"flags\"")
+    assert std.text.contains(json, "\"clip_persist\"")
+    assert std.text.contains(json, "\"exclusions\"")
+    assert std.text.contains(json, "\"keepass\"")
+    assert json == to_json(from_json(json))
+}
