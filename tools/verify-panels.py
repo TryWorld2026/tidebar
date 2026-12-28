@@ -2,11 +2,11 @@
 """Black-box regression suite for the dock's pop-up panels (surface 11).
 
 Opens every panel from the dock menu 面板与工具 and verifies:
-1. 面板与工具 submenu lists all nine tools.
+1. 面板与工具 submenu lists all eleven tools.
 2. Each panel grows the window to its designed size (720x588 start, 480x596 quick,
-   540x648 clipboard, 464x548 timer, 500x380 media, 720x568 home, 500x448 AI usage,
-   1040x728 screenshot overlay) and paints live content (bright pixel thresholds), while
-   the bar stays at the bottom row.
+   540x648 clipboard, 464x548 timer, 500x380 media, 680x688 home, 500x448 AI usage,
+   1040x728 screenshot overlay, 536x472 tray, 540x628 notification center) and paints live
+   content (bright pixel thresholds), while the bar stays at the bottom row.
 3. Quick Settings tile 剪贴板 jumps to the clipboard panel; Timer starts/pauses by click;
    Clipboard shows captured text and copies it back on Enter.
 4. Screenshot overlay drag-selects a region, Enter saves a PNG into Pictures\\Tidebar and
@@ -45,19 +45,26 @@ CLOCK_W, DESK_W, SYS_W = 132.0, 56.0, 156.0
 BAR0 = CLOCK_W + GAP + DESK_W + GAP + SYS_W  # 376
 WIN0 = (BAR0 + PAD_X * 2.0, PILL_H + PAD_Y * 2.0)  # 456 x 116
 SUBMENU = "面板与工具"
-ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量"]
-# child label -> (tag, panel W, panel H, window W, window H)
+ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心"]
+# child label -> (tag, panel W, panel H)
 PANELS = [
     ("开始菜单", "start", 640.0, 460.0),
     ("快捷设置", "quick", 400.0, 468.0),
     ("剪贴板历史", "clip", 460.0, 520.0),
     ("计时器", "timer", 384.0, 420.0),
     ("媒体控制", "media", 420.0, 252.0),
-    ("主页", "home", 640.0, 440.0),
+    ("主页", "home", 600.0, 560.0),
     ("设置", "settings", 640.0, 440.0),
     ("AI 用量", "ai", 420.0, 320.0),
     ("截图", "shot", 960.0, 600.0),
+    ("系统托盘", "tray", 288.0, 344.0),
+    ("通知中心", "notify", 460.0, 500.0),
 ]
+# A cold tray refresh (~0.8-1.0 s) and the notification poll (~0.2-0.5 s) run synchronously when
+# the panel opens, so those two get a longer settle window. The tray panel's content is a sparse
+# grid of monogram badges + labels, hence a lower (but still meaningful) bright-pixel floor.
+OPEN_TIMEOUT = {"tray": 5.0, "notify": 5.0}
+BRIGHT_MIN = {"tray": 350, "notify": 900}
 
 results = []
 
@@ -228,7 +235,7 @@ def main():
 
         ms, labels = dock_menu()
         sm, labs = hover_sub(ms, SUBMENU) if ms else (None, [])
-        check("面板与工具 submenu lists nine tools", labs == ITEMS, labs)
+        check("面板与工具 submenu lists eleven tools", labs == ITEMS, labs)
         X.close_menu()
         time.sleep(0.3)
 
@@ -239,11 +246,11 @@ def main():
             ok = open_panel(child)
             if not ok and tag == "截图":
                 ok = open_panel(child)
-            got, dims, rc, s = wait_dip(exp_w, exp_h)
+            got, dims, rc, s = wait_dip(exp_w, exp_h, timeout=OPEN_TIMEOUT.get(tag, 2.5))
             check(f"{child}: window {exp_w:.0f}x{exp_h:.0f} DIP", ok and got, dims)
             n, im = bright_count(rc, s, exp_w, exp_h)
             im.save(os.path.join(OUT_DIR, f"panel-{tag}.png"))
-            check(f"{child}: paints live panel content", n > 1500, f"bright={n}")
+            check(f"{child}: paints live panel content", n > BRIGHT_MIN.get(tag, 1500), f"bright={n}")
             if tag == "shot":
                 # Esc closes the overlay without saving.
                 key_tap(0x1B)

@@ -86,6 +86,17 @@ int clamp_pct(int32_t v) {
     return v < 0 ? 0 : (v > 100 ? 100 : v);
 }
 
+// Hardware reads (Wi-Fi / Bluetooth / Core Audio / power plans / DDC/CI brightness) cost tens
+// of milliseconds each and panel_quick.draw() calls them on every spring-animation frame. Cache
+// each group for ~1 s (GetTickCount64); every setter below updates or invalidates its group so
+// a click is reflected on the very next read. All exports run on the single Tidebar UI thread
+// (same as the rest of this TU), so plain statics are safe without a lock.
+constexpr uint64_t kReadCacheTtlMs = 1000;
+
+uint64_t cache_now_ms() {
+    return static_cast<uint64_t>(GetTickCount64());
+}
+
 // ---------------------------------------------------------------- Wi-Fi (wlanapi)
 
 struct WifiInfo {
@@ -142,6 +153,23 @@ WifiInfo wifi_query() {
     return info;
 }
 
+struct WifiCache {
+    bool valid = false;
+    uint64_t stamp = 0;
+    WifiInfo info;
+};
+
+const WifiInfo& wifi_read() {
+    static WifiCache cache;
+    const uint64_t now = cache_now_ms();
+    if (!cache.valid || now - cache.stamp >= kReadCacheTtlMs) {
+        cache.info = wifi_query();
+        cache.stamp = now;
+        cache.valid = true;
+    }
+    return cache.info;
+}
+
 // ------------------------------------------------------- Bluetooth radio (WinRT)
 
 void ensure_winrt() noexcept {
@@ -160,6 +188,39 @@ winrt::Windows::Devices::Radios::Radio find_bluetooth_radio() {
         if (r.Kind() == RadioKind::Bluetooth) return r;
     }
     return nullptr;
+}
+
+struct BtCache {
+    bool valid = false;
+    uint64_t stamp = 0;
+    int32_t available = 0;
+    int32_t enabled = 0;
+};
+
+BtCache& bt_cache() {
+    static BtCache cache;
+    return cache;
+}
+
+void bt_refresh() {
+    using namespace winrt::Windows::Devices::Radios;
+    BtCache& cache = bt_cache();
+    try {
+        auto radio = find_bluetooth_radio();
+        cache.available = radio ? 1 : 0;
+        cache.enabled = (radio && radio.State() == RadioState::On) ? 1 : 0;
+    } catch (...) {
+        cache.available = 0;
+        cache.enabled = 0;
+    }
+    cache.stamp = cache_now_ms();
+    cache.valid = true;
+}
+
+const BtCache& bt_read() {
+    BtCache& cache = bt_cache();
+    if (!cache.valid || cache_now_ms() - cache.stamp >= kReadCacheTtlMs) bt_refresh();
+    return cache;
 }
 
 // ------------------------------------------- Core Audio endpoint volume / devices
@@ -185,6 +246,49 @@ bool open_default_render_volume(IAudioEndpointVolume** out) {
         return false;
     }
     return true;
+}
+
+// One MMDevice activation serves both tb_audio_volume() and tb_audio_muted().
+struct AudioCache {
+    bool valid = false;
+    uint64_t stamp = 0;
+    int32_t volume = -1;
+    int32_t muted = -1;
+};
+
+AudioCache& audio_cache() {
+    static AudioCache cache;
+    return cache;
+}
+
+void audio_refresh() {
+    AudioCache& cache = audio_cache();
+    cache.volume = -1;
+    cache.muted = -1;
+    try {
+        ComInit com;
+        IAudioEndpointVolume* vol = nullptr;
+        if (open_default_render_volume(&vol)) {
+            float scalar = 0.0f;
+            BOOL muted = FALSE;
+            if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) {
+                const long pct = std::lround(static_cast<double>(scalar) * 100.0);
+                cache.volume = static_cast<int32_t>(std::clamp<long>(pct, 0, 100));
+            }
+            if (SUCCEEDED(vol->GetMute(&muted))) cache.muted = muted ? 1 : 0;
+            vol->Release();
+        }
+    } catch (...) {
+        // Leave the -1 sentinels (unavailable) on failure.
+    }
+    cache.stamp = cache_now_ms();
+    cache.valid = true;
+}
+
+const AudioCache& audio_read() {
+    AudioCache& cache = audio_cache();
+    if (!cache.valid || cache_now_ms() - cache.stamp >= kReadCacheTtlMs) audio_refresh();
+    return cache;
 }
 
 // PKEY_Device_FriendlyName {a45c254e-df1c-4efd-8020-67d146a850e0}, 14 — spelled out
@@ -278,6 +382,33 @@ int brightness_write_cb(HANDLE h, DWORD mn, DWORD, DWORD mx, void* ctx) {
     return SetMonitorBrightness(h, target) != FALSE ? 1 : 0;
 }
 
+struct BrightCache {
+    bool valid = false;
+    uint64_t stamp = 0;
+    int32_t value = -1;
+};
+
+BrightCache& bright_cache() {
+    static BrightCache cache;
+    return cache;
+}
+
+const BrightCache& bright_read() {
+    BrightCache& cache = bright_cache();
+    if (!cache.valid || cache_now_ms() - cache.stamp >= kReadCacheTtlMs) {
+        int32_t result = -1;
+        try {
+            each_brightness_monitor(brightness_read_cb, &result);
+        } catch (...) {
+            result = -1;
+        }
+        cache.value = result;
+        cache.stamp = cache_now_ms();
+        cache.valid = true;
+    }
+    return cache;
+}
+
 } // namespace
 
 // ============================================================================
@@ -288,7 +419,7 @@ extern "C" {
 
 __declspec(dllexport) int32_t tb_wifi_state() {
     try {
-        return wifi_query().state;
+        return wifi_read().state;
     } catch (...) {
         return 0;
     }
@@ -297,7 +428,7 @@ __declspec(dllexport) int32_t tb_wifi_state() {
 __declspec(dllexport) int32_t tb_wifi_ssid(uint8_t* out, size_t cap) {
     try {
         if (!out || cap == 0) return -1;
-        const WifiInfo info = wifi_query();
+        const WifiInfo& info = wifi_read();
         if (info.state != 1 || info.ssid.empty()) return 0;
         if (cap < info.ssid.size()) return -1;
         std::memcpy(out, info.ssid.data(), info.ssid.size());
@@ -309,7 +440,7 @@ __declspec(dllexport) int32_t tb_wifi_ssid(uint8_t* out, size_t cap) {
 
 __declspec(dllexport) int32_t tb_wifi_signal() {
     try {
-        const WifiInfo info = wifi_query();
+        const WifiInfo& info = wifi_read();
         if (info.state != 1 || info.signal < 0) return -1;
         return static_cast<int32_t>(std::min(100, info.signal));
     } catch (...) {
@@ -323,8 +454,7 @@ __declspec(dllexport) int32_t tb_wifi_signal() {
 
 __declspec(dllexport) int32_t tb_bt_available() {
     try {
-        auto radio = find_bluetooth_radio();
-        return radio ? 1 : 0;
+        return bt_read().available;
     } catch (...) {
         return 0;
     }
@@ -332,9 +462,7 @@ __declspec(dllexport) int32_t tb_bt_available() {
 
 __declspec(dllexport) int32_t tb_bt_enabled() {
     try {
-        auto radio = find_bluetooth_radio();
-        if (!radio) return 0;
-        return radio.State() == winrt::Windows::Devices::Radios::RadioState::On ? 1 : 0;
+        return bt_read().enabled;
     } catch (...) {
         return 0;
     }
@@ -347,9 +475,20 @@ __declspec(dllexport) int32_t tb_bt_set_enabled(int32_t on) {
         if (!radio) return 0;
         const RadioState target = on ? RadioState::On : RadioState::Off;
         const RadioAccessStatus status = radio.SetStateAsync(target).get();
-        if (status != RadioAccessStatus::Allowed) return 0;
-        return radio.State() == target ? 1 : 0;
+        if (status != RadioAccessStatus::Allowed) {
+            bt_cache().valid = false;
+            return 0;
+        }
+        const bool ok = radio.State() == target;
+        // Update the cached state from the post-write readback (skip the next slow query).
+        BtCache& cache = bt_cache();
+        cache.available = 1;
+        cache.enabled = ok ? 1 : 0;
+        cache.stamp = cache_now_ms();
+        cache.valid = true;
+        return ok ? 1 : 0;
     } catch (...) {
+        bt_cache().valid = false;
         return 0;
     }
 }
@@ -360,15 +499,7 @@ __declspec(dllexport) int32_t tb_bt_set_enabled(int32_t on) {
 
 __declspec(dllexport) int32_t tb_audio_volume() {
     try {
-        ComInit com;
-        IAudioEndpointVolume* vol = nullptr;
-        if (!open_default_render_volume(&vol)) return -1;
-        float scalar = 0.0f;
-        const HRESULT hr = vol->GetMasterVolumeLevelScalar(&scalar);
-        vol->Release();
-        if (FAILED(hr)) return -1;
-        const long pct = std::lround(static_cast<double>(scalar) * 100.0);
-        return static_cast<int32_t>(std::clamp<long>(pct, 0, 100));
+        return audio_read().volume;
     } catch (...) {
         return -1;
     }
@@ -379,25 +510,31 @@ __declspec(dllexport) int32_t tb_audio_set_volume(int32_t v) {
         if (v < 0 || v > 100) return 0;
         ComInit com;
         IAudioEndpointVolume* vol = nullptr;
-        if (!open_default_render_volume(&vol)) return 0;
+        if (!open_default_render_volume(&vol)) {
+            audio_cache().valid = false;
+            return 0;
+        }
         const HRESULT hr = vol->SetMasterVolumeLevelScalar(static_cast<float>(v) / 100.0f, nullptr);
         vol->Release();
-        return SUCCEEDED(hr) ? 1 : 0;
+        if (FAILED(hr)) {
+            audio_cache().valid = false;
+            return 0;
+        }
+        AudioCache& cache = audio_cache();
+        if (cache.valid) {
+            cache.volume = v;
+            cache.stamp = cache_now_ms();
+        }
+        return 1;
     } catch (...) {
+        audio_cache().valid = false;
         return 0;
     }
 }
 
 __declspec(dllexport) int32_t tb_audio_muted() {
     try {
-        ComInit com;
-        IAudioEndpointVolume* vol = nullptr;
-        if (!open_default_render_volume(&vol)) return -1;
-        BOOL muted = FALSE;
-        const HRESULT hr = vol->GetMute(&muted);
-        vol->Release();
-        if (FAILED(hr)) return -1;
-        return muted ? 1 : 0;
+        return audio_read().muted;
     } catch (...) {
         return -1;
     }
@@ -407,11 +544,24 @@ __declspec(dllexport) int32_t tb_audio_set_muted(int32_t m) {
     try {
         ComInit com;
         IAudioEndpointVolume* vol = nullptr;
-        if (!open_default_render_volume(&vol)) return 0;
+        if (!open_default_render_volume(&vol)) {
+            audio_cache().valid = false;
+            return 0;
+        }
         const HRESULT hr = vol->SetMute(m ? TRUE : FALSE, nullptr);
         vol->Release();
-        return SUCCEEDED(hr) ? 1 : 0;
+        if (FAILED(hr)) {
+            audio_cache().valid = false;
+            return 0;
+        }
+        AudioCache& cache = audio_cache();
+        if (cache.valid) {
+            cache.muted = m ? 1 : 0;
+            cache.stamp = cache_now_ms();
+        }
+        return 1;
     } catch (...) {
+        audio_cache().valid = false;
         return 0;
     }
 }
@@ -572,14 +722,71 @@ bool power_plan_guid(int32_t index, GUID& out) {
                           reinterpret_cast<UCHAR*>(&out), &size) == ERROR_SUCCESS;
 }
 
+struct PowerCache {
+    bool valid = false;
+    uint64_t stamp = 0;
+    int32_t count = 0;
+    int32_t active = -1;
+    std::vector<std::wstring> names;
+};
+
+PowerCache& power_cache() {
+    static PowerCache cache;
+    return cache;
+}
+
+// Friendly name for one scheme GUID (same PowrProf calls the export used to do per call).
+bool power_plan_friendly(const GUID& g, std::wstring& out) {
+    DWORD size = 0;
+    DWORD rc = PowerReadFriendlyName(nullptr, &g, nullptr, nullptr, nullptr, &size);
+    if ((rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) || size == 0) return false;
+    std::vector<wchar_t> buf(size / sizeof(wchar_t) + 2, L'\0');
+    DWORD size2 = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+    rc = PowerReadFriendlyName(nullptr, &g, nullptr, nullptr,
+                               reinterpret_cast<UCHAR*>(buf.data()), &size2);
+    if (rc != ERROR_SUCCESS) return false;
+    size_t len = 0;
+    while (len < buf.size() && buf[len] != L'\0') ++len;
+    out.assign(buf.data(), len);
+    return true;
+}
+
+void power_refresh() {
+    PowerCache& cache = power_cache();
+    cache.names.clear();
+    int count = 0;
+    GUID g;
+    while (count < 256 && power_plan_guid(count, g)) {
+        std::wstring name;
+        if (!power_plan_friendly(g, name)) name.clear();
+        cache.names.push_back(std::move(name));
+        ++count;
+    }
+    cache.count = count;
+    cache.active = -1;
+    GUID* active = nullptr;
+    if (PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active) {
+        const GUID target = *active;
+        LocalFree(active);
+        for (int i = 0; i < count; ++i) {
+            if (power_plan_guid(i, g) && IsEqualGUID(g, target)) { cache.active = i; break; }
+        }
+    }
+    cache.stamp = cache_now_ms();
+    cache.valid = true;
+}
+
+const PowerCache& power_read() {
+    PowerCache& cache = power_cache();
+    if (!cache.valid || cache_now_ms() - cache.stamp >= kReadCacheTtlMs) power_refresh();
+    return cache;
+}
+
 } // namespace
 
 __declspec(dllexport) int32_t tb_power_plan_count() {
     try {
-        int count = 0;
-        GUID g;
-        while (count < 256 && power_plan_guid(count, g)) ++count;
-        return count;
+        return power_read().count;
     } catch (...) {
         return -1;
     }
@@ -588,19 +795,10 @@ __declspec(dllexport) int32_t tb_power_plan_count() {
 __declspec(dllexport) int32_t tb_power_plan_name(int32_t i, uint8_t* out, size_t cap) {
     try {
         if (!out || cap == 0) return -1;
-        GUID g;
-        if (!power_plan_guid(i, g)) return -1;
-        DWORD size = 0;
-        DWORD rc = PowerReadFriendlyName(nullptr, &g, nullptr, nullptr, nullptr, &size);
-        if ((rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) || size == 0) return -1;
-        std::vector<wchar_t> buf(size / sizeof(wchar_t) + 2, L'\0');
-        DWORD size2 = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
-        rc = PowerReadFriendlyName(nullptr, &g, nullptr, nullptr,
-                                   reinterpret_cast<UCHAR*>(buf.data()), &size2);
-        if (rc != ERROR_SUCCESS) return -1;
-        size_t len = 0;
-        while (len < buf.size() && buf[len] != L'\0') ++len;
-        return write_utf8(buf.data(), len, out, cap);
+        const PowerCache& cache = power_read();
+        if (i < 0 || static_cast<size_t>(i) >= cache.names.size()) return -1;
+        const std::wstring& name = cache.names[static_cast<size_t>(i)];
+        return write_utf8(name.data(), name.size(), out, cap);
     } catch (...) {
         return -1;
     }
@@ -608,16 +806,7 @@ __declspec(dllexport) int32_t tb_power_plan_name(int32_t i, uint8_t* out, size_t
 
 __declspec(dllexport) int32_t tb_power_plan_active() {
     try {
-        GUID* active = nullptr;
-        if (PowerGetActiveScheme(nullptr, &active) != ERROR_SUCCESS || !active) return -1;
-        const GUID target = *active;
-        LocalFree(active);
-        int result = -1;
-        GUID g;
-        for (int i = 0; i < 256 && power_plan_guid(i, g); ++i) {
-            if (IsEqualGUID(g, target)) { result = i; break; }
-        }
-        return result;
+        return power_read().active;
     } catch (...) {
         return -1;
     }
@@ -627,7 +816,13 @@ __declspec(dllexport) int32_t tb_power_plan_set(int32_t i) {
     try {
         GUID g;
         if (!power_plan_guid(i, g)) return 0;
-        return PowerSetActiveScheme(nullptr, &g) == ERROR_SUCCESS ? 1 : 0;
+        if (PowerSetActiveScheme(nullptr, &g) != ERROR_SUCCESS) return 0;
+        PowerCache& cache = power_cache();
+        if (cache.valid) {
+            cache.active = i;
+            cache.stamp = cache_now_ms();
+        }
+        return 1;
     } catch (...) {
         return 0;
     }
@@ -639,9 +834,7 @@ __declspec(dllexport) int32_t tb_power_plan_set(int32_t i) {
 
 __declspec(dllexport) int32_t tb_brightness_get() {
     try {
-        int32_t result = -1;
-        each_brightness_monitor(brightness_read_cb, &result);
-        return result;
+        return bright_read().value;
     } catch (...) {
         return -1;
     }
@@ -651,8 +844,18 @@ __declspec(dllexport) int32_t tb_brightness_set(int32_t v) {
     try {
         if (v < 0 || v > 100) return 0;
         int32_t value = v;
-        return each_brightness_monitor(brightness_write_cb, &value) ? 1 : 0;
+        if (!each_brightness_monitor(brightness_write_cb, &value)) {
+            bright_cache().valid = false;
+            return 0;
+        }
+        BrightCache& cache = bright_cache();
+        if (cache.valid) {
+            cache.value = v;
+            cache.stamp = cache_now_ms();
+        }
+        return 1;
     } catch (...) {
+        bright_cache().valid = false;
         return 0;
     }
 }

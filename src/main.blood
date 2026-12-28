@@ -35,7 +35,11 @@ pub fn main() -> u8 {
                                             provide { tidebar.bridge_wp.Native } {
                                                 provide { tidebar.bridge_surv.Native } {
                                                     provide { tidebar.bridge_sw.Native } {
-                                                        return run_app()
+                                                        provide { tidebar.bridge_tray.Native } {
+                                                            provide { tidebar.bridge_notify.Native } {
+                                                                return run_app()
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -848,10 +852,14 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
         draw_label(bot, tx, spy + 30.0, 112.0, 16.0, 9.5, p.dim, 0, 0)
     }
 
-    // Pop-up panel (surface 11): hairline rim + the active panel module's body.
+    // Pop-up panel (surface 11): restrained hairline rim + the active panel module's body.
+    // Smooth glass.rs rim: 1.0 DIP line, 0.5 inset, vertical white accent (top ~16% -> bottom
+    // ~4.8%); p.faint (42% white) read as a bright plastic frame on the dark glass.
     if pf.active {
         let pr = pf.rect
-        tidebar.bridge.Win.draw_round_stroke(pr.x + 0.75, pr.y + 0.75, pr.w - 1.5, pr.h - 1.5, 17.25, 1.2, p.faint)
+        let rim_a: i32 = if p.dark { 22 } else { 46 }
+        let rim_col: u32 = (rim_a.to_u32() << 24) | (p.text & 0xFFFFFF)
+        tidebar.bridge.Win.draw_round_stroke(pr.x + 0.5, pr.y + 0.5, pr.w - 1.0, pr.h - 1.0, 18.0, 1.0, rim_col)
         if panel_id == 1 {
             tidebar.panel_start.draw(pr.x, pr.y, p, sm_query, sm_res, sm_rank, sm_apps, sm_sel, sm_scroll)
         }
@@ -994,7 +1002,72 @@ priv fn accent_for(mode: i32, hex: i32) -> tidebar.palette.Color needs { tidebar
     }
 }
 
-priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native } {
+// G4 Home timer chip: the running countdown / pomodoro remaining text, else "" (idle look).
+priv fn home_timer_label(tm: tidebar.timer.Timer, pm: tidebar.timer.Pomodoro, mono_ms: i64) -> str {
+    if pm.running { return tidebar.timer.pomo_remaining_text(pm, mono_ms) }
+    if tm.state == tidebar.timer.ST_RUNNING { return tidebar.timer.timer_remaining_text(tm, mono_ms) }
+    ""
+}
+
+// UTF-8 byte count clamped to the NUL-terminated payload of a `cap`-byte host buffer.
+priv fn clamp_len(n: i32, cap: i32) -> u64 {
+    if n <= 0 { 0 } else if n > cap - 1 { (cap - 1).to_u64() } else { n.to_u64() }
+}
+
+// C-04: snapshot the notification host cache (after tb_notify_poll) into value records.
+priv fn notify_fetch() -> Vec<tidebar.notify.NotifyItem> needs { tidebar.bridge_notify.Native } {
+    let out: Vec<tidebar.notify.NotifyItem> = Vec.new()
+    let n = tidebar.bridge_notify.Native.count()
+    let i: i32 = 0
+    while i < n {
+        let ab = std.bytes.Bytes.zeroed(512)
+        let an = tidebar.bridge_notify.Native.app(i, mut ab)
+        let tb = std.bytes.Bytes.zeroed(1024)
+        let tn = tidebar.bridge_notify.Native.title(i, mut tb)
+        let bb = std.bytes.Bytes.zeroed(2048)
+        let bn = tidebar.bridge_notify.Native.body(i, mut bb)
+        out.push(tidebar.notify.NotifyItem {
+            app: std.text.from_utf8_lossy(ab.view_range(0, clamp_len(an, 512))),
+            title: std.text.from_utf8_lossy(tb.view_range(0, clamp_len(tn, 1024))),
+            body: std.text.from_utf8_lossy(bb.view_range(0, clamp_len(bn, 2048))),
+            time_ms: tidebar.bridge_notify.Native.time_ms(i),
+        })
+        i += 1
+    }
+    out
+}
+
+// Reorder fetched records into display order (newest first) while `order` keeps the mapping
+// from display slot back to the host cache index (for clear_one()).
+priv fn notify_display(names: Vec<tidebar.notify.NotifyItem>, order: Vec<i32>) -> Vec<tidebar.notify.NotifyItem> {
+    let out: Vec<tidebar.notify.NotifyItem> = Vec.new()
+    let i: u64 = 0
+    while i < order.len() {
+        let idx = order[i]
+        if idx >= 0 && idx.to_u64() < names.len() {
+            out.push(names[idx.to_u64()].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// Re-poll the notification host and rebuild the display list; clamps sel/scroll for the new
+// count. Returns (items in display order, slot -> host cache index).
+priv fn notify_reload(mut sel: i32, mut scroll: i32) -> (Vec<tidebar.notify.NotifyItem>, Vec<i32>)
+    needs { tidebar.bridge_notify.Native } {
+    let _ = tidebar.bridge_notify.Native.poll()
+    let names = notify_fetch()
+    let order = tidebar.notify.newest_first(names)
+    let items = notify_display(names, order)
+    let total = items.len().to_i32()
+    let s = tidebar.notify.move_sel(sel, 0, total)
+    sel = s
+    scroll = tidebar.notify.scroll_for(s, scroll, total)
+    (items, order)
+}
+
+priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native } {
     let args = std.os.args()
 
     // ---- settings: load file first, then let CLI flags override (E-02) ----
@@ -1200,6 +1273,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let pan_aw = tidebar.physics.spring(0.0)
     let pan_ah = tidebar.physics.spring(0.0)
     let pan_release_shot = false
+    // G3 follow-up: panel id/size at the last press inside a panel. A click that switches to a
+    // shorter panel shrinks the bottom-anchored window under the pointer, so the trailing
+    // mouse-up of the same click can arrive outside the new panel; it must not dismiss it.
+    let pan_press_id: i32 = 0
+    let pan_press_w: f32 = 0.0
+    let pan_press_h: f32 = 0.0
 
     // B-01/B-02 start menu state: query text, launcher index, ranked apps, selection/scroll.
     let sm_scanned = false
@@ -1221,7 +1300,31 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let mono_ms: i64 = 0
     let md_frame: i32 = 0
     let home_board = tidebar.notes.board_new()
+    let home_state = tidebar.panel_home.state_new()
     let today_day = tidebar.calendar.days_from_civil(date_num / 10000, (date_num / 100) % 100, date_num % 100)
+
+    // D-03/X-09 tray panel state (panel_id = 10): snapshot from the UIA tray host taken once
+    // when the panel opens (never inside draw); `tr_order[s]` maps a display slot to the
+    // host cache index passed to tb_tray_invoke().
+    let tr_avail = false
+    let tr_names: Vec<str> = Vec.new()
+    let tr_kinds: Vec<i32> = Vec.new()
+    let tr_order: Vec<i32> = Vec.new()
+    let tr_sel: i32 = 0
+    let tr_hover: i32 = -1
+
+    // C-04 notification center state (panel_id = 11): `nt_status` is cached per poll();
+    // `nt_items` is in display order (newest first); `nt_order[s]` maps a display slot back
+    // to the host cache index used by clear_one(). `nt_req_pending` tracks the one-shot
+    // access-request flow (polled every >= 250 ms in the main loop, never in draw).
+    let nt_status: i32 = -1
+    let nt_items: Vec<tidebar.notify.NotifyItem> = Vec.new()
+    let nt_order: Vec<i32> = Vec.new()
+    let nt_sel: i32 = 0
+    let nt_scroll: i32 = 0
+    let nt_hover: i32 = -1
+    let nt_req_pending = false
+    let nt_req_ms: i32 = 0
 
     // F-05 settings panel state: active category page, language id, autostart toggle.
     let set_page: i32 = 0
@@ -1973,6 +2076,51 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         ov_on = false
                         tidebar.bridge.Win.set_key_mode(0)
                         repaint = true
+                    } else if cmd == 290 {
+                        // D-03/X-09: snapshot the UIA tray host once on open (cold refresh is
+                        // ~0.8 s and opens Explorer's overflow briefly; never called from draw).
+                        tr_avail = tidebar.bridge_tray.Native.avail() != 0
+                        let tn = tidebar.bridge_tray.Native.refresh()
+                        let tnames: Vec<str> = Vec.new()
+                        let tkinds: Vec<i32> = Vec.new()
+                        let ti: i32 = 0
+                        while ti < tn {
+                            let nb = std.bytes.Bytes.zeroed(1024)
+                            let bn = tidebar.bridge_tray.Native.name(ti, mut nb)
+                            tnames.push(std.text.from_utf8_lossy(nb.view_range(0, clamp_len(bn, 1024))))
+                            tkinds.push(tidebar.bridge_tray.Native.kind(ti))
+                            ti += 1
+                        }
+                        tr_names = tnames
+                        tr_kinds = tkinds
+                        tr_order = tidebar.tray.group_order(tr_kinds)
+                        tr_sel = 0
+                        tr_hover = -1
+                        panel_id = 10
+                        panel_w = tidebar.panel_tray.W
+                        panel_h = tidebar.panel_tray.H
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(1)
+                        repaint = true
+                    } else if cmd == 291 {
+                        // C-04: cache the access status + one poll() on open (~180-420 ms).
+                        panel_id = 11
+                        panel_w = tidebar.panel_notify.W
+                        panel_h = tidebar.panel_notify.H
+                        prev_on = false
+                        ov_on = false
+                        nt_sel = 0
+                        nt_scroll = 0
+                        nt_hover = -1
+                        nt_req_pending = false
+                        nt_req_ms = 0
+                        nt_status = tidebar.bridge_notify.Native.status()
+                        let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                        nt_items = ni
+                        nt_order = no
+                        tidebar.bridge.Win.set_key_mode(1)
+                        repaint = true
                     } else if cmd == 160 {
                         tidebar.bridge.Win.open_settings_folder()
                     } else if cmd == 161 {
@@ -1986,6 +2134,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             if panel_id != 0 {
                 let pf_ev = tidebar.layout.panel_frame(sp, arr, padx, pady, pos_flag, true, panel_w, panel_h, arr.bar_w * 0.5)
                 let in_panel = tidebar.layout.panel_hit(pf_ev, ev.x, ev.y)
+                if ev.kind == 1 {
+                    pan_press_id = panel_id
+                    pan_press_w = panel_w
+                    pan_press_h = panel_h
+                }
                 let sm_nspec = tidebar.panel_start.special_count(sm_res)
                 let sm_total = tidebar.panel_start.total_rows(sm_nspec, sm_rank.len().to_i32())
                 let sm_close = false
@@ -2168,12 +2321,156 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         }
                     }
                 } else if panel_id == 8 {
+                    // G4 Home new API: local changes (tab, todo toggle, calendar) return 0;
+                    // host actions come back as the element id. Events have no local source yet.
                     if ev.kind == 1 && in_panel {
-                        let hid = tidebar.panel_home.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+                        let hid = tidebar.panel_home.home_hit(home_state, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
                         if hid >= 0 {
-                            let _ = tidebar.panel_home.click(hid, mut home_board, today_day)
+                            let hc = tidebar.panel_home.clips_from_history(cl_hist, mins, 4)
+                            let he: Vec<tidebar.panel_home.HomeEvent> = Vec.new()
+                            let act = tidebar.panel_home.home_click(hid, mut home_state, mut home_board, today_day, hc, he)
+                            if act >= 300 && act <= 302 {
+                                let _ = tidebar.bridge_media.Native.control(tidebar.panel_home.music_cmd_for_id(act))
+                            } else if act == 400 {
+                                // Timer chip opens the timer panel (Smooth parity).
+                                panel_id = 4
+                                panel_w = tidebar.panel_timer.W
+                                panel_h = tidebar.panel_timer.H
+                            } else if act == 401 {
+                                let _ = tidebar.panel_timer.click_preset(1, mut tm, mono_ms)
+                            } else if act == 402 {
+                                let _ = tidebar.panel_timer.click_preset(2, mut tm, mono_ms)
+                            } else if act == 403 {
+                                tidebar.timer.pomo_start(mut pm, mono_ms)
+                            } else if act == 450 {
+                                panel_id = 5
+                                panel_w = tidebar.panel_settings.W
+                                panel_h = tidebar.panel_settings.H
+                            } else if act >= 600 && act <= 603 {
+                                let ri = (act - 600).to_u64()
+                                if ri < hc.len() {
+                                    let raw = std.bytes.of_str(hc[ri].text)
+                                    let _ = tidebar.bridge_clip.Native.write_text(raw.view_of())
+                                }
+                            }
                             repaint = true
                         }
+                    }
+                } else if panel_id == 10 {
+                    // D-03/X-09 tray panel: display slot s -> tr_order[s] -> tb_tray_invoke.
+                    let tr_n = tr_order.len().to_i32()
+                    if ev.kind == 8 {
+                        let vk = ev.pad
+                        if vk == 37 || vk == 39 || vk == 38 || vk == 40 {
+                            let dx = if vk == 37 { -1 } else if vk == 39 { 1 } else { 0 }
+                            let dy = if vk == 38 { -1 } else if vk == 40 { 1 } else { 0 }
+                            tr_sel = tidebar.tray.move_sel(tidebar.panel_tray.grid_layout(), tr_sel, dx, dy,
+                                                           tidebar.panel_tray.visible_slots(tr_n))
+                            repaint = true
+                        } else if vk == 13 && tr_n > 0 {
+                            let sl = tidebar.tray.clamp_sel(tr_sel, tidebar.panel_tray.visible_slots(tr_n))
+                            if sl.to_u64() < tr_order.len() {
+                                let idx = tr_order[sl.to_u64()]
+                                panel_id = 0
+                                tidebar.bridge.Win.set_key_mode(0)
+                                let _ = tidebar.bridge_tray.Native.invoke(idx)
+                                repaint = true
+                            }
+                        }
+                    } else if ev.kind == 3 {
+                        let hov = if in_panel { tidebar.panel_tray.hit(tr_n, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y) } else { -1 }
+                        if hov != tr_hover {
+                            tr_hover = hov
+                            repaint = true
+                        }
+                    } else if ev.kind == 1 && in_panel {
+                        let th = tidebar.panel_tray.hit(tr_n, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+                        if th == tidebar.panel_tray.ID_CLOSE {
+                            sm_close = true
+                        } else if th >= 0 && th.to_u64() < tr_order.len() {
+                            let idx = tr_order[th.to_u64()]
+                            // Hide Tidebar's own panel first so Explorer's flyout does not fight
+                            // it for focus; invoke blocks ~0.6 s while the flyout settles.
+                            panel_id = 0
+                            tidebar.bridge.Win.set_key_mode(0)
+                            let _ = tidebar.bridge_tray.Native.invoke(idx)
+                            repaint = true
+                        }
+                    }
+                } else if panel_id == 11 {
+                    // C-04 notification center: ids carry the screen row; display slot = scroll + row.
+                    let nt_n = nt_items.len().to_i32()
+                    if ev.kind == 8 {
+                        let vk = ev.pad
+                        if vk == 38 || vk == 40 {
+                            nt_sel = tidebar.notify.move_sel(nt_sel, if vk == 38 { -1 } else { 1 }, nt_n)
+                            nt_scroll = tidebar.notify.scroll_for(nt_sel, nt_scroll, nt_n)
+                            repaint = true
+                        } else if vk == 46 && nt_n > 0 {
+                            let slot = nt_sel
+                            if slot >= 0 && slot.to_u64() < nt_order.len() {
+                                let idx = nt_order[slot.to_u64()]
+                                let _ = tidebar.bridge_notify.Native.clear_one(idx)
+                                let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                                nt_items = ni
+                                nt_order = no
+                                repaint = true
+                            }
+                        }
+                    } else if ev.kind == 3 {
+                        let hov = if in_panel { tidebar.panel_notify.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y, nt_status, nt_n, nt_scroll) } else { -1 }
+                        if hov != nt_hover {
+                            nt_hover = hov
+                            repaint = true
+                        }
+                    } else if ev.kind == 1 && in_panel {
+                        let nid = tidebar.panel_notify.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y, nt_status, nt_n, nt_scroll)
+                        if nid >= 0 {
+                            // click() nudges scroll for the shorter list; remember the pre-click
+                            // scroll so a clear id still maps to the deleted row's slot.
+                            let pre_scroll = nt_scroll
+                            let act = tidebar.panel_notify.click(nid, nt_status, nt_n, mut nt_sel, mut nt_scroll)
+                            if act == 200 {
+                                let _ = tidebar.bridge_notify.Native.clear_all()
+                                let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                                nt_items = ni
+                                nt_order = no
+                            } else if act >= 100 && act < 106 {
+                                let slot = pre_scroll + (act - 100)
+                                if slot >= 0 && slot.to_u64() < nt_order.len() {
+                                    let idx = nt_order[slot.to_u64()]
+                                    let _ = tidebar.bridge_notify.Native.clear_one(idx)
+                                }
+                                let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                                nt_items = ni
+                                nt_order = no
+                            } else if act == 300 {
+                                // One-shot non-blocking access request; the main loop polls the
+                                // result every >= 250 ms (never in draw).
+                                let r0 = tidebar.bridge_notify.Native.request_access()
+                                if r0 == 0 {
+                                    nt_req_pending = true
+                                    nt_req_ms = 0
+                                } else {
+                                    nt_status = tidebar.bridge_notify.Native.status()
+                                    if nt_status == tidebar.notify.STATUS_ALLOWED {
+                                        let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                                        nt_items = ni
+                                        nt_order = no
+                                    }
+                                }
+                            } else if act == 310 {
+                                let _ = tidebar.bridge_notify.Native.open_settings()
+                            } else if act == 210 {
+                                sm_close = true
+                            }
+                            // 400..405 row body click: opening the owning app is not implemented
+                            // yet; keeping it a no-op avoids surprising window switches.
+                            repaint = true
+                        }
+                    } else if ev.kind == 5 && in_panel {
+                        nt_scroll = tidebar.notify.clamp_scroll(nt_scroll + (if ev.wheel < 0 { 1 } else { -1 }), nt_n)
+                        repaint = true
                     }
                 } else if panel_id == 5 {
                     if ev.kind == 1 && in_panel {
@@ -2274,7 +2571,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 if ev.kind == 8 && ev.pad == 27 {
                     sm_close = true
                 } else if ev.kind == 2 && !in_panel {
-                    sm_close = true
+                    // Release outside closes the panel, unless this press switched panels (a shorter
+                    // panel's window shrank away from the pointer while the button was held).
+                    if pan_press_id == panel_id && pan_press_w == panel_w && pan_press_h == panel_h {
+                        sm_close = true
+                    }
                 } else if ev.kind == 1 && !in_panel {
                     // Press on the bar dismisses the panel; swallow the click so the bar button
                     // (clock, desktop, slot) does not also act on the same press.
@@ -2576,6 +2877,27 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             mins = m_now
             date_num = tidebar.bridge.Win.local_date()
             repaint = true
+        }
+
+        // C-04: poll a pending one-shot notification access request every >= 250 ms. The host
+        // returns 0 while the system dialog is still open and 1/2/3/-1 once it settles; polling
+        // lives here (never in draw) so a dismissed dialog never re-prompts.
+        if nt_req_pending {
+            nt_req_ms += dt_ms
+            if nt_req_ms >= 250 {
+                nt_req_ms = 0
+                let rr = tidebar.bridge_notify.Native.request_access()
+                if rr != 0 {
+                    nt_req_pending = false
+                    nt_status = tidebar.bridge_notify.Native.status()
+                    if nt_status == tidebar.notify.STATUS_ALLOWED {
+                        let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                        nt_items = ni
+                        nt_order = no
+                    }
+                    repaint = true
+                }
+            }
         }
 
         // ---- style ----
@@ -2917,11 +3239,20 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 } else if pan_vis == 7 {
                     tidebar.panel_media.draw(pf_vis.rect.x, pf_vis.rect.y, p, md_frame)
                 } else if pan_vis == 8 {
-                    tidebar.panel_home.draw(pf_vis.rect.x, pf_vis.rect.y, p, home_board, today_day, "", "", 0)
+                    let hc = tidebar.panel_home.clips_from_history(cl_hist, mins, 4)
+                    let he: Vec<tidebar.panel_home.HomeEvent> = Vec.new()
+                    tidebar.panel_home.home_draw(pf_vis.rect.x, pf_vis.rect.y, p, home_state, home_board, today_day,
+                        mins, home_timer_label(tm, pm, mono_ms), hc, he)
                 } else if pan_vis == 9 {
                     let now_s = tidebar.bridge.Win.unix_now()
                     tidebar.panel_ai.draw(pf_vis.rect.x, pf_vis.rect.y, p,
                         tidebar.ai_usage.load_local(0, now_s), tidebar.ai_usage.load_local(1, now_s), tidebar.ai_usage.load_local(2, now_s))
+                } else if pan_vis == 10 {
+                    tidebar.panel_tray.draw(pf_vis.rect.x, pf_vis.rect.y, p, tr_names, tr_kinds, tr_order,
+                                            tr_sel, tr_hover, tr_avail)
+                } else if pan_vis == 11 {
+                    tidebar.panel_notify.draw(pf_vis.rect.x, pf_vis.rect.y, p, nt_status, nt_items,
+                                              nt_sel, nt_scroll, nt_hover)
                 } else if pan_vis == 5 {
                     tidebar.panel_settings.draw(pf_vis.rect.x, pf_vis.rect.y, p, set_lang, set_page, set_autostart)
                 } else if pan_vis == 6 {
