@@ -1,0 +1,516 @@
+namespace tidebar.media
+
+// PRD-ID: C-02
+// Pure logic for the media capsule (no FFI here; win/media.cpp + src/media_bridge.blood
+// supply the GSMTC state and the Core Audio peak level):
+//   - MediaState snapshot + status predicates
+//   - fmt_ms / time_label / progress_permille / effective_pos_ms
+//   - bars_from_peak (peak 0..1000 -> 8 bar heights 0..100) + smooth_bars
+//   - truncate_title / marquee_offset / marquee_text (UTF-8 aware)
+
+pub const STATUS_NONE: i32 = 0
+pub const STATUS_STOPPED: i32 = 1
+pub const STATUS_PLAYING: i32 = 2
+pub const STATUS_PAUSED: i32 = 3
+pub const STATUS_CHANGING: i32 = 4
+
+pub const BAR_COUNT: i32 = 8
+pub const MARQUEE_GAP: i32 = 3
+
+// Native mirror (0 none, 1 closed/stopped, 2 playing, 3 paused, 4 changing) plus the
+// last polled texts/timeline and the peak meter reading. Empty strings when nothing plays.
+pub struct MediaState {
+    status: i32
+    title: str
+    artist: str
+    album: str
+    pos_ms: i64
+    dur_ms: i64
+    peak: i32
+}
+
+pub fn empty_state() -> MediaState {
+    MediaState {
+        status: STATUS_NONE,
+        title: "",
+        artist: "",
+        album: "",
+        pos_ms: 0,
+        dur_ms: 0,
+        peak: 0,
+    }
+}
+
+pub fn is_playing(status: i32) -> bool { status == STATUS_PLAYING }
+
+pub fn is_active(status: i32) -> bool { status == STATUS_PLAYING || status == STATUS_PAUSED }
+
+pub fn status_key(status: i32) -> str {
+    if status == STATUS_PLAYING { "playing" }
+    else if status == STATUS_PAUSED { "paused" }
+    else if status == STATUS_CHANGING { "changing" }
+    else if status == STATUS_STOPPED { "stopped" }
+    else { "none" }
+}
+
+// ---------------------------------------------------------------------------
+// Time / progress
+// ---------------------------------------------------------------------------
+
+fn digit_char(d: i32) -> str {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
+    else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
+    else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
+    else { "9" }
+}
+
+fn push_two(mut s: str, n: i32) {
+    s.push(digit_char(n / 10))
+    s.push(digit_char(n - (n / 10) * 10))
+}
+
+// Positive i64 (0..999999) as decimal digits; larger values are clamped to 999999.
+fn push_uint(mut s: str, v: i64) {
+    if v <= 0 { s.push("0"); return }
+    let n = if v > 999999 { 999999 } else { v }
+    if n >= 100000 { s.push(digit_char(((n / 100000) % 10).to_i32())) }
+    if n >= 10000 { s.push(digit_char(((n / 10000) % 10).to_i32())) }
+    if n >= 1000 { s.push(digit_char(((n / 1000) % 10).to_i32())) }
+    if n >= 100 { s.push(digit_char(((n / 100) % 10).to_i32())) }
+    if n >= 10 { s.push(digit_char(((n / 10) % 10).to_i32())) }
+    s.push(digit_char((n % 10).to_i32()))
+}
+
+// "m:ss", or "h:mm:ss" from one hour up. Negative / zero -> "0:00".
+pub fn fmt_ms(ms: i64) -> str {
+    let total: i64 = if ms <= 0 { 0 } else { ms / 1000 }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let out = ""
+    if h > 0 {
+        push_uint(mut out, h)
+        out.push(":")
+        push_two(mut out, m.to_i32())
+    } else {
+        push_uint(mut out, m)
+    }
+    out.push(":")
+    push_two(mut out, s.to_i32())
+    out
+}
+
+pub fn time_label(pos_ms: i64, dur_ms: i64) -> str {
+    if dur_ms <= 0 { return fmt_ms(pos_ms) }
+    "${fmt_ms(pos_ms)} / ${fmt_ms(dur_ms)}"
+}
+
+// 0..1000 permille of the track progress; 0 when the duration is unknown.
+pub fn progress_permille(pos_ms: i64, dur_ms: i64) -> i32 {
+    if dur_ms <= 0 || pos_ms <= 0 { return 0 }
+    if pos_ms >= dur_ms { return 1000 }
+    ((pos_ms * 1000) / dur_ms).to_i32()
+}
+
+// Timeline position advanced by local elapsed time while playing, clamped to the duration.
+pub fn effective_pos_ms(pos_ms: i64, dur_ms: i64, elapsed_ms: i64, playing: bool) -> i64 {
+    let p = if pos_ms < 0 { 0 } else { pos_ms }
+    if playing && elapsed_ms > 0 { p += elapsed_ms }
+    if dur_ms > 0 && p > dur_ms { return dur_ms }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Waveform bars
+// ---------------------------------------------------------------------------
+
+// Shape of the 8 bars at full drive (percent of base height). Asymmetric mound with the
+// tallest bar just right of centre.
+fn bar_weight(i: i32) -> i32 {
+    if i == 0 { 24 }
+    else if i == 1 { 42 }
+    else if i == 2 { 64 }
+    else if i == 3 { 84 }
+    else if i == 4 { 100 }
+    else if i == 5 { 76 }
+    else if i == 6 { 50 }
+    else { 34 }
+}
+
+fn clamp_bar(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v }
+}
+
+// Peak level (0..1000) -> 8 bar heights (0..100). The `frame` counter adds a small
+// deterministic shimmer so a steady tone still looks alive. Silent (peak 0) is flat.
+pub fn bars_from_peak(peak: i32, frame: i32) -> Vec<i32> {
+    let p = if peak < 0 { 0 } else if peak > 1000 { 1000 } else { peak }
+    let base = (p * 100 + 500) / 1000 // rounded 0..100
+    let f = if frame < 0 { -frame } else { frame }
+    let out: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < BAR_COUNT {
+        let shaped = (base * bar_weight(i)) / 100
+        let wave = ((f + i * 5) % 12) - 6 // -6..5
+        let ripple = (wave * base) / 160
+        out.push(clamp_bar(shaped + ripple))
+        i += 1
+    }
+    out
+}
+
+// Frame-rate independent-ish integer smoothing toward `target`: rises use `attack`/8 of the
+// remaining gap, falls use `decay`/8. Values stay within 0..100 and never overshoot. A shorter
+// `prev` is treated as zeros; the result always has `target.len()` entries.
+pub fn smooth_bars(prev: Vec<i32>, target: Vec<i32>, attack: i32, decay: i32) -> Vec<i32> {
+    let a = if attack < 0 { 0 } else if attack > 8 { 8 } else { attack }
+    let d = if decay < 0 { 0 } else if decay > 8 { 8 } else { decay }
+    let out: Vec<i32> = Vec.new()
+    let n = target.len()
+    let i: u64 = 0
+    while i < n {
+        let t = clamp_bar(target[i])
+        let p = if i < prev.len() { clamp_bar(prev[i]) } else { 0 }
+        let diff = t - p
+        let next = if diff > 0 {
+            p + (diff * a + 4) / 8
+        } else if diff < 0 {
+            p - ((-diff) * d + 4) / 8
+        } else {
+            p
+        }
+        out.push(clamp_bar(next))
+        i += 1
+    }
+    out
+}
+
+// Convenience target for the capsule: playing follows the peak meter (paused/silent rests flat).
+pub fn bars_for_state(s: MediaState, frame: i32) -> Vec<i32> {
+    if s.status == STATUS_PLAYING {
+        return bars_from_peak(s.peak, frame)
+    }
+    bars_from_peak(0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Title helpers (UTF-8 aware, scalar counts)
+// ---------------------------------------------------------------------------
+
+fn scalar_len(ch: u32) -> u64 {
+    if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+}
+
+// Byte offset of each character boundary; len = char count + 1.
+fn char_offsets(s: str) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    offs.push(0)
+    let pos: u64 = 0
+    for ch in std.text.chars(s) {
+        pos += scalar_len(ch)
+        offs.push(pos)
+    }
+    offs
+}
+
+pub fn char_count(s: str) -> i32 {
+    char_offsets(s).len().to_i32() - 1
+}
+
+// Shorten to at most `max_chars` Unicode scalars, marking the cut with an ellipsis.
+// Returns "" for max_chars <= 0 and the original text when it already fits.
+pub fn truncate_title(title: str, max_chars: i32) -> str {
+    if max_chars <= 0 { return "" }
+    let offs = char_offsets(title)
+    let n = offs.len().to_i32() - 1
+    if n <= max_chars { return title.clone() }
+    let keep = max_chars - 1
+    let out = ""
+    if keep > 0 {
+        out.push(title[0..offs[keep.to_u64()]])
+    }
+    out.push("…")
+    out
+}
+
+// Scroll offset for a marquee: holds at 0 for `hold_ms`, then advances one character every
+// 1000/speed_cps ms, wrapping around (title + MARQUEE_GAP) characters. 0 when the title fits.
+pub fn marquee_offset(elapsed_ms: i64, title_chars: i32, width: i32, hold_ms: i32, speed_cps: i32) -> i32 {
+    if width <= 0 || title_chars <= width { return 0 }
+    let total = title_chars + MARQUEE_GAP
+    let hold = if hold_ms < 0 { 0 } else { hold_ms }
+    let e64 = if elapsed_ms <= 0 { 0 } else if elapsed_ms > 2000000000 { 2000000000 } else { elapsed_ms }
+    let e = e64.to_i32()
+    if e <= hold { return 0 }
+    let sp = if speed_cps < 1 { 1 } else if speed_cps > 30 { 30 } else { speed_cps }
+    let ms_per = 1000 / sp
+    if ms_per <= 0 { return 0 }
+    let steps = (e - hold) / ms_per
+    steps % total
+}
+
+// Visible window of `width` characters starting at `offset`, cycling through the title with
+// a MARQUEE_GAP-space gap. Returns the title unchanged when it fits.
+pub fn marquee_text(title: str, offset: i32, width: i32) -> str {
+    if width <= 0 { return "" }
+    let offs = char_offsets(title)
+    let n = offs.len().to_i32() - 1
+    if n <= width { return title.clone() }
+    let total = n + MARQUEE_GAP
+    let start = ((offset % total) + total) % total
+    let out = ""
+    let i: i32 = 0
+    while i < width {
+        let idx = (start + i) % total
+        if idx < n {
+            let k = idx.to_u64()
+            out.push(title[offs[k]..offs[k + 1]])
+        } else {
+            out.push(" ")
+        }
+        i += 1
+    }
+    out
+}
+
+// One-call helper for the capsule: static title when it fits, otherwise the marquee window.
+pub fn title_at(title: str, width: i32, elapsed_ms: i64, hold_ms: i32, speed_cps: i32) -> str {
+    let n = char_count(title)
+    if n <= width { return title.clone() }
+    let off = marquee_offset(elapsed_ms, n, width, hold_ms, speed_cps)
+    marquee_text(title, off, width)
+}
+
+// ---------------------------------------------------------------------------
+
+test "empty state is silent and inactive" {
+    let s = empty_state()
+    assert s.status == STATUS_NONE
+    assert s.title == "" && s.artist == "" && s.album == ""
+    assert s.pos_ms == 0 && s.dur_ms == 0 && s.peak == 0
+    assert !is_playing(s.status)
+    assert !is_active(s.status)
+    assert status_key(s.status) == "none"
+}
+
+test "status predicates cover playing paused and stopped" {
+    assert is_playing(STATUS_PLAYING)
+    assert !is_playing(STATUS_PAUSED)
+    assert is_active(STATUS_PLAYING) && is_active(STATUS_PAUSED)
+    assert !is_active(STATUS_STOPPED) && !is_active(STATUS_CHANGING)
+    assert status_key(STATUS_PLAYING) == "playing"
+    assert status_key(STATUS_PAUSED) == "paused"
+    assert status_key(STATUS_CHANGING) == "changing"
+    assert status_key(STATUS_STOPPED) == "stopped"
+    assert status_key(99) == "none"
+}
+
+test "fmt_ms formats minutes seconds and hours" {
+    assert fmt_ms(0) == "0:00"
+    assert fmt_ms(-1500) == "0:00"
+    assert fmt_ms(999) == "0:00"
+    assert fmt_ms(1000) == "0:01"
+    assert fmt_ms(59000) == "0:59"
+    assert fmt_ms(60000) == "1:00"
+    assert fmt_ms(245000) == "4:05"
+    assert fmt_ms(3599000) == "59:59"
+    assert fmt_ms(3600000) == "1:00:00"
+    assert fmt_ms(3723000) == "1:02:03"
+    assert fmt_ms(36000000) == "10:00:00"
+    assert fmt_ms(123456789) == "34:17:36"
+}
+
+test "time_label pairs position and duration" {
+    assert time_label(65000, 245000) == "1:05 / 4:05"
+    assert time_label(5000, 0) == "0:05"
+    assert time_label(0, 3661000) == "0:00 / 1:01:01"
+}
+
+test "progress permille clamps ends and scales linearly" {
+    assert progress_permille(0, 0) == 0
+    assert progress_permille(1000, 0) == 0
+    assert progress_permille(-500, 10000) == 0
+    assert progress_permille(5000, 10000) == 500
+    assert progress_permille(2500, 10000) == 250
+    assert progress_permille(10000, 10000) == 1000
+    assert progress_permille(20000, 10000) == 1000
+    assert progress_permille(1, 300000) == 0
+    assert progress_permille(299999, 300000) == 999
+}
+
+test "effective position advances only while playing and clamps to duration" {
+    assert effective_pos_ms(1000, 10000, 500, true) == 1500
+    assert effective_pos_ms(1000, 10000, 500, false) == 1000
+    assert effective_pos_ms(1000, 10000, -500, true) == 1000
+    assert effective_pos_ms(9800, 10000, 500, true) == 10000
+    assert effective_pos_ms(-40, 10000, 0, false) == 0
+    // Unknown duration still advances; no clamp possible.
+    assert effective_pos_ms(500, 0, 250, true) == 750
+}
+
+test "bars from peak stay in range and follow the peak level" {
+    let silent = bars_from_peak(0, 0)
+    assert silent.len().to_i32() == BAR_COUNT
+    let i: u64 = 0
+    while i < silent.len() {
+        assert silent[i] == 0
+        i += 1
+    }
+    let loud = bars_from_peak(1000, 0)
+    assert loud.len().to_i32() == BAR_COUNT
+    let max_h: i32 = 0
+    let sum_loud: i32 = 0
+    i = 0
+    while i < loud.len() {
+        assert loud[i] >= 0 && loud[i] <= 100
+        if loud[i] > max_h { max_h = loud[i] }
+        sum_loud += loud[i]
+        i += 1
+    }
+    assert max_h >= 90
+    let half = bars_from_peak(500, 0)
+    let sum_half: i32 = 0
+    i = 0
+    while i < half.len() {
+        assert half[i] >= 0 && half[i] <= 100
+        sum_half += half[i]
+        i += 1
+    }
+    assert sum_half < sum_loud
+    assert sum_half > 0
+    // Out-of-range peaks clamp like silent / full scale.
+    assert bars_from_peak(-50, 3)[4] == 0
+    assert bars_from_peak(5000, 0)[4] == loud[4]
+}
+
+test "bars shimmer with the frame counter but stay bounded" {
+    let a = bars_from_peak(800, 0)
+    let b = bars_from_peak(800, 3)
+    let same: bool = true
+    let sum_b: i32 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { same = false }
+        assert b[i] >= 0 && b[i] <= 100
+        sum_b += b[i]
+        i += 1
+    }
+    assert !same
+    assert sum_b > 0
+    // Negative frame counters behave like their absolute value.
+    let c = bars_from_peak(800, -3)
+    assert c[0] == b[0]
+}
+
+test "smooth bars attack fast decay slowly never overshoot" {
+    let target = bars_from_peak(1000, 0)
+    let zero = bars_from_peak(0, 0)
+    // Full attack reaches the target in one step; full decay likewise.
+    let up = smooth_bars(zero, target, 8, 2)
+    let i: u64 = 0
+    while i < target.len() {
+        assert up[i] == target[i]
+        i += 1
+    }
+    let down = smooth_bars(target, zero, 3, 8)
+    i = 0
+    while i < target.len() {
+        assert down[i] == 0
+        i += 1
+    }
+    // Slow decay: from target toward zero with decay 4/8 stays strictly between.
+    let mid = smooth_bars(target, zero, 3, 4)
+    i = 0
+    while i < target.len() {
+        assert mid[i] >= 0 && mid[i] <= target[i]
+        if target[i] > 1 { assert mid[i] < target[i] && mid[i] > 0 }
+        i += 1
+    }
+    // Zero attack holds; a shorter prev is padded with zeros; empty target yields empty.
+    let hold = smooth_bars(target, zero, 0, 0)
+    i = 0
+    while i < hold.len() {
+        assert hold[i] == target[i]
+        i += 1
+    }
+    let short_prev: Vec<i32> = Vec.new()
+    short_prev.push(100)
+    let grown = smooth_bars(short_prev, target, 4, 4)
+    assert grown.len() == target.len()
+    assert grown[0] > 0
+    let empty: Vec<i32> = Vec.new()
+    assert smooth_bars(zero, empty, 4, 4).len() == 0
+}
+
+test "bars_for_state rests flat unless playing" {
+    let s = MediaState { status: STATUS_PLAYING, title: "t", artist: "a", album: "", pos_ms: 0, dur_ms: 0, peak: 1000 }
+    let playing = bars_for_state(s, 0)
+    assert playing[4] >= 90
+    let p = MediaState { status: STATUS_PAUSED, title: "t", artist: "a", album: "", pos_ms: 0, dur_ms: 0, peak: 1000 }
+    let paused = bars_for_state(p, 0)
+    assert paused[4] == 0
+}
+
+test "truncate title counts unicode scalars and appends ellipsis" {
+    assert truncate_title("Hello", 10) == "Hello"
+    assert truncate_title("Hello", 5) == "Hello"
+    assert truncate_title("Hello world", 8) == "Hello w…"
+    assert truncate_title("Hello", 1) == "…"
+    assert truncate_title("Hello", 0) == ""
+    assert truncate_title("Hello", -3) == ""
+    assert char_count("今天天气很好我们去公园散步吧") == 14
+    let cut = truncate_title("今天天气很好我们去公园散步吧", 8)
+    assert char_count(cut) == 8
+    assert cut == "今天天气很好我…"
+    // Mixed ASCII + emoji (4-byte scalar) + CJK.
+    assert char_count("a😀b今") == 4
+    assert truncate_title("a😀b今", 3) == "a😀…"
+    assert truncate_title("a😀b今", 2) == "a…"
+}
+
+test "marquee offset holds then wraps" {
+    // Title fits: never scrolls.
+    assert marquee_offset(99999, 10, 12, 1000, 6) == 0
+    assert marquee_offset(500, 20, 10, 1000, 6) == 0
+    // Hold period returns 0.
+    assert marquee_offset(0, 20, 10, 1000, 6) == 0
+    assert marquee_offset(1000, 20, 10, 1000, 6) == 0
+    // 6 cps -> one char every 166 ms.
+    assert marquee_offset(1000 + 166, 20, 10, 1000, 6) == 1
+    assert marquee_offset(1000 + 332, 20, 10, 1000, 6) == 2
+    // Total cycle = 20 + 3 = 23 chars; offset wraps back to 0.
+    let cycle_ms: i64 = 1000 + 23 * 166
+    assert marquee_offset(cycle_ms, 20, 10, 1000, 6) == 0
+    assert marquee_offset(cycle_ms + 166, 20, 10, 1000, 6) == 1
+    // Speed and hold clamp instead of dividing by zero.
+    assert marquee_offset(-200, 20, 10, 1000, 6) == 0
+    assert marquee_offset(100, 20, 10, -50, 0) == 0
+}
+
+test "marquee text scrolls through a gap and handles unicode" {
+    assert marquee_text("Short", 0, 10) == "Short"
+    assert marquee_text("Short", 5, 0) == ""
+    let t = "abcdefghijkl" // 12 chars, width 5
+    assert marquee_text(t, 0, 5) == "abcde"
+    assert marquee_text(t, 9, 5) == "jkl  " // 2 chars left + 3 gap spaces
+    assert marquee_text(t, 12, 5) == "   ab" // three gap chars then wraps to a b
+    assert marquee_text(t, 13, 5) == "  abc" // two gap chars then wraps to a b c
+    // Offsets are taken modulo the cycle length (12 + 3 = 15).
+    assert marquee_text(t, 15, 5) == "abcde"
+    assert marquee_text(t, 16, 5) == "bcdef"
+    // Unicode title: window cuts on scalar boundaries, no broken UTF-8.
+    let cn = "今天天气很好我们去公园"
+    let win = marquee_text(cn, 2, 4)
+    assert win == "天气很好"
+    assert char_count(win) == 4
+}
+
+test "title_at switches between static and scrolling title" {
+    assert title_at("Song", 28, 0, 800, 8) == "Song"
+    let long_title = "0123456789abcdef"
+    assert title_at(long_title, 6, 0, 800, 8) == "012345"
+    let scrolled = title_at(long_title, 6, 800 + 125, 800, 8)
+    assert scrolled == "123456"
+    // Width covers the whole title: always static regardless of elapsed time.
+    assert title_at("abc", 3, 50000, 0, 8) == "abc"
+}

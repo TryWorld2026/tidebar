@@ -1,0 +1,408 @@
+namespace tidebar.screenshot
+
+// PRD-ID: E-04
+// Pure geometry + state logic for the screenshot overlay: drag/window-hover selection,
+// rect normalization/clamping to the virtual desktop, magnifier sampling rect, output
+// file names from Unix timestamps and the recent-capture history ring.
+// All coordinates are physical pixels in virtual-screen space (origin may be negative).
+
+@derive(Copy) pub struct Rect {
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+}
+
+@derive(Copy) pub enum SelMode { None, Dragging, WindowHover }
+
+@derive(Copy) pub struct Selection {
+    mode: SelMode
+    ax: i32
+    ay: i32
+    cx: i32
+    cy: i32
+}
+
+pub const HISTORY_CAP: i32 = 50
+
+pub struct Shot {
+    path: str
+    time: i64
+}
+
+pub struct History {
+    items: Vec<Shot>
+    start: u64
+}
+
+// ---- Selection state ----
+
+pub fn empty_rect() -> Rect { Rect { x: 0, y: 0, w: 0, h: 0 } }
+
+pub fn selection_none() -> Selection {
+    Selection { mode: SelMode.None, ax: 0, ay: 0, cx: 0, cy: 0 }
+}
+
+pub fn drag_start(x: i32, y: i32) -> Selection {
+    Selection { mode: SelMode.Dragging, ax: x, ay: y, cx: x, cy: y }
+}
+
+pub fn drag_update(s: Selection, x: i32, y: i32) -> Selection {
+    match s.mode {
+        SelMode.Dragging => Selection { mode: SelMode.Dragging, ax: s.ax, ay: s.ay, cx: x, cy: y },
+        SelMode.WindowHover => s,
+        SelMode.None => s,
+    }
+}
+
+pub fn window_hover(x: i32, y: i32) -> Selection {
+    Selection { mode: SelMode.WindowHover, ax: x, ay: y, cx: x, cy: y }
+}
+
+pub fn is_dragging(s: Selection) -> bool {
+    match s.mode {
+        SelMode.Dragging => true,
+        SelMode.WindowHover => false,
+        SelMode.None => false,
+    }
+}
+
+pub fn is_window_hover(s: Selection) -> bool {
+    match s.mode {
+        SelMode.Dragging => false,
+        SelMode.WindowHover => true,
+        SelMode.None => false,
+    }
+}
+
+// ---- Rect math ----
+
+// Normalizes two drag corners into a positive-area rect (any drag direction works).
+pub fn normalize(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
+    let lx = if x0 < x1 { x0 } else { x1 }
+    let rx = if x0 < x1 { x1 } else { x0 }
+    let ty = if y0 < y1 { y0 } else { y1 }
+    let by = if y0 < y1 { y1 } else { y0 }
+    Rect { x: lx, y: ty, w: rx - lx, h: by - ty }
+}
+
+// Intersects r with the virtual desktop `vw x vh` anchored at (ox, oy).
+pub fn clamp_rect(r: Rect, ox: i32, oy: i32, vw: i32, vh: i32) -> Rect {
+    if vw <= 0 || vh <= 0 || r.w <= 0 || r.h <= 0 { return empty_rect() }
+    let x0 = if r.x > ox { r.x } else { ox }
+    let y0 = if r.y > oy { r.y } else { oy }
+    let rxo = ox + vw
+    let ryo = oy + vh
+    let rx = r.x + r.w
+    let ry = r.y + r.h
+    let x1 = if rx < rxo { rx } else { rxo }
+    let y1 = if ry < ryo { ry } else { ryo }
+    if x1 <= x0 || y1 <= y0 { return empty_rect() }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn rect_is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+
+// Drag region in virtual-screen coords, clamped to the captured desktop.
+pub fn region_of(s: Selection, ox: i32, oy: i32, vw: i32, vh: i32) -> Rect {
+    match s.mode {
+        SelMode.Dragging => clamp_rect(normalize(s.ax, s.ay, s.cx, s.cy), ox, oy, vw, vh),
+        SelMode.WindowHover => empty_rect(),
+        SelMode.None => empty_rect(),
+    }
+}
+
+// Chooses the capture rect for the current selection: the clamped drag region while
+// dragging, the hovered window rect while hovering (clamped too), empty otherwise.
+pub fn pick(s: Selection, win_rect: Rect, ox: i32, oy: i32, vw: i32, vh: i32) -> Rect {
+    match s.mode {
+        SelMode.Dragging => region_of(s, ox, oy, vw, vh),
+        SelMode.WindowHover => clamp_rect(win_rect, ox, oy, vw, vh),
+        SelMode.None => empty_rect(),
+    }
+}
+
+// ---- Magnifier ----
+
+// Source square sampled for a lens of `radius` (lens pixels) at `zoom` magnification.
+// At zoom 1 the sampled half-extent is `radius` (cursor +/- radius); higher zoom samples
+// a smaller source square centred on the cursor. The rect is shifted to stay fully inside
+// the captured desktop and shrunk (square) when the desktop is smaller than the sample.
+pub fn magnifier_source(cx: i32, cy: i32, radius: i32, zoom: i32, ox: i32, oy: i32, vw: i32, vh: i32) -> Rect {
+    if vw <= 0 || vh <= 0 { return empty_rect() }
+    let r = if radius < 1 { 1 } else if radius > 512 { 512 } else { radius }
+    let z = if zoom < 1 { 1 } else if zoom > 16 { 16 } else { zoom }
+    let raw = (r * 2) / z
+    let side0 = if raw < 1 { 1 } else { raw }
+    let max_side = if vw < vh { vw } else { vh }
+    let side = if side0 > max_side { max_side } else { side0 }
+    let hi_x = ox + vw - side
+    let hi_y = oy + vh - side
+    let px = cx - side / 2
+    let py = cy - side / 2
+    let x = if px < ox { ox } else if px > hi_x { hi_x } else { px }
+    let y = if py < oy { oy } else if py > hi_y { hi_y } else { py }
+    Rect { x: x, y: y, w: side, h: side }
+}
+
+// ---- Output file name ----
+
+fn digit_char(d: i32) -> str {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
+    else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
+    else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
+    else { "9" }
+}
+
+fn push2(mut s: str, n: i32) {
+    let v = if n < 0 { 0 } else { n }
+    s.push(digit_char((v / 10) % 10))
+    s.push(digit_char(v % 10))
+}
+
+fn push4(mut s: str, n: i32) {
+    let v = if n < 0 { 0 } else { n }
+    s.push(digit_char((v / 1000) % 10))
+    s.push(digit_char((v / 100) % 10))
+    s.push(digit_char((v / 10) % 10))
+    s.push(digit_char(v % 10))
+}
+
+// "Tidebar_YYYYMMDD_HHMMSS.png" for a UTC Unix timestamp (seconds).
+pub fn filename_for(unix_secs: i64) -> str {
+    let secs: i64 = if unix_secs < 0 { 0 } else if unix_secs > 253402300799 { 253402300799 } else { unix_secs }
+    let days = secs / 86400
+    let rem = secs - days * 86400
+    let hh = (rem / 3600).to_i32()
+    let mm = ((rem % 3600) / 60).to_i32()
+    let ss = (rem % 60).to_i32()
+
+    // Days since 1970-01-01 -> civil date (proleptic Gregorian, era-based).
+    let z = days + 719468
+    let era_adj = if z >= 0 { z } else { z - 146096 }
+    let era = era_adj / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = (doy - (153 * mp + 2) / 5 + 1).to_i32()
+    let m_off: i64 = if mp < 10 { 3 } else { -9 }
+    let m = (mp + m_off).to_i32()
+    let y_off: i64 = if m <= 2 { 1 } else { 0 }
+    let y = (y0 + y_off).to_i32()
+
+    let out = "Tidebar_"
+    push4(mut out, y)
+    push2(mut out, m)
+    push2(mut out, d)
+    out.push("_")
+    push2(mut out, hh)
+    push2(mut out, mm)
+    push2(mut out, ss)
+    out.push(".png")
+    out
+}
+
+// ---- History ring (cap 50) ----
+
+pub fn history_new() -> History {
+    History { items: Vec.new(), start: 0 }
+}
+
+pub fn history_len(h: History) -> i32 { h.items.len().to_i32() }
+
+pub fn history_clear(mut h: History) {
+    h.items.clear()
+    h.start = 0
+}
+
+// Appends a capture; when full the oldest entry is overwritten in place.
+pub fn history_push(mut h: History, move path: str, time: i64) {
+    let cap: u64 = 50
+    let len = h.items.len()
+    if len < cap {
+        h.items.push(Shot { path: path, time: time })
+    } else {
+        h.items[h.start] = Shot { path: path, time: time }
+        h.start = (h.start + 1) % cap
+    }
+}
+
+fn history_slot(h: History, i: i32) -> u64 {
+    let len = h.items.len()
+    if len == 0 { return 0 }
+    let n = len
+    let idx = (h.start + i.to_u64()) % n
+    idx
+}
+
+pub fn history_time(h: History, i: i32) -> i64 {
+    if i < 0 || i.to_u64() >= h.items.len() { return 0 }
+    h.items[history_slot(h, i)].time
+}
+
+pub fn history_path(h: History, i: i32) -> str {
+    if i < 0 || i.to_u64() >= h.items.len() { return "" }
+    h.items[history_slot(h, i)].path.clone()
+}
+
+// ---- Tests ----
+
+test "drag start update and cancel state machine" {
+    let s0 = selection_none()
+    assert !is_dragging(s0) && !is_window_hover(s0)
+    let s1 = drag_start(10, 20)
+    assert is_dragging(s1) && !is_window_hover(s1)
+    assert s1.ax == 10 && s1.ay == 20 && s1.cx == 10 && s1.cy == 20
+    let s2 = drag_update(s1, 40, 5)
+    assert s2.ax == 10 && s2.ay == 20 && s2.cx == 40 && s2.cy == 5
+    // Updates on a non-drag selection are ignored.
+    let hov = window_hover(7, 8)
+    assert is_window_hover(hov) && !is_dragging(hov)
+    let same = drag_update(hov, 100, 100)
+    assert is_window_hover(same) && same.cx == 7 && same.cy == 8
+    let none = drag_update(s0, 1, 2)
+    assert !is_dragging(none) && !is_window_hover(none)
+}
+
+test "normalize handles every drag direction" {
+    let a = normalize(10, 20, 110, 70)
+    assert a.x == 10 && a.y == 20 && a.w == 100 && a.h == 50
+    let b = normalize(110, 70, 10, 20)
+    assert b.x == 10 && b.y == 20 && b.w == 100 && b.h == 50
+    let c = normalize(110, 20, 10, 70)
+    assert c.x == 10 && c.y == 20 && c.w == 100 && c.h == 50
+    let d = normalize(10, 70, 110, 20)
+    assert d.x == 10 && d.y == 20 && d.w == 100 && d.h == 50
+    let z = normalize(5, 5, 5, 5)
+    assert z.w == 0 && z.h == 0 && rect_is_empty(z)
+}
+
+test "clamp rect to virtual screen with negative origin" {
+    // Dual monitor: primary at 0,0 (1920x1080), secondary left at -1280,0.
+    let r = Rect { x: -1300, y: -20, w: 1400, h: 200 }
+    let c = clamp_rect(r, -1280, 0, 3200, 1080)
+    assert c.x == -1280 && c.y == 0 && c.w == 1380 && c.h == 180
+    // Fully outside becomes empty.
+    let out = clamp_rect(Rect { x: 5000, y: 5000, w: 10, h: 10 }, -1280, 0, 3200, 1080)
+    assert rect_is_empty(out)
+    // Degenerate screen or rect is empty.
+    assert rect_is_empty(clamp_rect(r, 0, 0, 0, 1080))
+    assert rect_is_empty(clamp_rect(Rect { x: 0, y: 0, w: 0, h: 10 }, 0, 0, 1920, 1080))
+    assert rect_is_empty(clamp_rect(Rect { x: 0, y: 0, w: -5, h: 10 }, 0, 0, 1920, 1080))
+}
+
+test "region_of clamps drag and ignores other modes" {
+    let s = drag_update(drag_start(1800, 1000), 2100, 1200)
+    let r = region_of(s, 0, 0, 1920, 1080)
+    assert r.x == 1800 && r.y == 1000 && r.w == 120 && r.h == 80
+    // Dragging across the left edge clips at origin.
+    // Viewport [-1280, 0) x [0, 1024): x clips at the right edge 0, y at the top edge.
+    let s2 = drag_update(drag_start(-100, -50), 50, 40)
+    let r2 = region_of(s2, -1280, 0, 1280, 1024)
+    assert r2.x == -100 && r2.y == 0 && r2.w == 100 && r2.h == 40
+    assert rect_is_empty(region_of(window_hover(10, 10), 0, 0, 1920, 1080))
+    assert rect_is_empty(region_of(selection_none(), 0, 0, 1920, 1080))
+}
+
+test "pick chooses window rect on hover and drag region while dragging" {
+    let win = Rect { x: 100, y: 100, w: 800, h: 600 }
+    let hov = pick(window_hover(500, 400), win, 0, 0, 1920, 1080)
+    assert hov.x == 100 && hov.y == 100 && hov.w == 800 && hov.h == 600
+    // Hovering a partly off-screen window clamps it.
+    let partial = pick(window_hover(10, 10), Rect { x: -40, y: -30, w: 200, h: 100 }, 0, 0, 1920, 1080)
+    assert partial.x == 0 && partial.y == 0 && partial.w == 160 && partial.h == 70
+    // Dragging wins over the hovered window rect.
+    let drag = drag_update(drag_start(10, 10), 60, 70)
+    let picked = pick(drag, win, 0, 0, 1920, 1080)
+    assert picked.x == 10 && picked.y == 10 && picked.w == 50 && picked.h == 60
+    // None yields empty so the caller can skip capture.
+    assert rect_is_empty(pick(selection_none(), win, 0, 0, 1920, 1080))
+}
+
+test "magnifier at zoom 1 samples cursor plus or minus radius" {
+    let r = magnifier_source(500, 400, 40, 1, 0, 0, 1920, 1080)
+    assert r.w == 80 && r.h == 80
+    assert r.x == 460 && r.y == 360
+}
+
+test "magnifier zoom shrinks source and stays centred on cursor" {
+    let z2 = magnifier_source(500, 400, 40, 2, 0, 0, 1920, 1080)
+    assert z2.w == 40 && z2.h == 40
+    assert z2.x == 480 && z2.y == 380
+    let z4 = magnifier_source(500, 400, 40, 4, 0, 0, 1920, 1080)
+    assert z4.w == 20 && z4.x == 490 && z4.y == 390
+    // Zoom is clamped to 1..16 and radius to >= 1.
+    let zmin = magnifier_source(500, 400, 40, 0, 0, 0, 1920, 1080)
+    assert zmin.w == 80
+    let tiny = magnifier_source(500, 400, 0, 16, 0, 0, 1920, 1080)
+    assert tiny.w >= 1 && tiny.h >= 1
+}
+
+test "magnifier clamps to virtual screen edges and small desktops" {
+    // Cursor near top-left: rect shifts right/down to stay on screen.
+    let tl = magnifier_source(5, 5, 40, 1, 0, 0, 1920, 1080)
+    assert tl.x == 0 && tl.y == 0 && tl.w == 80 && tl.h == 80
+    // Cursor near bottom-right.
+    let br = magnifier_source(1910, 1070, 40, 1, 0, 0, 1920, 1080)
+    assert br.x == 1840 && br.y == 1000 && br.x + br.w == 1920 && br.y + br.h == 1080
+    // Negative origin monitor.
+    let neg = magnifier_source(-1200, 100, 30, 2, -1280, 0, 1280, 1024)
+    assert neg.w == 30 && neg.x >= -1280 && neg.x + neg.w <= 0
+    // Sample larger than the desktop shrinks to fit.
+    let small = magnifier_source(10, 10, 200, 1, 0, 0, 50, 40)
+    assert small.x == 0 && small.y == 0 && small.w == 40 && small.h == 40
+    assert rect_is_empty(magnifier_source(0, 0, 40, 1, 0, 0, 0, 100))
+}
+
+test "filename from epoch and known timestamps" {
+    assert filename_for(0) == "Tidebar_19700101_000000.png"
+    assert filename_for(1700000000) == "Tidebar_20231114_221320.png"
+    assert filename_for(1767225600) == "Tidebar_20260101_000000.png"
+    assert filename_for(1709210096) == "Tidebar_20240229_123456.png"
+}
+
+test "filename clamps negative and extreme timestamps" {
+    assert filename_for(-1) == "Tidebar_19700101_000000.png"
+    assert filename_for(253402300799) == "Tidebar_99991231_235959.png"
+    assert filename_for(999999999999) == "Tidebar_99991231_235959.png"
+    // Leap-year century rule: 2000-02-29 is valid.
+    assert filename_for(951827696) == "Tidebar_20000229_123456.png"
+}
+
+test "history ring keeps newest 50 entries" {
+    let h = history_new()
+    assert history_len(h) == 0
+    let i: i32 = 0
+    while i < 55 {
+        history_push(mut h, filename_for(i.to_i64()), i.to_i64())
+        i += 1
+    }
+    assert history_len(h) == 50
+    // Oldest surviving entry is #5, newest is #54.
+    assert history_time(h, 0) == 5
+    assert history_time(h, 49) == 54
+    assert history_path(h, 0) == filename_for(5)
+    assert history_path(h, 49) == filename_for(54)
+    // Every logical slot is reachable and ordered after a full wrap.
+    assert history_time(h, 25) == 30
+    assert history_path(h, 25) == filename_for(30)
+    // Out-of-range queries are safe.
+    assert history_time(h, -1) == 0 && history_time(h, 50) == 0
+    assert history_path(h, 50) == ""
+}
+
+test "history clear and partial fill" {
+    let h = history_new()
+    history_push(mut h, "a.png", 10)
+    history_push(mut h, "b.png", 20)
+    assert history_len(h) == 2
+    assert history_path(h, 0) == "a.png" && history_time(h, 0) == 10
+    assert history_path(h, 1) == "b.png" && history_time(h, 1) == 20
+    history_clear(mut h)
+    assert history_len(h) == 0
+    assert history_path(h, 0) == ""
+    history_push(mut h, "c.png", 30)
+    assert history_len(h) == 1 && history_path(h, 0) == "c.png"
+}

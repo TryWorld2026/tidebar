@@ -1,0 +1,1064 @@
+namespace tidebar.notes
+
+// PRD-ID: C-06
+// Home panel pure data model: todos, sticky notes, home summary card strings and
+// day/week label helpers. No I/O and no UI here — the host persists the Board with
+// `board_encode` / `board_decode` under %LOCALAPPDATA%\Tidebar\notes\.
+//
+// Day convention: `day` is an i32 count of days since 1970-01-01 in local time.
+// `updated_min` is minutes since 1970-01-01T00:00 (local), so "recent first" survives
+// restarts. `due_day == 0` means "no due date" (epoch day 0 is 1970-01-01).
+
+pub const TODO_TEXT_MAX: i32 = 200
+pub const NOTE_TEXT_MAX: i32 = 500
+pub const NOTE_COLORS: i32 = 5
+pub const HOME_TODO_MAX: i32 = 8
+pub const HOME_NOTE_MAX: i32 = 4
+pub const COUNT_BADGE_MAX: i32 = 99
+pub const MEDIA_TITLE_MAX: i32 = 28
+pub const TIMER_LABEL_MAX: i32 = 16
+pub const SCREENTIME_DAY_MAX: i32 = 1440
+
+@derive(std.Json) pub struct Todo {
+    id: i32
+    text: str
+    done: bool
+    priority: i32   // 0 low, 1 normal, 2 high
+    due_day: i32    // days since epoch, 0 = no due date
+    created_day: i32
+}
+
+@derive(std.Json) pub struct Note {
+    id: i32
+    text: str
+    color: i32       // 0..4
+    pinned: bool
+    updated_min: i32 // minutes since epoch, newest = largest
+}
+
+@derive(std.Json) pub struct Board {
+    next_todo_id: i32
+    next_note_id: i32
+    todos: Vec<Todo>
+    notes: Vec<Note>
+}
+
+@derive(Copy) pub enum TodoFilter { All, Active, Done }
+
+@derive(Copy) pub struct Ymd {
+    year: i32
+    month: i32
+    day: i32
+}
+
+pub struct HomeCounts {
+    todos_open: i32
+    todos_today: i32
+    notes_count: i32
+    timer_running: bool
+    timer_label: str
+    media_title: str
+    screentime_today_min: i32
+}
+
+pub struct HomeSummary {
+    todos_line: str
+    notes_line: str
+    timer_line: str
+    media_line: str
+    screentime_line: str
+    badge: str
+}
+
+// ---- Text helpers ----
+
+// Trims surrounding whitespace and clamps to `max_chars` Unicode scalars, appending
+// an ellipsis when truncated. UTF-8 safe (never splits a scalar).
+pub fn clamp_text(text: str, max_chars: i32) -> str {
+    let t = std.text.trim(text)
+    if max_chars <= 0 { return "" }
+    let limit = max_chars.to_u64()
+    let total: u64 = 0
+    for ch in std.text.chars(t) {
+        total += 1
+    }
+    if total <= limit { return t }
+    let b = std.text.Builder.new()
+    let k: u64 = 0
+    for ch in std.text.chars(t) {
+        if k < limit {
+            b.push_scalar(ch)
+            k += 1
+        }
+    }
+    b.push_scalar(0x2026)
+    b.finish()
+}
+
+pub fn clamp_priority(p: i32) -> i32 {
+    if p < 0 { 0 } else if p > 2 { 2 } else { p }
+}
+
+pub fn clamp_color(c: i32) -> i32 {
+    if c < 0 { 0 } else if c >= NOTE_COLORS { NOTE_COLORS - 1 } else { c }
+}
+
+pub fn clamp_day(d: i32) -> i32 {
+    if d < 0 { 0 } else { d }
+}
+
+// Capsule badge text: 0..99, or "99+" above the cap; negatives clamp to "0".
+pub fn count_badge(n: i32) -> str {
+    if n <= 0 { return "0" }
+    if n > COUNT_BADGE_MAX { return "${COUNT_BADGE_MAX}+" }
+    "${n}"
+}
+
+// ---- Todos ----
+
+fn todo_build(id: i32, text: str, done: bool, priority: i32, due_day: i32, created_day: i32) -> Todo {
+    Todo {
+        id: id,
+        text: clamp_text(text, TODO_TEXT_MAX),
+        done: done,
+        priority: clamp_priority(priority),
+        due_day: clamp_day(due_day),
+        created_day: created_day,
+    }
+}
+
+pub fn todo_make(id: i32, text: str, priority: i32, due_day: i32, created_day: i32) -> Todo {
+    todo_build(id, text, false, priority, due_day, created_day)
+}
+
+fn find_todo(todos: Vec<Todo>, id: i32) -> i64 {
+    let i: u64 = 0
+    while i < todos.len() {
+        if todos[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn get_todo_idx(b: Board, id: i32) -> u64 {
+    let i = find_todo(b.todos, id)
+    if i < 0 { 0 } else { i.to_u64() }
+}
+
+pub fn todo_get(b: Board, id: i32) -> Option<Todo> {
+    let i = find_todo(b.todos, id)
+    if i < 0 { return Option.None }
+    Option.Some(b.todos[i.to_u64()].clone())
+}
+
+// Appends a todo and returns its new id, or 0 when the text is blank (not added).
+pub fn todo_add(mut b: Board, text: str, priority: i32, due_day: i32, created_day: i32) -> i32 {
+    let clean = clamp_text(text, TODO_TEXT_MAX)
+    if clean == "" { return 0 }
+    let id = if b.next_todo_id < 1 { 1 } else { b.next_todo_id }
+    b.next_todo_id = id + 1
+    b.todos.push(move Todo {
+        id: id,
+        text: clean,
+        done: false,
+        priority: clamp_priority(priority),
+        due_day: clamp_day(due_day),
+        created_day: created_day,
+    })
+    id
+}
+
+pub fn todo_toggle(mut b: Board, id: i32) -> bool {
+    let i = find_todo(b.todos, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.todos[idx].clone()
+    b.todos[idx] = Todo { done: !cur.done, ..cur }
+    true
+}
+
+pub fn todo_edit(mut b: Board, id: i32, text: str) -> bool {
+    let clean = clamp_text(text, TODO_TEXT_MAX)
+    if clean == "" { return false }
+    let i = find_todo(b.todos, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.todos[idx].clone()
+    b.todos[idx] = Todo { text: clean, ..cur }
+    true
+}
+
+pub fn todo_set_priority(mut b: Board, id: i32, priority: i32) -> bool {
+    let i = find_todo(b.todos, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.todos[idx].clone()
+    b.todos[idx] = Todo { priority: clamp_priority(priority), ..cur }
+    true
+}
+
+pub fn todo_set_due(mut b: Board, id: i32, due_day: i32) -> bool {
+    let i = find_todo(b.todos, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.todos[idx].clone()
+    b.todos[idx] = Todo { due_day: clamp_day(due_day), ..cur }
+    true
+}
+
+pub fn todo_remove(mut b: Board, id: i32) -> bool {
+    if find_todo(b.todos, id) < 0 { return false }
+    let out: Vec<Todo> = Vec.new()
+    for t in b.todos {
+        if t.id != id { out.push(t.clone()) }
+    }
+    b.todos = out
+    true
+}
+
+// Moves the item one slot earlier; false at the top or when the id is missing.
+pub fn todo_move_up(mut b: Board, id: i32) -> bool {
+    let i = find_todo(b.todos, id)
+    if i <= 0 { return false }
+    let idx = i.to_u64()
+    let prev = b.todos[idx - 1].clone()
+    let cur = b.todos[idx].clone()
+    b.todos[idx - 1] = cur
+    b.todos[idx] = prev
+    true
+}
+
+// Moves the item one slot later; false at the bottom or when the id is missing.
+pub fn todo_move_down(mut b: Board, id: i32) -> bool {
+    let i = find_todo(b.todos, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    if idx + 1 >= b.todos.len() { return false }
+    let next = b.todos[idx + 1].clone()
+    let cur = b.todos[idx].clone()
+    b.todos[idx + 1] = cur
+    b.todos[idx] = next
+    true
+}
+
+pub fn todo_filter(items: Vec<Todo>, f: TodoFilter) -> Vec<Todo> {
+    let out: Vec<Todo> = Vec.new()
+    for t in items {
+        let keep = match f {
+            TodoFilter.All => true,
+            TodoFilter.Active => !t.done,
+            TodoFilter.Done => t.done,
+        }
+        if keep { out.push(t.clone()) }
+    }
+    out
+}
+
+// Sort group: 0 = overdue or due today ("due soon"), 1 = future due date, 2 = no due date.
+fn todo_urgency(t: Todo, today: i32) -> i32 {
+    if t.due_day == 0 { return 2 }
+    if t.due_day <= today { 0 } else { 1 }
+}
+
+// Negative when `a` sorts before `b`: due-soon first (overdue & today, then upcoming,
+// then no due date), then earlier due day, then higher priority, then older creation,
+// then lower id for a deterministic tie-break.
+pub fn todo_cmp(a: Todo, b: Todo, today: i32) -> i32 {
+    let ua = todo_urgency(a, today)
+    let ub = todo_urgency(b, today)
+    if ua != ub { return if ua < ub { -1 } else { 1 } }
+    if a.due_day != b.due_day { return if a.due_day < b.due_day { -1 } else { 1 } }
+    if a.priority != b.priority { return if a.priority > b.priority { -1 } else { 1 } }
+    if a.created_day != b.created_day { return if a.created_day < b.created_day { -1 } else { 1 } }
+    if a.id != b.id { return if a.id < b.id { -1 } else { 1 } }
+    0
+}
+
+// Stable insertion sort by todo_cmp; returns a fresh Vec, input untouched.
+pub fn todo_sorted(items: Vec<Todo>, today: i32) -> Vec<Todo> {
+    let out: Vec<Todo> = Vec.new()
+    for t in items { out.push(t.clone()) }
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0 && todo_cmp(out[j - 1], cur, today) > 0 {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+// Visible, sorted todos for the Home card, capped at HOME_TODO_MAX items.
+pub fn home_todos(b: Board, today: i32) -> Vec<Todo> {
+    let visible = todo_filter(b.todos, TodoFilter.Active)
+    let sorted = todo_sorted(visible, today)
+    let out: Vec<Todo> = Vec.new()
+    let limit = HOME_TODO_MAX.to_u64()
+    let i: u64 = 0
+    while i < sorted.len() && i < limit {
+        out.push(sorted[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn todo_open_count(items: Vec<Todo>) -> i32 {
+    let n: i32 = 0
+    for t in items {
+        if !t.done { n += 1 }
+    }
+    n
+}
+
+// Open todos that are overdue or due today.
+pub fn todo_due_count(items: Vec<Todo>, today: i32) -> i32 {
+    let n: i32 = 0
+    for t in items {
+        if !t.done && t.due_day != 0 && t.due_day <= today { n += 1 }
+    }
+    n
+}
+
+// (open, open-and-due-today-or-overdue) for HomeCounts / capsule badge.
+pub fn board_counts(b: Board, today: i32) -> (i32, i32) {
+    (todo_open_count(b.todos), todo_due_count(b.todos, today))
+}
+
+// ---- Sticky notes ----
+
+fn note_build(id: i32, text: str, color: i32, pinned: bool, updated_min: i32) -> Note {
+    Note {
+        id: id,
+        text: clamp_text(text, NOTE_TEXT_MAX),
+        color: clamp_color(color),
+        pinned: pinned,
+        updated_min: updated_min,
+    }
+}
+
+pub fn note_make(id: i32, text: str, color: i32, updated_min: i32) -> Note {
+    note_build(id, text, color, false, updated_min)
+}
+
+fn find_note(notes: Vec<Note>, id: i32) -> i64 {
+    let i: u64 = 0
+    while i < notes.len() {
+        if notes[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn note_get(b: Board, id: i32) -> Option<Note> {
+    let i = find_note(b.notes, id)
+    if i < 0 { return Option.None }
+    Option.Some(b.notes[i.to_u64()].clone())
+}
+
+// Appends a note and returns its new id, or 0 when the text is blank.
+pub fn note_add(mut b: Board, text: str, color: i32, updated_min: i32) -> i32 {
+    let clean = clamp_text(text, NOTE_TEXT_MAX)
+    if clean == "" { return 0 }
+    let id = if b.next_note_id < 1 { 1 } else { b.next_note_id }
+    b.next_note_id = id + 1
+    b.notes.push(move Note {
+        id: id,
+        text: clean,
+        color: clamp_color(color),
+        pinned: false,
+        updated_min: updated_min,
+    })
+    id
+}
+
+// Replaces the note text (clamped to 500 scalars) and bumps updated_min. Empty text is
+// allowed so the editor can autosave while a note is being cleared.
+pub fn note_edit(mut b: Board, id: i32, text: str, updated_min: i32) -> bool {
+    let i = find_note(b.notes, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.notes[idx].clone()
+    b.notes[idx] = Note { text: clamp_text(text, NOTE_TEXT_MAX), updated_min: updated_min, ..cur }
+    true
+}
+
+pub fn note_remove(mut b: Board, id: i32) -> bool {
+    if find_note(b.notes, id) < 0 { return false }
+    let out: Vec<Note> = Vec.new()
+    for x in b.notes {
+        if x.id != id { out.push(x.clone()) }
+    }
+    b.notes = out
+    true
+}
+
+// Toggles pin without touching updated_min (pinning is not an edit).
+pub fn note_toggle_pin(mut b: Board, id: i32) -> bool {
+    let i = find_note(b.notes, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.notes[idx].clone()
+    b.notes[idx] = Note { pinned: !cur.pinned, ..cur }
+    true
+}
+
+pub fn note_set_color(mut b: Board, id: i32, color: i32) -> bool {
+    let i = find_note(b.notes, id)
+    if i < 0 { return false }
+    let idx = i.to_u64()
+    let cur = b.notes[idx].clone()
+    b.notes[idx] = Note { color: clamp_color(color), ..cur }
+    true
+}
+
+// Negative when `a` sorts before `b`: pinned first, then most recently updated, then
+// higher id (newer note) for a deterministic tie-break.
+pub fn note_cmp(a: Note, b: Note) -> i32 {
+    if a.pinned != b.pinned { return if a.pinned { -1 } else { 1 } }
+    if a.updated_min != b.updated_min { return if a.updated_min > b.updated_min { -1 } else { 1 } }
+    if a.id != b.id { return if a.id > b.id { -1 } else { 1 } }
+    0
+}
+
+pub fn note_sorted(items: Vec<Note>) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new()
+    for x in items { out.push(x.clone()) }
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0 && note_cmp(out[j - 1], cur) > 0 {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+// Sorted notes capped at `limit` (clamped to 0..HOME_NOTE_MAX is caller's choice;
+// a negative limit yields an empty Vec).
+pub fn notes_recent(items: Vec<Note>, limit: i32) -> Vec<Note> {
+    let sorted = note_sorted(items)
+    let out: Vec<Note> = Vec.new()
+    let lim = if limit < 0 { 0 } else { limit.to_u64() }
+    let i: u64 = 0
+    while i < sorted.len() && i < lim {
+        out.push(sorted[i].clone())
+        i += 1
+    }
+    out
+}
+
+// Recent-first notes for the Home card, capped at HOME_NOTE_MAX.
+pub fn home_notes(b: Board) -> Vec<Note> {
+    notes_recent(b.notes, HOME_NOTE_MAX)
+}
+
+// ---- Home aggregation (pure formatting) ----
+
+// "25 分钟", "1 小时", "1 小时 20 分钟"; negatives clamp to 0.
+pub fn format_duration(minutes: i32) -> str {
+    let m = if minutes < 0 { 0 } else { minutes }
+    if m < 60 { return "${m} 分钟" }
+    let h = m / 60
+    let r = m - h * 60
+    if r == 0 { return "${h} 小时" }
+    "${h} 小时 ${r} 分钟"
+}
+
+pub fn home_summary(c: HomeCounts) -> HomeSummary {
+    let open0 = if c.todos_open < 0 { 0 } else { c.todos_open }
+    let today0 = if c.todos_today < 0 { 0 } else if c.todos_today > open0 { open0 } else { c.todos_today }
+    let ob = count_badge(open0)
+    let todos_line = if open0 == 0 {
+        "待办已清空"
+    } else if today0 > 0 {
+        "${ob} 项待办 · ${today0} 项今日到期"
+    } else {
+        "${ob} 项待办"
+    }
+    let notes0 = if c.notes_count < 0 { 0 } else { c.notes_count }
+    let notes_line = if notes0 == 0 { "暂无便签" } else { "${count_badge(notes0)} 条便签" }
+    let tl = clamp_text(c.timer_label, TIMER_LABEL_MAX)
+    let timer_line = if c.timer_running {
+        if tl == "" { "计时中" } else { "计时中 ${tl}" }
+    } else {
+        "未在计时"
+    }
+    let mt = clamp_text(c.media_title, MEDIA_TITLE_MAX)
+    let media_line = if mt == "" { "未在播放" } else { "正在播放 ${mt}" }
+    let sm = if c.screentime_today_min < 0 {
+        0
+    } else if c.screentime_today_min > SCREENTIME_DAY_MAX {
+        SCREENTIME_DAY_MAX
+    } else {
+        c.screentime_today_min
+    }
+    let screentime_line = "今日屏幕 ${format_duration(sm)}"
+    let badge = if open0 == 0 { "" } else { ob }
+    HomeSummary {
+        todos_line: todos_line,
+        notes_line: notes_line,
+        timer_line: timer_line,
+        media_line: media_line,
+        screentime_line: screentime_line,
+        badge: badge,
+    }
+}
+
+// ---- Day / week helpers ----
+
+// Days since 1970-01-01 -> Gregorian civil date (era-based algorithm, day >= 0).
+pub fn ymd(day: i32) -> Ymd {
+    let d = if day < 0 { 0 } else { day }
+    let z = d.to_i64() + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let dd = (doy - (153 * mp + 2) / 5 + 1).to_i32()
+    let m_off: i64 = if mp < 10 { 3 } else { -9 }
+    let mm = (mp + m_off).to_i32()
+    let y_off: i64 = if mm <= 2 { 1 } else { 0 }
+    let yy = (y0 + y_off).to_i32()
+    Ymd { year: yy, month: mm, day: dd }
+}
+
+// 0 = Monday .. 6 = Sunday (1970-01-01 was a Thursday).
+pub fn weekday_index(day: i32) -> i32 {
+    let r = (day + 3) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+pub fn weekday_label(day: i32) -> str {
+    let w = weekday_index(day)
+    if w == 0 { return "周一" }
+    if w == 1 { return "周二" }
+    if w == 2 { return "周三" }
+    if w == 3 { return "周四" }
+    if w == 4 { return "周五" }
+    if w == 5 { return "周六" }
+    "周日"
+}
+
+pub fn is_weekend(day: i32) -> bool {
+    weekday_index(day) >= 5
+}
+
+// Monday of the week containing `day`.
+pub fn week_start(day: i32) -> i32 {
+    day - weekday_index(day)
+}
+
+// Sunday of the week containing `day`.
+pub fn week_end(day: i32) -> i32 {
+    week_start(day) + 6
+}
+
+// The seven day numbers Monday..Sunday of the week containing `day`.
+pub fn week_days(day: i32) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let s = week_start(day)
+    let i: i32 = 0
+    while i < 7 {
+        out.push(s + i)
+        i += 1
+    }
+    out
+}
+
+// "M/D" (no zero padding), e.g. "12/28", "1/3".
+pub fn date_label(day: i32) -> str {
+    let d = ymd(day)
+    "${d.month}/${d.day}"
+}
+
+// "12/28 - 1/3" — Monday-to-Sunday range of the week containing `day`.
+pub fn week_range_label(day: i32) -> str {
+    let a = date_label(week_start(day))
+    let b = date_label(week_end(day))
+    "${a} - ${b}"
+}
+
+// Due-date label relative to `today`: "" (none), "今天", "明天", "后天",
+// "已过期 N 天" (N >= 1), or "M/D 周X" for later dates.
+pub fn day_label(day: i32, today: i32) -> str {
+    if day <= 0 { return "" }
+    if day == today { return "今天" }
+    if day == today + 1 { return "明天" }
+    if day == today + 2 { return "后天" }
+    if day < today {
+        let n = today - day
+        return "已过期 ${n} 天"
+    }
+    let dl = date_label(day)
+    let wl = weekday_label(day)
+    "${dl} ${wl}"
+}
+
+// ---- Persistence (JSON via std.Json) ----
+
+pub fn board_new() -> Board {
+    Board { next_todo_id: 1, next_note_id: 1, todos: Vec.new(), notes: Vec.new() }
+}
+
+// Clamp out-of-range fields from a hand-edited / older file and repair next ids so
+// new items never collide with stored ones.
+pub fn board_sanitize(b: Board) -> Board {
+    let todos: Vec<Todo> = Vec.new()
+    let max_t: i32 = 0
+    for t in b.todos {
+        let clean = clamp_text(t.text, TODO_TEXT_MAX)
+        if clean != "" {
+            let id = if t.id < 1 { 0 } else { t.id }
+            if id > max_t { max_t = id }
+            todos.push(move Todo {
+                id: id,
+                text: clean,
+                done: t.done,
+                priority: clamp_priority(t.priority),
+                due_day: clamp_day(t.due_day),
+                created_day: t.created_day,
+            })
+        }
+    }
+    let notes: Vec<Note> = Vec.new()
+    let max_n: i32 = 0
+    for x in b.notes {
+        let id = if x.id < 1 { 0 } else { x.id }
+        if id > max_n { max_n = id }
+        notes.push(move Note {
+            id: id,
+            text: clamp_text(x.text, NOTE_TEXT_MAX),
+            color: clamp_color(x.color),
+            pinned: x.pinned,
+            updated_min: x.updated_min,
+        })
+    }
+    let mut_next_t = if b.next_todo_id < 1 { 1 } else { b.next_todo_id }
+    if mut_next_t <= max_t { mut_next_t = max_t + 1 }
+    let mut_next_n = if b.next_note_id < 1 { 1 } else { b.next_note_id }
+    if mut_next_n <= max_n { mut_next_n = max_n + 1 }
+    Board {
+        next_todo_id: mut_next_t,
+        next_note_id: mut_next_n,
+        todos: todos,
+        notes: notes,
+    }
+}
+
+pub fn board_encode(b: Board) -> str {
+    std.json.encode(b)
+}
+
+// None when the text is not a JSON object or does not decode into a Board.
+pub fn board_decode(text: str) -> Option<Board> {
+    let t = std.text.trim(text)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") { return Option.None }
+    let decoded = std.json.decode<Board>(t) catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(board_sanitize(decoded))
+}
+
+// ---- Tests ----
+
+test "todo add toggle edit remove" {
+    let b = board_new()
+    let id1 = todo_add(mut b, "写周报", 1, 20816, 20815)
+    let id2 = todo_add(mut b, "买牛奶", 0, 0, 20815)
+    assert id1 == 1 && id2 == 2
+    assert b.todos.len() == 2
+    assert todo_toggle(mut b, id1) == true
+    let got = todo_get(b, id1) ?? todo_make(0, "", 0, 0, 0)
+    assert got.done == true
+    assert todo_toggle(mut b, 999) == false
+    assert todo_edit(mut b, id2, "买燕麦奶") == true
+    assert todo_edit(mut b, id2, "   ") == false
+    assert todo_edit(mut b, 999, "ghost") == false
+    assert (todo_get(b, id2) ?? todo_make(0, "", 0, 0, 0)).text == "买燕麦奶"
+    assert todo_set_priority(mut b, id2, 9) == true
+    assert (todo_get(b, id2) ?? todo_make(0, "", 0, 0, 0)).priority == 2
+    assert todo_set_due(mut b, id2, -3) == true
+    assert (todo_get(b, id2) ?? todo_make(0, "", 0, 0, 0)).due_day == 0
+    assert todo_remove(mut b, id1) == true
+    assert todo_remove(mut b, id1) == false
+    assert b.todos.len() == 1 && b.todos[0].id == id2
+    // Ids keep increasing after removal.
+    let id3 = todo_add(mut b, "新的", 0, 0, 20815)
+    assert id3 == 3
+}
+
+test "todo add trims clamps and rejects blank text" {
+    let b = board_new()
+    assert todo_add(mut b, "   ", 0, 0, 1) == 0
+    assert todo_add(mut b, "", 0, 0, 1) == 0
+    assert b.todos.len() == 0 && b.next_todo_id == 1
+    let id = todo_add(mut b, "  带空格  ", -5, -9, 20815)
+    assert id == 1
+    assert b.todos[0].text == "带空格"
+    assert b.todos[0].priority == 0 && b.todos[0].due_day == 0 && b.todos[0].done == false
+    let long = "abcdefghij"
+    let s = ""
+    let i: i32 = 0
+    while i < 60 {
+        s.push(long)
+        i += 1
+    }
+    let id2 = todo_add(mut b, s, 1, 0, 20815)
+    let t = todo_get(b, id2) ?? todo_make(0, "", 0, 0, 0)
+    assert std.text.len(t.text) > TODO_TEXT_MAX.to_u64()
+    let tail = t.text[t.text.len() - 3..]
+    assert tail == "…"
+}
+
+test "todo reorder up down and bounds" {
+    let b = board_new()
+    let a = todo_add(mut b, "A", 0, 0, 1)
+    let c = todo_add(mut b, "B", 0, 0, 1)
+    let d = todo_add(mut b, "C", 0, 0, 1)
+    assert todo_move_up(mut b, a) == false
+    assert todo_move_down(mut b, d) == false
+    assert todo_move_up(mut b, 999) == false && todo_move_down(mut b, 999) == false
+    assert todo_move_up(mut b, c) == true
+    assert b.todos[0].id == c && b.todos[1].id == a && b.todos[2].id == d
+    assert todo_move_down(mut b, c) == true
+    assert b.todos[0].id == a && b.todos[1].id == c && b.todos[2].id == d
+    assert todo_move_down(mut b, a) == true
+    assert b.todos[0].id == c && b.todos[1].id == a && b.todos[2].id == d
+}
+
+test "todo filter all active done" {
+    let b = board_new()
+    let a = todo_add(mut b, "A", 0, 0, 1)
+    let c = todo_add(mut b, "B", 1, 0, 1)
+    let d = todo_add(mut b, "C", 2, 0, 1)
+    todo_toggle(mut b, c)
+    todo_toggle(mut b, d)
+    let all = todo_filter(b.todos, TodoFilter.All)
+    let act = todo_filter(b.todos, TodoFilter.Active)
+    let done = todo_filter(b.todos, TodoFilter.Done)
+    assert all.len() == 3
+    assert act.len() == 1 && act[0].id == a
+    assert done.len() == 2 && done[0].id == c && done[1].id == d
+    // Filter returns clones: mutating the result does not touch the board.
+    act[0] = Todo { text: "changed", ..act[0] }
+    assert (todo_get(b, a) ?? todo_make(0, "", 0, 0, 0)).text == "A"
+}
+
+test "todo sort due soon then priority then created" {
+    let today = 20815
+    let items: Vec<Todo> = Vec.new()
+    items.push(todo_make(1, "none-low", 0, 0, 1))
+    items.push(todo_make(2, "future-high", 2, today + 3, 1))
+    items.push(todo_make(3, "today-low", 0, today, 1))
+    items.push(todo_make(4, "today-high-new", 2, today, 50))
+    items.push(todo_make(5, "today-high-old", 2, today, 10))
+    items.push(todo_make(6, "overdue", 1, today - 2, 99))
+    items.push(todo_make(7, "none-high", 2, 0, 2))
+    let s = todo_sorted(items, today)
+    // overdue first, then today's items: due-day tie -> priority desc -> created asc.
+    assert s[0].id == 6
+    assert s[1].id == 5 && s[2].id == 4 && s[3].id == 3
+    // then upcoming, then no-due sorted by priority/created.
+    assert s[4].id == 2
+    assert s[5].id == 7 && s[6].id == 1
+    // Input is untouched.
+    assert items[0].id == 1
+}
+
+test "todo sort handles equal keys deterministically and preserves stability" {
+    let today = 20815
+    let items: Vec<Todo> = Vec.new()
+    items.push(todo_make(10, "same", 1, today, 5))
+    items.push(todo_make(8, "same", 1, today, 5))
+    items.push(todo_make(12, "same", 1, today, 5))
+    let s = todo_sorted(items, today)
+    assert s[0].id == 8 && s[1].id == 10 && s[2].id == 12
+    assert todo_cmp(s[0], s[0], today) == 0
+    let e = todo_sorted(Vec.new<Todo>(), today)
+    assert e.len() == 0
+}
+
+test "home todos cap and counts" {
+    let today = 20815
+    let b = board_new()
+    let i: i32 = 0
+    while i < 12 {
+        todo_add(mut b, "task", 1, today, today)
+        i += 1
+    }
+    let done_id = todo_add(mut b, "finished", 2, today, today)
+    todo_toggle(mut b, done_id)
+    let top = home_todos(b, today)
+    assert top.len() == HOME_TODO_MAX.to_u64()
+    assert top[0].done == false
+    let counts = board_counts(b, today)
+    assert counts.0 == 12 && counts.1 == 12
+    assert todo_open_count(b.todos) == 12
+    // Past-due and done handling.
+    let due = todo_add(mut b, "past", 2, today - 4, today)
+    let c2 = board_counts(b, today)
+    assert c2.0 == 13 && c2.1 == 13
+    todo_toggle(mut b, due)
+    let c3 = board_counts(b, today)
+    assert c3.0 == 12 && c3.1 == 12
+}
+
+test "notes add edit remove color pin clamp" {
+    let b = board_new()
+    assert note_add(mut b, "  ", 0, 10) == 0
+    let n1 = note_add(mut b, "第一条", 9, 100)
+    let n2 = note_add(mut b, "第二条", -1, 200)
+    assert n1 == 1 && n2 == 2 && b.notes.len() == 2
+    assert (note_get(b, n1) ?? note_make(0, "", 0, 0)).color == 4
+    assert (note_get(b, n2) ?? note_make(0, "", 0, 0)).color == 0
+    assert note_edit(mut b, n1, "改过", 300) == true
+    let e = note_get(b, n1) ?? note_make(0, "", 0, 0)
+    assert e.text == "改过" && e.updated_min == 300
+    // Empty edit is allowed (editor clearing a note); missing id fails.
+    assert note_edit(mut b, n2, "", 250) == true
+    assert (note_get(b, n2) ?? note_make(0, "", 0, 0)).text == ""
+    assert note_edit(mut b, 99, "x", 1) == false
+    assert note_set_color(mut b, n1, 2) == true
+    assert (note_get(b, n1) ?? note_make(0, "", 0, 0)).color == 2
+    assert note_set_color(mut b, 99, 2) == false
+    // 500-scalar clamp: 501 CJK chars -> 500 + ellipsis.
+    let big = ""
+    let i: i32 = 0
+    while i < 501 {
+        big.push("字")
+        i += 1
+    }
+    let n3 = note_add(mut b, big, 0, 400)
+    let g = note_get(b, n3) ?? note_make(0, "", 0, 0)
+    let chars: u64 = 0
+    for _ch in std.text.chars(g.text) {
+        chars += 1
+    }
+    assert chars == 501
+    let tail = g.text[g.text.len() - 3..]
+    assert tail == "…"
+    assert note_remove(mut b, n1) == true
+    assert note_remove(mut b, n1) == false
+    assert b.notes.len() == 2 && note_get(b, n1) is .None
+    let n4 = note_add(mut b, "新便签", 3, 500)
+    assert n4 == 4
+}
+
+test "notes recent first with pinned on top" {
+    let b = board_new()
+    let a = note_add(mut b, "旧", 0, 100)
+    let c = note_add(mut b, "中", 1, 200)
+    let d = note_add(mut b, "新", 2, 300)
+    let e = note_add(mut b, "同时间", 3, 300)
+    let s = note_sorted(b.notes)
+    assert s[0].id == e && s[1].id == d && s[2].id == c && s[3].id == a
+    assert note_toggle_pin(mut b, a) == true
+    assert note_toggle_pin(mut b, 999) == false
+    let s2 = note_sorted(b.notes)
+    assert s2[0].id == a && s2[0].pinned == true
+    assert s2[1].id == e
+    // Unpin returns it to the bottom by time.
+    note_toggle_pin(mut b, a)
+    let s3 = note_sorted(b.notes)
+    assert s3[0].id == e && s3[3].id == a
+    // Home card shows pinned first and caps at HOME_NOTE_MAX.
+    note_toggle_pin(mut b, a)
+    let i: i32 = 0
+    while i < 6 {
+        note_add(mut b, "fill", 0, 400 + i)
+        i += 1
+    }
+    let top = home_notes(b)
+    assert top.len() == HOME_NOTE_MAX.to_u64()
+    assert top[0].id == a
+    let lim = notes_recent(b.notes, 2)
+    assert lim.len() == 2
+    assert notes_recent(b.notes, -1).len() == 0
+}
+
+test "home summary formats every card and clamps counts" {
+    let c = HomeCounts {
+        todos_open: 3,
+        todos_today: 2,
+        notes_count: 4,
+        timer_running: true,
+        timer_label: "24:59",
+        media_title: "晴天 - 周杰伦",
+        screentime_today_min: 80,
+    }
+    let s = home_summary(c)
+    assert s.todos_line == "3 项待办 · 2 项今日到期"
+    assert s.notes_line == "4 条便签"
+    assert s.timer_line == "计时中 24:59"
+    assert s.media_line == "正在播放 晴天 - 周杰伦"
+    assert s.screentime_line == "今日屏幕 1 小时 20 分钟"
+    assert s.badge == "3"
+    // todos_today above todos_open clamps to open.
+    let c2 = HomeCounts {
+        todos_open: 2,
+        todos_today: 9,
+        notes_count: 1,
+        timer_running: false,
+        timer_label: "25:00",
+        media_title: "",
+        screentime_today_min: 45,
+    }
+    let s2 = home_summary(c2)
+    assert s2.todos_line == "2 项待办 · 2 项今日到期"
+    assert s2.timer_line == "未在计时"
+    assert s2.media_line == "未在播放"
+    assert s2.screentime_line == "今日屏幕 45 分钟"
+    assert s2.badge == "2"
+}
+
+test "home summary empty large and negative inputs" {
+    let empty = HomeCounts {
+        todos_open: 0,
+        todos_today: 5,
+        notes_count: 0,
+        timer_running: true,
+        timer_label: "  ",
+        media_title: "  ",
+        screentime_today_min: -30,
+    }
+    let s = home_summary(empty)
+    assert s.todos_line == "待办已清空"
+    assert s.notes_line == "暂无便签"
+    assert s.timer_line == "计时中"
+    assert s.media_line == "未在播放"
+    assert s.screentime_line == "今日屏幕 0 分钟"
+    assert s.badge == ""
+    let big = HomeCounts {
+        todos_open: 150,
+        todos_today: -5,
+        notes_count: 120,
+        timer_running: false,
+        timer_label: "",
+        media_title: "  这是一个非常非常非常非常非常非常非常非常非常长的媒体标题名字  ",
+        screentime_today_min: 9999,
+    }
+    let sb = home_summary(big)
+    assert sb.todos_line == "99+ 项待办"
+    assert sb.notes_line == "99+ 条便签"
+    assert sb.badge == "99+"
+    assert sb.screentime_line == "今日屏幕 24 小时"
+    assert std.text.starts_with(sb.media_line, "正在播放 ")
+    assert std.text.ends_with(sb.media_line, "…")
+    assert count_badge(-3) == "0" && count_badge(0) == "0"
+    assert count_badge(99) == "99" && count_badge(100) == "99+"
+}
+
+test "duration and text clamp helpers" {
+    assert format_duration(0) == "0 分钟"
+    assert format_duration(59) == "59 分钟"
+    assert format_duration(60) == "1 小时"
+    assert format_duration(61) == "1 小时 1 分钟"
+    assert format_duration(125) == "2 小时 5 分钟"
+    assert format_duration(-9) == "0 分钟"
+    assert clamp_text("  hi  ", 10) == "hi"
+    assert clamp_text("abc", 3) == "abc"
+    assert clamp_text("abcd", 3) == "abc…"
+    assert clamp_text("你好世界", 2) == "你好…"
+    assert clamp_text("abc", 0) == ""
+    assert clamp_text("abc", -2) == ""
+}
+
+test "weekday index labels and week bounds" {
+    // 1970-01-01 (day 0) was a Thursday; 2024-01-01 (19723) a Monday.
+    assert weekday_index(0) == 3
+    assert weekday_index(19723) == 0
+    assert weekday_index(20815) == 0
+    assert weekday_index(20814) == 6
+    assert weekday_label(19723) == "周一"
+    assert weekday_label(19724) == "周二"
+    assert weekday_label(19727) == "周五"
+    assert weekday_label(19728) == "周六"
+    assert weekday_label(19729) == "周日"
+    assert is_weekend(19728) && is_weekend(19729) && !is_weekend(19727)
+    assert week_start(20815) == 20815
+    assert week_end(20815) == 20821
+    // Sunday belongs to the week that started the previous Monday.
+    assert week_start(20814) == 20808
+    // Friday 2027-01-01 belongs to the week starting Monday 2026-12-28.
+    assert week_start(20819) == 20815
+    let days = week_days(20819)
+    assert days.len() == 7 && days[0] == 20815 && days[6] == 20821
+    assert week_range_label(20815) == "12/28 - 1/3"
+    assert week_range_label(20819) == "12/28 - 1/3"
+}
+
+test "date conversion and day labels" {
+    let a = ymd(0)
+    assert a.year == 1970 && a.month == 1 && a.day == 1
+    let b = ymd(20815)
+    assert b.year == 2026 && b.month == 12 && b.day == 28
+    let c = ymd(19782)
+    assert c.year == 2024 && c.month == 2 && c.day == 29
+    let d = ymd(11016)
+    assert d.year == 2000 && d.month == 2 && d.day == 29
+    assert date_label(20815) == "12/28"
+    assert date_label(20816) == "12/29"
+    let today = 20815
+    assert day_label(0, today) == ""
+    assert day_label(today, today) == "今天"
+    assert day_label(today + 1, today) == "明天"
+    assert day_label(today + 2, today) == "后天"
+    assert day_label(today - 1, today) == "已过期 1 天"
+    assert day_label(today - 12, today) == "已过期 12 天"
+    assert day_label(today + 3, today) == "12/31 周四"
+}
+
+test "board json round-trip keeps todos notes and ids" {
+    let b = board_new()
+    let t1 = todo_add(mut b, "写周报 \"引号\"", 2, 20816, 20815)
+    let t2 = todo_add(mut b, "买牛奶", 0, 0, 20814)
+    todo_toggle(mut b, t2)
+    let n1 = note_add(mut b, "便签一\n第二行", 3, 1799990000)
+    let n2 = note_add(mut b, "置顶便签", 4, 1799991000)
+    note_toggle_pin(mut b, n2)
+    let text = board_encode(b)
+    let back = board_decode(text) ?? board_new()
+    assert back.todos.len() == 2 && back.notes.len() == 2
+    assert back.next_todo_id == 3 && back.next_note_id == 3
+    let bt = todo_get(back, t1) ?? todo_make(0, "", 0, 0, 0)
+    assert bt.text == "写周报 \"引号\"" && bt.priority == 2 && bt.due_day == 20816
+    assert bt.created_day == 20815 && bt.done == false
+    let bt2 = todo_get(back, t2) ?? todo_make(0, "", 0, 0, 0)
+    assert bt2.done == true && bt2.due_day == 0
+    let bn = note_get(back, n1) ?? note_make(0, "", 0, 0)
+    assert bn.text == "便签一\n第二行" && bn.color == 3 && bn.updated_min == 1799990000
+    let bn2 = note_get(back, n2) ?? note_make(0, "", 0, 0)
+    assert bn2.pinned == true && bn2.color == 4
+    // Ids continue after decode without colliding.
+    assert todo_add(mut back, "新任务", 1, 0, 20815) == 3
+    assert note_add(mut back, "新便签", 0, 1800000000) == 3
+    // Empty board round-trips too.
+    let empty = board_decode(board_encode(board_new())) ?? Board { next_todo_id: 0, next_note_id: 0, todos: Vec.new(), notes: Vec.new() }
+    assert empty.todos.len() == 0 && empty.notes.len() == 0
+    assert empty.next_todo_id == 1 && empty.next_note_id == 1
+}
+
+test "board decode rejects garbage and sanitizes out-of-range fields" {
+    assert board_decode("not json") is .None
+    assert board_decode("") is .None
+    assert board_decode("{\"next_todo_id\":") is .None
+    assert board_decode("[1,2,3]") is .None
+    let bad = "{\"next_todo_id\":0,\"next_note_id\":0,\"todos\":[{\"id\":7,\"text\":\"  keep  \",\"done\":true,\"priority\":9,\"due_day\":-4,\"created_day\":20815},{\"id\":8,\"text\":\"   \",\"done\":false,\"priority\":0,\"due_day\":0,\"created_day\":20815}],\"notes\":[{\"id\":3,\"text\":\"  note  \",\"color\":12,\"pinned\":true,\"updated_min\":5}]}"
+    let b = board_decode(bad) ?? board_new()
+    assert b.todos.len() == 1
+    assert b.todos[0].id == 7 && b.todos[0].text == "keep"
+    assert b.todos[0].priority == 2 && b.todos[0].due_day == 0 && b.todos[0].done == true
+    assert b.next_todo_id == 8
+    assert b.notes.len() == 1 && b.notes[0].color == 4 && b.notes[0].text == "note"
+    assert b.notes[0].pinned == true && b.next_note_id == 4
+}

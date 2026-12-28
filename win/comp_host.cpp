@@ -42,6 +42,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <imm.h>
 
 #include <version>
 #ifdef __cpp_lib_format
@@ -86,6 +87,52 @@ __declspec(noalias) size_t __stdcall __std_find_last_of_trivial_pos_2(
     }
     return static_cast<size_t>(-1);
 }
+
+} // extern "C"
+// Vectorized trivial find/search kernels the MSVC STL headers call out to (they live in
+// msvcprt, which this static-CRT app does not link). Scalar fallbacks with the STL's signatures.
+template <typename T>
+static const void* __stdcall tb_find_trivial(const void* f, const void* l, T v) noexcept {
+    const T* p = static_cast<const T*>(f);
+    const T* e = static_cast<const T*>(l);
+    while (p != e) { if (*p == v) return p; ++p; }
+    return l;
+}
+template <typename T>
+static const void* __stdcall tb_find_last_trivial(const void* f, const void* l, T v) noexcept {
+    const T* p = static_cast<const T*>(l);
+    const T* b = static_cast<const T*>(f);
+    while (p != b) { --p; if (*p == v) return p; }
+    return l;
+}
+template <typename T>
+static const void* __stdcall tb_search_trivial(const void* f1, const void* l1, const void* f2, size_t n2) noexcept {
+    const T* h = static_cast<const T*>(f1);
+    const T* hend = static_cast<const T*>(l1);
+    const T* nd = static_cast<const T*>(f2);
+    if (n2 == 0) return f1;
+    size_t hn = static_cast<size_t>(hend - h);
+    if (n2 > hn) return l1;
+    for (size_t i = 0; i + n2 <= hn; ++i) {
+        size_t j = 0;
+        while (j < n2 && h[i + j] == nd[j]) ++j;
+        if (j == n2) return h + i;
+    }
+    return l1;
+}
+
+extern "C" {
+const void* __stdcall __std_find_trivial_1(const void* f, const void* l, uint8_t v) noexcept { return tb_find_trivial<uint8_t>(f, l, v); }
+const void* __stdcall __std_find_trivial_2(const void* f, const void* l, uint16_t v) noexcept { return tb_find_trivial<uint16_t>(f, l, v); }
+const void* __stdcall __std_find_trivial_4(const void* f, const void* l, uint32_t v) noexcept { return tb_find_trivial<uint32_t>(f, l, v); }
+const void* __stdcall __std_find_trivial_8(const void* f, const void* l, uint64_t v) noexcept { return tb_find_trivial<uint64_t>(f, l, v); }
+const void* __stdcall __std_find_last_trivial_1(const void* f, const void* l, uint8_t v) noexcept { return tb_find_last_trivial<uint8_t>(f, l, v); }
+const void* __stdcall __std_find_last_trivial_4(const void* f, const void* l, uint32_t v) noexcept { return tb_find_last_trivial<uint32_t>(f, l, v); }
+const void* __stdcall __std_find_last_trivial_8(const void* f, const void* l, uint64_t v) noexcept { return tb_find_last_trivial<uint64_t>(f, l, v); }
+const void* __stdcall __std_search_1(const void* f1, const void* l1, const void* f2, size_t n2) noexcept { return tb_search_trivial<uint8_t>(f1, l1, f2, n2); }
+const void* __stdcall __std_search_2(const void* f1, const void* l1, const void* f2, size_t n2) noexcept { return tb_search_trivial<uint16_t>(f1, l1, f2, n2); }
+const void* __stdcall __std_search_4(const void* f1, const void* l1, const void* f2, size_t n2) noexcept { return tb_search_trivial<uint32_t>(f1, l1, f2, n2); }
+const void* __stdcall __std_search_8(const void* f1, const void* l1, const void* f2, size_t n2) noexcept { return tb_search_trivial<uint64_t>(f1, l1, f2, n2); }
 }
 
 namespace std {
@@ -227,7 +274,8 @@ CompositionColorBrush g_transparentBrush{nullptr};
 CompositionColorBrush g_solidBrush{nullptr};
 CompositionSurfaceBrush g_wpBrush{nullptr};
 SpriteVisual g_shadowVis[TB_MAX_SURFACES]{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr};
 
 ID3D11Device* g_d3d = nullptr;
 IDXGIDevice* g_dxgi = nullptr;
@@ -995,8 +1043,22 @@ bool open_surface_session(int index) {
 }
 
 UINT g_shellhook_msg = 0;
+// Text-input panels (start menu search, notes, ...): while active the dock window accepts
+// focus + keyboard, and key/char messages become ring events (kind 8 = key down, 9 = char).
+bool g_key_mode = false;
 
 LRESULT CALLBACK GlassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_key_mode) {
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            bool repeat = (lp & 0x40000000) != 0;
+            tbhost::push_event_pad(8, 0.0f, 0.0f, repeat ? 1 : 0, static_cast<int32_t>(wp));
+            return 0;
+        }
+        if (msg == WM_CHAR) {
+            tbhost::push_event_pad(9, 0.0f, 0.0f, static_cast<int32_t>(wp), 0);
+            return 0;
+        }
+    }
     if (g_shellhook_msg != 0 && msg == g_shellhook_msg) { // SHELLHOOK (X-01): HSHELL_FLASH lights the amber slot until focus/destroy.
         if (wp == 0x8006) tbenum::flash_note(reinterpret_cast<HWND>(lp));
         else if (wp == 0x8004 || wp == 0x0004 || wp == 0x8007 || wp == 0x0002) tbenum::flash_clear(reinterpret_cast<HWND>(lp));
@@ -1017,7 +1079,7 @@ LRESULT CALLBACK GlassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return HTTRANSPARENT;
         }
         case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+            return g_key_mode ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_SETCURSOR:
             SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
             return TRUE;
@@ -1869,6 +1931,15 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mbar, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
         AppendMenuW(mbar, MF_STRING | (g_menu_state[22] ? MF_CHECKED : MF_UNCHECKED), 154, L"显示系统信息");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mbar), L"Bar 上显示的内容");
+        // Panels: start menu, quick settings, clipboard, timer, settings window, screenshot.
+        HMENU mpn = CreatePopupMenu();
+        AppendMenuW(mpn, MF_STRING, 280, L"开始菜单");
+        AppendMenuW(mpn, MF_STRING, 281, L"快捷设置");
+        AppendMenuW(mpn, MF_STRING, 282, L"剪贴板历史");
+        AppendMenuW(mpn, MF_STRING, 283, L"计时器 / 番茄钟");
+        AppendMenuW(mpn, MF_STRING, 284, L"设置");
+        AppendMenuW(mpn, MF_STRING, 285, L"截图");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
         AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
@@ -1977,6 +2048,43 @@ __declspec(dllexport) void tb_draw_begin() {
 }
 
 __declspec(dllexport) void tb_draw_end() { end_open_surface(); }
+
+// Toggle keyboard capture for text-input panels: removes WS_EX_NOACTIVATE, takes focus and
+// routes WM_KEYDOWN/WM_CHAR into the event ring; restoring puts NOACTIVATE back.
+__declspec(dllexport) void tb_set_key_mode(int32_t on) {
+    bool want = on != 0;
+    if (want == g_key_mode) return;
+    g_key_mode = want;
+    if (!g_hwnd) return;
+    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    if (want) {
+        SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+        ShowWindow(g_hwnd, SW_SHOW);
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // The system Chinese IME would otherwise turn every letter into VK_PROCESSKEY (229);
+        // panels consume raw keys/WM_CHAR, so detach the IME while keyboard capture is on.
+        ImmAssociateContextEx(g_hwnd, nullptr, 0);
+        SetForegroundWindow(g_hwnd);
+        SetFocus(g_hwnd);
+    } else {
+        ImmAssociateContextEx(g_hwnd, nullptr, IACE_DEFAULT);
+        SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex | static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+    }
+}
+
+// Primary monitor work area in logical DIPs (panels clamp their height to fit above the bar).
+__declspec(dllexport) float tb_work_w() {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return 0.0f;
+    return static_cast<float>(mi.rcWork.right - mi.rcWork.left) / g_scale;
+}
+__declspec(dllexport) float tb_work_h() {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return 0.0f;
+    return static_cast<float>(mi.rcWork.bottom - mi.rcWork.top) / g_scale;
+}
 
 __declspec(dllexport) int32_t tb_take_dirty() {
     if (g_region_dirty && g_inited && g_open) {

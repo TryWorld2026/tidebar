@@ -1,0 +1,558 @@
+namespace tidebar.launcher
+
+// PRD-ID: B-01, B-02
+// Pure Start Menu / search list logic (no I/O, no host calls):
+//   * display-name cleanup (strip ".lnk", trim) and shortening for long app names
+//   * alphabetical tile letter pick (first ASCII letter, else '#')
+//   * fuzzy app-name ranking tiers: exact > prefix > word-start > substring > subsequence
+//   * parsing of native file-search lines ("name\tfullpath") into structured hits
+//   * pagination and scroll/selection clamping for the results list
+
+pub struct AppEntry {
+    name: str
+    exe: str
+    path: str
+}
+
+@derive(Copy) pub struct RankedApp {
+    index: i32
+    score: i32
+}
+
+pub struct FileHit {
+    name: str
+    path: str
+}
+
+@derive(Copy) pub struct Page {
+    start: i32
+    count: i32
+}
+
+// ---------- byte helpers ----------
+
+fn fold(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_sep(b: u8) -> bool {
+    b == 32 || b == 9 || b == 45 || b == 95 || b == 46 || b == 47 || b == 92
+        || b == 40 || b == 41 || b == 91 || b == 93 || b == 58 || b == 43 || b == 38
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// Copy bytes [a, b) into an owned string (lossy only if a caller cut mid-UTF-8).
+fn bsub(s: str, a: u64, b: u64) -> str {
+    let n = std.text.len(s)
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else if b < lo { lo } else { b }
+    let v = Vec.new<u8>()
+    let i = lo
+    while i < hi {
+        v.push(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+pub fn trim_ws(s: str) -> str {
+    let n = std.text.len(s)
+    let a: u64 = 0
+    let b: u64 = n
+    while a < b && is_ws(std.text.byte(s, a)) { a += 1 }
+    while b > a && is_ws(std.text.byte(s, b - 1)) { b -= 1 }
+    bsub(s, a, b)
+}
+
+// Move `at` back to a UTF-8 character boundary (never splits a multi-byte sequence).
+fn utf8_back(s: str, at: u64) -> u64 {
+    let n = std.text.len(s)
+    let i = if at > n { n } else { at }
+    while i > 0 && i < n && (std.text.byte(s, i) & 192) == 128 {
+        i -= 1
+    }
+    i
+}
+
+// ---------- display names ----------
+
+fn ends_with_lnk(s: str) -> bool {
+    let n = std.text.len(s)
+    if n < 4 { return false }
+    std.text.byte(s, n - 4) == 46
+        && fold(std.text.byte(s, n - 3)) == 108
+        && fold(std.text.byte(s, n - 2)) == 110
+        && fold(std.text.byte(s, n - 1)) == 107
+}
+
+// Strips a trailing ".lnk" (any case) and trims surrounding whitespace.
+pub fn clean_name(raw: str) -> str {
+    let s = trim_ws(raw)
+    if ends_with_lnk(s) {
+        let n = std.text.len(s)
+        return trim_ws(bsub(s, 0, n - 4))
+    }
+    s
+}
+
+// Shortens `name` to at most `max_bytes` UTF-8 bytes. Truncated names end with "..."
+// when max_bytes >= 4, and the cut always lands on a UTF-8 character boundary.
+pub fn shorten_name(name: str, max_bytes: u64) -> str {
+    let n = std.text.len(name)
+    if max_bytes == 0 { return "" }
+    if n <= max_bytes { return name.clone() }
+    let ell: u64 = if max_bytes >= 4 { 3 } else { 0 }
+    let cut = utf8_back(name, max_bytes - ell)
+    let out = bsub(name, 0, cut)
+    if ell > 0 { out.push("...") }
+    out
+}
+
+// Clean + shorten, the form shown in the app grid / all-apps list.
+pub fn display_name(raw: str, max_bytes: u64) -> str {
+    shorten_name(clean_name(raw), max_bytes)
+}
+
+// First ASCII letter of the name, uppercased; '#' when there is none (CJK, digits,
+// punctuation, empty). Used for the letter tile in the app grid.
+pub fn letter_of(name: str) -> str {
+    let n = std.text.len(name)
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(name, i)
+        if b >= 65 && b <= 90 {
+            let out = ""
+            std.text.push_byte(mut out, b)
+            return out
+        }
+        if b >= 97 && b <= 122 {
+            let out = ""
+            std.text.push_byte(mut out, b - 32)
+            return out
+        }
+        i += 1
+    }
+    "#"
+}
+
+// ---------- fuzzy matching / ranking ----------
+
+fn eq_ci(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    if na != std.text.len(b) { return false }
+    let i: u64 = 0
+    while i < na {
+        if fold(std.text.byte(a, i)) != fold(std.text.byte(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn starts_ci(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    if nb > na { return false }
+    let i: u64 = 0
+    while i < nb {
+        if fold(std.text.byte(a, i)) != fold(std.text.byte(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn contains_at_ci(a: str, at: u64, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    if at + nb > na { return false }
+    let i: u64 = 0
+    while i < nb {
+        if fold(std.text.byte(a, at + i)) != fold(std.text.byte(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// First byte index >= `from` where `b` occurs case-insensitively, or -1.
+fn find_ci(a: str, b: str, from: u64) -> i32 {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    if nb == 0 || nb > na { return -1 }
+    let i = from
+    while i + nb <= na {
+        if contains_at_ci(a, i, b) { return i.to_i32() }
+        i += 1
+    }
+    -1
+}
+
+fn cap_i32(v: u64, cap: i32) -> i32 {
+    if v > cap.to_u64() { cap } else { v.to_i32() }
+}
+
+// Greedy subsequence match; returns the extra span (matched width minus query length),
+// clamped >= 0, or -1 when the query is not a subsequence of the name.
+fn subseq_spread(name: str, q: str) -> i32 {
+    let n = std.text.len(name)
+    let m = std.text.len(q)
+    if m == 0 { return 0 }
+    let qi: u64 = 0
+    let ni: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    while ni < n && qi < m {
+        if fold(std.text.byte(name, ni)) == fold(std.text.byte(q, qi)) {
+            if qi == 0 { first = ni }
+            last = ni
+            qi += 1
+        }
+        ni += 1
+    }
+    if qi < m { return -1 }
+    let width = last - first + 1
+    if width <= m { 0 } else { cap_i32(width - m, 150) }
+}
+
+fn cmp_ci(a: str, b: str) -> i32 {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    let m = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < m {
+        let ca = fold(std.text.byte(a, i))
+        let cb = fold(std.text.byte(b, i))
+        if ca != cb {
+            if ca < cb { return -1 }
+            return 1
+        }
+        i += 1
+    }
+    if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+// Score one app name against a query. -1 = no match; 0 = empty query (matches all
+// neutrally). Tiers: exact (1000) > prefix (800-) > word-start (600-) >
+// substring (400-) > subsequence (200-). Deterministic.
+pub fn score_name(name: str, query: str) -> i32 {
+    let q = trim_ws(query)
+    let qn = std.text.len(q)
+    if qn == 0 { return 0 }
+    let n = std.text.len(name)
+    if n == 0 { return -1 }
+    if n == qn && eq_ci(name, q) { return 1000 }
+    if starts_ci(name, q) { return 800 - cap_i32(qn, 100) }
+
+    // Word-start: occurrence right after a separator (' ', '-', '_', '.', '/', '(', ...).
+    let pos: u64 = 1
+    while pos + qn <= n {
+        if is_sep(std.text.byte(name, pos - 1)) && !is_sep(std.text.byte(name, pos))
+            && contains_at_ci(name, pos, q) {
+            return 600 - cap_i32(pos * 4, 150)
+        }
+        pos += 1
+    }
+
+    let at = find_ci(name, q, 0)
+    if at >= 0 {
+        return 400 - cap_i32(at.to_u64() * 4, 150)
+    }
+
+    let spread = subseq_spread(name, q)
+    if spread >= 0 {
+        return 200 - cap_i32(spread.to_u64() * 2, 100)
+    }
+    -1
+}
+
+fn ranked_better(x: RankedApp, y: RankedApp, names: [str]) -> bool {
+    if x.score != y.score { return x.score > y.score }
+    let xi = x.index.to_u64()
+    let yi = y.index.to_u64()
+    let n = names.len()
+    if xi < n && yi < n {
+        let c = cmp_ci(names[xi], names[yi])
+        if c != 0 { return c < 0 }
+    }
+    x.index < y.index
+}
+
+// Filters and ranks `names` against `query`: score desc, then name asc (case-insensitive),
+// then original index asc. An empty query returns every entry with score 0 in order.
+pub fn rank_apps(names: [str], query: str) -> Vec<RankedApp> {
+    let out = Vec.new<RankedApp>()
+    let q = trim_ws(query)
+    let n = names.len()
+    let i: u64 = 0
+    while i < n {
+        let sc = score_name(names[i], q)
+        if sc >= 0 {
+            out.push(RankedApp { index: i.to_i32(), score: sc })
+        }
+        i += 1
+    }
+    // Selection sort keeps the comparator explicit and deterministic.
+    let a: u64 = 0
+    while a < out.len() {
+        let best = a
+        let b = a + 1
+        while b < out.len() {
+            if ranked_better(out[b], out[best], names) { best = b }
+            b += 1
+        }
+        if best != a {
+            let tmp = out[a]
+            out[a] = out[best]
+            out[best] = tmp
+        }
+        a += 1
+    }
+    out
+}
+
+// ---------- file search result parsing ----------
+
+// Parses one "name\tfullpath" line (trailing CR/LF ignored). A line without a tab
+// yields a hit with an empty path.
+pub fn parse_file_line(line: str) -> FileHit {
+    let n = std.text.len(line)
+    let end = n
+    while end > 0 && (std.text.byte(line, end - 1) == 10 || std.text.byte(line, end - 1) == 13) {
+        end -= 1
+    }
+    let tab: i64 = -1
+    let i: u64 = 0
+    while i < end {
+        if std.text.byte(line, i) == 9 {
+            tab = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if tab < 0 {
+        return FileHit { name: bsub(line, 0, end), path: "" }
+    }
+    let t = tab.to_u64()
+    FileHit { name: bsub(line, 0, t), path: bsub(line, t + 1, end) }
+}
+
+// Splits the native search buffer ("name\tpath\n" per hit) into structured hits,
+// dropping blank lines.
+pub fn parse_file_results(text: str) -> Vec<FileHit> {
+    let out = Vec.new<FileHit>()
+    let n = std.text.len(text)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || std.text.byte(text, i) == 10 {
+            if i > start {
+                let h = parse_file_line(bsub(text, start, i))
+                if std.text.len(h.name) > 0 || std.text.len(h.path) > 0 { out.push(h) }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- pagination / scrolling ----------
+
+// Visible window [start, start + count) for a list of `total` entries.
+pub fn page_range(total: i32, offset: i32, limit: i32) -> Page {
+    if total <= 0 || limit <= 0 { return Page { start: 0, count: 0 } }
+    let start = if offset < 0 { 0 } else if offset > total { total } else { offset }
+    let remain = total - start
+    let count = if remain < limit { remain } else { limit }
+    Page { start: start, count: count }
+}
+
+// Scrolls a list window by `delta` rows, clamped to [0, max(0, total - limit)].
+pub fn scroll_offset(offset: i32, delta: i32, total: i32, limit: i32) -> i32 {
+    if total <= 0 || limit <= 0 { return 0 }
+    let max_off = if total > limit { total - limit } else { 0 }
+    let m = offset + delta
+    if m < 0 { 0 } else if m > max_off { max_off } else { m }
+}
+
+// Keyboard selection movement: clamps into [0, total - 1]; -1 when the list is empty.
+pub fn move_selection(current: i32, delta: i32, total: i32) -> i32 {
+    if total <= 0 { return -1 }
+    let c = if current < 0 { 0 } else if current >= total { total - 1 } else { current }
+    let m = c + delta
+    if m < 0 { 0 } else if m >= total { total - 1 } else { m }
+}
+
+// ---------- tests ----------
+
+test "clean_name strips lnk suffix and trims whitespace" {
+    assert clean_name("Code.lnk") == "Code"
+    assert clean_name("Code.LNK") == "Code"
+    assert clean_name("  Notepad.lnk  ") == "Notepad"
+    assert clean_name("Build Tools") == "Build Tools"
+    assert clean_name("My.lnk.lnk") == "My.lnk"
+    assert clean_name(".lnk") == ""
+    assert clean_name("") == ""
+    assert clean_name("记事本.lnk") == "记事本"
+    // ".lnk" glued to a name without a dot separator is still a lnk suffix.
+    assert clean_name("abc.lnk") == "abc"
+    assert clean_name("lnk") == "lnk"
+}
+
+test "shorten_name truncates on utf8 boundaries with ellipsis" {
+    assert shorten_name("Alma", 10) == "Alma"
+    assert shorten_name("Alma", 4) == "Alma"
+    assert shorten_name("Alma", 0) == ""
+    assert shorten_name("Antigravity", 8) == "Antig..."
+    assert shorten_name("abcdef", 6) == "abcdef"
+    // max_bytes < 4 drops the ellipsis and cuts raw bytes.
+    assert shorten_name("abcdef", 3) == "abc"
+    // CJK: 3 bytes per char, never split mid-character.
+    let cjk = "文件管理器设置"
+    let s = shorten_name(cjk, 10)
+    assert std.text.len(s) <= 10
+    assert s == "文件..."
+    let s2 = shorten_name(cjk, 9)
+    assert std.text.len(s2) <= 9
+    assert s2 == "文件..."
+    let s3 = shorten_name(cjk, 8)
+    assert s3 == "文..."
+}
+
+test "letter_of picks first ascii letter uppercase else hash" {
+    assert letter_of("alma") == "A"
+    assert letter_of("Windows Terminal") == "W"
+    assert letter_of("zed") == "Z"
+    assert letter_of("3D Mark") == "D"
+    assert letter_of("  calc") == "C"
+    assert letter_of("微信") == "#"
+    assert letter_of("7-Zip") == "Z"
+    assert letter_of("123") == "#"
+    assert letter_of("") == "#"
+}
+
+test "display_name cleans then shortens" {
+    assert display_name("Calculator.lnk", 16) == "Calculator"
+    assert display_name("  Windows PowerShell.lnk ", 12) == "Windows P..."
+    assert display_name("记事本.lnk", 16) == "记事本"
+}
+
+test "score_name tiers exact prefix word-start substring subsequence" {
+    assert score_name("Code", "") == 0
+    assert score_name("Code", "code") == 1000
+    let pre = score_name("Code Editor", "code")
+    let word = score_name("VS Code", "code")
+    let sub = score_name("Xcode", "code")
+    let seq = score_name("C_o_de", "code")
+    assert pre > word && word > sub && sub > seq && seq >= 0
+    assert score_name("Antigravity", "zzz") == -1
+    // Case-insensitive prefix / word-start.
+    assert score_name("Terminal", "TERM") > 0
+    assert score_name("Windows Terminal", "term") > 0
+    // Subsequence beats nothing only when every query byte appears in order.
+    assert score_name("Visual Studio Code", "vsc") > 0
+    assert score_name("Visual Studio Code", "cvs") == -1
+}
+
+test "rank_apps orders by tier name and index" {
+    let names: Vec<str> = Vec.new()
+    names.push("Visual Studio Code")
+    names.push("Calculator")
+    names.push("xcode")
+    names.push("Code")
+    names.push("Alma")
+    let ranked = rank_apps(names, "co")
+    assert ranked.len() == 4
+    assert ranked[0].index == 3 && ranked[1].index == 0
+    assert ranked[2].index == 2 && ranked[3].index == 1
+    assert ranked[0].score > ranked[1].score
+    assert ranked[1].score > ranked[2].score
+    assert ranked[2].score > ranked[3].score
+    // "Calculator" only matches as a subsequence (c..o), so it ranks last.
+    assert ranked[3].score > 0
+}
+
+test "rank_apps empty query keeps order and misses return nothing" {
+    let names: Vec<str> = Vec.new()
+    names.push("Alma")
+    names.push("Code")
+    names.push("Code")
+    let all = rank_apps(names, "   ")
+    assert all.len() == 3
+    assert all[0].index == 0 && all[1].index == 1 && all[2].index == 2
+    assert all[0].score == 0 && all[1].score == 0
+    // Equal names tie-break by original index.
+    let tied = rank_apps(names, "code")
+    assert tied.len() == 2
+    assert tied[0].index == 1 && tied[1].index == 2
+    let none = rank_apps(names, "qqqq")
+    assert none.len() == 0
+}
+
+test "parse_file_line splits on first tab and trims line endings" {
+    let h = parse_file_line("report.docx\tC:\\Users\\me\\Desktop\\report.docx")
+    assert h.name == "report.docx"
+    assert h.path == "C:\\Users\\me\\Desktop\\report.docx"
+    let h2 = parse_file_line("notes.txt\tD:\\a b\\notes.txt\r\n")
+    assert h2.name == "notes.txt"
+    assert h2.path == "D:\\a b\\notes.txt"
+    let h3 = parse_file_line("lonely.txt")
+    assert h3.name == "lonely.txt" && h3.path == ""
+    let h4 = parse_file_line("")
+    assert h4.name == "" && h4.path == ""
+    // A second tab stays in the path.
+    let h5 = parse_file_line("a\tb\tc")
+    assert h5.name == "a" && h5.path == "b\tc"
+}
+
+test "parse_file_results splits lines and skips blanks" {
+    let text = "a.txt\tC:/a.txt\nb.txt\tC:/dir b/b.txt\n\nc.txt\tC:/c.txt\n"
+    let hits = parse_file_results(text)
+    assert hits.len() == 3
+    assert hits[0].name == "a.txt" && hits[0].path == "C:/a.txt"
+    assert hits[1].name == "b.txt" && hits[1].path == "C:/dir b/b.txt"
+    assert hits[2].name == "c.txt" && hits[2].path == "C:/c.txt"
+    assert parse_file_results("").len() == 0
+    assert parse_file_results("\n\n").len() == 0
+    // Last line without trailing newline is still parsed.
+    let one = parse_file_results("x\t/y")
+    assert one.len() == 1 && one[0].name == "x" && one[0].path == "/y"
+    let crlf = parse_file_results("x\t/y\r\n")
+    assert crlf.len() == 1 && crlf[0].path == "/y"
+}
+
+test "page_range clamps offset limit and totals" {
+    let p = page_range(100, 20, 10)
+    assert p.start == 20 && p.count == 10
+    let tail = page_range(25, 20, 10)
+    assert tail.start == 20 && tail.count == 5
+    let past = page_range(25, 99, 10)
+    assert past.start == 25 && past.count == 0
+    let neg = page_range(25, -5, 10)
+    assert neg.start == 0 && neg.count == 10
+    let no_lim = page_range(25, 0, 0)
+    assert no_lim.start == 0 && no_lim.count == 0
+    let empty = page_range(0, 0, 10)
+    assert empty.start == 0 && empty.count == 0
+    let neg_total = page_range(-3, 2, 5)
+    assert neg_total.start == 0 && neg_total.count == 0
+}
+
+test "scroll_offset and move_selection clamp to bounds" {
+    assert scroll_offset(0, 3, 50, 10) == 3
+    assert scroll_offset(3, -5, 50, 10) == 0
+    assert scroll_offset(40, 20, 50, 10) == 40
+    // Fewer rows than the window: nothing to scroll.
+    assert scroll_offset(0, 5, 4, 10) == 0
+    assert scroll_offset(3, -1, 0, 10) == 0
+    assert scroll_offset(2, 1, 10, 0) == 0
+
+    assert move_selection(0, 1, 5) == 1
+    assert move_selection(4, 1, 5) == 4
+    assert move_selection(0, -1, 5) == 0
+    assert move_selection(-2, 0, 5) == 0
+    assert move_selection(9, 0, 5) == 4
+    assert move_selection(1, 3, 5) == 4
+    assert move_selection(0, 1, 0) == -1
+}

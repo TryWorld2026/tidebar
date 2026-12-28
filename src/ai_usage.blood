@@ -1,0 +1,1443 @@
+namespace tidebar.ai_usage
+
+// PRD-ID: F-01, F-02
+// AI plan usage island logic (all local sources, no login, no network).
+//
+// Data model: AccountUsage holds one account's two rolling windows (5h + weekly).
+// Parsers accept the raw text saved by each tool (Claude Code statusline JSON,
+// Claude Code transcript JSONL, Codex local usage JSON, T3 Code state JSON) and
+// return Option<AccountUsage>; resets are converted to "minutes from now" so the
+// logic stays pure and testable (caller supplies now_sec).
+// Forecast (F-02): given used pct, window length and elapsed minutes, decide whether
+// the current burn rate survives until reset (0 ok / 1 tight / 2 will exhaust / 3 exhausted).
+// Ring helpers map remaining pct to a permille sweep and a severity / color.
+
+pub const PROVIDER_CLAUDE: i32 = 0
+pub const PROVIDER_CODEX: i32 = 1
+pub const PROVIDER_T3: i32 = 2
+
+pub const WINDOW_5H_MIN: i32 = 300
+pub const WINDOW_WEEK_MIN: i32 = 10080
+
+// Forecast status codes (see forecast()).
+pub const FORECAST_OK: i32 = 0
+pub const FORECAST_TIGHT: i32 = 1
+pub const FORECAST_WILL_EXHAUST: i32 = 2
+pub const FORECAST_EXHAUSTED: i32 = 3
+// A window projected to end at or above this pct is "tight" (still survivable).
+pub const FORECAST_TIGHT_PROJECTED_PCT: i32 = 85
+
+// Ring severity thresholds by remaining pct.
+pub const DEFAULT_WARN_REMAINING: i32 = 15
+pub const DEFAULT_DANGER_REMAINING: i32 = 5
+pub const RING_SWEEP_FULL: i32 = 1000
+
+// Rough default token budgets for the Claude Code transcript fallback; the host
+// should override these with limits calibrated to the user's plan.
+pub const DEFAULT_5H_TOKEN_LIMIT: i64 = 1500000
+pub const DEFAULT_WEEK_TOKEN_LIMIT: i64 = 12000000
+
+const MAX_RESET_MIN: i32 = 99999
+const MAX_SCAN_DEPTH: i32 = 32
+const WINDOW_5H_SEC: i64 = 18000
+const WINDOW_WEEK_SEC: i64 = 604800
+
+@derive(std.Json) pub struct AccountUsage {
+    provider: i32         // 0 Claude Code, 1 Codex, 2 T3 Code
+    label: str
+    window_5h_pct: i32    // 0..100 used
+    window_week_pct: i32  // 0..100 used
+    reset_5h_min: i32     // minutes until the 5h window resets, -1 unknown
+    reset_week_min: i32   // minutes until the weekly window resets, -1 unknown
+    valid: bool
+}
+
+pub fn provider_label(provider: i32) -> str {
+    if provider == PROVIDER_CLAUDE { "Claude Code" }
+    else if provider == PROVIDER_CODEX { "Codex" }
+    else if provider == PROVIDER_T3 { "T3 Code" }
+    else { "AI" }
+}
+
+pub fn with_label(u: AccountUsage, label: str) -> AccountUsage {
+    AccountUsage {
+        provider: u.provider,
+        label: label.clone(),
+        window_5h_pct: u.window_5h_pct,
+        window_week_pct: u.window_week_pct,
+        reset_5h_min: u.reset_5h_min,
+        reset_week_min: u.reset_week_min,
+        valid: u.valid,
+    }
+}
+
+// ---- Small numeric / string helpers ------------------------------------------------
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn f64_or(o: Option<f64>, fb: f64) -> f64 {
+    match o {
+        .Some(v) => v,
+        .None => fb,
+    }
+}
+
+fn byte_at(s: str, at: u64) -> i32 {
+    if at >= std.text.len(s) { return -1 }
+    std.text.byte(s, at).to_i32()
+}
+
+fn digits_at(s: str, at: u64, count: u64) -> Option<(i64, u64)> {
+    let n = std.text.len(s)
+    if at + count > n { return Option.None }
+    let acc: i64 = 0
+    let i = at
+    while i < at + count {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return Option.None }
+        acc = acc * 10 + (c - 48).to_i64()
+        i = i + 1
+    }
+    Option.Some((acc, at + count))
+}
+
+// Decimal number parse ("42", "-3.5", "+0.25"); None on junk. Used for numeric strings in JSON.
+fn parse_decimal(s: str) -> Option<f64> {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n == 0 { return Option.None }
+    let i: u64 = 0
+    let neg = false
+    let c0 = byte_at(t, 0)
+    if c0 == 45 {
+        neg = true
+        i = 1
+    } else if c0 == 43 {
+        i = 1
+    }
+    let val: f64 = 0.0
+    let scale: f64 = 0.1
+    let frac = false
+    let digits: i32 = 0
+    while i < n {
+        let c = byte_at(t, i)
+        if c >= 48 && c <= 57 {
+            if frac {
+                val = val + (c - 48).to_f64() * scale
+                scale = scale * 0.1
+            } else {
+                val = val * 10.0 + (c - 48).to_f64()
+            }
+            digits = digits + 1
+        } else if c == 46 && !frac {
+            frac = true
+        } else {
+            return Option.None
+        }
+        i = i + 1
+    }
+    if digits == 0 { return Option.None }
+    if neg { Option.Some(0.0 - val) } else { Option.Some(val) }
+}
+
+// Epoch seconds in seconds / milliseconds / microseconds -> seconds.
+fn norm_epoch(v: i64) -> i64 {
+    if v >= 100000000000000 || v <= -100000000000000 { return v / 1000000 }
+    if v >= 100000000000 || v <= -100000000000 { return v / 1000 }
+    v
+}
+
+// All-digit (optionally signed, optional fraction ignored) epoch -> seconds.
+fn parse_epoch_numeric(t: str) -> Option<i64> {
+    let n = std.text.len(t)
+    if n == 0 { return Option.None }
+    let i: u64 = 0
+    let neg = false
+    let c0 = byte_at(t, 0)
+    if c0 == 45 {
+        neg = true
+        i = 1
+    } else if c0 == 43 {
+        i = 1
+    }
+    let acc: i64 = 0
+    let digits: i32 = 0
+    let seen_dot = false
+    while i < n {
+        let c = byte_at(t, i)
+        if c >= 48 && c <= 57 {
+            if !seen_dot {
+                if digits >= 18 { return Option.None }
+                acc = acc * 10 + (c - 48).to_i64()
+                digits = digits + 1
+            }
+        } else if c == 46 && !seen_dot {
+            seen_dot = true
+        } else {
+            return Option.None
+        }
+        i = i + 1
+    }
+    if digits == 0 { return Option.None }
+    if neg { Option.Some(norm_epoch(0 - acc)) } else { Option.Some(norm_epoch(acc)) }
+}
+
+fn is_leap(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if is_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+// Days since 1970-01-01 (proleptic Gregorian, Hinnant's civil calendar algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// ISO 8601 / RFC 3339 timestamp -> epoch seconds.
+// Accepts "YYYY-MM-DD[T ]HH:MM[:SS][.frac][Z|±HH:MM|±HHMM]"; missing zone = UTC.
+fn epoch_from_iso(t: str) -> Option<i64> {
+    if std.text.len(t) < 19 { return Option.None }
+    let .Some(yp) = digits_at(t, 0, 4) else { return Option.None }
+    let y = yp.0
+    if byte_at(t, 4) != 45 { return Option.None }
+    let .Some(mp) = digits_at(t, 5, 2) else { return Option.None }
+    let mo = mp.0
+    if byte_at(t, 7) != 45 { return Option.None }
+    let .Some(dp) = digits_at(t, 8, 2) else { return Option.None }
+    let day = dp.0
+    let sep = byte_at(t, 10)
+    if sep != 84 && sep != 32 { return Option.None }
+    let .Some(hp) = digits_at(t, 11, 2) else { return Option.None }
+    let hh = hp.0
+    if byte_at(t, 13) != 58 { return Option.None }
+    let .Some(np) = digits_at(t, 14, 2) else { return Option.None }
+    let mi = np.0
+    let ss: i64 = 0
+    let at: u64 = 16
+    if byte_at(t, at) == 58 {
+        let .Some(sp) = digits_at(t, 17, 2) else { return Option.None }
+        ss = sp.0
+        at = 19
+    }
+    if byte_at(t, at) == 46 {
+        let j = at + 1
+        while byte_at(t, j) >= 48 && byte_at(t, j) <= 57 { j = j + 1 }
+        at = j
+    }
+    let off: i64 = 0
+    let tzc = byte_at(t, at)
+    if tzc == 90 || tzc == 122 {
+        at = at + 1
+    } else if tzc == 43 || tzc == 45 {
+        let sign: i64 = if tzc == 43 { 1 } else { -1 }
+        let .Some(op) = digits_at(t, at + 1, 2) else { return Option.None }
+        let oh = op.0
+        let om: i64 = 0
+        let j = at + 3
+        if byte_at(t, j) == 58 {
+            let .Some(omp) = digits_at(t, j + 1, 2) else { return Option.None }
+            om = omp.0
+            at = j + 3
+        } else {
+            let .Some(omp) = digits_at(t, j, 2) else { return Option.None }
+            om = omp.0
+            at = j + 2
+        }
+        off = sign * (oh * 3600 + om * 60)
+    }
+    if at < std.text.len(t) { return Option.None }
+    if mo < 1 || mo > 12 || day < 1 || day > days_in_month(y, mo) { return Option.None }
+    if hh > 23 || mi > 59 || ss > 60 { return Option.None }
+    let days = days_from_civil(y, mo, day)
+    Option.Some(days * 86400 + hh * 3600 + mi * 60 + ss - off)
+}
+
+// Epoch seconds from a JSON reset value: unix seconds/ms (number or digits string)
+// or an ISO date string.
+fn epoch_from_text(s: str) -> Option<i64> {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 { return Option.None }
+    let num = parse_epoch_numeric(t)
+    if num.is_some() { return num }
+    epoch_from_iso(t)
+}
+
+// ---- JSON scanning (std.json.Pull, key search anywhere / inside containers) ----------
+//
+// mode 0: JSON numbers only
+// mode 1: JSON numbers or date/epoch strings -> epoch seconds as f64
+// mode 2: JSON numbers or numeric strings -> f64
+
+fn key_in(raw: [u8], keys: [str]) -> bool {
+    let i: u64 = 0
+    while i < keys.len() {
+        if std.json.key_eq(raw, keys[i]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Consume the value at the cursor and interpret it per mode.
+fn read_typed(mut p: std.json.Pull, mode: i32) -> Option<f64> fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    match k {
+        .Number => Option.Some(p.read_f64()?),
+        .Str => {
+            let s = p.read_str()?
+            if mode == 1 {
+                match epoch_from_text(s) {
+                    .Some(sec) => Option.Some(sec.to_f64()),
+                    .None => Option.None,
+                }
+            } else if mode == 2 {
+                match parse_decimal(s) {
+                    .Some(v) => Option.Some(v),
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        }
+        _ => {
+            p.skip_value()?
+            Option.None
+        }
+    }
+}
+
+// Depth-first search for the first typed value stored under any key in `keys`,
+// anywhere in the document at the current cursor position.
+fn find_any(mut p: std.json.Pull, keys: [str], depth: i32, mode: i32) -> Option<f64> fails { std.json.Bad } {
+    if depth > MAX_SCAN_DEPTH {
+        p.skip_value()?
+        return Option.None
+    }
+    let k = p.peek_kind()?
+    match k {
+        .Object => {
+            p.enter_object()?
+            loop {
+                match p.next_field_key()? {
+                    .Some(raw) => {
+                        if key_in(raw, keys) {
+                            let v = read_typed(mut p, mode)?
+                            if v.is_some() { return v }
+                        } else {
+                            let sub = find_any(mut p, keys, depth + 1, mode)?
+                            if sub.is_some() { return sub }
+                        }
+                    }
+                    .None => { break }
+                }
+            }
+            Option.None
+        }
+        .Array => {
+            p.enter_array()?
+            loop {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        let sub = find_any(mut p, keys, depth + 1, mode)?
+                        if sub.is_some() { return sub }
+                    }
+                    .None => { break }
+                }
+            }
+            Option.None
+        }
+        _ => {
+            p.skip_value()?
+            Option.None
+        }
+    }
+}
+
+// Like find_any, but only accepts values nested inside an object/array field whose
+// key is one of `containers` (e.g. "five_hour" or "primary"). Still descends into
+// non-container wrappers (e.g. "rate_limits").
+fn find_in(mut p: std.json.Pull, containers: [str], keys: [str], depth: i32, mode: i32) -> Option<f64> fails { std.json.Bad } {
+    if depth > MAX_SCAN_DEPTH {
+        p.skip_value()?
+        return Option.None
+    }
+    let k = p.peek_kind()?
+    match k {
+        .Object => {
+            p.enter_object()?
+            loop {
+                match p.next_field_key()? {
+                    .Some(raw) => {
+                        if key_in(raw, containers) {
+                            let hit = find_any(mut p, keys, depth + 1, mode)?
+                            if hit.is_some() { return hit }
+                        } else {
+                            let sub = find_in(mut p, containers, keys, depth + 1, mode)?
+                            if sub.is_some() { return sub }
+                        }
+                    }
+                    .None => { break }
+                }
+            }
+            Option.None
+        }
+        .Array => {
+            p.enter_array()?
+            loop {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        let sub = find_in(mut p, containers, keys, depth + 1, mode)?
+                        if sub.is_some() { return sub }
+                    }
+                    .None => { break }
+                }
+            }
+            Option.None
+        }
+        _ => {
+            p.skip_value()?
+            Option.None
+        }
+    }
+}
+
+// Sum of all numeric values stored under any key in `keys` anywhere in the document.
+fn sum_numbers(mut p: std.json.Pull, keys: [str], depth: i32) -> f64 fails { std.json.Bad } {
+    if depth > MAX_SCAN_DEPTH {
+        p.skip_value()?
+        return 0.0
+    }
+    let k = p.peek_kind()?
+    match k {
+        .Object => {
+            p.enter_object()?
+            let total: f64 = 0.0
+            loop {
+                match p.next_field_key()? {
+                    .Some(raw) => {
+                        if key_in(raw, keys) {
+                            let vk = p.peek_kind()?
+                            match vk {
+                                .Number => { total = total + p.read_f64()? }
+                                _ => { p.skip_value()? }
+                            }
+                        } else {
+                            total = total + sum_numbers(mut p, keys, depth + 1)?
+                        }
+                    }
+                    .None => { break }
+                }
+            }
+            total
+        }
+        .Array => {
+            p.enter_array()?
+            let total: f64 = 0.0
+            loop {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        total = total + sum_numbers(mut p, keys, depth + 1)?
+                    }
+                    .None => { break }
+                }
+            }
+            total
+        }
+        _ => {
+            p.skip_value()?
+            0.0
+        }
+    }
+}
+
+fn find_any_text(src: str, keys: [str], mode: i32) -> Option<f64> {
+    let bytes = std.bytes.of_str(src)
+    let p = std.json.Pull.new(bytes.view_of())
+    find_any(mut p, keys, 0, mode) catch { std.json.Bad { .. } => Option.None }
+}
+
+fn find_in_text(src: str, containers: [str], keys: [str], mode: i32) -> Option<f64> {
+    let bytes = std.bytes.of_str(src)
+    let p = std.json.Pull.new(bytes.view_of())
+    find_in(mut p, containers, keys, 0, mode) catch { std.json.Bad { .. } => Option.None }
+}
+
+fn sum_keys_text(src: str, keys: [str]) -> f64 {
+    let bytes = std.bytes.of_str(src)
+    let p = std.json.Pull.new(bytes.view_of())
+    sum_numbers(mut p, keys, 0) catch { std.json.Bad { .. } => 0.0 }
+}
+
+// ---- Percentage / reset conversion helpers ------------------------------------------
+
+// Round a direct percent value, clamped to 0..100.
+fn pct_direct_val(v: f64) -> i32 {
+    if v <= 0.0 { return 0 }
+    if v >= 100.0 { return 100 }
+    (v + 0.5).to_i32()
+}
+
+// "utilization" style value: <= 1.0 is a 0..1 ratio, > 1.0 is already a percent.
+fn pct_ratio_val(v: f64) -> i32 {
+    if v <= 0.0 { return 0 }
+    if v <= 1.0 { return pct_direct_val(v * 100.0) }
+    pct_direct_val(v)
+}
+
+fn pct_ratio_unit(v: f64) -> i32 {
+    if v <= 0.0 { return 0 }
+    if v >= 1.0 { return 100 }
+    pct_direct_val(v * 100.0)
+}
+
+fn minutes_from_seconds_f(seconds: f64) -> i32 {
+    if seconds < 0.0 { return -1 }
+    let m = (seconds / 60.0 + 0.5).to_i64()
+    if m > MAX_RESET_MIN.to_i64() { return MAX_RESET_MIN }
+    clamp_i32(m.to_i32(), 0, MAX_RESET_MIN)
+}
+
+fn minutes_from_epoch_value(epoch: f64, now_sec: i64) -> i32 {
+    if epoch <= 0.0 || epoch > 1000000000000000000.0 { return -1 }
+    let e = norm_epoch(epoch.to_i64())
+    let diff = e - now_sec
+    if diff <= 0 { return 0 }
+    let m = (diff + 30) / 60
+    if m > MAX_RESET_MIN.to_i64() { return MAX_RESET_MIN }
+    clamp_i32(m.to_i32(), 0, MAX_RESET_MIN)
+}
+
+// Used pct from a "used/limit" style ratio inside containers, -1 when absent.
+fn ratio_pct_in(src: str, containers: [str]) -> i32 {
+    let used_k: [str] = ["used", "used_tokens", "tokens_used", "consumed", "spent", "current"]
+    let limit_k: [str] = ["limit", "max", "total", "token_limit", "limit_tokens", "max_tokens", "budget", "cap", "quota", "maximum", "allowed"]
+    let u = find_in_text(src, containers, used_k, 2)
+    if u.is_none() { return -1 }
+    let l = find_in_text(src, containers, limit_k, 2)
+    if l.is_none() { return -1 }
+    pct_from_ratio_f64(f64_or(u, 0.0), f64_or(l, 0.0))
+}
+
+// Same as ratio_pct_in but anywhere in the document.
+fn ratio_pct_flat(src: str, used_keys: [str], limit_keys: [str]) -> i32 {
+    let u = find_any_text(src, used_keys, 2)
+    if u.is_none() { return -1 }
+    let l = find_any_text(src, limit_keys, 2)
+    if l.is_none() { return -1 }
+    pct_from_ratio_f64(f64_or(u, 0.0), f64_or(l, 0.0))
+}
+
+fn pct_from_ratio_f64(used: f64, limit: f64) -> i32 {
+    if limit <= 0.0 || used <= 0.0 { return 0 }
+    pct_direct_val(used / limit * 100.0)
+}
+
+// Used pct inside `containers` (percent keys first, then utilization ratios), then
+// the window-specific flat keys; -1 when nothing was found.
+fn pct_in_sub(src: str, containers: [str], flat_direct: [str], flat_ratio: [str]) -> i32 {
+    let direct: [str] = ["used_percentage", "used_percent", "used_pct", "percent_used", "percentage", "percent", "pct", "usage_percent", "usage_pct", "used_percentage_of_limit"]
+    let ratio: [str] = ["utilization", "used_ratio", "ratio", "fraction", "usage_ratio"]
+    let d = find_in_text(src, containers, direct, 2)
+    if d.is_some() { return pct_direct_val(f64_or(d, 0.0)) }
+    let r = find_in_text(src, containers, ratio, 2)
+    if r.is_some() { return pct_ratio_val(f64_or(r, 0.0)) }
+    let fd = find_any_text(src, flat_direct, 2)
+    if fd.is_some() { return pct_direct_val(f64_or(fd, 0.0)) }
+    let fr = find_any_text(src, flat_ratio, 2)
+    if fr.is_some() { return pct_ratio_val(f64_or(fr, 0.0)) }
+    -1
+}
+
+// Minutes until reset from container-scoped or flat keys: epoch (resets_at), seconds
+// (resets_in_seconds) or minutes (resets_in_minutes); -1 when absent.
+fn reset_min_lookup(src: str, containers: [str], flat_secs: [str], flat_mins: [str], flat_epoch: [str], now_sec: i64) -> i32 {
+    let sec_keys: [str] = ["resets_in_seconds", "reset_in_seconds", "resets_after_seconds", "resets_in"]
+    let min_keys: [str] = ["resets_in_minutes", "reset_in_minutes", "resets_in_min", "reset_in_min"]
+    let epoch_keys: [str] = ["resets_at", "reset_at", "resetsAt", "reset_time", "reset_epoch"]
+    let ep = find_in_text(src, containers, epoch_keys, 1)
+    if ep.is_some() { return minutes_from_epoch_value(f64_or(ep, 0.0), now_sec) }
+    let fe = find_any_text(src, flat_epoch, 1)
+    if fe.is_some() { return minutes_from_epoch_value(f64_or(fe, 0.0), now_sec) }
+    let sc = find_in_text(src, containers, sec_keys, 2)
+    if sc.is_some() { return minutes_from_seconds_f(f64_or(sc, 0.0)) }
+    let fs = find_any_text(src, flat_secs, 2)
+    if fs.is_some() { return minutes_from_seconds_f(f64_or(fs, 0.0)) }
+    let mn = find_in_text(src, containers, min_keys, 2)
+    if mn.is_some() { return minutes_from_seconds_f(f64_or(mn, 0.0) * 60.0) }
+    let fm = find_any_text(src, flat_mins, 2)
+    if fm.is_some() { return minutes_from_seconds_f(f64_or(fm, 0.0) * 60.0) }
+    -1
+}
+
+// ---- Token fallback -----------------------------------------------------------------
+
+// Used pct from raw token counts, rounded half up and clamped to 0..100.
+pub fn pct_from_tokens(used_tokens: i64, limit_tokens: i64) -> i32 {
+    if limit_tokens <= 0 || used_tokens <= 0 { return 0 }
+    if used_tokens >= limit_tokens { return 100 }
+    let ratio = used_tokens.to_f64() / limit_tokens.to_f64()
+    clamp_i32(pct_direct_val(ratio * 100.0), 0, 100)
+}
+
+pub fn usage_from_tokens(provider: i32, used_5h: i64, limit_5h: i64, used_week: i64, limit_week: i64, reset_5h_min: i32, reset_week_min: i32) -> AccountUsage {
+    AccountUsage {
+        provider: provider,
+        label: provider_label(provider),
+        window_5h_pct: pct_from_tokens(used_5h, limit_5h),
+        window_week_pct: pct_from_tokens(used_week, limit_week),
+        reset_5h_min: reset_5h_min,
+        reset_week_min: reset_week_min,
+        valid: true,
+    }
+}
+
+// ---- Parser 1a: Claude Code statusline JSON -----------------------------------------
+
+pub fn parse_claude_statusline(src: str, now_sec: i64) -> Option<AccountUsage> {
+    let five_c: [str] = ["five_hour", "five_hour_window", "5h", "session", "hourly"]
+    let week_c: [str] = ["seven_day", "seven_day_window", "7d", "week", "weekly", "week_window"]
+    let five_flat_d: [str] = ["five_hour_used_percentage", "five_hour_used_percent", "five_hour_used_pct", "five_hour_pct", "session_used_percentage", "session_used_percent", "session_pct"]
+    let five_flat_r: [str] = ["five_hour_utilization", "session_utilization"]
+    let week_flat_d: [str] = ["seven_day_used_percentage", "seven_day_used_percent", "seven_day_used_pct", "seven_day_pct", "weekly_used_percentage", "weekly_used_percent", "week_used_percentage", "week_used_percent"]
+    let week_flat_r: [str] = ["seven_day_utilization", "weekly_utilization", "week_utilization"]
+    let five_flat_s: [str] = ["five_hour_resets_in_seconds", "session_resets_in_seconds", "five_hour_reset_in_seconds"]
+    let five_flat_m: [str] = ["five_hour_resets_in_minutes", "session_resets_in_minutes"]
+    let five_flat_e: [str] = ["five_hour_resets_at", "five_hour_reset_at", "session_resets_at", "session_reset_at"]
+    let week_flat_s: [str] = ["seven_day_resets_in_seconds", "weekly_resets_in_seconds", "week_resets_in_seconds"]
+    let week_flat_m: [str] = ["seven_day_resets_in_minutes", "weekly_resets_in_minutes"]
+    let week_flat_e: [str] = ["seven_day_resets_at", "seven_day_reset_at", "weekly_resets_at", "weekly_reset_at", "week_resets_at", "week_reset_at"]
+
+    let p5 = pct_in_sub(src, five_c, five_flat_d, five_flat_r)
+    let pw = pct_in_sub(src, week_c, week_flat_d, week_flat_r)
+    if p5 < 0 && pw < 0 { return Option.None }
+    let r5 = reset_min_lookup(src, five_c, five_flat_s, five_flat_m, five_flat_e, now_sec)
+    let rw = reset_min_lookup(src, week_c, week_flat_s, week_flat_m, week_flat_e, now_sec)
+    Option.Some(AccountUsage {
+        provider: PROVIDER_CLAUDE,
+        label: provider_label(PROVIDER_CLAUDE),
+        window_5h_pct: if p5 < 0 { 0 } else { p5 },
+        window_week_pct: if pw < 0 { 0 } else { pw },
+        reset_5h_min: r5,
+        reset_week_min: rw,
+        valid: true,
+    })
+}
+
+// ---- Parser 1b: Claude Code transcript / usage JSONL --------------------------------
+//
+// Sums usage tokens from JSONL records inside the rolling 5h / 7d windows (records
+// without a timestamp count as "now"). Used when no statusline / stats cache exists.
+
+pub fn parse_claude_transcript(src: str, now_sec: i64, limit_5h_tokens: i64, limit_week_tokens: i64) -> Option<AccountUsage> {
+    let token_keys: [str] = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cached_input_tokens"]
+    let ts_keys: [str] = ["timestamp", "created_at", "create_time", "time"]
+    let lines = std.text.lines(src)
+    let sum5: i64 = 0
+    let sumw: i64 = 0
+    let reset5: i64 = -1
+    let resetw: i64 = -1
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = std.text.trim(lines[i])
+        if std.text.starts_with(line, "{") {
+            let tok = sum_keys_text(line, token_keys)
+            if tok > 0.0 {
+                let ts_o = find_any_text(line, ts_keys, 1)
+                let ts_raw = if ts_o.is_some() { norm_epoch(f64_or(ts_o, now_sec.to_f64()).to_i64()) } else { now_sec }
+                let ts = if ts_raw > now_sec { now_sec } else { ts_raw }
+                let age = now_sec - ts
+                if age <= WINDOW_5H_SEC {
+                    sum5 = sum5 + tok.to_i64()
+                    let r = ts + WINDOW_5H_SEC - now_sec
+                    if r >= 0 && (reset5 < 0 || r < reset5) { reset5 = r }
+                }
+                if age <= WINDOW_WEEK_SEC {
+                    sumw = sumw + tok.to_i64()
+                    let r = ts + WINDOW_WEEK_SEC - now_sec
+                    if r >= 0 && (resetw < 0 || r < resetw) { resetw = r }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if sum5 <= 0 && sumw <= 0 { return Option.None }
+    Option.Some(AccountUsage {
+        provider: PROVIDER_CLAUDE,
+        label: provider_label(PROVIDER_CLAUDE),
+        window_5h_pct: pct_from_tokens(sum5, limit_5h_tokens),
+        window_week_pct: pct_from_tokens(sumw, limit_week_tokens),
+        reset_5h_min: minutes_from_seconds_f(reset5.to_f64()),
+        reset_week_min: minutes_from_seconds_f(resetw.to_f64()),
+        valid: true,
+    })
+}
+
+// ---- Parser 2: Codex local usage JSON -----------------------------------------------
+
+fn codex_generic_pct(src: str) -> i32 {
+    let gd: [str] = ["used_percent", "used_percentage", "used_pct", "usage_percent"]
+    let gr: [str] = ["utilization"]
+    let d = find_any_text(src, gd, 2)
+    if d.is_some() { return pct_direct_val(f64_or(d, 0.0)) }
+    let r = find_any_text(src, gr, 2)
+    if r.is_some() { return pct_ratio_val(f64_or(r, 0.0)) }
+    -1
+}
+
+fn codex_credits_pct(src: str) -> i32 {
+    let credit_c: [str] = ["credits", "credit", "credits_balance", "quota"]
+    let rem_k: [str] = ["remaining", "balance", "available", "left"]
+    let tot_k: [str] = ["total", "limit", "included", "max", "amount", "granted"]
+    let rem = find_in_text(src, credit_c, rem_k, 2)
+    let tot = find_in_text(src, credit_c, tot_k, 2)
+    if rem.is_some() && tot.is_some() {
+        let tv = f64_or(tot, 0.0)
+        if tv > 0.0 {
+            let rv = f64_or(rem, 0.0)
+            return pct_ratio_unit(1.0 - rv / tv)
+        }
+    }
+    let rem_flat_k: [str] = ["credits_remaining", "credit_remaining", "remaining_credits"]
+    let tot_flat_k: [str] = ["credits_total", "credit_total", "total_credits"]
+    let rf = find_any_text(src, rem_flat_k, 2)
+    let tf = find_any_text(src, tot_flat_k, 2)
+    if rf.is_some() && tf.is_some() {
+        let tv = f64_or(tf, 0.0)
+        if tv > 0.0 {
+            let rv = f64_or(rf, 0.0)
+            return pct_ratio_unit(1.0 - rv / tv)
+        }
+    }
+    -1
+}
+
+pub fn parse_codex_usage(src: str, now_sec: i64) -> Option<AccountUsage> {
+    let primary_c: [str] = ["primary", "primary_window", "session", "five_hour", "5h", "hourly"]
+    let secondary_c: [str] = ["secondary", "secondary_window", "week", "weekly", "seven_day", "7d"]
+    let p5_flat_d: [str] = ["five_hour_used_percentage", "five_hour_used_percent", "session_used_percentage"]
+    let p5_flat_r: [str] = ["five_hour_utilization", "session_utilization"]
+    let pw_flat_d: [str] = ["seven_day_used_percentage", "seven_day_used_percent", "weekly_used_percentage", "weekly_used_percent"]
+    let pw_flat_r: [str] = ["seven_day_utilization", "weekly_utilization"]
+    let p5_flat_s: [str] = ["five_hour_resets_in_seconds", "session_resets_in_seconds", "resets_in_seconds"]
+    let p5_flat_m: [str] = ["five_hour_resets_in_minutes", "session_resets_in_minutes", "resets_in_minutes"]
+    let p5_flat_e: [str] = ["five_hour_resets_at", "session_resets_at", "resets_at"]
+    let pw_flat_s: [str] = ["seven_day_resets_in_seconds", "weekly_resets_in_seconds"]
+    let pw_flat_m: [str] = ["seven_day_resets_in_minutes", "weekly_resets_in_minutes"]
+    let pw_flat_e: [str] = ["seven_day_resets_at", "weekly_resets_at", "week_resets_at"]
+
+    let p5 = pct_in_sub(src, primary_c, p5_flat_d, p5_flat_r)
+    let pw = pct_in_sub(src, secondary_c, pw_flat_d, pw_flat_r)
+    if p5 < 0 && pw < 0 {
+        let g = codex_generic_pct(src)
+        if g >= 0 {
+            p5 = g
+        } else {
+            let c = codex_credits_pct(src)
+            if c >= 0 { p5 = c }
+        }
+    }
+    if p5 < 0 && pw < 0 { return Option.None }
+    let r5 = reset_min_lookup(src, primary_c, p5_flat_s, p5_flat_m, p5_flat_e, now_sec)
+    let rw = reset_min_lookup(src, secondary_c, pw_flat_s, pw_flat_m, pw_flat_e, now_sec)
+    Option.Some(AccountUsage {
+        provider: PROVIDER_CODEX,
+        label: provider_label(PROVIDER_CODEX),
+        window_5h_pct: if p5 < 0 { 0 } else { p5 },
+        window_week_pct: if pw < 0 { 0 } else { pw },
+        reset_5h_min: r5,
+        reset_week_min: rw,
+        valid: true,
+    })
+}
+
+// ---- Parser 3: T3 Code usage / state JSON (best-effort generic) ---------------------
+
+pub fn parse_t3_usage(src: str, now_sec: i64) -> Option<AccountUsage> {
+    let five_c: [str] = ["five_hour", "5h", "session", "primary", "short", "hourly", "window_5h", "usage_5h", "usage", "limits", "quota", "tokens", "window"]
+    let week_c: [str] = ["seven_day", "7d", "week", "weekly", "secondary", "long", "window_week", "usage_week"]
+    let five_flat_d: [str] = ["five_hour_used_percentage", "five_hour_used_percent", "session_used_percentage", "used_percentage", "used_percent", "usage_percent"]
+    let five_flat_r: [str] = ["five_hour_utilization", "session_utilization", "utilization"]
+    let week_flat_d: [str] = ["seven_day_used_percentage", "seven_day_used_percent", "weekly_used_percentage", "weekly_used_percent", "week_used_percentage"]
+    let week_flat_r: [str] = ["seven_day_utilization", "weekly_utilization", "week_utilization"]
+    let five_flat_s: [str] = ["five_hour_resets_in_seconds", "session_resets_in_seconds", "resets_in_seconds", "reset_in_seconds"]
+    let five_flat_m: [str] = ["five_hour_resets_in_minutes", "session_resets_in_minutes", "resets_in_minutes", "reset_in_minutes"]
+    let five_flat_e: [str] = ["five_hour_resets_at", "session_resets_at", "resets_at", "reset_at"]
+    let week_flat_s: [str] = ["seven_day_resets_in_seconds", "weekly_resets_in_seconds"]
+    let week_flat_m: [str] = ["seven_day_resets_in_minutes", "weekly_resets_in_minutes"]
+    let week_flat_e: [str] = ["seven_day_resets_at", "weekly_resets_at", "week_resets_at"]
+
+    let p5 = pct_in_sub(src, five_c, five_flat_d, five_flat_r)
+    if p5 < 0 {
+        let r = ratio_pct_in(src, five_c)
+        if r >= 0 {
+            p5 = r
+        } else {
+            let u_keys: [str] = ["tokens_used", "used_tokens", "used"]
+            let l_keys: [str] = ["token_limit", "limit_tokens", "max_tokens", "limit"]
+            p5 = ratio_pct_flat(src, u_keys, l_keys)
+        }
+    }
+    let pw = pct_in_sub(src, week_c, week_flat_d, week_flat_r)
+    if pw < 0 {
+        let r = ratio_pct_in(src, week_c)
+        if r >= 0 { pw = r }
+    }
+    if p5 < 0 && pw < 0 { return Option.None }
+    let r5 = reset_min_lookup(src, five_c, five_flat_s, five_flat_m, five_flat_e, now_sec)
+    let rw = reset_min_lookup(src, week_c, week_flat_s, week_flat_m, week_flat_e, now_sec)
+    Option.Some(AccountUsage {
+        provider: PROVIDER_T3,
+        label: provider_label(PROVIDER_T3),
+        window_5h_pct: if p5 < 0 { 0 } else { p5 },
+        window_week_pct: if pw < 0 { 0 } else { pw },
+        reset_5h_min: r5,
+        reset_week_min: rw,
+        valid: true,
+    })
+}
+
+// Dispatch by provider. Claude tries the statusline shape first, then the JSONL
+// transcript fallback with the rough default token budgets.
+pub fn parse_for_provider(provider: i32, src: str, now_sec: i64) -> Option<AccountUsage> {
+    if std.text.len(std.text.trim(src)) == 0 { return Option.None }
+    if provider == PROVIDER_CLAUDE {
+        let st = parse_claude_statusline(src, now_sec)
+        if st.is_some() { return st }
+        return parse_claude_transcript(src, now_sec, DEFAULT_5H_TOKEN_LIMIT, DEFAULT_WEEK_TOKEN_LIMIT)
+    }
+    if provider == PROVIDER_CODEX { return parse_codex_usage(src, now_sec) }
+    if provider == PROVIDER_T3 { return parse_t3_usage(src, now_sec) }
+    Option.None
+}
+
+// ---- Local file path candidates -----------------------------------------------------
+
+fn add_path(mut out: Vec<str>, p: str) {
+    if p == "" { return }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == p { return }
+        i = i + 1
+    }
+    out.push(p.clone())
+}
+
+fn path_join(dir: str, name: str) -> str {
+    if dir == "" { return "" }
+    if std.text.ends_with(dir, "\\") || std.text.ends_with(dir, "/") { return "$dir$name" }
+    "$dir\\$name"
+}
+
+// Pure candidate-path builder (home / appdata / localappdata / codex_home supplied).
+pub fn path_candidates(provider: i32, home: str, appdata: str, localappdata: str, codex_home: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if provider == PROVIDER_CLAUDE {
+        add_path(mut out, path_join(home, ".claude\\stats-cache.json"))
+        add_path(mut out, path_join(home, ".claude\\usage-cache.json"))
+        add_path(mut out, path_join(home, ".claude\\usage.json"))
+        add_path(mut out, path_join(home, ".claude\\rate-limits.json"))
+        add_path(mut out, path_join(home, ".claude\\statusline-usage.json"))
+        add_path(mut out, path_join(appdata, "Tidebar\\statusline-usage.json"))
+        add_path(mut out, path_join(appdata, "Claude\\usage.json"))
+        add_path(mut out, path_join(appdata, "Claude\\stats-cache.json"))
+    } else if provider == PROVIDER_CODEX {
+        let cx = if codex_home != "" { codex_home } else { path_join(home, ".codex") }
+        add_path(mut out, path_join(cx, "usage.json"))
+        add_path(mut out, path_join(cx, "usage-cache.json"))
+        add_path(mut out, path_join(cx, "rate-limits.json"))
+        add_path(mut out, path_join(cx, "state.json"))
+    } else if provider == PROVIDER_T3 {
+        add_path(mut out, path_join(appdata, "T3 Code\\usage.json"))
+        add_path(mut out, path_join(appdata, "T3 Code\\state.json"))
+        add_path(mut out, path_join(appdata, "T3Code\\usage.json"))
+        add_path(mut out, path_join(localappdata, "T3 Code\\usage.json"))
+        add_path(mut out, path_join(localappdata, "t3code\\usage.json"))
+        add_path(mut out, path_join(home, ".t3code\\usage.json"))
+        add_path(mut out, path_join(home, ".t3code\\state.json"))
+        add_path(mut out, path_join(home, ".t3-code\\usage.json"))
+        add_path(mut out, path_join(home, ".config\\t3code\\usage.json"))
+    }
+    out
+}
+
+fn env_value(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    let h = env_value("USERPROFILE")
+    if h == "" { h = env_value("HOME") }
+    h
+}
+
+pub fn candidate_paths(provider: i32) -> Vec<str> needs { std.sys.Env } {
+    path_candidates(provider, home_dir(), env_value("APPDATA"), env_value("LOCALAPPDATA"), env_value("CODEX_HOME"))
+}
+
+// Thin file reader: "" when the file is absent or unreadable.
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    if path == "" { return "" }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+// Walks the candidate list for `provider`, parsing the first file that yields usage.
+pub fn load_local(provider: i32, now_sec: i64) -> Option<AccountUsage> needs { std.sys.Env, std.sys.Fs } {
+    let paths = candidate_paths(provider)
+    let i: u64 = 0
+    while i < paths.len() {
+        let text = read_text_or_empty(paths[i])
+        if text != "" {
+            let parsed = parse_for_provider(provider, text, now_sec)
+            if parsed.is_some() { return parsed }
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+// ---- F-02: forecast ("按当前速度撑不撑得住") -----------------------------------------
+
+// Elapsed minutes of a window from its total length and minutes remaining until reset.
+pub fn elapsed_minutes(window_total_min: i32, reset_in_min: i32) -> i32 {
+    if window_total_min <= 0 || reset_in_min < 0 { return 0 }
+    let e = window_total_min - reset_in_min
+    if e < 0 { return 0 }
+    if e > window_total_min { return window_total_min }
+    e
+}
+
+// Project the current burn rate (pct / elapsed) to the end of the window.
+// 3 exhausted (pct >= 100), 2 will exhaust (projected >= 100),
+// 1 tight (projected >= 85), 0 ok. Unknown/zero burn or an ending window is 0.
+pub fn forecast(pct: i32, window_total_min: i32, elapsed_min: i32) -> i32 {
+    if pct >= 100 { return FORECAST_EXHAUSTED }
+    if pct <= 0 || window_total_min <= 0 || elapsed_min <= 0 { return FORECAST_OK }
+    let elapsed = if elapsed_min > window_total_min { window_total_min } else { elapsed_min }
+    if elapsed >= window_total_min { return FORECAST_OK }
+    let remaining: i64 = (window_total_min - elapsed).to_i64()
+    let p: i64 = pct.to_i64()
+    let el: i64 = elapsed.to_i64()
+    let projected: i64 = p + (p * remaining) / el
+    if projected >= 100 { return FORECAST_WILL_EXHAUST }
+    if projected >= FORECAST_TIGHT_PROJECTED_PCT.to_i64() { return FORECAST_TIGHT }
+    FORECAST_OK
+}
+
+pub fn forecast_label(status: i32) -> str {
+    if status == FORECAST_EXHAUSTED { "已用尽" }
+    else if status == FORECAST_WILL_EXHAUST { "撑不到重置" }
+    else if status == FORECAST_TIGHT { "有点紧" }
+    else { "撑得住" }
+}
+
+// ---- F-02: ring helpers --------------------------------------------------------------
+
+pub fn remaining_pct(used_pct: i32) -> i32 {
+    100 - clamp_i32(used_pct, 0, 100)
+}
+
+// Remaining pct -> ring arc sweep in permille (1000 = full circle, 0 = empty).
+pub fn ring_sweep_permille(remaining: i32) -> i32 {
+    clamp_i32(remaining, 0, 100) * 10
+}
+
+pub fn ring_sweep_for_used(used_pct: i32) -> i32 {
+    ring_sweep_permille(remaining_pct(used_pct))
+}
+
+// Remaining pct of the tighter of the account's two windows (drives the bar ring).
+pub fn tightest_remaining(u: AccountUsage) -> i32 {
+    let a = remaining_pct(u.window_5h_pct)
+    let b = remaining_pct(u.window_week_pct)
+    if a < b { a } else { b }
+}
+
+// 0 normal, 1 warn (remaining <= warn_at), 2 danger (remaining <= danger_at).
+pub fn severity_with(remaining: i32, warn_at: i32, danger_at: i32) -> i32 {
+    if remaining <= danger_at { return 2 }
+    if remaining <= warn_at { return 1 }
+    0
+}
+
+pub fn severity(remaining: i32) -> i32 {
+    severity_with(remaining, DEFAULT_WARN_REMAINING, DEFAULT_DANGER_REMAINING)
+}
+
+pub fn severity_color(sev: i32, normal: u32, warn: u32, danger: u32) -> u32 {
+    if sev >= 2 { danger } else if sev == 1 { warn } else { normal }
+}
+
+// 0xRRGGBB ring color by remaining pct: <= 5 danger, <= 15 warn, else normal.
+pub fn ring_color(remaining: i32, normal: u32, warn: u32, danger: u32) -> u32 {
+    severity_color(severity(remaining), normal, warn, danger)
+}
+
+pub fn severity_label(sev: i32) -> str {
+    if sev >= 2 { "告急" } else if sev == 1 { "偏低" } else { "正常" }
+}
+
+// ---- F-02: reset formatters ----------------------------------------------------------
+
+// "reset in 2h 15m", "reset in 45m", "reset in <1m"; "" when unknown (< 0).
+pub fn format_reset_in(minutes: i32) -> str {
+    if minutes < 0 { return "" }
+    if minutes < 1 { return "reset in <1m" }
+    if minutes < 60 { return "reset in ${minutes}m" }
+    let h = minutes / 60
+    let m = minutes - h * 60
+    if m == 0 { return "reset in ${h}h" }
+    "reset in ${h}h ${m}m"
+}
+
+// "2 小时 15 分钟后重置", "45 分钟后重置", "即将重置"; "" when unknown (< 0).
+pub fn format_reset_zh(minutes: i32) -> str {
+    if minutes < 0 { return "" }
+    if minutes < 1 { return "即将重置" }
+    if minutes < 60 { return "${minutes} 分钟后重置" }
+    let h = minutes / 60
+    let m = minutes - h * 60
+    if m == 0 { return "${h} 小时后重置" }
+    "${h} 小时 ${m} 分钟后重置"
+}
+
+// ---- F-02: change detection ----------------------------------------------------------
+
+// A reset countdown ticking down by <= 1 minute is not a change; unknown (-1) vs
+// known or a jump > 1 minute is.
+fn reset_changed(a_min: i32, b_min: i32) -> bool {
+    if a_min == b_min { return false }
+    if a_min < 0 || b_min < 0 { return true }
+    let d = a_min - b_min
+    let ad = if d < 0 { 0 - d } else { d }
+    ad > 1
+}
+
+// True when the account's visual state should refresh (pct, label/provider, validity,
+// or a meaningful reset-time change while ignoring 1-minute countdown ticks).
+pub fn changed(a: AccountUsage, b: AccountUsage) -> bool {
+    if a.valid != b.valid { return true }
+    if a.provider != b.provider { return true }
+    if a.label != b.label { return true }
+    if a.window_5h_pct != b.window_5h_pct { return true }
+    if a.window_week_pct != b.window_week_pct { return true }
+    if reset_changed(a.reset_5h_min, b.reset_5h_min) { return true }
+    if reset_changed(a.reset_week_min, b.reset_week_min) { return true }
+    false
+}
+
+// ---- Test helpers --------------------------------------------------------------------
+
+fn or_dummy(move o: Option<AccountUsage>) -> AccountUsage {
+    match o {
+        .Some(u) => u,
+        .None => AccountUsage {
+            provider: -1,
+            label: "",
+            window_5h_pct: 0,
+            window_week_pct: 0,
+            reset_5h_min: -1,
+            reset_week_min: -1,
+            valid: false,
+        },
+    }
+}
+
+// ---- Tests ---------------------------------------------------------------------------
+
+test "statusline parses used_percentage and unix reset epochs" {
+    let src = r#"{
+      "hook_event_name": "Status",
+      "session_id": "abc",
+      "model": {"id": "claude-opus-4-1", "display_name": "Opus"},
+      "cost": {"total_cost_usd": 0.42},
+      "rate_limits": {
+        "five_hour": {"used_percentage": 23.4, "resets_at": 1738425600},
+        "seven_day": {"used_percentage": 41.2, "resets_at": 1738857600}
+      }
+    }"#
+    let u = or_dummy(parse_claude_statusline(src, 1738422000))
+    assert u.valid
+    assert u.provider == PROVIDER_CLAUDE
+    assert u.label == "Claude Code"
+    assert u.window_5h_pct == 23
+    assert u.window_week_pct == 41
+    assert u.reset_5h_min == 60
+    assert u.reset_week_min == 7260
+}
+
+test "statusline supports utilization ratios, ISO resets and offset zones" {
+    let src = r#"{
+      "rate_limits": {
+        "five_hour": {"utilization": 0.42, "resets_at": "2026-12-28T18:30:00+08:00"},
+        "seven_day": {"utilization": 37.5, "resets_at": "2026-12-31T00:00:00Z"}
+      }
+    }"#
+    let u = or_dummy(parse_claude_statusline(src, 1798446600))
+    assert u.valid
+    assert u.window_5h_pct == 42
+    assert u.window_week_pct == 38
+    assert u.reset_5h_min == 120
+    assert u.reset_week_min == 3810
+}
+
+test "statusline parses flat prefixed keys and weekly ratio" {
+    let src = r#"{"five_hour_used_percentage": 12, "five_hour_resets_at": 1738425600, "weekly_utilization": 0.5, "weekly_resets_at": 1738857600}"#
+    let u = or_dummy(parse_claude_statusline(src, 1738422000))
+    assert u.window_5h_pct == 12
+    assert u.window_week_pct == 50
+    assert u.reset_5h_min == 60
+    assert u.reset_week_min == 7260
+}
+
+test "statusline round half up and rejects malformed or unrelated json" {
+    let src = r#"{"rate_limits": {"five_hour": {"used_percentage": 23.5, "resets_in_seconds": 3599}}}"#
+    let u = or_dummy(parse_claude_statusline(src, 1000))
+    assert u.window_5h_pct == 24
+    assert u.window_week_pct == 0
+    assert u.reset_5h_min == 60
+    assert u.reset_week_min == -1
+    assert parse_claude_statusline("not json at all", 0) is .None
+    assert parse_claude_statusline("", 0) is .None
+    assert parse_claude_statusline("{\"rate_limits\":", 0) is .None
+    assert parse_claude_statusline("{\"unrelated\": true}", 0) is .None
+    assert parse_claude_statusline("[1, 2, 3]", 0) is .None
+    assert parse_claude_statusline("{\"rate_limits\": {\"five_hour\": {\"used_percentage\": null}}}", 0) is .None
+}
+
+test "nested objects and arrays before the match are traversed" {
+    let a = r#"{"a": {"b": 2}, "rate_limits": {"five_hour": {"used_percentage": 7}}}"#
+    let ua = or_dummy(parse_claude_statusline(a, 0))
+    assert ua.valid && ua.window_5h_pct == 7
+    let b = r#"{"list": [{"x": 1}, {"five_hour": {"used_percentage": 60}}, {"five_hour": {"used_percentage": 9}}]}"#
+    let ub = or_dummy(parse_claude_statusline(b, 0))
+    assert ub.valid && ub.window_5h_pct == 60
+    let c = r#"{"outer": {"five_hour": {"other": 1}}, "rate_limits": {"five_hour": {"used_percentage": 33}}}"#
+    let uc = or_dummy(parse_claude_statusline(c, 0))
+    assert uc.valid && uc.window_5h_pct == 33
+}
+
+test "iso and epoch text parsing" {
+    assert epoch_from_iso("1970-01-01T00:00:00Z") == Option.Some(0)
+    assert epoch_from_iso("2026-12-28T08:00:00Z") == Option.Some(1798444800)
+    assert epoch_from_iso("2026-12-28T08:00:00.000Z") == Option.Some(1798444800)
+    assert epoch_from_iso("2026-12-28 08:00:00") == Option.Some(1798444800)
+    assert epoch_from_iso("2026-12-28T18:30:00+08:00") == Option.Some(1798453800)
+    assert epoch_from_iso("2026-12-28T18:30:00+0800") == Option.Some(1798453800)
+    assert epoch_from_iso("2026-12-28T05:30:00-05:00") == Option.Some(1798453800)
+    assert epoch_from_iso("2026-12-28") is .None
+    assert epoch_from_iso("2026-13-01T00:00:00Z") is .None
+    assert epoch_from_iso("2026-02-30T00:00:00Z") is .None
+    assert epoch_from_iso("garbage") is .None
+    assert epoch_from_text("1738425600") == Option.Some(1738425600)
+    assert epoch_from_text(" 1738425600 ") == Option.Some(1738425600)
+    assert epoch_from_text("1738425600.0") == Option.Some(1738425600)
+    assert epoch_from_text("1738425600000") == Option.Some(1738425600)
+    assert epoch_from_text("2026-12-28T08:00:00Z") == Option.Some(1798444800)
+    assert epoch_from_text("nope") is .None
+}
+
+test "transcript jsonl sums tokens inside the 5h and weekly windows" {
+    let src = r#"{"type":"assistant","message":{"usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":500}},"timestamp":"2026-12-28T08:00:00Z"}
+{"type":"assistant","message":{"usage":{"input_tokens":4000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"timestamp":"2026-12-26T08:00:00Z"}
+{"type":"assistant","message":{"usage":{"input_tokens":9000,"output_tokens":1000}},"timestamp":"2026-12-10T08:00:00Z"}
+not json line
+{"type":"user","message":{"role":"user","content":"hi"},"timestamp":"2026-12-28T07:00:00Z"}"#
+    let u = or_dummy(parse_claude_transcript(src, 1798446600, 40000, 60000))
+    assert u.valid
+    assert u.provider == PROVIDER_CLAUDE
+    assert u.window_5h_pct == 10     // 4000 / 40000
+    assert u.window_week_pct == 15   // 9000 / 60000
+    assert u.reset_5h_min == 270     // 08:00 + 5h - 08:30
+    assert u.reset_week_min == 7170  // 12-26 08:00 + 7d - now
+}
+
+test "transcript ignores junk and missing timestamps count as now" {
+    assert parse_claude_transcript("garbage\n{}\n", 1000, 1000, 1000) is .None
+    let src = r#"{"message":{"usage":{"input_tokens":250,"output_tokens":250}}}"#
+    let u = or_dummy(parse_claude_transcript(src, 5000, 1000, 2000))
+    assert u.window_5h_pct == 50
+    assert u.window_week_pct == 25
+    assert u.reset_5h_min == 300
+    assert u.reset_week_min == 10080
+}
+
+test "codex rollout sample parses primary and secondary windows" {
+    let src = r#"{"timestamp":"2026-12-28T08:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000}},"rate_limits":{"limit_id":"codex","primary":{"used_percent":24.0,"window_minutes":300,"resets_in_seconds":3600},"secondary":{"used_percent":8.0,"window_minutes":10080,"resets_in_seconds":54000},"credits":{"has_credits":true,"unlimited":false,"balance":"12.5"},"plan_type":"plus"}}}"#
+    let u = or_dummy(parse_codex_usage(src, 1798446600))
+    assert u.valid
+    assert u.provider == PROVIDER_CODEX
+    assert u.label == "Codex"
+    assert u.window_5h_pct == 24
+    assert u.window_week_pct == 8
+    assert u.reset_5h_min == 60
+    assert u.reset_week_min == 900
+}
+
+test "codex credits remaining fallback with numeric strings" {
+    let src = r#"{"credits":{"remaining":"7.5","total":"10"},"usage":{"primary":{"resets_at":1738425600}}}"#
+    let u = or_dummy(parse_codex_usage(src, 1738422000))
+    assert u.valid
+    assert u.window_5h_pct == 25
+    assert u.window_week_pct == 0
+    assert u.reset_5h_min == 60
+    assert u.reset_week_min == -1
+    let flat = r#"{"credits_remaining": 2, "credits_total": 8}"#
+    let uf = or_dummy(parse_codex_usage(flat, 0))
+    assert uf.window_5h_pct == 75
+}
+
+test "codex alternative percent keys and mixed reset formats" {
+    let src = r#"{"rate_limits":{"primary":{"used_percentage":12,"resets_at":"2026-12-28T10:30:00Z"},"secondary":{"used_percentage":55.5,"resets_at":1798675200}}}"#
+    let u = or_dummy(parse_codex_usage(src, 1798446600))
+    assert u.window_5h_pct == 12
+    assert u.window_week_pct == 56
+    assert u.reset_5h_min == 120
+    assert u.reset_week_min == 3810
+    assert parse_codex_usage("not json", 0) is .None
+    assert parse_codex_usage("{}", 0) is .None
+    assert parse_codex_usage(r#"{"rate_limits":{"primary":{"used_percent":1.5},"secondary":{"used_percent":0.6}}}"#, 0).is_some()
+    let small = or_dummy(parse_codex_usage(r#"{"rate_limits":{"primary":{"used_percent":1.5},"secondary":{"used_percent":0.6}}}"#, 0))
+    assert small.window_5h_pct == 2
+    assert small.window_week_pct == 1
+}
+
+test "t3 code token used over limit and epoch reset" {
+    let src = r#"{"account":"work","usage":{"tokens_used":650000,"token_limit":1000000,"resets_in_seconds":7200}}"#
+    let u = or_dummy(parse_t3_usage(src, 1738422000))
+    assert u.valid
+    assert u.provider == PROVIDER_T3
+    assert u.label == "T3 Code"
+    assert u.window_5h_pct == 65
+    assert u.window_week_pct == 0
+    assert u.reset_5h_min == 120
+    assert u.reset_week_min == -1
+}
+
+test "t3 code direct percent keys inside account list and bare used/limit" {
+    let src = r#"{"accounts":[{"name":"work","usage":{"used_percent":33.3,"resets_at":1738425600}},{"name":"personal","usage":{"used_percent":5.0}}]}"#
+    let u = or_dummy(parse_t3_usage(src, 1738422000))
+    assert u.window_5h_pct == 33
+    assert u.reset_5h_min == 60
+    let bare = r#"{"used": 30, "limit": 120, "tokens_used": 30, "tokens_limit": 120, "token_limit": 120}"#
+    let ub = or_dummy(parse_t3_usage(bare, 0))
+    assert ub.window_5h_pct == 25
+    assert ub.window_week_pct == 0
+    assert parse_t3_usage(r#"{"accounts":[]}"#, 0) is .None
+    assert parse_t3_usage("[]", 0) is .None
+}
+
+test "with_label and usage_from_tokens" {
+    let u = usage_from_tokens(PROVIDER_CODEX, 500, 1000, 3000, 4000, 45, 600)
+    assert u.provider == PROVIDER_CODEX
+    assert u.label == "Codex"
+    assert u.window_5h_pct == 50
+    assert u.window_week_pct == 75
+    assert u.reset_5h_min == 45
+    assert u.reset_week_min == 600
+    assert u.valid
+    let l = with_label(u, "work@example.com")
+    assert l.label == "work@example.com"
+    assert l.provider == PROVIDER_CODEX
+    assert l.window_5h_pct == 50
+    assert l.window_week_pct == 75
+    assert l.reset_5h_min == 45
+    assert l.valid
+}
+
+test "pct_from_tokens rounds and clamps" {
+    assert pct_from_tokens(0, 1000) == 0
+    assert pct_from_tokens(500, 1000) == 50
+    assert pct_from_tokens(1, 3) == 33
+    assert pct_from_tokens(2, 3) == 67
+    assert pct_from_tokens(2000, 1000) == 100
+    assert pct_from_tokens(1000, 1000) == 100
+    assert pct_from_tokens(100, 0) == 0
+    assert pct_from_tokens(100, -5) == 0
+    assert pct_from_tokens(-10, 1000) == 0
+    assert pct_from_tokens(1, 1000) == 0
+}
+
+test "forecast statuses cover ok tight exhaust and exhausted" {
+    // 20% used after 100/300 min: projected end 60% -> ok.
+    assert forecast(20, 300, 100) == FORECAST_OK
+    // 60% used after 200/300 min: projected end 90% -> tight.
+    assert forecast(60, 300, 200) == FORECAST_TIGHT
+    // 80% used after 200/300 min: projected end 120% -> will exhaust.
+    assert forecast(80, 300, 200) == FORECAST_WILL_EXHAUST
+    // Already at/over the limit.
+    assert forecast(100, 300, 100) == FORECAST_EXHAUSTED
+    assert forecast(130, 300, 100) == FORECAST_EXHAUSTED
+    // Boundary: 50% after 150 min projects to exactly 100% at reset.
+    assert forecast(50, 300, 150) == FORECAST_WILL_EXHAUST
+    // No burn, no elapsed, unknown or already-ending window -> ok.
+    assert forecast(0, 300, 100) == FORECAST_OK
+    assert forecast(40, 300, 0) == FORECAST_OK
+    assert forecast(40, 0, 100) == FORECAST_OK
+    assert forecast(40, 300, 300) == FORECAST_OK
+    assert forecast(40, 300, 400) == FORECAST_OK
+    // Tight threshold boundary: 58 + 58*100/200 = 87 -> tight; 56 + 28 = 84 -> ok.
+    assert forecast(58, 300, 200) == FORECAST_TIGHT
+    assert forecast(56, 300, 200) == FORECAST_OK
+}
+
+test "forecast labels and elapsed helper" {
+    assert forecast_label(FORECAST_OK) == "撑得住"
+    assert forecast_label(FORECAST_TIGHT) == "有点紧"
+    assert forecast_label(FORECAST_WILL_EXHAUST) == "撑不到重置"
+    assert forecast_label(FORECAST_EXHAUSTED) == "已用尽"
+    assert elapsed_minutes(300, 120) == 180
+    assert elapsed_minutes(300, 300) == 0
+    assert elapsed_minutes(300, 0) == 300
+    assert elapsed_minutes(300, 500) == 0
+    assert elapsed_minutes(300, -1) == 0
+    assert elapsed_minutes(0, 60) == 0
+    assert WINDOW_WEEK_MIN == 10080
+    // 85% after 240/300 min projects to 106% -> will exhaust.
+    assert forecast(85, WINDOW_5H_MIN, elapsed_minutes(WINDOW_5H_MIN, 60)) == FORECAST_WILL_EXHAUST
+}
+
+test "ring remaining, sweep permille and tightest window" {
+    assert remaining_pct(0) == 100
+    assert remaining_pct(35) == 65
+    assert remaining_pct(100) == 0
+    assert remaining_pct(140) == 0
+    assert remaining_pct(-5) == 100
+    assert ring_sweep_permille(100) == 1000
+    assert ring_sweep_permille(65) == 650
+    assert ring_sweep_permille(0) == 0
+    assert ring_sweep_permille(150) == 1000
+    assert ring_sweep_permille(-3) == 0
+    assert RING_SWEEP_FULL == 1000
+    assert ring_sweep_for_used(0) == 1000
+    assert ring_sweep_for_used(20) == 800
+    assert ring_sweep_for_used(100) == 0
+    let u = usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 850, 1000, 10, 20)
+    assert u.window_5h_pct == 30
+    assert u.window_week_pct == 85
+    assert tightest_remaining(u) == 15
+    let v = usage_from_tokens(PROVIDER_CLAUDE, 900, 1000, 200, 1000, 10, 20)
+    assert tightest_remaining(v) == 10
+}
+
+test "severity thresholds and ring colors" {
+    assert severity(100) == 0
+    assert severity(16) == 0
+    assert severity(15) == 1
+    assert severity(6) == 1
+    assert severity(5) == 2
+    assert severity(0) == 2
+    assert severity(-4) == 2
+    assert severity_with(20, 25, 10) == 1
+    assert severity_with(10, 25, 10) == 2
+    assert severity_with(50, 25, 10) == 0
+    assert ring_color(50, 0x111111, 0x222222, 0x333333) == 0x111111
+    assert ring_color(15, 0x111111, 0x222222, 0x333333) == 0x222222
+    assert ring_color(5, 0x111111, 0x222222, 0x333333) == 0x333333
+    assert ring_color(0, 0x111111, 0x222222, 0x333333) == 0x333333
+    assert severity_color(0, 1, 2, 3) == 1
+    assert severity_color(1, 1, 2, 3) == 2
+    assert severity_color(2, 1, 2, 3) == 3
+    assert severity_label(0) == "正常"
+    assert severity_label(1) == "偏低"
+    assert severity_label(2) == "告急"
+}
+
+test "reset formatters english and chinese" {
+    assert format_reset_in(-1) == ""
+    assert format_reset_in(0) == "reset in <1m"
+    assert format_reset_in(45) == "reset in 45m"
+    assert format_reset_in(60) == "reset in 1h"
+    assert format_reset_in(135) == "reset in 2h 15m"
+    assert format_reset_in(7260) == "reset in 121h"
+    assert format_reset_zh(-1) == ""
+    assert format_reset_zh(0) == "即将重置"
+    assert format_reset_zh(45) == "45 分钟后重置"
+    assert format_reset_zh(120) == "2 小时后重置"
+    assert format_reset_zh(135) == "2 小时 15 分钟后重置"
+}
+
+test "changed ignores one minute countdown ticks and catches real changes" {
+    let base = usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, 60, 500)
+    assert !changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, 60, 500))
+    // Countdown ticks of one minute are not a change.
+    assert !changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, 59, 499))
+    // Two minutes or a new reset epoch is.
+    assert changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, 58, 500))
+    assert changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, 60, 540))
+    // Unknown vs known reset differs; two unknowns are equal.
+    assert changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, -1, 500))
+    assert !changed(usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, -1, 500), usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 400, 1000, -1, 500))
+    // pct, label, provider changes.
+    assert changed(base, usage_from_tokens(PROVIDER_CLAUDE, 310, 1000, 400, 1000, 60, 500))
+    assert changed(base, usage_from_tokens(PROVIDER_CLAUDE, 300, 1000, 420, 1000, 60, 500))
+    assert changed(base, with_label(base, "work@example.com"))
+    assert changed(base, usage_from_tokens(PROVIDER_CODEX, 300, 1000, 400, 1000, 60, 500))
+    // validity flip.
+    let invalid = or_dummy(Option.None)
+    assert changed(base, invalid)
+    assert !changed(invalid, invalid)
+}
+
+test "candidate path list per provider" {
+    let claude = path_candidates(PROVIDER_CLAUDE, "C:\\Users\\u", "C:\\Users\\u\\AppData\\Roaming", "C:\\Users\\u\\AppData\\Local", "")
+    assert claude.len() == 8
+    assert claude[0] == "C:\\Users\\u\\.claude\\stats-cache.json"
+    assert claude[4] == "C:\\Users\\u\\.claude\\statusline-usage.json"
+    assert claude[5] == "C:\\Users\\u\\AppData\\Roaming\\Tidebar\\statusline-usage.json"
+    assert claude[6] == "C:\\Users\\u\\AppData\\Roaming\\Claude\\usage.json"
+    let codex = path_candidates(PROVIDER_CODEX, "C:\\Users\\u", "C:\\Users\\u\\AppData\\Roaming", "", "")
+    assert codex.len() == 4
+    assert codex[0] == "C:\\Users\\u\\.codex\\usage.json"
+    assert codex[3] == "C:\\Users\\u\\.codex\\state.json"
+    let codex2 = path_candidates(PROVIDER_CODEX, "C:\\Users\\u", "", "", "D:\\codex-home")
+    assert codex2[0] == "D:\\codex-home\\usage.json"
+    let t3 = path_candidates(PROVIDER_T3, "C:\\Users\\u", "C:\\Users\\u\\AppData\\Roaming", "C:\\Users\\u\\AppData\\Local", "")
+    assert t3.len() == 9
+    assert t3[0] == "C:\\Users\\u\\AppData\\Roaming\\T3 Code\\usage.json"
+    assert t3[4] == "C:\\Users\\u\\AppData\\Local\\t3code\\usage.json"
+    assert t3[8] == "C:\\Users\\u\\.config\\t3code\\usage.json"
+    // Trailing separators are not doubled; empty env roots are skipped.
+    let trimmed = path_candidates(PROVIDER_CODEX, "C:\\Users\\u\\", "", "", "")
+    assert trimmed[0] == "C:\\Users\\u\\.codex\\usage.json"
+    let empty = path_candidates(PROVIDER_CLAUDE, "", "", "", "")
+    assert empty.len() == 0
+    let none = path_candidates(99, "C:\\Users\\u", "A", "L", "")
+    assert none.len() == 0
+}
+
+test "parse_for_provider dispatches per provider" {
+    let claude = r#"{"rate_limits":{"five_hour":{"used_percentage":10}}}"#
+    let uc = or_dummy(parse_for_provider(PROVIDER_CLAUDE, claude, 0))
+    assert uc.valid && uc.provider == PROVIDER_CLAUDE && uc.window_5h_pct == 10
+    let transcript = r#"{"message":{"usage":{"input_tokens":30000,"output_tokens":0}}}"#
+    let ut = or_dummy(parse_for_provider(PROVIDER_CLAUDE, transcript, 0))
+    assert ut.valid && ut.window_5h_pct == 2
+    let codex = r#"{"rate_limits":{"primary":{"used_percent":42},"secondary":{"used_percent":7}}}"#
+    let ux = or_dummy(parse_for_provider(PROVIDER_CODEX, codex, 0))
+    assert ux.valid && ux.provider == PROVIDER_CODEX && ux.window_5h_pct == 42 && ux.window_week_pct == 7
+    let t3 = r#"{"usage":{"tokens_used":50,"token_limit":200}}"#
+    let u3 = or_dummy(parse_for_provider(PROVIDER_T3, t3, 0))
+    assert u3.valid && u3.provider == PROVIDER_T3 && u3.window_5h_pct == 25
+    assert parse_for_provider(PROVIDER_CLAUDE, "   ", 0) is .None
+    assert parse_for_provider(77, claude, 0) is .None
+}

@@ -21,14 +21,14 @@ struct TbEventRing {
     int head = 0;
     int count = 0;
 
-    void push(int32_t kind, float x, float y, int32_t wheel = 0) {
+    void push(int32_t kind, float x, float y, int32_t wheel = 0, int32_t pad = 0) {
         if (count >= 256) {
             // Drop oldest when saturated so close/leave transitions never starve new input.
             head = (head + 1) % 256;
             --count;
         }
         int idx = (head + count) % 256;
-        slots[idx] = TbEvent{kind, x, y, wheel, 0};
+        slots[idx] = TbEvent{kind, x, y, wheel, pad};
         ++count;
     }
 

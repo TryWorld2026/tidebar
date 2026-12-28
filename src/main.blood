@@ -17,7 +17,9 @@ pub fn main() -> u8 {
     provide { tidebar.bridge.Win } {
         provide { std.sys.Host } {
             provide { std.mem.Arena } {
-                return run_app()
+                provide { tidebar.bridge_launcher.Native } {
+                    return run_app()
+                }
             }
         }
     }
@@ -109,6 +111,23 @@ priv fn net_label(kbs: i32) -> str {
     "${num_label(kbs / 1024)}M"
 }
 
+// B-01/B-02: open the selected search row — special links via ShellExecute, apps via launcher.
+priv fn sm_activate(sel: i32, res: Vec<tidebar.search.SearchResult>, rank: Vec<i32>, n_spec: i32)
+    needs { tidebar.bridge_launcher.Native, std.mem.Arena } {
+    if sel < n_spec {
+        let sr = tidebar.panel_start.special_at(res, sel)
+        if sr.kind == tidebar.search.KIND_URL || sr.kind == tidebar.search.KIND_PATH || sr.kind == tidebar.search.KIND_DEEPLINK {
+            let cp = std.ffi.CStr.from_str(sr.value) catch { std.Malformed {} => c"" }
+            let _ = tidebar.bridge_launcher.Native.open_target(cp.as_ptr(), cp.len())
+        }
+        return
+    }
+    let ri = sel - n_spec
+    if ri >= 0 && ri.to_u64() < rank.len() {
+        let _ = tidebar.bridge_launcher.Native.open(rank[ri.to_u64()])
+    }
+}
+
 priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr: tidebar.layout.Arrangement,
                    n: i32, mins: i32, date_num: i32, use_24h: bool,
                    hover_x: f32, hover_on: bool, pressed: i32,
@@ -119,7 +138,10 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
                    prev_card_hover: i32, prev_close_hover: i32, prev_tool_hover: i32, prev_press: i32,
                    bounce_idx: i32, bounce_dy: f32, flash_mask: i32,
                    ov_count: i32, ov_hover: i32, fo: tidebar.layout.OvFrame,
-                   sys_cpu: i32, sys_mem: i32, sys_disk: i32, sys_nd: i32, sys_nu: i32)
+                   sys_cpu: i32, sys_mem: i32, sys_disk: i32, sys_nd: i32, sys_nu: i32,
+                   pf: tidebar.layout.PanelFrame,
+                   panel_id: i32, sm_query: str, sm_res: Vec<tidebar.search.SearchResult>,
+                   sm_rank: Vec<i32>, sm_apps: Vec<str>, sm_sel: i32, sm_scroll: i32)
     needs { tidebar.bridge.Win, std.mem.Arena } {
     let cy = sp.pill_h * 0.5
     let px0 = f.ox
@@ -386,6 +408,15 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
         let bot = "↓ ${net_label(sys_nd)}  ↑ ${net_label(sys_nu)} · 磁盘 ${num_label(sys_disk)}G"
         draw_label(bot, ox, py0 + sp.pill_h - 23.0, arr.sys_w, 16.0, 10.0, p.dim, 1, 0)
     }
+
+    // Pop-up panel (surface 11): hairline rim + the active panel module's body.
+    if pf.active {
+        let pr = pf.rect
+        tidebar.bridge.Win.draw_round_stroke(pr.x + 0.75, pr.y + 0.75, pr.w - 1.5, pr.h - 1.5, 17.25, 1.2, p.faint)
+        if panel_id == 1 {
+            tidebar.panel_start.draw(pr.x, pr.y, p, sm_query, sm_res, sm_rank, sm_apps, sm_sel, sm_scroll)
+        }
+    }
 }
 
 priv fn accent_hash(c: tidebar.palette.Color) -> i32 {
@@ -524,7 +555,7 @@ priv fn accent_for(mode: i32, hex: i32) -> tidebar.palette.Color needs { tidebar
     }
 }
 
-priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs } {
+priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native } {
     let args = std.os.args()
 
     // ---- settings: load file first, then let CLI flags override (E-02) ----
@@ -699,6 +730,21 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     // A-05 overflow popup state: folded groups behind the "»" island.
     let ov_on = false
     let ov_hover: i32 = -1
+
+    // Pop-up panels (B-01 start menu, D-02 quick settings, F-05 settings window, ...):
+    // 0 = closed; surface 11 hosts the active panel and the window grows to fit it.
+    let panel_id: i32 = 0
+    let panel_w: f32 = 0.0
+    let panel_h: f32 = 0.0
+
+    // B-01/B-02 start menu state: query text, launcher index, ranked apps, selection/scroll.
+    let sm_scanned = false
+    let sm_query = ""
+    let sm_apps: Vec<str> = Vec.new()
+    let sm_res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let sm_rank: Vec<i32> = Vec.new()
+    let sm_sel: i32 = 0
+    let sm_scroll: i32 = 0
 
     // Bar body drag (X-02): press on pill background, clock or desktop button, then drag horizontally.
     let body_on = false
@@ -1227,6 +1273,67 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         // A-01: glass strength presets written straight to settings.json.
                         strength = if cmd == 260 { 0.35 } else if cmd == 261 { 0.48 } else if cmd == 262 { 0.64 } else if cmd == 263 { 0.80 } else { 0.92 }
                         persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                    } else if cmd == 280 {
+                        panel_id = 1
+                        panel_w = tidebar.panel_start.W
+                        panel_h = tidebar.panel_start.H
+                        prev_on = false
+                        ov_on = false
+                        sm_query = ""
+                        sm_sel = 0
+                        sm_scroll = 0
+                        if !sm_scanned {
+                            sm_scanned = true
+                            let cnt = tidebar.bridge_launcher.Native.scan()
+                            let bi: i32 = 0
+                            while bi < cnt {
+                                let nb = std.bytes.Bytes.zeroed(256)
+                                let bn = tidebar.bridge_launcher.Native.name(bi, mut nb)
+                                if bn > 0 {
+                                    sm_apps.push(std.text.from_utf8_lossy(nb.view_range(0, bn.to_u64())))
+                                }
+                                bi += 1
+                            }
+                        }
+                        let (r0, k0) = tidebar.panel_start.build(sm_query, sm_apps)
+                        sm_res = r0
+                        sm_rank = k0
+                        tidebar.bridge.Win.set_key_mode(1)
+                    } else if cmd == 281 {
+                        panel_id = 2
+                        panel_w = 392.0
+                        panel_h = 436.0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(0)
+                    } else if cmd == 282 {
+                        panel_id = 3
+                        panel_w = 440.0
+                        panel_h = 480.0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(1)
+                    } else if cmd == 283 {
+                        panel_id = 4
+                        panel_w = 364.0
+                        panel_h = 380.0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(0)
+                    } else if cmd == 284 {
+                        panel_id = 5
+                        panel_w = 700.0
+                        panel_h = 480.0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(0)
+                    } else if cmd == 285 {
+                        panel_id = 6
+                        panel_w = 560.0
+                        panel_h = 300.0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(0)
                     } else if cmd == 160 {
                         tidebar.bridge.Win.open_settings_folder()
                     } else if cmd == 161 {
@@ -1235,6 +1342,74 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     }
                 }
                 repaint = true
+            }
+            // ---- pop-up panels: Esc closes, a click outside the panel closes it ----
+            if panel_id != 0 {
+                let pf_ev = tidebar.layout.panel_frame(sp, arr, padx, pady, pos_flag, true, panel_w, panel_h, arr.bar_w * 0.5)
+                let in_panel = tidebar.layout.panel_hit(pf_ev, ev.x, ev.y)
+                let sm_nspec = tidebar.panel_start.special_count(sm_res)
+                let sm_total = tidebar.panel_start.total_rows(sm_nspec, sm_rank.len().to_i32())
+                let sm_close = false
+                if panel_id == 1 {
+                    if ev.kind == 9 {
+                        if ev.wheel >= 32 {
+                            sm_query = tidebar.panel_start.push_cp(mut sm_query, ev.wheel)
+                            let (r1, k1) = tidebar.panel_start.build(sm_query, sm_apps)
+                            sm_res = r1
+                            sm_rank = k1
+                            tidebar.panel_start.file_append(mut sm_res)
+                            sm_sel = 0
+                            sm_scroll = 0
+                            repaint = true
+                        }
+                    } else if ev.kind == 8 {
+                        let vk = ev.pad
+                        if vk == 8 {
+                            if std.text.len(sm_query) > 0 {
+                                sm_query = tidebar.panel_start.drop_last_cp(sm_query)
+                                let (r1, k1) = tidebar.panel_start.build(sm_query, sm_apps)
+                                sm_res = r1
+                                sm_rank = k1
+                                tidebar.panel_start.file_append(mut sm_res)
+                                sm_sel = 0
+                                sm_scroll = 0
+                                repaint = true
+                            }
+                        } else if vk == 38 || vk == 40 {
+                            let ns = tidebar.panel_start.move_sel(sm_sel, if vk == 38 { -1 } else { 1 }, sm_total, sm_scroll)
+                            sm_sel = ns
+                            sm_scroll = tidebar.panel_start.scroll_for(sm_sel, sm_scroll, sm_total)
+                            repaint = true
+                        } else if vk == 13 {
+                            if sm_total > 0 {
+                                sm_activate(sm_sel, sm_res, sm_rank, sm_nspec)
+                                sm_close = true
+                            }
+                        }
+                    } else if ev.kind == 1 && in_panel {
+                        let ri = tidebar.panel_start.row_at(pf_ev.rect.y, ev.y, sm_total, sm_scroll)
+                        if ri >= 0 {
+                            sm_sel = ri
+                            sm_activate(sm_sel, sm_res, sm_rank, sm_nspec)
+                            sm_close = true
+                        }
+                    } else if ev.kind == 5 && in_panel {
+                        sm_scroll = tidebar.panel_start.clamp_scroll(sm_scroll + (if ev.wheel < 0 { 1 } else { -1 }), sm_total)
+                        repaint = true
+                    }
+                }
+                if ev.kind == 8 && ev.pad == 27 {
+                    sm_close = true
+                } else if ev.kind == 2 && !in_panel {
+                    sm_close = true
+                } else if ev.kind == 1 && in_panel {
+                    repaint = true
+                }
+                if sm_close {
+                    panel_id = 0
+                    tidebar.bridge.Win.set_key_mode(0)
+                    repaint = true
+                }
             }
         }
 
@@ -1537,13 +1712,17 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         }
 
         // ---- window + surfaces ----
-        let ov_act_f = ov_on && ov_count > 0
+        let pf = tidebar.layout.panel_frame(sp, arr, padx, pady, pos_flag, panel_id != 0, panel_w, panel_h, arr.bar_w * 0.5)
+        let ov_act_f = ov_on && ov_count > 0 && !pf.active
         let ps_f = tidebar.layout.prev_spec(sp, if prev_count > 0 { prev_count } else { 1 })
         let slot_rx_f = if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x }
-        let f = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0 && !ov_act_f, prev_count, slot_rx_f)
+        let f = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0 && !ov_act_f && !pf.active, prev_count, slot_rx_f)
         let fo = tidebar.layout.ov_frame(sp, arr, padx, pady, pos_flag, ov_act_f, ov_count)
         let f_draw = if fo.active {
             tidebar.layout.PrevFrame { active: false, extra_h: fo.extra_h, win_w: fo.win_w, ox: fo.ox, pill_y: fo.pill_y,
+                grid_x: 0.0, grid_y: 0.0, grid_w: 0.0, grid_h: 0.0 }
+        } else if pf.active {
+            tidebar.layout.PrevFrame { active: false, extra_h: pf.extra_h, win_w: pf.win_w, ox: pf.ox, pill_y: pf.pill_y,
                 grid_x: 0.0, grid_y: 0.0, grid_w: 0.0, grid_h: 0.0 }
         } else {
             f
@@ -1562,6 +1741,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             tidebar.bridge.Win.set_surface(9, pr.x, pr.y, pr.w, pr.h, tidebar.layout.OV_RADIUS, 1)
         } else {
             tidebar.bridge.Win.set_surface(9, 0.0, 0.0, 0.0, 0.0, tidebar.layout.OV_RADIUS, 0)
+        }
+        if pf.active {
+            let prect = pf.rect
+            tidebar.bridge.Win.set_surface(11, prect.x, prect.y, prect.w, prect.h, 18.0, 1)
+        } else {
+            tidebar.bridge.Win.set_surface(11, 0.0, 0.0, 0.0, 0.0, 18.0, 0)
         }
         let si: i32 = 0
         while si < tidebar.layout.PREV_MAX {
@@ -1709,7 +1894,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             draw_frame(p, sp, arr, n_vis, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples,
                 f_draw, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_tool_hover, prev_press,
                 bounce_idx, bounce_dy, flash_mask, ov_count, ov_hover, fo,
-                sys_cpu_v, sys_mem_v, sys_disk_v, sys_nd_v, sys_nu_v)
+                sys_cpu_v, sys_mem_v, sys_disk_v, sys_nd_v, sys_nu_v, pf,
+                panel_id, sm_query, sm_res, sm_rank, sm_apps, sm_sel, sm_scroll)
             tidebar.bridge.Win.draw_end()
             repaint = animating
         }

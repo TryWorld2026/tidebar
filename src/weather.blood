@@ -1,0 +1,481 @@
+namespace tidebar.weather
+
+// PRD-ID: E-02
+// Pure weather-domain logic for the optional Open-Meteo island (default off):
+// WMO weather-code mapping, Open-Meteo JSON parsing, request URL building and
+// display helpers. No I/O here; networking lives in win/net_winhttp.cpp.
+
+// Required attribution for Open-Meteo data (CC BY 4.0), shown in the forecast panel / About.
+pub const ATTRIBUTION: str = "天气数据：Open-Meteo (CC BY 4.0)"
+// Default cache lifetime for weather data, in seconds (30 minutes).
+pub const CACHE_TTL_S: i64 = 1800
+
+// Current conditions. `code` is the WMO weather code from Open-Meteo.
+@derive(Copy) pub struct Current {
+    temp_c: f64
+    code: i32
+    wind_kmh: f64
+}
+
+// One daily forecast entry.
+@derive(Copy) pub struct Day {
+    tmax_c: f64
+    tmin_c: f64
+    code: i32
+}
+
+pub struct Forecast {
+    current: Current
+    days: Vec<Day>
+}
+
+// First geocoding hit for a city query. `name` / `country` are owned copies.
+pub struct Geo {
+    name: str
+    country: str
+    lat: f64
+    lon: f64
+}
+
+// ---------------------------------------------------------------------------
+// WMO weather code mapping
+
+// Icon ids: 0 sun, 1 partly, 2 cloud, 3 fog, 4 rain, 5 snow, 6 thunder, 7 wind.
+// Code 100 is a synthetic "windy" code for callers that promote high wind speeds;
+// unknown codes fall back to the cloud icon.
+pub fn icon_id(code: i32) -> i32 {
+    if code == 100 { return 7 }
+    match code {
+        0 => 0,
+        1 | 2 => 1,
+        3 => 2,
+        45 | 48 => 3,
+        51 | 53 | 55 | 56 | 57 | 61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 => 4,
+        71 | 73 | 75 | 77 | 85 | 86 => 5,
+        95 | 96 | 99 => 6,
+        _ => 2,
+    }
+}
+
+pub fn desc_zh(code: i32) -> str {
+    match code {
+        0 => "晴",
+        1 => "晴间多云",
+        2 => "多云",
+        3 => "阴",
+        45 => "雾",
+        48 => "冻雾",
+        51 => "小毛毛雨",
+        53 => "毛毛雨",
+        55 => "浓毛毛雨",
+        56 | 57 => "冻毛毛雨",
+        61 => "小雨",
+        63 => "中雨",
+        65 => "大雨",
+        66 | 67 => "冻雨",
+        71 => "小雪",
+        73 => "中雪",
+        75 => "大雪",
+        77 => "米雪",
+        80 => "小阵雨",
+        81 => "阵雨",
+        82 => "强阵雨",
+        85 | 86 => "阵雪",
+        95 => "雷暴",
+        96 | 99 => "雷暴伴冰雹",
+        100 => "大风",
+        _ => "未知",
+    }
+}
+
+pub fn desc_en(code: i32) -> str {
+    match code {
+        0 => "Clear",
+        1 => "Mainly clear",
+        2 => "Partly cloudy",
+        3 => "Overcast",
+        45 => "Fog",
+        48 => "Rime fog",
+        51 => "Light drizzle",
+        53 => "Drizzle",
+        55 => "Dense drizzle",
+        56 | 57 => "Freezing drizzle",
+        61 => "Light rain",
+        63 => "Rain",
+        65 => "Heavy rain",
+        66 | 67 => "Freezing rain",
+        71 => "Light snow",
+        73 => "Snow",
+        75 => "Heavy snow",
+        77 => "Snow grains",
+        80 => "Light showers",
+        81 => "Showers",
+        82 => "Violent showers",
+        85 | 86 => "Snow showers",
+        95 => "Thunderstorm",
+        96 | 99 => "Thunderstorm with hail",
+        100 => "Windy",
+        _ => "Unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open-Meteo JSON parsing
+// Accepts both the legacy `current_weather` shape and the newer
+// `current` + `daily` shape. Malformed or incomplete JSON yields Option.None.
+
+fn parse_current(root: std.json.Cursor) -> Current fails { std.json.Bad } {
+    match root.opt_field("current_weather")? {
+        .Some(cw) => Current {
+            temp_c: cw.field("temperature")?.as_f64()?,
+            code: cw.field("weathercode")?.as_f64()?.to_i32_sat(),
+            wind_kmh: cw.opt_f64("windspeed")? ?? 0.0,
+        },
+        .None => {
+            let cur = root.field("current")?
+            Current {
+                temp_c: cur.field("temperature_2m")?.as_f64()?,
+                code: cur.field("weather_code")?.as_f64()?.to_i32_sat(),
+                wind_kmh: cur.opt_f64("wind_speed_10m")? ?? 0.0,
+            }
+        },
+    }
+}
+
+fn parse_days(root: std.json.Cursor) -> Vec<Day> fails { std.json.Bad } {
+    let days: Vec<Day> = Vec.new()
+    let d_opt = root.opt_field("daily")?
+    if d_opt is .Some(d) {
+        let hi_opt = d.opt_field("temperature_2m_max")?
+        let lo_opt = d.opt_field("temperature_2m_min")?
+        let co_opt = d.opt_field("weather_code")?
+        if hi_opt is .Some(hi0) && lo_opt is .Some(lo0) && co_opt is .Some(co0) {
+            let hi = hi0
+            let lo = lo0
+            let co = co0
+            while true {
+                let h = hi.next_elem()?
+                let l = lo.next_elem()?
+                let c = co.next_elem()?
+                if h is .Some(he) && l is .Some(le) && c is .Some(ce) {
+                    days.push(Day {
+                        tmax_c: he.as_f64()?,
+                        tmin_c: le.as_f64()?,
+                        code: ce.as_f64()?.to_i32_sat(),
+                    })
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    days
+}
+
+fn parse_forecast_inner(text: str) -> Forecast fails { std.json.Bad } {
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let current = parse_current(root)?
+    let days = parse_days(root)?
+    Forecast { current: current, days: days }
+}
+
+pub fn parse_forecast(text: str) -> Option<Forecast> {
+    let f = parse_forecast_inner(text) catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(f)
+}
+
+fn parse_geo_inner(text: str) -> Geo fails { std.json.Bad } {
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let results = root.field("results")?
+    let first = results.index(0)?
+    let name = first.field("name")?.as_str()?
+    let country = first.opt_str("country")? ?? ""
+    Geo {
+        name: name,
+        country: country,
+        lat: first.field("latitude")?.as_f64()?,
+        lon: first.field("longitude")?.as_f64()?,
+    }
+}
+
+// First `results[0]` entry of an Open-Meteo geocoding response (language=zh gives
+// localized `name` / `country`). Empty results or bad JSON -> Option.None.
+pub fn parse_geo(text: str) -> Option<Geo> {
+    let g = parse_geo_inner(text) catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(g)
+}
+
+// ---------------------------------------------------------------------------
+// Request URL building (https://open-meteo.com/en/docs, no API key)
+
+fn hex_byte(d: i32) -> u8 {
+    if d < 10 { (48 + d).to_u8() } else { (65 + d - 10).to_u8() }
+}
+
+// Percent-encode UTF-8 bytes; leaves RFC 3986 unreserved characters untouched.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let n = std.text.len(s)
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i).to_i32()
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 95 || b == 46 || b == 126
+        if plain {
+            std.text.push_byte(mut out, b.to_u8())
+        } else {
+            std.text.push_byte(mut out, 37u8)
+            std.text.push_byte(mut out, hex_byte((b >> 4) & 15))
+            std.text.push_byte(mut out, hex_byte(b & 15))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn geocode_url(city: str) -> str {
+    let q = url_encode(std.text.trim(city))
+    "https://geocoding-api.open-meteo.com/v1/search?name=$q&count=1&language=zh&format=json"
+}
+
+// Fixed 4-decimal coordinate formatting; avoids locale issues and "-0.0000".
+pub fn format_coord(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0.0000" }
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 10000.0 + 0.5).to_i64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let out = ""
+    if neg && scaled != 0 { std.text.push_byte(mut out, 45u8) }
+    std.text.push_i64(mut out, whole)
+    std.text.push_byte(mut out, 46u8)
+    let div: i64 = 1000
+    while div >= 1 {
+        let dig = (frac / div) % 10
+        std.text.push_byte(mut out, (48 + dig.to_i32()).to_u8())
+        div = div / 10
+    }
+    out
+}
+
+pub fn forecast_url(lat: f64, lon: f64) -> str {
+    let la = format_coord(lat)
+    let lo = format_coord(lon)
+    "https://api.open-meteo.com/v1/forecast?latitude=$la&longitude=$lo&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
+}
+
+// ---------------------------------------------------------------------------
+// Display helpers
+
+// Round half away from zero; non-finite input maps to 0.
+pub fn round_temp(temp_c: f64) -> i32 {
+    if !std.f64.is_finite(temp_c) { return 0 }
+    if temp_c >= 0.0 { (temp_c + 0.5).to_i32_sat() } else { (temp_c - 0.5).to_i32_sat() }
+}
+
+// e.g. 12.4 -> "12°", -3.6 -> "-4°", -0.4 -> "0°".
+pub fn format_temp(temp_c: f64) -> str {
+    let n = round_temp(temp_c)
+    let out = ""
+    std.text.push_i64(mut out, n.to_i64())
+    out.push("°")
+    out
+}
+
+// Weather cache freshness: fetched timestamp must be valid and no more than ttl_s old.
+// Clock going backwards is treated as stale.
+pub fn is_fresh(fetched_at: i64, now: i64, ttl_s: i64) -> bool {
+    if fetched_at <= 0 || ttl_s <= 0 { return false }
+    if now < fetched_at { return false }
+    now - fetched_at < ttl_s
+}
+
+// Shorten a location name to at most `max_chars` UTF-8 characters, adding "…" when cut
+// (the ellipsis counts toward the limit). Input is trimmed first.
+pub fn truncate_location(name: str, max_chars: i32) -> str {
+    let t = std.text.trim(name)
+    if max_chars <= 0 { return "" }
+    let limit = max_chars.to_u64()
+    let n = std.text.len(t)
+    let head_end: u64 = 0
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(t, i).to_i32()
+        if (b & 0xC0) != 0x80 {
+            if chars == limit {
+                let head = t[0..head_end]
+                return "$head…"
+            }
+            if chars + 1 == limit { head_end = i }
+            chars += 1
+        }
+        i += 1
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "wmo code maps to icon id and labels" {
+    assert icon_id(0) == 0
+    assert icon_id(1) == 1 && icon_id(2) == 1
+    assert icon_id(3) == 2
+    assert icon_id(45) == 3 && icon_id(48) == 3
+    assert icon_id(51) == 4 && icon_id(61) == 4 && icon_id(82) == 4
+    assert icon_id(71) == 5 && icon_id(77) == 5 && icon_id(86) == 5
+    assert icon_id(95) == 6 && icon_id(96) == 6 && icon_id(99) == 6
+    assert icon_id(100) == 7
+    assert icon_id(12345) == 2
+    assert desc_zh(0) == "晴"
+    assert desc_en(0) == "Clear"
+    assert desc_zh(3) == "阴"
+    assert desc_zh(61) == "小雨"
+    assert desc_en(61) == "Light rain"
+    assert desc_zh(75) == "大雪"
+    assert desc_en(95) == "Thunderstorm"
+    assert desc_zh(999) == "未知"
+    assert desc_en(999) == "Unknown"
+}
+
+test "parse legacy current_weather response" {
+    let text = "{\"latitude\":39.9,\"current_weather\":{\"temperature\":12.3,\"windspeed\":8.4,\"winddirection\":180,\"weathercode\":3,\"is_day\":1}}"
+    let opt = parse_forecast(text)
+    assert opt.is_some()
+    if opt is .Some(f) {
+        assert f.current.temp_c > 12.29 && f.current.temp_c < 12.31
+        assert f.current.code == 3
+        assert f.current.wind_kmh > 8.39 && f.current.wind_kmh < 8.41
+        assert f.days.len() == 0
+    } else {
+        assert false
+    }
+}
+
+test "parse current and daily arrays" {
+    let text = "{\"latitude\":39.9,\"current\":{\"time\":\"2026-12-28T10:00\",\"temperature_2m\":5.5,\"weather_code\":61,\"wind_speed_10m\":14.2},\"daily\":{\"time\":[\"2026-12-28\",\"2026-12-29\"],\"temperature_2m_max\":[7.1,8.3],\"temperature_2m_min\":[-1.2,0.4],\"weather_code\":[61,3]}}"
+    let opt = parse_forecast(text)
+    assert opt.is_some()
+    if opt is .Some(f) {
+        assert f.current.temp_c > 5.49 && f.current.temp_c < 5.51
+        assert f.current.code == 61
+        assert f.current.wind_kmh > 14.19 && f.current.wind_kmh < 14.21
+        assert f.days.len() == 2
+        assert f.days[0].tmax_c > 7.09 && f.days[0].tmax_c < 7.11
+        assert f.days[0].tmin_c > -1.21 && f.days[0].tmin_c < -1.19
+        assert f.days[0].code == 61
+        assert f.days[1].code == 3
+    } else {
+        assert false
+    }
+}
+
+test "parse forecast rejects malformed or incomplete json" {
+    assert parse_forecast("").is_none()
+    assert parse_forecast("not json").is_none()
+    assert parse_forecast("{\"current\":").is_none()
+    assert parse_forecast("{}").is_none()
+    assert parse_forecast("{\"current\":{}}").is_none()
+    assert parse_forecast("{\"current_weather\":{\"temperature\":1.0}}").is_none()
+    assert parse_forecast("{\"current_weather\":{\"temperature\":\"warm\",\"weathercode\":0}}").is_none()
+    assert parse_forecast("[]").is_none()
+}
+
+test "parse geocoding response" {
+    let text = "{\"results\":[{\"id\":1816670,\"name\":\"北京\",\"latitude\":39.9075,\"longitude\":116.39723,\"country\":\"中国\",\"admin1\":\"北京市\"}],\"generationtime_ms\":0.5}"
+    let g = parse_geo(text)
+    assert g.is_some()
+    if g is .Some(x) {
+        assert x.name == "北京"
+        assert x.country == "中国"
+        assert x.lat > 39.9 && x.lat < 39.92
+        assert x.lon > 116.39 && x.lon < 116.41
+    } else {
+        assert false
+    }
+    // country is optional
+    let no_country = "{\"results\":[{\"name\":\"Atlantis\",\"latitude\":1.5,\"longitude\":-2.5}]}"
+    if parse_geo(no_country) is .Some(y) {
+        assert y.name == "Atlantis"
+        assert y.country == ""
+    } else {
+        assert false
+    }
+    assert parse_geo("{\"results\":[]}").is_none()
+    assert parse_geo("{\"generationtime_ms\":1.0}").is_none()
+    assert parse_geo("garbage").is_none()
+}
+
+test "url encodng city names for geocoding" {
+    assert url_encode("北京") == "%E5%8C%97%E4%BA%AC"
+    assert url_encode("New York") == "New%20York"
+    assert url_encode("A-z_0.9~") == "A-z_0.9~"
+    assert url_encode("a/b?c=d&e") == "a%2Fb%3Fc%3Dd%26e"
+    assert url_encode("50%") == "50%25"
+    assert geocode_url("北京") == "https://geocoding-api.open-meteo.com/v1/search?name=%E5%8C%97%E4%BA%AC&count=1&language=zh&format=json"
+    assert geocode_url(" New York ") == "https://geocoding-api.open-meteo.com/v1/search?name=New%20York&count=1&language=zh&format=json"
+}
+
+test "forecast url and coordinate formatting" {
+    assert format_coord(39.9042) == "39.9042"
+    assert format_coord(116.4074) == "116.4074"
+    assert format_coord(-33.8688) == "-33.8688"
+    assert format_coord(0.0) == "0.0000"
+    assert format_coord(1.23456) == "1.2346"
+    assert format_coord(-0.00001) == "0.0000"
+    assert format_coord(179.99999) == "180.0000"
+    let url = forecast_url(39.9042, 116.4074)
+    assert url == "https://api.open-meteo.com/v1/forecast?latitude=39.9042&longitude=116.4074&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
+    let syd = forecast_url(-33.8688, 151.2093)
+    assert syd == "https://api.open-meteo.com/v1/forecast?latitude=-33.8688&longitude=151.2093&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
+}
+
+test "temperature rounding and degree formatting" {
+    assert round_temp(12.4) == 12
+    assert round_temp(12.5) == 13
+    assert round_temp(-0.4) == 0
+    assert round_temp(-0.5) == -1
+    assert round_temp(-3.6) == -4
+    assert round_temp(0.0) == 0
+    assert format_temp(12.4) == "12°"
+    assert format_temp(12.5) == "13°"
+    assert format_temp(-0.4) == "0°"
+    assert format_temp(-0.5) == "-1°"
+    assert format_temp(-3.6) == "-4°"
+    assert format_temp(23.0) == "23°"
+}
+
+test "cache freshness honors ttl boundary" {
+    assert CACHE_TTL_S == 1800
+    assert is_fresh(1000000, 1000000, CACHE_TTL_S) == true
+    assert is_fresh(1000000, 1001799, CACHE_TTL_S) == true
+    assert is_fresh(1000000, 1001800, CACHE_TTL_S) == false
+    assert is_fresh(1000000, 1005000, CACHE_TTL_S) == false
+    assert is_fresh(1000000, 999999, CACHE_TTL_S) == false
+    assert is_fresh(0, 1000000, CACHE_TTL_S) == false
+    assert is_fresh(-5, 1000000, CACHE_TTL_S) == false
+    assert is_fresh(1000000, 1000030, 60) == true
+    assert is_fresh(1000000, 1000060, 60) == false
+    assert is_fresh(1000000, 1000000, 0) == false
+    assert is_fresh(1000000, 1000000, -10) == false
+}
+
+test "location truncation keeps utf8 boundaries" {
+    assert truncate_location(" 北京市朝阳区 ", 4) == "北京市…"
+    assert truncate_location("上海市浦东新区", 5) == "上海市浦…"
+    assert truncate_location("Beijing", 4) == "Bei…"
+    assert truncate_location("Beijing", 7) == "Beijing"
+    assert truncate_location("Beijing", 20) == "Beijing"
+    assert truncate_location("ab", 1) == "…"
+    assert truncate_location("x", 1) == "x"
+    assert truncate_location("abc", 0) == ""
+    assert truncate_location("   ", 5) == ""
+}
+
+test "attribution constant matches open-meteo requirement" {
+    assert ATTRIBUTION == "天气数据：Open-Meteo (CC BY 4.0)"
+}

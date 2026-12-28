@@ -18,7 +18,7 @@
 #include <string>
 
 constexpr int TB_MAX_GROUPS = 32;
-constexpr int TB_MAX_SURFACES = 11;
+constexpr int TB_MAX_SURFACES = 16;
 constexpr int TB_WP_W = 48;
 constexpr int TB_WP_H = 27;
 
@@ -35,6 +35,7 @@ int dpi();
 bool is_open_flag();
 void set_open_flag(bool v);
 void push_event(int32_t kind, float x, float y, int32_t wheel);
+void push_event_pad(int32_t kind, float x, float y, int32_t wheel, int32_t pad);
 
 // Surface table (logical DIPs) shared between comp_host.cpp and content.cpp.
 int surface_at(float x, float y);

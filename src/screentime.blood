@@ -1,0 +1,659 @@
+namespace tidebar.screentime
+
+// PRD-ID: E-03
+// Pure screen-time accounting for the screen-time island:
+//  - per-day app buckets keyed by local date yyyymmdd, with day rollover + 30-day retention;
+//  - per-day top-N ranking, 7-day totals/series and week-over-week trend;
+//  - JSON encode/decode round-trip (only app names + seconds, no window titles);
+//  - idle detection from input tick gap, duration formatting and app-name cleanup.
+
+pub const VERSION: i32 = 1
+pub const IDLE_THRESHOLD_MS: i64 = 60000
+pub const RETENTION_DAYS: i32 = 30
+
+@derive(std.Json) pub struct AppUsage {
+    name: str
+    seconds: i64
+}
+
+@derive(std.Json) pub struct DayRecord {
+    date: i32 // yyyymmdd
+    apps: Vec<AppUsage>
+}
+
+@derive(std.Json) pub struct Store {
+    version: i32
+    today: i32 // last observed local date yyyymmdd, 0 = unset
+    days: Vec<DayRecord>
+}
+
+@derive(Copy) pub struct DayTotal {
+    date: i32
+    seconds: i64
+}
+
+// ---------- string helpers ----------
+
+fn ascii_lower_byte(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn lower_eq(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    if na != nb {
+        return false
+    }
+    let i: u64 = 0
+    while i < na {
+        if ascii_lower_byte(std.text.byte(a, i).to_i32()) != ascii_lower_byte(std.text.byte(b, i).to_i32()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn text_less_ci(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    let nb = std.text.len(b)
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let ca = ascii_lower_byte(std.text.byte(a, i).to_i32())
+        let cb = ascii_lower_byte(std.text.byte(b, i).to_i32())
+        if ca != cb {
+            return ca < cb
+        }
+        i += 1
+    }
+    na < nb
+}
+
+// Strips directory components, trailing ".exe" (case-insensitive) and surrounding spaces.
+// Keeps the base casing; empty/garbage input becomes "Unknown".
+pub fn normalize_app(name: str) -> str {
+    let t = std.text.trim(name)
+    if t == "" {
+        return "Unknown"
+    }
+    let n = std.text.len(t)
+    let start: u64 = 0
+    let i = n
+    let found = false
+    while i > 0 {
+        i -= 1
+        let b = std.text.byte(t, i).to_i32()
+        if b == 92 || b == 47 {
+            start = i + 1
+            found = true
+            break
+        }
+    }
+    if !found {
+        start = 0
+    }
+    let base = "${t[start..n]}"
+    let trimmed = std.text.trim(base)
+    let bn = std.text.len(trimmed)
+    let out = trimmed.clone()
+    if bn >= 4 {
+        let a = ascii_lower_byte(std.text.byte(trimmed, bn - 4).to_i32())
+        let b = ascii_lower_byte(std.text.byte(trimmed, bn - 3).to_i32())
+        let c = ascii_lower_byte(std.text.byte(trimmed, bn - 2).to_i32())
+        let d = ascii_lower_byte(std.text.byte(trimmed, bn - 1).to_i32())
+        if a == 46 && b == 101 && c == 120 && d == 101 {
+            let stem_txt = "${trimmed[0..bn - 4]}"
+            out = std.text.trim(stem_txt).clone()
+        }
+    }
+    if out == "" {
+        return "Unknown"
+    }
+    "${out}"
+}
+
+// ---------- date math (proleptic Gregorian, yyyymmdd <-> days since 1970-01-01) ----------
+
+fn date_to_days(date: i32) -> i64 {
+    let y = date / 10000
+    let m = (date / 100) % 100
+    let d = date % 100
+    if y < 1 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return 0
+    }
+    let yy: i64 = if m <= 2 { y.to_i64() - 1 } else { y.to_i64() }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp: i64 = if m > 2 { m.to_i64() - 3 } else { m.to_i64() + 9 }
+    let doy = (153 * mp + 2) / 5 + d.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn date_from_days(days: i64) -> i32 {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    (y * 10000 + m * 100 + d).to_i32()
+}
+
+pub fn date_add(date: i32, delta: i32) -> i32 {
+    date_from_days(date_to_days(date) + delta.to_i64())
+}
+
+pub fn valid_date(date: i32) -> bool {
+    return if date_to_days(date) == 0 && date != 19700101 { false } else {
+        date_from_days(date_to_days(date)) == date
+    }
+}
+
+// ---------- store lifecycle ----------
+
+pub fn new_store() -> Store {
+    Store { version: VERSION, today: 0, days: Vec.new() }
+}
+
+pub fn wipe() -> Store {
+    new_store()
+}
+
+fn copy_usage(apps: Vec<AppUsage>) -> Vec<AppUsage> {
+    let out: Vec<AppUsage> = Vec.new()
+    let i: u64 = 0
+    while i < apps.len() {
+        out.push(AppUsage { name: apps[i].name.clone(), seconds: apps[i].seconds })
+        i += 1
+    }
+    out
+}
+
+pub fn find_day(s: Store, date: i32) -> i32 {
+    let i: u64 = 0
+    while i < s.days.len() {
+        if s.days[i].date == date {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn find_app(apps: Vec<AppUsage>, name: str) -> i32 {
+    let i: u64 = 0
+    while i < apps.len() {
+        if lower_eq(apps[i].name, name) {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}
+
+// Day rollover: marks `date` as the active local day, creates its bucket when missing and
+// drops buckets older than RETENTION_DAYS. Returns true when the active day changed.
+pub fn rollover(mut s: Store, date: i32) -> bool {
+    if date <= 0 {
+        return false
+    }
+    let changed = s.today != date
+    s.today = date
+    if find_day(s, date) < 0 {
+        s.days.push(DayRecord { date: date, apps: Vec.new() })
+    }
+    let cutoff = date_add(date, -RETENTION_DAYS)
+    let kept: Vec<DayRecord> = Vec.new()
+    let i: u64 = 0
+    while i < s.days.len() {
+        let d = s.days[i].date
+        if d >= cutoff && d > 0 {
+            kept.push(DayRecord { date: d, apps: copy_usage(s.days[i].apps) })
+        }
+        i += 1
+    }
+    s.days = kept
+    changed
+}
+
+// Adds `seconds` of foreground time for `app` on `date`; returns the app's new total that day.
+pub fn accumulate(mut s: Store, date: i32, app: str, seconds: i64) -> i64 {
+    if date <= 0 || seconds <= 0 {
+        return 0
+    }
+    rollover(mut s, date)
+    let name = normalize_app(app)
+    let di = find_day(s, date)
+    if di < 0 {
+        s.days.push(DayRecord { date: date, apps: Vec.new() })
+    }
+    let day_i = if di >= 0 { di.to_u64() } else { s.days.len() - 1 }
+    let ai = find_app(s.days[day_i].apps, name)
+    if ai >= 0 {
+        let j = ai.to_u64()
+        s.days[day_i].apps[j].seconds = s.days[day_i].apps[j].seconds + seconds
+        return s.days[day_i].apps[j].seconds
+    }
+    s.days[day_i].apps.push(AppUsage { name: name, seconds: seconds })
+    seconds
+}
+
+// ---------- aggregation ----------
+
+pub fn day_total(day: DayRecord) -> i64 {
+    let sum: i64 = 0
+    let i: u64 = 0
+    while i < day.apps.len() {
+        if day.apps[i].seconds > 0 {
+            sum += day.apps[i].seconds
+        }
+        i += 1
+    }
+    sum
+}
+
+pub fn total_for(s: Store, date: i32) -> i64 {
+    let di = find_day(s, date)
+    if di < 0 {
+        return 0
+    }
+    day_total(s.days[di.to_u64()])
+}
+
+// Top-N apps of a day, seconds descending, ties broken by case-insensitive name order.
+pub fn top_apps(day: DayRecord, n: i32) -> Vec<AppUsage> {
+    let out: Vec<AppUsage> = Vec.new()
+    if n <= 0 || day.apps.len() == 0 {
+        return out
+    }
+    let used: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < day.apps.len() {
+        used.push(false)
+        i += 1
+    }
+    let count = 0
+    while count < n && count.to_u64() < day.apps.len() {
+        let best: i64 = 0
+        let best_idx: i64 = -1
+        let j: u64 = 0
+        while j < day.apps.len() {
+            if !used[j] {
+                let secs = day.apps[j].seconds
+                if best_idx < 0 {
+                    best = secs
+                    best_idx = j.to_i64()
+                } else if secs > best {
+                    best = secs
+                    best_idx = j.to_i64()
+                } else if secs == best && text_less_ci(day.apps[j].name, day.apps[best_idx.to_u64()].name) {
+                    best_idx = j.to_i64()
+                }
+            }
+            j += 1
+        }
+        if best_idx < 0 {
+            break
+        }
+        let bi = best_idx.to_u64()
+        used[bi] = true
+        out.push(AppUsage { name: day.apps[bi].name.clone(), seconds: day.apps[bi].seconds })
+        count += 1
+    }
+    out
+}
+
+pub fn top_apps_n(s: Store, date: i32, n: i32) -> Vec<AppUsage> {
+    let di = find_day(s, date)
+    if di < 0 {
+        return Vec.new()
+    }
+    top_apps(s.days[di.to_u64()], n)
+}
+
+// 7 daily totals oldest -> newest, with `today` last; missing days are 0.
+pub fn week_series(s: Store, today: i32) -> Vec<DayTotal> {
+    let out: Vec<DayTotal> = Vec.new()
+    let k: i32 = 6
+    while k >= 0 {
+        let d = date_add(today, -k)
+        out.push(DayTotal { date: d, seconds: total_for(s, d) })
+        k -= 1
+    }
+    out
+}
+
+pub fn week_totals(s: Store, today: i32) -> Vec<i64> {
+    let series = week_series(s, today)
+    let out: Vec<i64> = Vec.new()
+    let i: u64 = 0
+    while i < series.len() {
+        out.push(series[i].seconds)
+        i += 1
+    }
+    out
+}
+
+pub fn week_total(s: Store, today: i32) -> i64 {
+    let series = week_series(s, today)
+    let sum: i64 = 0
+    let i: u64 = 0
+    while i < series.len() {
+        sum += series[i].seconds
+        i += 1
+    }
+    sum
+}
+
+// Percent change of the last 7 days (today-6..today) against the 7 days before that
+// (today-13..today-7), rounded half away from zero. Previous total 0 -> 100 or 0.
+pub fn trend_pct(s: Store, today: i32) -> i32 {
+    let recent: i64 = 0
+    let prev: i64 = 0
+    let k: i32 = 0
+    while k < 7 {
+        recent += total_for(s, date_add(today, -k))
+        prev += total_for(s, date_add(today, -(k + 7)))
+        k += 1
+    }
+    if prev <= 0 {
+        if recent > 0 {
+            return 100
+        }
+        return 0
+    }
+    let diff = (recent - prev) * 100
+    let pct: i64 = if diff >= 0 {
+        (diff + prev / 2) / prev
+    } else {
+        -((-diff + prev / 2) / prev)
+    }
+    pct.to_i32()
+}
+
+// ---------- idle detection + formatting ----------
+
+// `now_ms` / `last_input_ms` are monotonic tick counts (e.g. GetTickCount64).
+// A gap at/above `threshold_ms` (defaults to IDLE_THRESHOLD_MS when <= 0) counts as idle.
+pub fn is_idle(now_ms: i64, last_input_ms: i64, threshold_ms: i64) -> bool {
+    if now_ms < last_input_ms {
+        return false
+    }
+    let th = if threshold_ms <= 0 { IDLE_THRESHOLD_MS } else { threshold_ms }
+    now_ms - last_input_ms >= th
+}
+
+// "0 分", "< 1 分", "15 分", "1 小时", "2 小时 15 分".
+pub fn format_duration(seconds: i64) -> str {
+    if seconds <= 0 {
+        return "0 分"
+    }
+    if seconds < 60 {
+        return "< 1 分"
+    }
+    let mins = seconds / 60
+    let h = mins / 60
+    let m = mins % 60
+    let out = ""
+    if h > 0 {
+        std.text.push_i64(mut out, h)
+        out.push(" 小时")
+        if m > 0 {
+            out.push(" ")
+            std.text.push_i64(mut out, m)
+            out.push(" 分")
+        }
+    } else {
+        std.text.push_i64(mut out, m)
+        out.push(" 分")
+    }
+    out
+}
+
+// ---------- persistence ----------
+
+// %LOCALAPPDATA%\Tidebar\data\screentime.json (empty when LOCALAPPDATA is unset).
+pub fn data_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(base) => "$base\\Tidebar\\data\\screentime.json",
+        .None => "",
+    }
+}
+
+pub fn encode(s: Store) -> str {
+    std.json.encode(s)
+}
+
+// Keeps only valid dates, merges duplicate app names (case-insensitive) and drops
+// non-positive durations. Returns None when the text is not a JSON object of Store shape.
+pub fn sanitize(s: Store) -> Store {
+    let days: Vec<DayRecord> = Vec.new()
+    let i: u64 = 0
+    while i < s.days.len() {
+        let d = s.days[i].date
+        if d > 0 {
+            let apps: Vec<AppUsage> = Vec.new()
+            let j: u64 = 0
+            while j < s.days[i].apps.len() {
+                let nm = s.days[i].apps[j].name
+                let sec = s.days[i].apps[j].seconds
+                if nm != "" && sec > 0 {
+                    let norm = normalize_app(nm)
+                    let ai = find_app(apps, norm)
+                    if ai >= 0 {
+                        let k = ai.to_u64()
+                        apps[k].seconds = apps[k].seconds + sec
+                    } else {
+                        apps.push(AppUsage { name: norm, seconds: sec })
+                    }
+                }
+                j += 1
+            }
+            days.push(DayRecord { date: d, apps: apps })
+        }
+        i += 1
+    }
+    let today = if s.today > 0 { s.today } else { 0 }
+    Store { version: VERSION, today: today, days: days }
+}
+
+pub fn decode(text: str) -> Option<Store> {
+    let t = std.text.trim(text)
+    if t == "" || !std.text.starts_with(t, "{") {
+        return Option.None
+    }
+    let raw = std.json.decode<Store>(t) catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(sanitize(raw))
+}
+
+// ---------- tests ----------
+
+test "normalize_app strips paths and exe suffix" {
+    assert normalize_app("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") == "chrome"
+    assert normalize_app("CHROME.EXE") == "CHROME"
+    assert normalize_app("  spotify.EXE  ") == "spotify"
+    assert normalize_app("Discord") == "Discord"
+    assert normalize_app("steam.exe") == "steam"
+    assert normalize_app("") == "Unknown"
+    assert normalize_app("a\\.exe") == "Unknown"
+    assert normalize_app("/usr/bin/code") == "code"
+}
+
+test "date_add handles month year and leap boundaries" {
+    assert date_add(20261228, 1) == 20261229
+    assert date_add(20261231, 1) == 20270101
+    assert date_add(20270101, -1) == 20261231
+    assert date_add(20240228, 1) == 20240229
+    assert date_add(20240229, 1) == 20240301
+    assert date_add(20260228, 1) == 20260301
+    assert valid_date(20261228) && !valid_date(0)
+}
+
+test "rollover creates buckets and reports day changes" {
+    let s = new_store()
+    assert rollover(mut s, 20261228)
+    assert s.today == 20261228 && find_day(s, 20261228) >= 0
+    assert !rollover(mut s, 20261228)
+    assert rollover(mut s, 20261229)
+    assert find_day(s, 20261229) >= 0
+    assert find_day(s, 20261228) >= 0
+    assert !rollover(mut s, 0)
+}
+
+test "rollover prunes days older than retention" {
+    let s = new_store()
+    assert rollover(mut s, 20261001)
+    assert accumulate(mut s, 20261001, "old.exe", 120) == 120
+    assert rollover(mut s, 20261228)
+    assert find_day(s, 20261001) < 0
+    assert find_day(s, 20261228) >= 0
+}
+
+test "accumulate merges by app name case-insensitively per day" {
+    let s = new_store()
+    assert accumulate(mut s, 20261228, "chrome.exe", 30) == 30
+    assert accumulate(mut s, 20261228, "Chrome", 45) == 75
+    assert accumulate(mut s, 20261228, "code.exe", 10) == 10
+    assert accumulate(mut s, 20261228, "code.exe", 0) == 0
+    assert accumulate(mut s, 20261228, "code.exe", -5) == 0
+    assert accumulate(mut s, 20261229, "chrome.exe", 20) == 20
+    assert total_for(s, 20261228) == 85
+    assert total_for(s, 20261229) == 20
+    assert total_for(s, 20261230) == 0
+    let di = find_day(s, 20261228)
+    assert s.days[di.to_u64()].apps.len() == 2
+}
+
+test "top_apps ranks by seconds with name tiebreak and limit" {
+    let v: Vec<AppUsage> = Vec.new()
+    v.push(AppUsage { name: "zebra", seconds: 100 })
+    v.push(AppUsage { name: "alpha", seconds: 300 })
+    v.push(AppUsage { name: "beta", seconds: 300 })
+    v.push(AppUsage { name: "gamma", seconds: 50 })
+    let day = DayRecord { date: 20261228, apps: v }
+    let top = top_apps(day, 3)
+    assert top.len() == 3
+    assert top[0].name == "alpha" && top[0].seconds == 300
+    assert top[1].name == "beta" && top[1].seconds == 300
+    assert top[2].name == "zebra" && top[2].seconds == 100
+    let top10 = top_apps(day, 10)
+    assert top10.len() == 4 && top10[3].name == "gamma"
+    assert top_apps(day, 0).len() == 0
+    assert top_apps(day, -2).len() == 0
+}
+
+test "top_apps_n handles missing days" {
+    let s = new_store()
+    assert top_apps_n(s, 20261228, 5).len() == 0
+    assert accumulate(mut s, 20261228, "a.exe", 5) == 5
+    let top = top_apps_n(s, 20261228, 5)
+    assert top.len() == 1 && top[0].name == "a"
+}
+
+test "week totals and series span seven days oldest to newest" {
+    let s = new_store()
+    assert accumulate(mut s, 20261222, "a", 100) == 100 // oldest of the window
+    assert accumulate(mut s, 20261221, "a", 999) == 999 // outside window
+    assert accumulate(mut s, 20261225, "b", 200) == 200
+    assert accumulate(mut s, 20261228, "c", 300) == 300
+    let series = week_series(s, 20261228)
+    assert series.len() == 7
+    assert series[0].date == 20261222 && series[0].seconds == 100
+    assert series[3].date == 20261225 && series[3].seconds == 200
+    assert series[6].date == 20261228 && series[6].seconds == 300
+    let totals = week_totals(s, 20261228)
+    assert totals.len() == 7 && totals[0] == 100 && totals[6] == 300
+    assert week_total(s, 20261228) == 600
+}
+
+test "trend_pct compares week over week" {
+    let s = new_store()
+    assert trend_pct(s, 20261228) == 0
+    assert accumulate(mut s, 20261228, "a", 200) == 200
+    assert trend_pct(s, 20261228) == 100 // previous week empty -> up
+    assert accumulate(mut s, 20261221, "a", 100) == 100
+    assert trend_pct(s, 20261228) == 100 // 200 vs 100
+    assert accumulate(mut s, 20261221, "a", 100) == 200
+    assert trend_pct(s, 20261228) == 0 // 200 vs 200
+    assert accumulate(mut s, 20261221, "a", 200) == 400
+    assert trend_pct(s, 20261228) == -50 // 200 vs 400
+    assert accumulate(mut s, 20261221, "a", 100) == 500
+    assert trend_pct(s, 20261228) == -60 // 200 vs 500
+}
+
+test "json encode decode round-trip" {
+    let s = new_store()
+    let _ = accumulate(mut s, 20261227, "chrome.exe", 1200)
+    let _ = accumulate(mut s, 20261227, "code.exe", 600)
+    let _ = accumulate(mut s, 20261228, "chrome.exe", 300)
+    let text = encode(s)
+    match decode(text) {
+        .Some(back) => {
+            assert back.version == 1
+            assert back.today == 20261228
+            assert back.days.len() == 2
+            assert total_for(back, 20261227) == 1800
+            assert total_for(back, 20261228) == 300
+            let top = top_apps_n(back, 20261227, 2)
+            assert top.len() == 2 && top[0].name == "chrome" && top[0].seconds == 1200
+        }
+        .None => assert false
+    }
+}
+
+test "decode rejects malformed input and sanitizes negatives" {
+    assert decode("").is_none()
+    assert decode("not json").is_none()
+    assert decode("[]").is_none()
+    assert decode("{\"version\":1}").is_none() // missing days/today
+    let raw = "{\"version\":9,\"today\":-4,\"days\":[{\"date\":0,\"apps\":[{\"name\":\"x\",\"seconds\":10}]},{\"date\":20261228,\"apps\":[{\"name\":\"\",\"seconds\":10},{\"name\":\"chrome.exe\",\"seconds\":-5},{\"name\":\"chrome.exe\",\"seconds\":60},{\"name\":\"CHROME\",\"seconds\":30}]}]}"
+    match decode(raw) {
+        .Some(s) => {
+            assert s.version == 1
+            assert s.today == 0
+            assert s.days.len() == 1
+            assert s.days[0].date == 20261228
+            assert s.days[0].apps.len() == 1
+            assert s.days[0].apps[0].name == "chrome"
+            assert s.days[0].apps[0].seconds == 90
+        }
+        .None => assert false
+    }
+}
+
+test "idle detection from input tick gap" {
+    assert !is_idle(1000, 1000, 60000)
+    assert !is_idle(60999, 1000, 60000)
+    assert is_idle(61000, 1000, 60000)
+    assert is_idle(100000, 1000, 0) // <=0 threshold uses 60s default
+    assert !is_idle(500, 1000, 60000) // clock went backwards
+    assert is_idle(6000, 1000, 5000)
+}
+
+test "format_duration variants" {
+    assert format_duration(-10) == "0 分"
+    assert format_duration(0) == "0 分"
+    assert format_duration(1) == "< 1 分"
+    assert format_duration(59) == "< 1 分"
+    assert format_duration(60) == "1 分"
+    assert format_duration(15 * 60) == "15 分"
+    assert format_duration(3600) == "1 小时"
+    assert format_duration(2 * 3600 + 15 * 60) == "2 小时 15 分"
+    assert format_duration(86399) == "23 小时 59 分"
+    assert format_duration(25 * 3600) == "25 小时"
+}
+
+test "wipe clears all records" {
+    let s = new_store()
+    let _ = accumulate(mut s, 20261228, "chrome.exe", 500)
+    assert week_total(s, 20261228) == 500
+    let fresh = wipe()
+    assert fresh.days.len() == 0 && fresh.today == 0 && fresh.version == 1
+    assert week_total(fresh, 20261228) == 0
+}

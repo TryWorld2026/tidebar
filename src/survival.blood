@@ -1,0 +1,895 @@
+namespace tidebar.survival
+
+// PRD-ID: A-03, X-11, A-10
+// Pure survival-loop logic for the three taskbar relationship modes, the pre-hide
+// recovery record, crash/stale-record detection, trial countdown and the CLI
+// argument state machine. Everything here is deterministic and time-injected so
+// the host can drive it from its frame loop and tests can simulate crashes and
+// sleep/wake jumps. Native side effects live in win/survival.cpp (bridge_surv).
+
+// ---- Modes (A-03) ----
+
+pub const MODE_COEXIST: i32 = 0 // keep native taskbar, Dock is an additive overlay
+pub const MODE_REPLACE: i32 = 1 // hide Shell_TrayWnd, reserve AppBar work area
+pub const MODE_TRIAL: i32 = 2   // replace mode with a countdown that auto-restores
+
+pub const DEFAULT_TRIAL_MINUTES: i32 = 15
+pub const MAX_TRIAL_MINUTES: i32 = 1440
+
+// Guard heartbeat contract (A-03): main ticks every 500 ms; the guard restores once
+// no heartbeat has been seen for more than 3 s.
+pub const HEARTBEAT_INTERVAL_MS: i32 = 500
+pub const HEARTBEAT_TIMEOUT_MS: i32 = 3000
+// Explorer restart (X-11 4): show the fresh native taskbar briefly before re-hiding it.
+pub const TASKBAR_SETTLE_MS: i32 = 2000
+
+// CLI diagnostics carried alongside Action.Invalid.
+pub const CLI_OK: i32 = 0
+pub const ERR_UNKNOWN_ARG: i32 = 1
+pub const ERR_TRIAL_MINUTES: i32 = 2
+pub const ERR_CONFLICT: i32 = 3
+pub const ERR_MODE: i32 = 4
+pub const ERR_DUPLICATE: i32 = 5
+
+pub fn mode_valid(m: i32) -> bool {
+    m == MODE_COEXIST || m == MODE_REPLACE || m == MODE_TRIAL
+}
+
+// Modes that take over the taskbar area (hide Shell_TrayWnd / reserve AppBar space).
+pub fn hides_taskbar(m: i32) -> bool {
+    m == MODE_REPLACE || m == MODE_TRIAL
+}
+
+// Destructive modes must always run under the detached `--guard` watchdog.
+pub fn needs_guard(m: i32) -> bool {
+    m == MODE_REPLACE || m == MODE_TRIAL
+}
+
+pub fn mode_code(m: i32) -> str {
+    if m == MODE_COEXIST { return "coexist" }
+    if m == MODE_REPLACE { return "replace" }
+    if m == MODE_TRIAL { return "trial" }
+    ""
+}
+
+pub fn mode_from_code(s: str) -> Option<i32> {
+    let m = parse_mode_token(s)
+    if m < 0 { return Option.None }
+    Option.Some(m)
+}
+
+// zh-CN labels used by the first-run wizard, settings and tray menu.
+pub fn mode_label(m: i32) -> str {
+    if m == MODE_COEXIST { return "共存增强" }
+    if m == MODE_REPLACE { return "替代原生任务栏" }
+    if m == MODE_TRIAL { return "限时试用" }
+    "未知模式"
+}
+
+pub fn mode_desc(m: i32) -> str {
+    if m == MODE_COEXIST { return "保留原生任务栏，玻璃 Dock 作为增强浮层" }
+    if m == MODE_REPLACE { return "隐藏原生任务栏，由 Tidebar 接管任务栏区域（需守护进程）" }
+    if m == MODE_TRIAL { return "以替代模式运行，倒计时结束自动恢复原生任务栏" }
+    ""
+}
+
+@derive(Copy) pub struct ModeSpec {
+    mode: i32
+    hides_taskbar: bool
+    requires_guard: bool
+    requires_recovery: bool
+    requires_confirm: bool
+}
+
+// Static safety requirements for each mode. Unknown modes fall back to the safest
+// (non-destructive, no requirements) spec; callers must check mode_valid separately.
+pub fn mode_spec(m: i32) -> ModeSpec {
+    if m == MODE_COEXIST {
+        return ModeSpec {
+            mode: MODE_COEXIST,
+            hides_taskbar: false,
+            requires_guard: false,
+            requires_recovery: false,
+            requires_confirm: false,
+        }
+    }
+    if m == MODE_REPLACE {
+        return ModeSpec {
+            mode: MODE_REPLACE,
+            hides_taskbar: true,
+            requires_guard: true,
+            requires_recovery: true,
+            requires_confirm: true,
+        }
+    }
+    if m == MODE_TRIAL {
+        return ModeSpec {
+            mode: MODE_TRIAL,
+            hides_taskbar: true,
+            requires_guard: true,
+            requires_recovery: true,
+            requires_confirm: false,
+        }
+    }
+    ModeSpec {
+        mode: m,
+        hides_taskbar: false,
+        requires_guard: false,
+        requires_recovery: false,
+        requires_confirm: false,
+    }
+}
+
+// ---- Mode transitions ----
+
+// Allowed transitions:
+//   - any valid mode -> coexist is always allowed (falling back is always safe);
+//   - coexist <-> replace and coexist <-> trial are allowed;
+//   - replace -> trial is allowed (demote to a timed run, guard already running);
+//   - trial -> replace is FORBIDDEN: a trial must never silently turn into a permanent
+//     replacement; it ends in coexist first and then the user chooses replace explicitly.
+pub fn transition_allowed(from: i32, to: i32) -> bool {
+    if !mode_valid(from) || !mode_valid(to) { return false }
+    if from == to { return true }
+    if to == MODE_COEXIST { return true }
+    if from == MODE_TRIAL && to == MODE_REPLACE { return false }
+    true
+}
+
+// Switching to permanent replacement from a non-hiding mode needs the user's explicit
+// confirmation. Entering trial does not: choosing a timed trial is already explicit, and
+// it restores itself automatically. Matches mode_spec().requires_confirm.
+pub fn transition_requires_confirm(from: i32, to: i32) -> bool {
+    if !transition_allowed(from, to) { return false }
+    !hides_taskbar(from) && to == MODE_REPLACE
+}
+
+// Leaving a hiding mode for coexist requires restoring the native taskbar first.
+pub fn transition_requires_restore(from: i32, to: i32) -> bool {
+    if !transition_allowed(from, to) { return false }
+    hides_taskbar(from) && !hides_taskbar(to)
+}
+
+// Entering a hiding mode from a non-hiding mode must spawn the guard before hiding.
+pub fn transition_requires_guard(from: i32, to: i32) -> bool {
+    if !transition_allowed(from, to) { return false }
+    !needs_guard(from) && needs_guard(to)
+}
+
+// ---- Recovery record (X-11 1/2) ----
+
+// Written to %LOCALAPPDATA%\Tidebar\recovery.json BEFORE hiding Shell_TrayWnd or
+// touching AppBar state; removed only after the native taskbar is restored.
+//   pid                     main process id
+//   guard_pid               watchdog process id (0 when not yet spawned)
+//   ts                      unix seconds when the record was written
+//   started_taskbar_hidden  true when the record was written after the hide actually happened
+@derive(std.Json) pub struct RecoveryRecord {
+    mode: i32
+    pid: i32
+    guard_pid: i32
+    ts: i64
+    started_taskbar_hidden: bool
+}
+
+pub fn record_new(mode: i32, pid: i32, guard_pid: i32, ts: i64, started_taskbar_hidden: bool) -> RecoveryRecord {
+    RecoveryRecord {
+        mode: mode,
+        pid: pid,
+        guard_pid: guard_pid,
+        ts: ts,
+        started_taskbar_hidden: started_taskbar_hidden,
+    }
+}
+
+pub fn record_valid(r: RecoveryRecord) -> bool {
+    mode_valid(r.mode) && r.pid > 0 && r.guard_pid >= 0 && r.ts > 0
+}
+
+pub fn encode_record(r: RecoveryRecord) -> str {
+    std.json.encode(r)
+}
+
+pub fn decode_record(text: str) -> Option<RecoveryRecord> {
+    let t = std.text.trim(text)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") { return Option.None }
+    let r = std.json.decode<RecoveryRecord>(t) catch { std.json.Bad { .. } => { return Option.None } }
+    if !record_valid(r) { return Option.None }
+    Option.Some(r)
+}
+
+// A record whose owner pid is no longer alive was left behind by a crash, a forced
+// kill or a power loss: the next launch (or the guard) must auto-restore.
+pub fn record_is_stale(r: RecoveryRecord, pid_alive: bool) -> bool {
+    !pid_alive
+}
+
+pub fn has_stale_record(has_record: bool, pid_alive: bool) -> bool {
+    has_record && !pid_alive
+}
+
+@derive(Copy) pub enum RecoveryVerdict {
+    Clean,          // no record on disk: normal start
+    PreviousCrash,  // record exists but its owner is gone (or record is unusable): auto-restore
+    MissingGuard,   // owner is alive in a hiding mode but its guard is gone
+    Active,         // owner and guard are both alive: another instance is already running
+}
+
+pub fn verdict_code(v: RecoveryVerdict) -> str {
+    match v {
+        RecoveryVerdict.Clean => "clean",
+        RecoveryVerdict.PreviousCrash => "previous_crash",
+        RecoveryVerdict.MissingGuard => "missing_guard",
+        RecoveryVerdict.Active => "active",
+    }
+}
+
+pub fn verdict_label(v: RecoveryVerdict) -> str {
+    match v {
+        RecoveryVerdict.Clean => "运行正常",
+        RecoveryVerdict.PreviousCrash => "上次异常退出，正在恢复原生任务栏",
+        RecoveryVerdict.MissingGuard => "守护进程缺失，需要恢复或重启守护",
+        RecoveryVerdict.Active => "已有实例运行中",
+    }
+}
+
+// Decides what a new launch (or external `--restore`) should do from the on-disk record.
+pub fn startup_verdict(has_record: bool, mode: i32, pid_alive: bool, guard_alive: bool) -> RecoveryVerdict {
+    if !has_record { return RecoveryVerdict.Clean }
+    if !mode_valid(mode) { return RecoveryVerdict.PreviousCrash }
+    if !pid_alive { return RecoveryVerdict.PreviousCrash }
+    if needs_guard(mode) && !guard_alive { return RecoveryVerdict.MissingGuard }
+    RecoveryVerdict.Active
+}
+
+pub fn evaluate_startup(record: Option<RecoveryRecord>, main_alive: bool, guard_alive: bool) -> RecoveryVerdict {
+    if record is .Some(r) {
+        return startup_verdict(true, r.mode, main_alive, guard_alive)
+    }
+    RecoveryVerdict.Clean
+}
+
+// Only PreviousCrash unconditionally restores the taskbar before continuing. A
+// MissingGuard run has a live main process: the caller respawns the guard (or falls
+// back to restore if it cannot); Active must leave the running instance alone.
+pub fn verdict_needs_restore(v: RecoveryVerdict) -> bool {
+    match v {
+        RecoveryVerdict.PreviousCrash => true,
+        RecoveryVerdict.Clean => false,
+        RecoveryVerdict.MissingGuard => false,
+        RecoveryVerdict.Active => false,
+    }
+}
+
+// Guard heartbeat staleness: `last_ms` is the last observed heartbeat timestamp
+// (0 = none seen yet). True once more than HEARTBEAT_TIMEOUT_MS passed.
+pub fn heartbeat_stale(last_ms: i64, now_ms: i64) -> bool {
+    if last_ms <= 0 { return true }
+    if now_ms <= last_ms { return false }
+    now_ms - last_ms > HEARTBEAT_TIMEOUT_MS.to_i64()
+}
+
+// ---- Trial countdown (A-03 / X-11 3) ----
+
+fn sanitize_trial_minutes(minutes: i32) -> i32 {
+    if minutes <= 0 { return DEFAULT_TRIAL_MINUTES }
+    if minutes > MAX_TRIAL_MINUTES { return MAX_TRIAL_MINUTES }
+    minutes
+}
+
+pub fn trial_seconds(minutes: i32) -> i64 {
+    sanitize_trial_minutes(minutes).to_i64() * 60
+}
+
+// Seconds left before the trial auto-restores. start_ts <= 0 (missing/invalid start)
+// counts as already expired so a broken record always restores immediately.
+pub fn trial_remaining_secs(start_ts: i64, minutes: i32, now_ts: i64) -> i64 {
+    if start_ts <= 0 { return 0 }
+    let deadline = start_ts + trial_seconds(minutes)
+    if now_ts >= deadline { return 0 }
+    deadline - now_ts
+}
+
+pub fn trial_expired(start_ts: i64, minutes: i32, now_ts: i64) -> bool {
+    if start_ts <= 0 { return true }
+    trial_remaining_secs(start_ts, minutes, now_ts) <= 0
+}
+
+fn digit_char(d: i32) -> str {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
+    else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
+    else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
+    else { "9" }
+}
+
+fn push_two(mut s: str, n: i32) {
+    let v = if n < 0 { 0 } else if n > 99 { 99 } else { n }
+    s.push(digit_char(v / 10))
+    s.push(digit_char(v - (v / 10) * 10))
+}
+
+// "MM:SS" under an hour, "H:MM:SS" from an hour up.
+pub fn trial_remaining_text(start_ts: i64, minutes: i32, now_ts: i64) -> str {
+    let secs = trial_remaining_secs(start_ts, minutes, now_ts)
+    let h = (secs / 3600).to_i32()
+    let rem = secs - h.to_i64() * 3600
+    let mm = (rem / 60).to_i32()
+    let ss = (rem - (rem / 60) * 60).to_i32()
+    let out = ""
+    if h > 0 {
+        out.push(digit_char(h))
+        out.push(":")
+    }
+    push_two(mut out, mm)
+    out.push(":")
+    push_two(mut out, ss)
+    out
+}
+
+pub fn trial_status_label(start_ts: i64, minutes: i32, now_ts: i64) -> str {
+    if trial_expired(start_ts, minutes, now_ts) { return "试用已结束，已恢复原生任务栏" }
+    let s = trial_remaining_text(start_ts, minutes, now_ts)
+    "试用剩余 $s"
+}
+
+// ---- CLI argument state machine (X-11 3 / A-03 / A-10) ----
+
+@derive(Copy) pub enum Action {
+    Run,      // normal launch (persisted mode, unless `mode` overrides it)
+    Trial,    // --trial [N] / --try / --mode=trial: run in trial mode for minutes
+    Restore,  // --restore: restore native taskbar, drop to coexist
+    Quit,     // --quit: restore and exit completely
+    Guard,    // --guard: detached watchdog process
+    Invalid,  // unknown flag, bad value, duplicate or forbidden combination
+}
+
+@derive(Copy) pub struct Cli {
+    action: Action
+    mode: i32             // requested mode, or -1 when unspecified (use persisted mode)
+    trial_minutes: i32    // > 0 only for Action.Trial
+    minimized: bool       // --minimized (also appended by the Run autostart entry)
+    error: i32            // CLI_OK or one of ERR_*
+}
+
+pub fn default_cli() -> Cli {
+    Cli { action: Action.Run, mode: -1, trial_minutes: 0, minimized: false, error: CLI_OK }
+}
+
+fn invalid_cli(code: i32) -> Cli {
+    Cli { action: Action.Invalid, mode: -1, trial_minutes: 0, minimized: false, error: code }
+}
+
+pub fn cli_ok(c: Cli) -> bool {
+    c.error == CLI_OK
+}
+
+pub fn action_code(a: Action) -> str {
+    match a {
+        Action.Run => "run",
+        Action.Trial => "trial",
+        Action.Restore => "restore",
+        Action.Quit => "quit",
+        Action.Guard => "guard",
+        Action.Invalid => "invalid",
+    }
+}
+
+// zh-CN labels for tray/settings buttons that mirror the CLI commands.
+pub fn action_label(a: Action) -> str {
+    match a {
+        Action.Run => "正常运行",
+        Action.Trial => "试用 15 分钟",
+        Action.Restore => "恢复原生任务栏",
+        Action.Quit => "彻底退出并恢复",
+        Action.Guard => "守护进程",
+        Action.Invalid => "参数无效",
+    }
+}
+
+fn lower_byte(c: i32) -> i32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    let n = std.text.len(a)
+    if n != std.text.len(b) { return false }
+    let i: u64 = 0
+    while i < n {
+        if lower_byte(std.text.byte(a, i).to_i32()) != lower_byte(std.text.byte(b, i).to_i32()) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// "--mode" / "--mode=" value: coexist|replace|trial (case-insensitive) or 0|1|2.
+// Returns -1 for an unknown value.
+pub fn parse_mode_token(s: str) -> i32 {
+    let t = std.text.trim(s)
+    if eq_ci(t, "coexist") || t == "0" { return MODE_COEXIST }
+    if eq_ci(t, "replace") || t == "1" { return MODE_REPLACE }
+    if eq_ci(t, "trial") || t == "2" { return MODE_TRIAL }
+    -1
+}
+
+// Strict positive decimal minutes in 1..MAX_TRIAL_MINUTES; -1 otherwise.
+pub fn parse_minutes(s: str) -> i32 {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n == 0 || n > 4 { return -1 }
+    let v: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(t, i).to_i32()
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i = i + 1
+    }
+    if v < 1 || v > MAX_TRIAL_MINUTES { return -1 }
+    v
+}
+
+// Drops an ASCII prefix from `s` ("" when `s` does not start with it). Byte-wise copy
+// starting after the ASCII prefix never lands inside a UTF-8 sequence.
+fn strip_prefix(s: str, p: str) -> str {
+    let out = ""
+    if !std.text.starts_with(s, p) { return out }
+    let pn = std.text.len(p)
+    let n = std.text.len(s)
+    let i = pn
+    while i < n {
+        out.push(s[i..i + 1])
+        i = i + 1
+    }
+    out
+}
+
+fn parse_range(args: [str], start: u64) -> Cli {
+    let has_trial = false
+    let has_restore = false
+    let has_quit = false
+    let has_guard = false
+    let has_mode = false
+    let mode_arg: i32 = -1
+    let trial_min: i32 = DEFAULT_TRIAL_MINUTES
+    let minimized = false
+
+    let n = args.len()
+    let i: u64 = start
+    while i < n {
+        let a = args[i]
+        if a == "--" { break }
+        if a == "--minimized" {
+            minimized = true
+        } else if a == "--restore" {
+            if has_restore { return invalid_cli(ERR_DUPLICATE) }
+            has_restore = true
+        } else if a == "--quit" {
+            if has_quit { return invalid_cli(ERR_DUPLICATE) }
+            has_quit = true
+        } else if a == "--guard" {
+            if has_guard { return invalid_cli(ERR_DUPLICATE) }
+            has_guard = true
+        } else if a == "--trial" || a == "--try" {
+            if has_trial { return invalid_cli(ERR_DUPLICATE) }
+            has_trial = true
+            if i + 1 < n {
+                let b = args[i + 1]
+                if !std.text.starts_with(b, "-") {
+                    let v = parse_minutes(b)
+                    if v <= 0 { return invalid_cli(ERR_TRIAL_MINUTES) }
+                    trial_min = v
+                    i = i + 1
+                }
+            }
+        } else if std.text.starts_with(a, "--trial=") || std.text.starts_with(a, "--try=") {
+            if has_trial { return invalid_cli(ERR_DUPLICATE) }
+            has_trial = true
+            let raw = if std.text.starts_with(a, "--trial=") { strip_prefix(a, "--trial=") } else { strip_prefix(a, "--try=") }
+            let v = parse_minutes(raw)
+            if v <= 0 { return invalid_cli(ERR_TRIAL_MINUTES) }
+            trial_min = v
+        } else if a == "--mode" {
+            if has_mode { return invalid_cli(ERR_DUPLICATE) }
+            if i + 1 >= n { return invalid_cli(ERR_MODE) }
+            let m = parse_mode_token(args[i + 1])
+            if m < 0 { return invalid_cli(ERR_MODE) }
+            has_mode = true
+            mode_arg = m
+            i = i + 1
+        } else if std.text.starts_with(a, "--mode=") {
+            if has_mode { return invalid_cli(ERR_DUPLICATE) }
+            let m = parse_mode_token(strip_prefix(a, "--mode="))
+            if m < 0 { return invalid_cli(ERR_MODE) }
+            has_mode = true
+            mode_arg = m
+        } else if std.text.starts_with(a, "-") {
+            return invalid_cli(ERR_UNKNOWN_ARG)
+        } else {
+            return invalid_cli(ERR_UNKNOWN_ARG)
+        }
+        i = i + 1
+    }
+
+    // Forbidden combinations: exactly one primary command may be present, and an
+    // explicit --mode is only meaningful on its own or with --trial/--minimized.
+    let primary: i32 = 0
+    if has_trial { primary = primary + 1 }
+    if has_restore { primary = primary + 1 }
+    if has_quit { primary = primary + 1 }
+    if has_guard { primary = primary + 1 }
+    if primary > 1 { return invalid_cli(ERR_CONFLICT) }
+    if has_mode && (has_restore || has_quit || has_guard) { return invalid_cli(ERR_CONFLICT) }
+    if has_mode && has_trial && mode_arg != MODE_TRIAL { return invalid_cli(ERR_CONFLICT) }
+
+    if has_restore {
+        return Cli { action: Action.Restore, mode: -1, trial_minutes: 0, minimized: minimized, error: CLI_OK }
+    }
+    if has_quit {
+        return Cli { action: Action.Quit, mode: -1, trial_minutes: 0, minimized: minimized, error: CLI_OK }
+    }
+    if has_guard {
+        return Cli { action: Action.Guard, mode: -1, trial_minutes: 0, minimized: minimized, error: CLI_OK }
+    }
+    if has_trial {
+        return Cli { action: Action.Trial, mode: MODE_TRIAL, trial_minutes: trial_min, minimized: minimized, error: CLI_OK }
+    }
+    if has_mode {
+        if mode_arg == MODE_TRIAL {
+            return Cli { action: Action.Trial, mode: MODE_TRIAL, trial_minutes: DEFAULT_TRIAL_MINUTES, minimized: minimized, error: CLI_OK }
+        }
+        return Cli { action: Action.Run, mode: mode_arg, trial_minutes: 0, minimized: minimized, error: CLI_OK }
+    }
+    Cli { action: Action.Run, mode: -1, trial_minutes: 0, minimized: minimized, error: CLI_OK }
+}
+
+// Arguments after the program name (e.g. std.os.args()[1..]).
+pub fn parse_args(args: [str]) -> Cli {
+    parse_range(args, 0)
+}
+
+// Full argv including argv[0] (std.os.args()). Skips argv[0] when it is not an option.
+pub fn parse_argv(argv: [str]) -> Cli {
+    let n = argv.len()
+    if n == 0 { return default_cli() }
+    if std.text.starts_with(argv[0], "-") { return parse_range(argv, 0) }
+    if n == 1 { return default_cli() }
+    parse_range(argv, 1)
+}
+
+// ---- Tests ----
+
+test "mode codes and zh labels" {
+    assert mode_valid(MODE_COEXIST) && mode_valid(MODE_REPLACE) && mode_valid(MODE_TRIAL)
+    assert !mode_valid(-1) && !mode_valid(3)
+    assert mode_code(MODE_COEXIST) == "coexist"
+    assert mode_code(MODE_REPLACE) == "replace"
+    assert mode_code(MODE_TRIAL) == "trial"
+    assert mode_code(9) == ""
+    assert mode_label(MODE_COEXIST) == "共存增强"
+    assert mode_label(MODE_REPLACE) == "替代原生任务栏"
+    assert mode_label(MODE_TRIAL) == "限时试用"
+    assert mode_label(7) == "未知模式"
+    assert mode_desc(MODE_COEXIST) != "" && mode_desc(MODE_REPLACE) != "" && mode_desc(MODE_TRIAL) != ""
+    assert !hides_taskbar(MODE_COEXIST) && hides_taskbar(MODE_REPLACE) && hides_taskbar(MODE_TRIAL)
+    assert !needs_guard(MODE_COEXIST) && needs_guard(MODE_REPLACE) && needs_guard(MODE_TRIAL)
+    assert (mode_from_code("coexist") ?? -1) == 0
+    assert (mode_from_code("replace") ?? -1) == 1
+    assert (mode_from_code("trial") ?? -1) == 2
+    assert mode_from_code("nope").is_none()
+}
+
+test "mode specs declare hiding guard and recovery requirements" {
+    let c = mode_spec(MODE_COEXIST)
+    assert c.mode == MODE_COEXIST && !c.hides_taskbar && !c.requires_guard && !c.requires_recovery && !c.requires_confirm
+    let r = mode_spec(MODE_REPLACE)
+    assert r.mode == MODE_REPLACE && r.hides_taskbar && r.requires_guard && r.requires_recovery && r.requires_confirm
+    let t = mode_spec(MODE_TRIAL)
+    assert t.mode == MODE_TRIAL && t.hides_taskbar && t.requires_guard && t.requires_recovery && !t.requires_confirm
+    let u = mode_spec(42)
+    assert u.mode == 42 && !u.hides_taskbar && !u.requires_guard && !u.requires_recovery
+}
+
+test "mode transitions allow safe paths and forbid trial to replace" {
+    assert transition_allowed(MODE_COEXIST, MODE_REPLACE)
+    assert transition_allowed(MODE_COEXIST, MODE_TRIAL)
+    assert transition_allowed(MODE_REPLACE, MODE_COEXIST)
+    assert transition_allowed(MODE_TRIAL, MODE_COEXIST)
+    assert transition_allowed(MODE_REPLACE, MODE_TRIAL)
+    assert transition_allowed(MODE_REPLACE, MODE_REPLACE)
+    assert transition_allowed(MODE_TRIAL, MODE_TRIAL)
+    assert !transition_allowed(MODE_TRIAL, MODE_REPLACE)
+    assert !transition_allowed(-1, MODE_COEXIST)
+    assert !transition_allowed(MODE_COEXIST, 9)
+
+    // Confirmation only when entering a hiding mode from coexist.
+    assert transition_requires_confirm(MODE_COEXIST, MODE_REPLACE)
+    assert !transition_requires_confirm(MODE_COEXIST, MODE_TRIAL)
+    assert !transition_requires_confirm(MODE_REPLACE, MODE_TRIAL)
+    assert !transition_requires_confirm(MODE_TRIAL, MODE_REPLACE)
+
+    // Restore is required when leaving a hiding mode for coexist.
+    assert transition_requires_restore(MODE_REPLACE, MODE_COEXIST)
+    assert transition_requires_restore(MODE_TRIAL, MODE_COEXIST)
+    assert !transition_requires_restore(MODE_REPLACE, MODE_TRIAL)
+    assert !transition_requires_restore(MODE_COEXIST, MODE_REPLACE)
+
+    // Guard is required when first entering a hiding mode.
+    assert transition_requires_guard(MODE_COEXIST, MODE_REPLACE)
+    assert transition_requires_guard(MODE_COEXIST, MODE_TRIAL)
+    assert !transition_requires_guard(MODE_REPLACE, MODE_TRIAL)
+    assert !transition_requires_guard(MODE_REPLACE, MODE_COEXIST)
+}
+
+test "recovery record round-trips through json" {
+    let r = record_new(MODE_REPLACE, 4242, 5151, 1767225600, true)
+    assert record_valid(r)
+    let text = encode_record(r)
+    assert std.text.contains(text, "\"mode\":1")
+    assert std.text.contains(text, "\"started_taskbar_hidden\":true")
+    let back = decode_record(text) ?? record_new(MODE_COEXIST, 1, 0, 1, false)
+    assert back.mode == MODE_REPLACE
+    assert back.pid == 4242
+    assert back.guard_pid == 5151
+    assert back.ts == 1767225600
+    assert back.started_taskbar_hidden == true
+
+    let t = record_new(MODE_TRIAL, 7, 0, 1800000000, false)
+    let enc = encode_record(t)
+    let tb = decode_record("  $enc\n") ?? record_new(MODE_COEXIST, 1, 0, 1, false)
+    assert tb.mode == MODE_TRIAL && tb.pid == 7 && tb.guard_pid == 0 && tb.ts == 1800000000
+    assert tb.started_taskbar_hidden == false
+}
+
+test "recovery record decode rejects corrupt and invalid records" {
+    assert decode_record("").is_none()
+    assert decode_record("not json").is_none()
+    assert decode_record("{}").is_none()
+    assert decode_record("{\"mode\":1,\"pid\":10}").is_none()
+    assert decode_record("{\"mode\":1,\"pid\":10,\"guard_pid\":11,\"ts\":100,\"started_taskbar_hidden\":true").is_none()
+    // Out-of-range mode, dead pid and zero timestamp are rejected as unusable.
+    assert decode_record("{\"mode\":9,\"pid\":10,\"guard_pid\":11,\"ts\":100,\"started_taskbar_hidden\":false}").is_none()
+    assert decode_record("{\"mode\":1,\"pid\":0,\"guard_pid\":11,\"ts\":100,\"started_taskbar_hidden\":false}").is_none()
+    assert decode_record("{\"mode\":1,\"pid\":10,\"guard_pid\":11,\"ts\":0,\"started_taskbar_hidden\":false}").is_none()
+    assert decode_record("{\"mode\":1,\"pid\":10,\"guard_pid\":-3,\"ts\":100,\"started_taskbar_hidden\":false}").is_none()
+    // A structurally valid record still decodes.
+    assert decode_record("{\"mode\":1,\"pid\":10,\"guard_pid\":11,\"ts\":100,\"started_taskbar_hidden\":false}").is_some()
+}
+
+test "stale recovery record means previous crash" {
+    let r = record_new(MODE_REPLACE, 100, 200, 1000, true)
+    assert record_is_stale(r, false)
+    assert !record_is_stale(r, true)
+    assert has_stale_record(true, false)
+    assert !has_stale_record(true, true)
+    assert !has_stale_record(false, false)
+    assert !has_stale_record(false, true)
+}
+
+test "startup verdict restores after crash and detects missing guard" {
+    assert verdict_code(startup_verdict(false, MODE_COEXIST, false, false)) == "clean"
+    assert verdict_needs_restore(startup_verdict(true, MODE_REPLACE, false, false))
+    assert verdict_code(startup_verdict(true, MODE_REPLACE, false, false)) == "previous_crash"
+    // A record from a coexist run is unusual but still means a dead owner: restore is harmless.
+    assert verdict_needs_restore(startup_verdict(true, MODE_COEXIST, false, false))
+    // Broken mode in the record is treated as a crash.
+    assert verdict_needs_restore(startup_verdict(true, 77, true, true))
+    // Live replace/trial owner with live guard: leave it alone.
+    assert verdict_code(startup_verdict(true, MODE_REPLACE, true, true)) == "active"
+    assert verdict_code(startup_verdict(true, MODE_TRIAL, true, true)) == "active"
+    assert !verdict_needs_restore(startup_verdict(true, MODE_REPLACE, true, true))
+    // Live hiding-mode owner without guard.
+    assert verdict_code(startup_verdict(true, MODE_REPLACE, true, false)) == "missing_guard"
+    assert verdict_code(startup_verdict(true, MODE_TRIAL, true, false)) == "missing_guard"
+    // Coexist never needs a guard.
+    assert verdict_code(startup_verdict(true, MODE_COEXIST, true, false)) == "active"
+    assert verdict_label(RecoveryVerdict.Clean) == "运行正常"
+    assert verdict_label(RecoveryVerdict.PreviousCrash) != ""
+    assert verdict_label(RecoveryVerdict.MissingGuard) != ""
+    assert verdict_label(RecoveryVerdict.Active) != ""
+    let none: Option<RecoveryRecord> = Option.None
+    assert verdict_code(evaluate_startup(none, false, false)) == "clean"
+    let rec = record_new(MODE_TRIAL, 33, 44, 500, true)
+    assert verdict_code(evaluate_startup(Option.Some(rec), false, false)) == "previous_crash"
+    let rec2 = record_new(MODE_TRIAL, 33, 44, 500, true)
+    assert verdict_code(evaluate_startup(Option.Some(rec2), true, true)) == "active"
+}
+
+test "trial expiry and remaining seconds" {
+    // 15-minute trial started at t=1000 expires at 1000 + 900.
+    assert !trial_expired(1000, 15, 1000)
+    assert !trial_expired(1000, 15, 1899)
+    assert trial_expired(1000, 15, 1900)
+    assert trial_expired(1000, 15, 5000)
+    // Missing/invalid start always counts as expired.
+    assert trial_expired(0, 15, 1000)
+    assert trial_expired(-50, 15, 1000)
+    assert trial_remaining_secs(0, 15, 1000) == 0
+    assert trial_remaining_secs(1000, 15, 1000) == 900
+    assert trial_remaining_secs(1000, 15, 1899) == 1
+    assert trial_remaining_secs(1000, 15, 1900) == 0
+    assert trial_remaining_secs(1000, 15, 9999) == 0
+    // Minutes are sanitized: <= 0 uses the 15-minute default, > max clamps to 1440.
+    assert trial_seconds(0) == 900
+    assert trial_seconds(-5) == 900
+    assert trial_seconds(30) == 1800
+    assert trial_seconds(99999) == 86400
+    assert !trial_expired(100, 0, 100 + 899)
+    assert trial_expired(100, 0, 100 + 900)
+    assert !trial_expired(100, 99999, 100 + 86399)
+    assert trial_expired(100, 99999, 100 + 86400)
+}
+
+test "trial remaining text and zh status label" {
+    assert trial_remaining_text(1000, 15, 1000) == "15:00"
+    assert trial_remaining_text(1000, 15, 1001) == "14:59"
+    assert trial_remaining_text(1000, 15, 1899) == "00:01"
+    assert trial_remaining_text(1000, 15, 1900) == "00:00"
+    assert trial_remaining_text(1000, 90, 1000) == "1:30:00"
+    assert trial_remaining_text(1000, 120, 1000) == "2:00:00"
+    assert trial_status_label(1000, 15, 1000) == "试用剩余 15:00"
+    assert trial_status_label(1000, 15, 1290) == "试用剩余 10:10"
+    assert trial_status_label(1000, 15, 1900) == "试用已结束，已恢复原生任务栏"
+    assert trial_status_label(0, 15, 1000) == "试用已结束，已恢复原生任务栏"
+}
+
+test "cli parses trial with optional minutes" {
+    let a = parse_args(["--trial"])
+    assert action_code(a.action) == "trial" && a.mode == MODE_TRIAL && a.trial_minutes == 15
+    assert cli_ok(a) && !a.minimized
+    let b = parse_args(["--trial", "30"])
+    assert action_code(b.action) == "trial" && b.trial_minutes == 30 && b.error == CLI_OK
+    let c = parse_args(["--trial=45"])
+    assert action_code(c.action) == "trial" && c.trial_minutes == 45
+    let d = parse_args(["--try"])
+    assert action_code(d.action) == "trial" && d.trial_minutes == 15 && d.mode == MODE_TRIAL
+    let e = parse_args(["--try=7"])
+    assert action_code(e.action) == "trial" && e.trial_minutes == 7
+    // A following flag is not swallowed as minutes; default applies.
+    let f = parse_args(["--trial", "--minimized"])
+    assert action_code(f.action) == "trial" && f.trial_minutes == 15 && f.minimized
+    // Invalid durations.
+    let bad1 = parse_args(["--trial", "0"])
+    assert action_code(bad1.action) == "invalid" && bad1.error == ERR_TRIAL_MINUTES
+    let bad2 = parse_args(["--trial", "abc"])
+    assert action_code(bad2.action) == "invalid" && bad2.error == ERR_TRIAL_MINUTES
+    let bad3 = parse_args(["--trial", "1441"])
+    assert action_code(bad3.action) == "invalid" && bad3.error == ERR_TRIAL_MINUTES
+    let bad4 = parse_args(["--trial="])
+    assert action_code(bad4.action) == "invalid" && bad4.error == ERR_TRIAL_MINUTES
+    let bad5 = parse_args(["--trial", "-5"])
+    assert action_code(bad5.action) == "invalid"
+    let okmax = parse_args(["--trial", "1440"])
+    assert action_code(okmax.action) == "trial" && okmax.trial_minutes == 1440
+}
+
+test "cli parses restore quit guard" {
+    let r = parse_args(["--restore"])
+    assert action_code(r.action) == "restore" && r.mode == -1 && r.trial_minutes == 0 && cli_ok(r)
+    let q = parse_args(["--quit"])
+    assert action_code(q.action) == "quit" && q.mode == -1 && cli_ok(q)
+    let g = parse_args(["--guard"])
+    assert action_code(g.action) == "guard" && g.mode == -1 && !g.minimized && cli_ok(g)
+    let gm = parse_args(["--guard", "--minimized"])
+    assert action_code(gm.action) == "guard" && gm.minimized
+}
+
+test "cli parses mode overrides" {
+    let a = parse_args(["--mode=coexist"])
+    assert action_code(a.action) == "run" && a.mode == MODE_COEXIST && a.trial_minutes == 0 && cli_ok(a)
+    let b = parse_args(["--mode", "replace"])
+    assert action_code(b.action) == "run" && b.mode == MODE_REPLACE && cli_ok(b)
+    // --mode=trial means a default 15-minute trial.
+    let c = parse_args(["--mode=trial"])
+    assert action_code(c.action) == "trial" && c.mode == MODE_TRIAL && c.trial_minutes == 15 && cli_ok(c)
+    let d = parse_args(["--mode=TRIAL"])
+    assert action_code(d.action) == "trial" && d.trial_minutes == 15
+    let e = parse_args(["--mode=2"])
+    assert action_code(e.action) == "trial" && e.mode == MODE_TRIAL
+    let f = parse_args(["--mode=1"])
+    assert action_code(f.action) == "run" && f.mode == MODE_REPLACE
+    // --mode=trial plus explicit --trial N uses N.
+    let g = parse_args(["--mode=trial", "--trial", "40"])
+    assert action_code(g.action) == "trial" && g.trial_minutes == 40 && cli_ok(g)
+    // Invalid mode values.
+    let bad1 = parse_args(["--mode=bogus"])
+    assert action_code(bad1.action) == "invalid" && bad1.error == ERR_MODE
+    let bad2 = parse_args(["--mode"])
+    assert action_code(bad2.action) == "invalid" && bad2.error == ERR_MODE
+    let bad3 = parse_args(["--mode="])
+    assert action_code(bad3.action) == "invalid" && bad3.error == ERR_MODE
+    let bad4 = parse_args(["--mode", "5"])
+    assert action_code(bad4.action) == "invalid" && bad4.error == ERR_MODE
+}
+
+test "cli rejects forbidden and duplicate combos" {
+    let c1 = parse_args(["--restore", "--quit"])
+    assert action_code(c1.action) == "invalid" && c1.error == ERR_CONFLICT
+    let c2 = parse_args(["--trial", "30", "--guard"])
+    assert action_code(c2.action) == "invalid" && c2.error == ERR_CONFLICT
+    let c3 = parse_args(["--guard", "--restore"])
+    assert action_code(c3.action) == "invalid" && c3.error == ERR_CONFLICT
+    // A mode that contradicts --trial / restore / quit / guard.
+    let c4 = parse_args(["--mode=coexist", "--trial"])
+    assert action_code(c4.action) == "invalid" && c4.error == ERR_CONFLICT
+    let c5 = parse_args(["--mode=replace", "--trial", "5"])
+    assert action_code(c5.action) == "invalid" && c5.error == ERR_CONFLICT
+    let c6 = parse_args(["--restore", "--mode=coexist"])
+    assert action_code(c6.action) == "invalid" && c6.error == ERR_CONFLICT
+    let c7 = parse_args(["--guard", "--mode=trial"])
+    assert action_code(c7.action) == "invalid" && c7.error == ERR_CONFLICT
+    let c8 = parse_args(["--quit", "--mode=replace"])
+    assert action_code(c8.action) == "invalid" && c8.error == ERR_CONFLICT
+    // Duplicate flags.
+    let d1 = parse_args(["--restore", "--restore"])
+    assert action_code(d1.action) == "invalid" && d1.error == ERR_DUPLICATE
+    let d2 = parse_args(["--trial", "30", "--trial", "5"])
+    assert action_code(d2.action) == "invalid" && d2.error == ERR_DUPLICATE
+    let d3 = parse_args(["--mode=coexist", "--mode=replace"])
+    assert action_code(d3.action) == "invalid" && d3.error == ERR_DUPLICATE
+    let d4 = parse_args(["--guard", "--guard"])
+    assert action_code(d4.action) == "invalid" && d4.error == ERR_DUPLICATE
+    // Unknown / stray arguments.
+    let u1 = parse_args(["--bogus"])
+    assert action_code(u1.action) == "invalid" && u1.error == ERR_UNKNOWN_ARG
+    let u2 = parse_args(["30"])
+    assert action_code(u2.action) == "invalid" && u2.error == ERR_UNKNOWN_ARG
+    let u3 = parse_args(["--restore", "now"])
+    assert action_code(u3.action) == "invalid" && u3.error == ERR_UNKNOWN_ARG
+    // No args: normal launch using the persisted mode.
+    let n = parse_args([])
+    assert action_code(n.action) == "run" && n.mode == -1 && n.trial_minutes == 0 && cli_ok(n)
+    // "--" terminates option parsing.
+    let term = parse_args(["--guard", "--", "--bogus"])
+    assert action_code(term.action) == "guard" && cli_ok(term)
+}
+
+test "cli parse_argv skips the executable path" {
+    let a = parse_argv(["C:\\Program Files\\Tidebar\\tidebar.exe", "--trial", "15"])
+    assert action_code(a.action) == "trial" && a.trial_minutes == 15
+    let b = parse_argv(["C:\\Tidebar\\tidebar.exe", "--restore"])
+    assert action_code(b.action) == "restore"
+    let c = parse_argv(["C:\\Tidebar\\tidebar.exe"])
+    assert action_code(c.action) == "run" && c.mode == -1 && cli_ok(c)
+    let d = parse_argv([])
+    assert action_code(d.action) == "run" && d.mode == -1
+    // When the first token is already an option, nothing is skipped.
+    let e = parse_argv(["--guard"])
+    assert action_code(e.action) == "guard"
+    let f = parse_argv(["--mode=coexist", "--minimized"])
+    assert action_code(f.action) == "run" && f.mode == MODE_COEXIST && f.minimized
+}
+
+test "action codes and zh labels" {
+    assert action_code(Action.Run) == "run"
+    assert action_code(Action.Trial) == "trial"
+    assert action_code(Action.Restore) == "restore"
+    assert action_code(Action.Quit) == "quit"
+    assert action_code(Action.Guard) == "guard"
+    assert action_code(Action.Invalid) == "invalid"
+    assert action_label(Action.Run) != ""
+    assert action_label(Action.Trial) != ""
+    assert action_label(Action.Restore) != ""
+    assert action_label(Action.Quit) != ""
+    assert action_label(Action.Guard) != ""
+    assert action_label(Action.Invalid) != ""
+    assert action_label(Action.Restore) == "恢复原生任务栏"
+    assert action_label(Action.Quit) == "彻底退出并恢复"
+    assert action_label(Action.Trial) != action_label(Action.Restore)
+}
+
+test "guard heartbeat staleness and PRD constants" {
+    assert HEARTBEAT_INTERVAL_MS == 500
+    assert HEARTBEAT_TIMEOUT_MS == 3000
+    assert TASKBAR_SETTLE_MS == 2000
+    assert DEFAULT_TRIAL_MINUTES == 15 && MAX_TRIAL_MINUTES == 1440
+    // No heartbeat seen yet is stale.
+    assert heartbeat_stale(0, 10000)
+    // Within the timeout is healthy; strictly beyond 3 s is stale.
+    assert !heartbeat_stale(10000, 10000)
+    assert !heartbeat_stale(10000, 10500)
+    assert !heartbeat_stale(10000, 13000)
+    assert heartbeat_stale(10000, 13001)
+    assert heartbeat_stale(10000, 20000)
+    // Non-monotonic clock does not falsely kill the guard.
+    assert !heartbeat_stale(10000, 9000)
+}

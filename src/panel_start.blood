@@ -1,0 +1,322 @@
+namespace tidebar.panel_start
+
+// PRD-ID: B-01, B-02
+// Start menu + omni-search panel (surface 11, 640 x 460 DIP): a glass search box on top, a
+// scrollable result list (special results from search.evaluate + ranked installed apps from the
+// launcher index) and a key-hint footer. Pure helpers here; mutable state lives in main.blood.
+
+pub const W: f32 = 640.0
+pub const H: f32 = 460.0
+pub const PAD: f32 = 14.0
+pub const SEARCH_H: f32 = 46.0
+pub const LIST_Y: f32 = 70.0
+pub const ROW_H: f32 = 40.0
+pub const ROWS: i32 = 8
+pub const FOOT_H: f32 = 26.0
+
+// App indices are sorted into `rank` for the effective app query.
+// Special rows first (calc/unit/url/path/deeplink/file markers), then ranked apps.
+pub fn app_query(raw_query: str, res: Vec<tidebar.search.SearchResult>) -> str {
+    if res.len() > 0 && res[0].kind == tidebar.search.KIND_APPS {
+        return res[0].value.clone()
+    }
+    std.text.trim(raw_query)
+}
+
+pub fn is_special_row(res: Vec<tidebar.search.SearchResult>, i: i32) -> bool {
+    if i < 0 || i.to_u64() >= res.len() { return false }
+    let k = res[i.to_u64()].kind
+    k != tidebar.search.KIND_APPS && k != tidebar.search.KIND_QUERY
+}
+
+pub fn special_count(res: Vec<tidebar.search.SearchResult>) -> i32 {
+    let n: i32 = 0
+    let i: i32 = 0
+    while i < res.len().to_i32() {
+        if is_special_row(res, i) { n += 1 }
+        i += 1
+    }
+    n
+}
+
+// k-th special row packed as SearchResult (zeroed when out of range).
+pub fn special_at(res: Vec<tidebar.search.SearchResult>, k: i32) -> tidebar.search.SearchResult {
+    let seen: i32 = 0
+    let i: i32 = 0
+    while i < res.len().to_i32() {
+        if is_special_row(res, i) {
+            if seen == k {
+                let r = res[i.to_u64()]
+                return tidebar.search.SearchResult {
+                    kind: r.kind,
+                    title: r.title.clone(),
+                    subtitle: r.subtitle.clone(),
+                    value: r.value.clone(),
+                    score: r.score,
+                }
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    tidebar.search.SearchResult { kind: -1, title: "", subtitle: "", value: "", score: 0 }
+}
+
+pub fn total_rows(n_special: i32, n_rank: i32) -> i32 {
+    if n_special < 0 { 0 } else { n_special + n_rank }
+}
+
+// Row index under a panel-local y (0 = panel top), or -1 when over the header/footer/empty rows.
+pub fn row_at(y_rel: f32, y_panel: f32, total: i32, scroll: i32) -> i32 {
+    let r = ((y_panel - y_rel - LIST_Y) / ROW_H).to_i32()
+    if y_panel < y_rel + LIST_Y { return -1 }
+    if r < 0 || r >= ROWS { return -1 }
+    let idx = scroll + r
+    if idx < 0 || idx >= total { return -1 }
+    idx
+}
+
+// Evaluate the query: special rows + ranked app indices for the effective app query.
+pub fn build(query: str, apps: Vec<str>) -> (Vec<tidebar.search.SearchResult>, Vec<i32>) {
+    let res = tidebar.search.evaluate(query)
+    let aq = app_query(query, res)
+    let rank = tidebar.search.rank_names(apps, aq)
+    (res, rank)
+}
+
+// `file <term>` queries: run the native bounded file search and append the hits to `res` as
+// KIND_PATH rows (title = file name, value = full path) so they display and activate as links.
+pub fn file_append(mut res: Vec<tidebar.search.SearchResult>)
+    needs { tidebar.bridge_launcher.Native, std.mem.Arena } {
+    if res.len() == 0 { return }
+    if res[0].kind != tidebar.search.KIND_FILE { return }
+    let q = res[0].value.clone()
+    let cp = std.ffi.CStr.from_str(q) catch { std.Malformed {} => c"" }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let n = tidebar.bridge_launcher.Native.file_search(cp.as_ptr(), cp.len(), 0, 0, mut buf, 24)
+    if n <= 0 { return }
+    let text = std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+    let hits = tidebar.launcher.parse_file_results(text)
+    let i: u64 = 0
+    while i < hits.len() {
+        if std.text.len(hits[i].path) > 0 {
+            res.push(tidebar.search.SearchResult {
+                kind: tidebar.search.KIND_PATH,
+                title: hits[i].name.clone(),
+                subtitle: "文件".clone(),
+                value: hits[i].path.clone(),
+                score: 0,
+            })
+        }
+        i += 1
+    }
+}
+
+pub fn clamp_scroll(scroll: i32, total: i32) -> i32 {
+    let maxs = if total > ROWS { total - ROWS } else { 0 }
+    if scroll < 0 { 0 } else if scroll > maxs { maxs } else { scroll }
+}
+
+pub fn clamp_sel(sel: i32, total: i32) -> i32 {
+    if total <= 0 { return 0 }
+    if sel < 0 { total - 1 } else if sel >= total { 0 } else { sel }
+}
+
+// Move selection by delta with wrap and keep it inside the visible window.
+pub fn move_sel(sel: i32, delta: i32, total: i32, scroll: i32) -> i32 {
+    let ns = clamp_sel(sel + delta, total)
+    let mut_scroll = scroll
+    if ns < mut_scroll { mut_scroll = ns } else if ns >= mut_scroll + ROWS { mut_scroll = ns - ROWS + 1 }
+    ns
+}
+
+pub fn scroll_for(sel: i32, scroll: i32, total: i32) -> i32 {
+    let s = scroll
+    if sel < s { s = sel } else if sel >= s + ROWS { s = sel - ROWS + 1 }
+    clamp_scroll(s, total)
+}
+
+// Append a UTF-32 code point to `out` as UTF-8 (search box text input).
+pub fn push_cp(mut out: str, cp: i32) -> str {
+    if cp <= 0 { return out.clone() }
+    if cp < 128 {
+        std.text.push_byte(mut out, cp.to_u8())
+    } else if cp < 2048 {
+        std.text.push_byte(mut out, (192 + (cp >> 6)).to_u8())
+        std.text.push_byte(mut out, (128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        std.text.push_byte(mut out, (224 + (cp >> 12)).to_u8())
+        std.text.push_byte(mut out, (128 + ((cp >> 6) & 63)).to_u8())
+        std.text.push_byte(mut out, (128 + (cp & 63)).to_u8())
+    } else {
+        std.text.push_byte(mut out, (240 + (cp >> 18)).to_u8())
+        std.text.push_byte(mut out, (128 + ((cp >> 12) & 63)).to_u8())
+        std.text.push_byte(mut out, (128 + ((cp >> 6) & 63)).to_u8())
+        std.text.push_byte(mut out, (128 + (cp & 63)).to_u8())
+    }
+    out.clone()
+}
+
+// Drop the last UTF-8 code point (backspace).
+pub fn drop_last_cp(s: str) -> str {
+    let n = std.text.len(s)
+    if n == 0 { return "".clone() }
+    let mut_end = n - 1
+    while mut_end > 0 {
+        let b = std.text.byte(s, mut_end)
+        if (b & 192) != 128 { break }
+        mut_end -= 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < mut_end {
+        std.text.push_byte(mut out, std.text.byte(s, i))
+        i += 1
+    }
+    out
+}
+
+pub fn letter_of(name: str) -> str {
+    if std.text.len(name) == 0 { return "?" }
+    let b = std.text.byte(name, 0)
+    if b >= 97 && b <= 122 { b = b - 32 }
+    if b >= 65 && b <= 90 {
+        let o = ""
+        std.text.push_byte(mut o, b)
+        return o
+    }
+    "#".clone()
+}
+
+// Paint the whole panel in window DIPs (px,py = panel top-left).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, query: str,
+            res: Vec<tidebar.search.SearchResult>, rank: Vec<i32>, apps: Vec<str>,
+            sel: i32, scroll: i32) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let n_spec = special_count(res)
+    let total = total_rows(n_spec, rank.len().to_i32())
+    let inner_w = W - PAD * 2.0
+
+    // ---- search box ----
+    let sx = px + PAD
+    let sy = py + PAD
+    tidebar.draw.rr(sx, sy, inner_w, SEARCH_H, 14.0, p.tile)
+    if std.text.len(query) > 0 {
+        tidebar.draw.label(query, sx + 16.0, sy, inner_w - 32.0, SEARCH_H, 16.0, p.text, 0, 1)
+    } else {
+        tidebar.draw.label("搜索应用 · 计算 · 换算 · 网址 · 文件", sx + 16.0, sy, inner_w - 32.0, SEARCH_H, 15.0, p.dim, 0, 0)
+    }
+    // Blinking caret after the query.
+    let qw = std.text.len(query).to_f32() * 8.2 + 1.0
+    tidebar.draw.rr(sx + 16.0 + qw, sy + 12.0, 1.6, SEARCH_H - 24.0, 0.8, p.accent)
+
+    // ---- result rows ----
+    let r: i32 = 0
+    while r < ROWS {
+        let idx = scroll + r
+        if idx >= total { break }
+        let ry = py + LIST_Y + r.to_f32() * ROW_H
+        let is_sel = idx == sel
+        if is_sel {
+            tidebar.draw.rr(sx, ry, inner_w, ROW_H - 4.0, 10.0, p.tile)
+            tidebar.draw.rrs(sx + 0.75, ry + 0.75, inner_w - 1.5, ROW_H - 5.5, 9.25, 1.0, p.accent)
+        }
+        let title_y = ry + 2.0
+        let title_h = ROW_H - 8.0
+        if idx < n_spec {
+            let sr = special_at(res, idx)
+            tidebar.draw.label(sr.title, sx + 16.0, title_y, inner_w - 130.0, title_h, 14.5, p.text, 0, 1)
+            let sub = sr.subtitle.clone()
+            if std.text.len(sub) == 0 {
+                if sr.kind == tidebar.search.KIND_FILE {
+                    sub = "文件搜索".clone()
+                } else if sr.kind == tidebar.search.KIND_DEEPLINK {
+                    sub = "系统设置".clone()
+                }
+            }
+            tidebar.draw.label(sub, sx + inner_w - 150.0, title_y, 136.0, title_h, 11.0, p.dim, 2, 0)
+        } else {
+            let ai = rank[(idx - n_spec).to_u64()]
+            // Letter tile.
+            tidebar.draw.rr(sx + 10.0, ry + 4.0, 26.0, 26.0, 8.0, p.accent)
+            let nm = if ai >= 0 && ai.to_u64() < apps.len() { apps[ai.to_u64()] } else { "" }
+            tidebar.draw.label(letter_of(nm), sx + 10.0, ry + 4.0, 26.0, 26.0, 13.0, p.on_accent, 1, 1)
+            tidebar.draw.label(nm, sx + 46.0, title_y, inner_w - 140.0, title_h, 14.5, p.text, 0, 1)
+            tidebar.draw.label("应用", sx + inner_w - 90.0, title_y, 76.0, title_h, 11.0, p.dim, 2, 0)
+        }
+        r += 1
+    }
+    if total == 0 {
+        tidebar.draw.label("没有找到结果", px, py + LIST_Y + 40.0, W, 30.0, 14.0, p.dim, 1, 0)
+    }
+
+    // ---- footer ----
+    let fy = py + H - FOOT_H - 4.0
+    tidebar.draw.label("↑↓ 选择   Enter 打开   Esc 关闭", sx + 4.0, fy, inner_w * 0.7, FOOT_H, 11.0, p.dim, 0, 0)
+    let cnt = "共 ${tidebar.draw.num(total)} 项".clone()
+    tidebar.draw.label(cnt, sx + inner_w - 160.0, fy, 156.0, FOOT_H, 11.0, p.dim, 2, 0)
+}
+
+test "app query strips the apps-only marker and trims plain text" {
+    let none: Vec<tidebar.search.SearchResult> = Vec.new()
+    assert app_query("  calc  ", none) == "calc"
+    let marker = Vec.new()
+    marker.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_APPS, title: "x", subtitle: "", value: "calc", score: 1 })
+    assert app_query(">calc", marker) == "calc"
+}
+
+test "special rows are counted and fetched in order" {
+    let v: Vec<tidebar.search.SearchResult> = Vec.new()
+    v.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_QUERY, title: "q", subtitle: "", value: "q", score: 1 })
+    v.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_CALC, title: "2", subtitle: "Calculator", value: "2", score: 9 })
+    v.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_URL, title: "https://a.b", subtitle: "Open URL", value: "https://a.b", score: 9 })
+    assert special_count(v) == 2
+    assert special_at(v, 0).kind == tidebar.search.KIND_CALC
+    assert special_at(v, 1).kind == tidebar.search.KIND_URL
+    assert special_at(v, 2).kind == -1
+    assert is_special_row(v, 0) == false && is_special_row(v, 1) == true
+    assert total_rows(2, 5) == 7 && total_rows(0, 0) == 0
+}
+
+test "row geometry hit-tests list rows and ignores header and footer" {
+    assert row_at(LIST_Y - 2.0, 10.0, 5, 0) == -1
+    assert row_at(y_rel_at(0), 10.0, 5, 0) == 0
+    assert row_at(y_rel_at(3) + ROW_H * 0.5, 10.0, 5, 0) == 3
+    assert row_at(y_rel_at(0), 10.0, 12, 2) == 2
+    assert row_at(y_rel_at(7), 10.0, 3, 0) == -1
+}
+
+fn y_rel_at(row: i32) -> f32 { LIST_Y + row.to_f32() * ROW_H + 2.0 }
+
+test "selection wraps, scroll follows selection, scroll and sel clamp" {
+    assert clamp_sel(-1, 0) == 0
+    assert clamp_sel(5, 3) == 0
+    assert clamp_sel(2, 3) == 2
+    assert move_sel(0, -1, 5, 0) == 4
+    assert move_sel(4, 1, 5, 0) == 0
+    assert move_sel(7, 1, 12, 0) == 8
+    assert scroll_for(8, 0, 12) == 1
+    assert scroll_for(10, 0, 12) == 3
+    assert scroll_for(1, 5, 12) == 1
+    assert clamp_scroll(99, 12) == 4 && clamp_scroll(-3, 12) == 0
+    assert clamp_scroll(3, 4) == 0
+}
+
+test "unicode text input helpers append and drop whole code points" {
+    let s = "".clone()
+    s = push_cp(mut s, 104)
+    s = push_cp(mut s, 105)
+    assert s == "hi"
+    s = drop_last_cp(s)
+    assert s == "h"
+    let c = "".clone()
+    c = push_cp(mut c, 20013)
+    assert std.text.len(c) == 3
+    assert std.text.len(drop_last_cp(c)) == 0
+}
+
+test "letter tile picks an uppercase latin initial or a hash" {
+    assert letter_of("calculator") == "C"
+    assert letter_of("Zoom") == "Z"
+    assert letter_of("微信") == "#"
+    assert letter_of("") == "?"
+}

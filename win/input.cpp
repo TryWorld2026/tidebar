@@ -17,6 +17,10 @@ void push_event(int32_t kind, float x, float y, int32_t wheel) {
     g_ring.push(kind, x, y, wheel);
 }
 
+void push_event_pad(int32_t kind, float x, float y, int32_t wheel, int32_t pad) {
+    g_ring.push(kind, x, y, wheel, pad);
+}
+
 } // namespace tbhost
 
 namespace tbinput {

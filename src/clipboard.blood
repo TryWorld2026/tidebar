@@ -1,0 +1,903 @@
+namespace tidebar.clipboard
+
+// PRD-ID: C-08, X-05
+// Pure clipboard-history model: item kinds, ring-style list bounded at 200 entries
+// (pinned entries never evicted), consecutive dedupe, pin/remove/clear, case-insensitive
+// search over text + source with category filters, colour (#hex / rgb() / hsl()) and link
+// detection, the 20 MB image cap, JSON persistence and label helpers.
+
+pub const KIND_TEXT: i32 = 0
+pub const KIND_IMAGE: i32 = 1
+pub const KIND_FILES: i32 = 2
+
+pub const MAX_ITEMS: u64 = 200
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024
+
+// X-05 Ctrl+Tab filter cycle.
+pub const FILTER_ALL: i32 = 0
+pub const FILTER_IMAGE: i32 = 1
+pub const FILTER_TEXT: i32 = 2
+pub const FILTER_FILES: i32 = 3
+
+@derive(std.Json) pub struct Item {
+    id: u64
+    kind: i32 // 0 text, 1 image, 2 files
+    text: str // text payload, or '\n'-separated file paths for kind 2
+    source: str // source app exe path/name (best effort)
+    pinned: bool
+    minute: i32 // absolute minute stamp (owner picks the epoch)
+    bytes: u64 // payload size (PNG size for images, UTF-8 bytes otherwise)
+    digest: str // caller-supplied image fingerprint for dedupe ("" for other kinds)
+    color: str // "#RRGGBB" when a text clip is a pure colour, else ""
+    link: str // URL when a text clip is a single http(s) link, else ""
+}
+
+@derive(std.Json) pub struct History {
+    next_id: u64
+    items: Vec<Item> // newest first; pinned entries are kept near the top
+}
+
+pub fn new_history() -> History {
+    History { next_id: 1, items: Vec.new() }
+}
+
+pub fn clamp_kind(kind: i32) -> i32 {
+    if kind == KIND_IMAGE || kind == KIND_FILES { kind } else { KIND_TEXT }
+}
+
+// 20 MB image cap: a PNG of 0 bytes or above the cap is rejected.
+pub fn image_allowed(bytes: u64) -> bool {
+    bytes > 0 && bytes <= MAX_IMAGE_BYTES
+}
+
+// ---------- string helpers ----------
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if std.text.len(a) != std.text.len(b) { return false }
+    let n = std.text.len(a)
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn starts_ci(t: str, prefix: str) -> bool {
+    let pn = std.text.len(prefix)
+    if std.text.len(t) < pn { return false }
+    let i: u64 = 0
+    while i < pn {
+        if lower_byte(t.byte(i)) != lower_byte(prefix.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// ASCII case-insensitive substring test. UTF-8 multi-byte sequences pass through
+// unchanged, so CJK and accented substrings match byte-for-byte.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let n = std.text.trim(needle)
+    let nl = std.text.len(n)
+    if nl == 0 { return true }
+    let hl = std.text.len(hay)
+    if nl > hl { return false }
+    let i: u64 = 0
+    while i + nl <= hl {
+        let j: u64 = 0
+        let ok = true
+        while j < nl {
+            if lower_byte(hay.byte(i + j)) != lower_byte(n.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------- colour detection ----------
+
+priv fn hex_digit_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return c.to_i32() - 48 }
+    if c >= 65 && c <= 70 { return c.to_i32() - 55 }
+    if c >= 97 && c <= 102 { return c.to_i32() - 87 }
+    -1
+}
+
+priv fn hex_ch(d: i32) -> str {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" }
+    else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" }
+    else if d == 8 { "8" } else if d == 9 { "9" } else if d == 10 { "A" } else if d == 11 { "B" }
+    else if d == 12 { "C" } else if d == 13 { "D" } else if d == 14 { "E" } else { "F" }
+}
+
+priv fn push_hex2(mut s: str, v: i32) {
+    let x = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+    s.push(hex_ch(x / 16))
+    s.push(hex_ch(x % 16))
+}
+
+// Clamp three channels into "#RRGGBB" (upper case).
+pub fn rgb_to_hex(r: i32, g: i32, b: i32) -> str {
+    let out = "#"
+    push_hex2(mut out, r)
+    push_hex2(mut out, g)
+    push_hex2(mut out, b)
+    out
+}
+
+priv fn parse_component(s: str, max_v: i32) -> i32 {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n == 0 || n > 3 { return -1 }
+    let i: u64 = 0
+    let v: i32 = 0
+    while i < n {
+        let c = t.byte(i)
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c.to_i32() - 48)
+        i += 1
+    }
+    if v > max_v { return -1 }
+    v
+}
+
+priv fn parse_percent(s: str) -> i32 {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n > 0 && t.byte(n - 1) == 37 { return parse_component(t[0..(n - 1)], 100) }
+    parse_component(t, 100)
+}
+
+priv fn parse_hex_token(t: str) -> str {
+    let n = std.text.len(t)
+    if n != 4 && n != 7 { return "" }
+    if t.byte(0) != 35 { return "" }
+    if n == 4 {
+        let a = hex_digit_val(t.byte(1))
+        let b = hex_digit_val(t.byte(2))
+        let c = hex_digit_val(t.byte(3))
+        if a < 0 || b < 0 || c < 0 { return "" }
+        return rgb_to_hex(a * 17, b * 17, c * 17)
+    }
+    let r = hex_digit_val(t.byte(1)) * 16 + hex_digit_val(t.byte(2))
+    let g = hex_digit_val(t.byte(3)) * 16 + hex_digit_val(t.byte(4))
+    let b = hex_digit_val(t.byte(5)) * 16 + hex_digit_val(t.byte(6))
+    if r < 0 || g < 0 || b < 0 { return "" }
+    rgb_to_hex(r, g, b)
+}
+
+priv fn absd(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn channel(v: f64, m: f64) -> i32 {
+    let x = v + m
+    let s = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    (s * 255.0 + 0.5).to_i32()
+}
+
+priv fn hsl_to_hex(h: i32, s: i32, l: i32) -> str {
+    let hh = ((h % 360) + 360) % 360
+    let sf = s.to_f64() / 100.0
+    let lf = l.to_f64() / 100.0
+    let c = (1.0 - absd(2.0 * lf - 1.0)) * sf
+    let sector = hh / 60
+    let hmod = hh % 60
+    let x = c * (1.0 - absd(hmod.to_f64() / 30.0 - 1.0))
+    let m = lf - c / 2.0
+    let r1: f64 = if sector == 0 || sector == 5 { c } else if sector == 1 || sector == 4 { x } else { 0.0 }
+    let g1: f64 = if sector == 0 { x } else if sector == 1 || sector == 2 { c } else if sector == 3 { x } else { 0.0 }
+    let b1: f64 = if sector == 2 { x } else if sector == 3 || sector == 4 { c } else if sector == 5 { x } else { 0.0 }
+    rgb_to_hex(channel(r1, m), channel(g1, m), channel(b1, m))
+}
+
+// Normalized "#RRGGBB" when the trimmed clip is a pure colour token, else "".
+// Supports #rgb, #rrggbb, rgb(r,g,b) and hsl(h,s%,l%).
+pub fn normalize_color(text: str) -> str {
+    let t = std.text.trim(text)
+    let n = std.text.len(t)
+    if n == 0 || n > 64 { return "" }
+    if t.byte(0) == 35 { return parse_hex_token(t) }
+    if n > 5 && t.byte(n - 1) == 41 {
+        if !starts_ci(t, "rgb(") && !starts_ci(t, "hsl(") { return "" }
+        let c1: i64 = -1
+        let c2: i64 = -1
+        let i: u64 = 4
+        while i < n - 1 {
+            if t.byte(i) == 44 {
+                if c1 < 0 {
+                    c1 = i.to_i64()
+                } else if c2 < 0 {
+                    c2 = i.to_i64()
+                } else {
+                    return ""
+                }
+            }
+            i += 1
+        }
+        if c1 < 0 || c2 < 0 { return "" }
+        let a = c1.to_u64()
+        let b = c2.to_u64()
+        if a <= 4 || b <= a + 1 || b + 1 >= n - 1 { return "" }
+        if starts_ci(t, "rgb(") {
+            let r = parse_component(t[4..a], 255)
+            let g = parse_component(t[(a + 1)..b], 255)
+            let bl = parse_component(t[(b + 1)..(n - 1)], 255)
+            if r < 0 || g < 0 || bl < 0 { return "" }
+            return rgb_to_hex(r, g, bl)
+        }
+        let h = parse_component(t[4..a], 360)
+        let sat = parse_percent(t[(a + 1)..b])
+        let lig = parse_percent(t[(b + 1)..(n - 1)])
+        if h < 0 || sat < 0 || lig < 0 { return "" }
+        return hsl_to_hex(h, sat, lig)
+    }
+    ""
+}
+
+// 0xRRGGBB when the text is a colour token, else -1 (for UI colour swatches).
+pub fn color_hex(text: str) -> i32 {
+    let c = normalize_color(text)
+    let n = std.text.len(c)
+    if n != 7 { return -1 }
+    let i: u64 = 1
+    let v: i32 = 0
+    while i < 7 {
+        let d = hex_digit_val(c.byte(i))
+        if d < 0 { return -1 }
+        v = v * 16 + d
+        i += 1
+    }
+    v
+}
+
+// ---------- link detection ----------
+
+// A trimmed single http(s) URL with no whitespace, else "".
+pub fn detect_link(text: str) -> str {
+    let t = std.text.trim(text)
+    let n = std.text.len(t)
+    if n == 0 || n > 2048 { return "" }
+    let min_len = if starts_ci(t, "https://") { 9 } else if starts_ci(t, "http://") { 8 } else { return "" }
+    if n < min_len { return "" }
+    let i: u64 = 0
+    while i < n {
+        if t.byte(i) <= 32 { return "" }
+        i += 1
+    }
+    t.clone()
+}
+
+// ---------- history operations ----------
+
+pub fn find_index(h: History, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < h.items.len() {
+        if h.items[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn item_count(h: History) -> u64 {
+    h.items.len()
+}
+
+pub fn pinned_count(h: History) -> u64 {
+    let c: u64 = 0
+    let i: u64 = 0
+    while i < h.items.len() {
+        if h.items[i].pinned { c += 1 }
+        i += 1
+    }
+    c
+}
+
+priv fn new_item(id: u64, kind: i32, text: str, source: str, minute: i32, bytes: u64, digest: str) -> Item {
+    let k = clamp_kind(kind)
+    let txt = if k == KIND_IMAGE { "" } else { text.clone() }
+    Item {
+        id: id,
+        kind: k,
+        text: txt,
+        source: source.clone(),
+        pinned: false,
+        minute: minute,
+        bytes: bytes,
+        digest: digest.clone(),
+        color: if k == KIND_TEXT { normalize_color(text) } else { "" },
+        link: if k == KIND_TEXT { detect_link(text) } else { "" },
+    }
+}
+
+priv fn same_key(head: view Item, kind: i32, text: str, digest: str) -> bool {
+    if head.kind != kind { return false }
+    if kind == KIND_IMAGE { return std.text.len(digest) > 0 && str_eq(head.digest, digest) }
+    str_eq(head.text, text)
+}
+
+// Evicts the oldest unpinned entries until the list is within MAX_ITEMS. Returns the id
+// of the last evicted item (0 when nothing was evicted).
+priv fn enforce_cap(mut h: History) -> u64 {
+    let dropped: u64 = 0
+    while h.items.len() > MAX_ITEMS {
+        let i = h.items.len()
+        let victim: i64 = -1
+        while i > 0 {
+            i -= 1
+            if !h.items[i].pinned {
+                victim = i.to_i64()
+                break
+            }
+        }
+        if victim < 0 { break }
+        let vi = victim.to_u64()
+        dropped = h.items[vi].id
+        let _ = h.items.try_remove(vi)
+    }
+    dropped
+}
+
+priv fn has_unpinned(h: History) -> bool {
+    let i: u64 = 0
+    while i < h.items.len() {
+        if !h.items[i].pinned { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn insert_at(mut h: History, at: u64, move it: Item) -> bool {
+    let ok = true
+    try {
+        h.items.insert(at, move it)?
+    } catch { std.NotFound { .. } => { ok = false } }
+    ok
+}
+
+// Count of leading pinned entries: the pinned block always sits above unpinned entries.
+priv fn pinned_prefix(h: History) -> u64 {
+    let i: u64 = 0
+    while i < h.items.len() {
+        if !h.items[i].pinned { break }
+        i += 1
+    }
+    i
+}
+
+// Adds an entry at the top of the list. Consecutive duplicates (same kind + text, or same
+// digest for images) refresh the newest entry instead of duplicating it. Empty text/files
+// and images over the 20 MB cap are rejected. Returns the item id, or 0 when rejected/evicted.
+pub fn add(mut h: History, kind: i32, text: str, source: str, minute: i32, bytes: u64, digest: str) -> u64 {
+    let k = clamp_kind(kind)
+    if k == KIND_IMAGE {
+        if !image_allowed(bytes) { return 0 }
+    } else {
+        if std.text.len(std.text.trim(text)) == 0 { return 0 }
+    }
+    // Refresh the newest unpinned entry when it is a consecutive duplicate.
+    let top = pinned_prefix(h)
+    let dup_id: u64 = 0
+    let is_dup = false
+    if top < h.items.len() {
+        if h.items.get_view(top) is .Some(head) {
+            if same_key(head, k, text, digest) {
+                dup_id = head.id
+                is_dup = true
+            }
+        }
+    }
+    if is_dup {
+        let idx = top
+        let fixed = Item {
+            id: dup_id,
+            kind: k,
+            text: if k == KIND_IMAGE { "" } else { text.clone() },
+            source: source.clone(),
+            pinned: h.items[idx].pinned,
+            minute: minute,
+            bytes: if k == KIND_IMAGE { bytes } else { std.text.len(text) },
+            digest: if k == KIND_IMAGE && std.text.len(digest) > 0 { digest.clone() } else { h.items[idx].digest.clone() },
+            color: if k == KIND_TEXT { normalize_color(text) } else { "" },
+            link: if k == KIND_TEXT { detect_link(text) } else { "" },
+        }
+        let _ = h.items.try_remove(idx)
+        let _ = insert_at(mut h, idx, fixed)
+        return dup_id
+    }
+    // All-pinned full list: nothing can be evicted, so refuse the new entry.
+    if h.items.len() >= MAX_ITEMS && !has_unpinned(h) { return 0 }
+    let id = h.next_id
+    h.next_id = id + 1
+    let payload = if k == KIND_IMAGE { bytes } else { std.text.len(text) }
+    if !insert_at(mut h, top, new_item(id, k, text, source, minute, payload, digest)) { return 0 }
+    if enforce_cap(mut h) == id { return 0 }
+    id
+}
+
+pub fn add_text(mut h: History, text: str, source: str, minute: i32) -> u64 {
+    add(mut h, KIND_TEXT, text, source, minute, std.text.len(text), "")
+}
+
+pub fn add_image(mut h: History, digest: str, bytes: u64, source: str, minute: i32) -> u64 {
+    add(mut h, KIND_IMAGE, "", source, minute, bytes, digest)
+}
+
+pub fn add_files(mut h: History, paths_nl: str, source: str, minute: i32) -> u64 {
+    add(mut h, KIND_FILES, paths_nl, source, minute, std.text.len(paths_nl), "")
+}
+
+// X-05 "keep for good": pinned entries float to the top and survive eviction/clear.
+// Returns 1 when pinned, 0 when unpinned, -1 when the id is unknown.
+pub fn toggle_pin(mut h: History, id: u64) -> i32 {
+    let idx = find_index(h, id)
+    if idx < 0 { return -1 }
+    let i = idx.to_u64()
+    let was_pinned = h.items[i].pinned
+    let moved = h.items.try_remove(i)
+    if moved is .Some(old) {
+        let it = Item {
+            id: old.id,
+            kind: old.kind,
+            text: old.text.clone(),
+            source: old.source.clone(),
+            pinned: !was_pinned,
+            minute: old.minute,
+            bytes: old.bytes,
+            digest: old.digest.clone(),
+            color: old.color.clone(),
+            link: old.link.clone(),
+        }
+        if was_pinned {
+            // Unpinned entries sit below the pinned block, newest first.
+            let at = pinned_prefix(h)
+            let _ = insert_at(mut h, at, it)
+            return 0
+        }
+        let _ = insert_at(mut h, 0, it)
+        return 1
+    }
+    -1
+}
+
+pub fn remove(mut h: History, id: u64) -> bool {
+    let idx = find_index(h, id)
+    if idx < 0 { return false }
+    let _ = h.items.try_remove(idx.to_u64())
+    true
+}
+
+pub fn clear_unpinned(mut h: History) {
+    let i = h.items.len()
+    while i > 0 {
+        i -= 1
+        if !h.items[i].pinned {
+            let _ = h.items.try_remove(i)
+        }
+    }
+}
+
+pub fn clear_all(mut h: History) {
+    h.items.clear()
+}
+
+// ---------- search + filters ----------
+
+pub fn kind_matches(kind: i32, filter: i32) -> bool {
+    if filter == FILTER_IMAGE { return kind == KIND_IMAGE }
+    if filter == FILTER_TEXT { return kind == KIND_TEXT }
+    if filter == FILTER_FILES { return kind == KIND_FILES }
+    true
+}
+
+// X-05 Ctrl+Tab: All -> Images -> Text/links -> Files -> All.
+pub fn next_filter(filter: i32) -> i32 {
+    if filter < 0 || filter >= FILTER_FILES { 0 } else { filter + 1 }
+}
+
+// Case-insensitive substring match over the clip text (incl. file paths) and source app.
+pub fn item_matches(text: str, source: str, query: str) -> bool {
+    if std.text.len(std.text.trim(query)) == 0 { return true }
+    if contains_ci(text, query) { return true }
+    contains_ci(source, query)
+}
+
+// Ids of matching entries in list order (pinned/newest first).
+pub fn filter_ids(h: History, query: str, filter: i32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < h.items.len() {
+        if kind_matches(h.items[i].kind, filter) && item_matches(h.items[i].text, h.items[i].source, query) {
+            out.push(h.items[i].id)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- JSON persistence ----------
+
+pub fn encode(h: History) -> str {
+    std.json.encode(h)
+}
+
+// Re-derives transient fields and drops entries that violate the model (bad kind payloads,
+// images over the cap) so a hand-edited history.json cannot corrupt the list.
+priv fn clean_item(it: Item) -> Option<Item> {
+    let k = clamp_kind(it.kind)
+    let keep = if k == KIND_IMAGE { image_allowed(it.bytes) } else { std.text.len(std.text.trim(it.text)) > 0 }
+    if !keep { return Option.None }
+    Option.Some(Item {
+        id: it.id,
+        kind: k,
+        text: if k == KIND_IMAGE { "" } else { it.text.clone() },
+        source: it.source.clone(),
+        pinned: it.pinned,
+        minute: it.minute,
+        bytes: if k == KIND_IMAGE { it.bytes } else { std.text.len(it.text) },
+        digest: it.digest.clone(),
+        color: if k == KIND_TEXT { normalize_color(it.text) } else { "" },
+        link: if k == KIND_TEXT { detect_link(it.text) } else { "" },
+    })
+}
+
+pub fn sanitize(h: History) -> History {
+    let out: Vec<Item> = Vec.new()
+    let max_id: u64 = 0
+    // Pinned entries first, then unpinned, each group keeping its stored order.
+    let pass: i32 = 0
+    while pass < 2 {
+        let want_pinned = pass == 0
+        let i: u64 = 0
+        while i < h.items.len() {
+            let it = h.items[i].clone()
+            if it.pinned == want_pinned {
+                if clean_item(it) is .Some(fixed_item) {
+                    if fixed_item.id > max_id { max_id = fixed_item.id }
+                    out.push(fixed_item)
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    let nid = if h.next_id > max_id + 1 { h.next_id } else { max_id + 1 }
+    let fixed = History { next_id: nid, items: out }
+    let _ = enforce_cap(mut fixed)
+    fixed
+}
+
+pub fn decode(text: str) -> Option<History> {
+    let t = std.text.trim(text)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") { return Option.None }
+    let decoded = std.json.decode<History>(t) catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(sanitize(decoded))
+}
+
+// ---------- labels ----------
+
+// 0 today (< 24h ago), 1 yesterday (< 48h ago), 2 earlier.
+pub fn day_group(delta_min: i32) -> i32 {
+    if delta_min < 1440 { return 0 }
+    if delta_min < 2880 { return 1 }
+    2
+}
+
+pub fn group_label(group: i32) -> str {
+    if group <= 0 { "Today" } else if group == 1 { "Yesterday" } else { "Earlier" }
+}
+
+// Relative time text from a passed minute delta (future/zero shares "Just now").
+pub fn relative_label(delta_min: i32) -> str {
+    if delta_min <= 0 { return "Just now" }
+    if delta_min < 60 { return "$delta_min min ago" }
+    let hrs = delta_min / 60
+    if hrs < 24 {
+        if hrs == 1 { return "1 hr ago" }
+        return "$hrs hr ago"
+    }
+    let days = delta_min / 1440
+    if days == 1 { return "Yesterday" }
+    if days < 7 { return "$days days ago" }
+    let wks = days / 7
+    if wks == 1 { return "1 wk ago" }
+    "$wks wks ago"
+}
+
+// Compact human size: "820 B", "42 KB", "1.4 MB".
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 {
+        let kb = bytes / 1024
+        return "$kb KB"
+    }
+    let tenths = (bytes / 104857) % 1000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac MB"
+}
+
+// ---------- tests ----------
+
+test "add text assigns ids newest first and detects colour and link" {
+    let h = new_history()
+    let a = add_text(mut h, "hello world", "notepad.exe", 10)
+    let b = add_text(mut h, "https://example.com/x", "chrome.exe", 11)
+    assert a == 1 && b == 2
+    assert item_count(h) == 2
+    assert h.items[0].id == 2 && h.items[1].id == 1
+    assert h.items[0].link == "https://example.com/x"
+    assert h.items[0].color == ""
+    assert h.items[0].bytes == 21
+    assert h.items[1].link == ""
+}
+
+test "consecutive duplicates refresh the top entry instead of duplicating" {
+    let h = new_history()
+    let first = add_text(mut h, "same", "app.exe", 5)
+    let again = add_text(mut h, "same", "other.exe", 9)
+    assert first == again && first == 1
+    assert item_count(h) == 1
+    assert h.items[0].minute == 9 && h.items[0].source == "other.exe"
+    // a non-consecutive repeat becomes a fresh entry
+    add_text(mut h, "middle", "app.exe", 10)
+    let third = add_text(mut h, "same", "app.exe", 11)
+    assert third == 3 && item_count(h) == 3
+}
+
+test "empty text and empty file lists are rejected" {
+    let h = new_history()
+    assert add_text(mut h, "", "a.exe", 1) == 0
+    assert add_text(mut h, "   \n\t ", "a.exe", 2) == 0
+    assert add_files(mut h, "", "a.exe", 3) == 0
+    assert item_count(h) == 0
+    assert h.next_id == 1
+}
+
+test "list is capped at 200 evicting the oldest unpinned entries" {
+    let h = new_history()
+    let i: i32 = 0
+    while i < 205 {
+        add_text(mut h, "clip-$i", "app.exe", i)
+        i += 1
+    }
+    assert item_count(h) == MAX_ITEMS
+    assert h.items[0].text == "clip-204"
+    assert h.items[199].text == "clip-5"
+}
+
+test "pinned entries survive eviction and pin floats to the top" {
+    let h = new_history()
+    add_text(mut h, "keep me", "app.exe", 1)
+    assert toggle_pin(mut h, 1) == 1
+    let i: i32 = 0
+    while i < 250 {
+        add_text(mut h, "flood-$i", "app.exe", i)
+        i += 1
+    }
+    assert item_count(h) == MAX_ITEMS
+    assert h.items[0].id == 1 && h.items[0].pinned
+    assert pinned_count(h) == 1
+    assert find_index(h, 1) == 0
+    // pinning a newer entry moves it above the older pin
+    let top = add_text(mut h, "new pin", "app.exe", 999)
+    assert toggle_pin(mut h, top) == 1
+    assert h.items[0].id == top && h.items[1].id == 1
+    // unpin returns 0 and drops the entry into the unpinned block below remaining pins
+    assert toggle_pin(mut h, top) == 0
+    assert h.items[0].id == 1 && h.items[0].pinned
+    assert h.items[1].id == top && !h.items[1].pinned
+    assert toggle_pin(mut h, 9999) == -1
+    // a pinned-only list still accepts unpinned entries below the pinned block
+    let k = new_history()
+    let p1 = add_text(mut k, "p", "app.exe", 1)
+    assert toggle_pin(mut k, p1) == 1
+    let u1 = add_text(mut k, "u", "app.exe", 2)
+    assert u1 == 2 && item_count(k) == 2
+    assert k.items[0].id == p1 && k.items[0].pinned && k.items[1].id == u1 && !k.items[1].pinned
+    // unpinning puts it in the unpinned block, not above remaining pins
+    assert toggle_pin(mut k, p1) == 0
+    assert k.items[0].id == p1 && !k.items[0].pinned
+}
+
+test "all-pinned full list refuses new entries instead of dropping pins" {
+    let h = new_history()
+    let i: i32 = 0
+    while i < 200 {
+        let id = add_text(mut h, "p-$i", "app.exe", i)
+        let _ = toggle_pin(mut h, id)
+        i += 1
+    }
+    assert item_count(h) == MAX_ITEMS && pinned_count(h) == MAX_ITEMS
+    assert add_text(mut h, "overflow", "app.exe", 500) == 0
+    assert item_count(h) == MAX_ITEMS
+}
+
+test "remove and clear_unpinned keep pinned entries" {
+    let h = new_history()
+    let a = add_text(mut h, "one", "app.exe", 1)
+    let b = add_text(mut h, "two", "app.exe", 2)
+    let c = add_text(mut h, "three", "app.exe", 3)
+    assert remove(mut h, b) == true
+    assert remove(mut h, b) == false
+    assert item_count(h) == 2
+    assert toggle_pin(mut h, a) == 1
+    clear_unpinned(mut h)
+    assert item_count(h) == 1 && h.items[0].id == a && h.items[0].pinned
+    assert c == 3
+    assert toggle_pin(mut h, c) == -1
+}
+
+test "search matches text and source case-insensitively with category filters" {
+    let h = new_history()
+    add_text(mut h, "Hello Tidebar", "notepad.exe", 1)
+    add_files(mut h, "C:\\Docs\\Report.PDF", "explorer.exe", 2)
+    add_image(mut h, "d1", 2048, "ScreenClippingHost.exe", 3)
+    // text match, case-insensitive
+    let r = filter_ids(h, "tideBAR", FILTER_ALL)
+    assert r.len() == 1 && r[0] == 1
+    // source app match
+    let s = filter_ids(h, "explorer", FILTER_ALL)
+    assert s.len() == 1 && s[0] == 2
+    // category filters
+    assert filter_ids(h, "", FILTER_IMAGE).len() == 1
+    assert filter_ids(h, "", FILTER_TEXT).len() == 1
+    assert filter_ids(h, "", FILTER_FILES).len() == 1
+    assert filter_ids(h, "", FILTER_ALL).len() == 3
+    assert filter_ids(h, "nomatch", FILTER_ALL).len() == 0
+    assert filter_ids(h, "", FILTER_IMAGE)[0] == 3
+}
+
+test "filter cycle walks all image text files and wraps" {
+    assert next_filter(FILTER_ALL) == FILTER_IMAGE
+    assert next_filter(FILTER_IMAGE) == FILTER_TEXT
+    assert next_filter(FILTER_TEXT) == FILTER_FILES
+    assert next_filter(FILTER_FILES) == FILTER_ALL
+    assert next_filter(-3) == FILTER_ALL
+    assert next_filter(99) == FILTER_ALL
+}
+
+test "hex colours normalize short and long forms" {
+    assert normalize_color("#abc") == "#AABBCC"
+    assert normalize_color("  #A1b2C3 \n") == "#A1B2C3"
+    assert normalize_color("#000000") == "#000000"
+    assert normalize_color("#fff") == "#FFFFFF"
+    assert normalize_color("#abcd") == ""
+    assert normalize_color("#ggg") == ""
+    assert normalize_color("123456") == ""
+    assert color_hex("#abc") == 0xAABBCC
+    assert color_hex("not a colour") == -1
+}
+
+test "rgb and hsl tokens normalize to hex" {
+    assert normalize_color("rgb(255, 0, 128)") == "#FF0080"
+    assert normalize_color("RGB(0,0,0)") == "#000000"
+    assert normalize_color("rgb( 17 , 34 , 51 )") == "#112233"
+    assert normalize_color("rgb(256,0,0)") == ""
+    assert normalize_color("rgb(1,2)") == ""
+    assert normalize_color("rgb(1,2,3,4)") == ""
+    assert normalize_color("hsl(0, 100%, 50%)") == "#FF0000"
+    assert normalize_color("hsl(120,100%,25%)") == "#008000"
+    assert normalize_color("hsl(240, 100%, 50%)") == "#0000FF"
+    assert normalize_color("hsl(0,0%,100%)") == "#FFFFFF"
+    assert normalize_color("hsl(0, 0%, 0%)") == "#000000"
+    assert normalize_color("hsl(361,100%,50%)") == ""
+}
+
+test "link detection accepts only single http or https urls" {
+    assert detect_link("  https://tidebar.example/a?b=1 ") == "https://tidebar.example/a?b=1"
+    assert detect_link("http://x.y") == "http://x.y"
+    assert detect_link("https://") == ""
+    assert detect_link("http://a b") == ""
+    assert detect_link("ftp://a.b") == ""
+    assert detect_link("visit https://a.b") == ""
+    assert detect_link("example.com") == ""
+}
+
+test "20 MB image cap boundary and image dedupe by digest" {
+    let h = new_history()
+    assert image_allowed(1)
+    assert image_allowed(MAX_IMAGE_BYTES)
+    assert !image_allowed(MAX_IMAGE_BYTES + 1)
+    assert !image_allowed(0)
+    assert add_image(mut h, "big", MAX_IMAGE_BYTES + 1, "snip.exe", 1) == 0
+    assert item_count(h) == 0
+    let at_cap = add_image(mut h, "big", MAX_IMAGE_BYTES, "snip.exe", 2)
+    assert at_cap == 1 && item_count(h) == 1
+    assert h.items[0].kind == KIND_IMAGE && h.items[0].text == ""
+    assert h.items[0].color == "" && h.items[0].link == ""
+    // same digest consecutively refreshes, different digest adds
+    assert add_image(mut h, "big", 1024, "snip.exe", 3) == at_cap
+    assert item_count(h) == 1 && h.items[0].bytes == 1024 && h.items[0].minute == 3
+    assert add_image(mut h, "other", 1024, "snip.exe", 4) == 2
+    assert item_count(h) == 2
+    // empty digest never dedupes
+    assert add_image(mut h, "", 10, "snip.exe", 5) == 3
+    assert add_image(mut h, "", 10, "snip.exe", 6) == 4
+}
+
+test "files clips dedupe consecutively and keep newline paths" {
+    let h = new_history()
+    let paths = "C:\\a.txt\nC:\\b.txt"
+    let a = add_files(mut h, paths, "explorer.exe", 1)
+    assert a == 1 && item_count(h) == 1
+    assert add_files(mut h, paths, "explorer.exe", 2) == a
+    assert item_count(h) == 1 && h.items[0].minute == 2
+    assert add_files(mut h, "D:\\c.txt", "explorer.exe", 3) == 2
+    assert h.items[0].kind == KIND_FILES
+    assert image_allowed(MAX_IMAGE_BYTES) && h.items[1].kind == KIND_FILES
+}
+
+test "relative time day groups and labels" {
+    assert relative_label(0) == "Just now"
+    assert relative_label(-5) == "Just now"
+    assert relative_label(1) == "1 min ago"
+    assert relative_label(42) == "42 min ago"
+    assert relative_label(60) == "1 hr ago"
+    assert relative_label(125) == "2 hr ago"
+    assert relative_label(1440) == "Yesterday"
+    assert relative_label(3 * 1440) == "3 days ago"
+    assert relative_label(14 * 1440) == "2 wks ago"
+    assert day_group(0) == 0 && day_group(1439) == 0
+    assert day_group(1440) == 1 && day_group(2879) == 1
+    assert day_group(2880) == 2
+    assert group_label(0) == "Today" && group_label(1) == "Yesterday" && group_label(2) == "Earlier"
+}
+
+test "format_size covers bytes kilobytes and megabytes" {
+    assert format_size(0) == "0 B"
+    assert format_size(820) == "820 B"
+    assert format_size(43008) == "42 KB"
+    assert format_size(MAX_IMAGE_BYTES) == "20.0 MB"
+    assert format_size(1572864) == "1.5 MB"
+}
+
+test "history round-trips through json" {
+    let h = new_history()
+    add_text(mut h, "alpha", "notepad.exe", 100)
+    add_text(mut h, "#abc", "paint.exe", 101)
+    add_image(mut h, "sha1", 4096, "snip.exe", 102)
+    add_files(mut h, "C:\\x.txt", "explorer.exe", 103)
+    let _ = toggle_pin(mut h, 2)
+    let text = encode(h)
+    let back = decode(text) ?? new_history()
+    assert item_count(back) == 4
+    assert back.items[0].id == 2 && back.items[0].pinned
+    assert back.items[0].color == "#AABBCC" && back.items[0].text == "#abc"
+    assert back.items[1].text == "C:\\x.txt" && back.items[1].kind == KIND_FILES
+    assert back.items[2].kind == KIND_IMAGE && back.items[2].bytes == 4096 && back.items[2].digest == "sha1"
+    assert back.items[3].text == "alpha" && back.items[3].source == "notepad.exe"
+    assert back.next_id == 5
+}
+
+test "decode rejects junk and sanitize repairs derived fields" {
+    assert decode("").is_none()
+    assert decode("not json") is .None
+    assert decode("[1,2,3]") is .None
+    assert decode("{\"bogus\":1}") is .None
+    // hand-edited history: stale colour/link, oversized image, unknown kind, low next_id
+    let items: Vec<Item> = Vec.new()
+    items.push(Item { id: 7, kind: 9, text: " rgb(1, 2, 3) ", source: "a.exe", pinned: false, minute: 1, bytes: 0, digest: "", color: "", link: "" })
+    items.push(Item { id: 8, kind: 1, text: "junk", source: "a.exe", pinned: false, minute: 2, bytes: MAX_IMAGE_BYTES + 5, digest: "x", color: "#FFFFFF", link: "http://x" })
+    items.push(Item { id: 9, kind: 1, text: "", source: "a.exe", pinned: true, minute: 3, bytes: 100, digest: "y", color: "", link: "" })
+    let dirty = History { next_id: 2, items: items }
+    let clean = sanitize(dirty)
+    assert item_count(clean) == 2
+    // pinned entries first, then unpinned, each keeping stored order
+    assert clean.items[0].id == 9 && clean.items[0].kind == KIND_IMAGE && clean.items[0].pinned
+    assert clean.items[1].id == 7 && clean.items[1].kind == KIND_TEXT
+    assert clean.items[1].color == "#010203" && clean.items[1].link == ""
+    assert clean.next_id == 10
+    // and the sanitized history still encodes/decodes
+    let again = decode(encode(clean)) ?? new_history()
+    assert item_count(again) == 2 && again.next_id == 10
+}
