@@ -802,7 +802,8 @@ int refresh() {
     bool changed = (next.size() != g_groups.size());
     if (!changed) {
         for (size_t i = 0; i < next.size(); ++i) {
-            if (next[i].key != g_groups[i].key || next[i].flags != g_groups[i].flags) {
+            // A-04: a group's window count feeds the slot count badge, so count changes must repaint.
+            if (next[i].key != g_groups[i].key || next[i].flags != g_groups[i].flags || next[i].count != g_groups[i].count) {
                 changed = true;
                 break;
             }

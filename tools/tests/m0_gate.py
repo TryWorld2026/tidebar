@@ -10,6 +10,10 @@
 1d. Runs tools/verify-a05-overflow.py (A-05 overflow island: 16 groups fold into 14 visible slots
    plus the "»" island, popup activates folded windows, hosts the full app menu and collapses
    when the last folded app is hidden).
+1e. Runs tools/verify-x02.py (X-02 bar-content submenu: clock / 24h / app island / desktop button
+   toggles persist, resize the bar and survive restart).
+1f. Runs tools/verify-a04-badge.py (A-04 multi-window count badge: two-window group shows the
+   indigo badge, closing one window removes it, a new second instance restores it).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -246,6 +250,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-x02.log").write_text(x02_log, encoding="utf-8")
     record_run("tools/verify-x02.py", x02_rc, "M0", "docs/verify/m0/verify-x02.log")
     record("verify_x02_regression", x02_rc == 0, f"exit={x02_rc}")
+
+    # 1f. verify-a04-badge.py
+    a04_rc, a04_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-a04-badge.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        a04_rc = p.returncode
+        a04_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        a04_log = repr(exc)
+    (VERIFY_DIR / "verify-a04-badge.log").write_text(a04_log, encoding="utf-8")
+    record_run("tools/verify-a04-badge.py", a04_rc, "M0", "docs/verify/m0/verify-a04-badge.log")
+    record("verify_a04_badge_regression", a04_rc == 0, f"exit={a04_rc}")
 
     # 2. License check
     try:
