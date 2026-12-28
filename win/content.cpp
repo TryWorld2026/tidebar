@@ -9,6 +9,10 @@
 
 HICON tb_get_group_icon(int index) { return tbenum::icon(index); }
 
+// Exported by win/launcher.cpp for the Start-menu icon cache (B-01/B-02).
+extern "C" int32_t tb_launch_gen();
+extern "C" int64_t tb_l_hicon(int32_t index);
+
 namespace {
 
 IDWriteFactory* g_dw = nullptr;
@@ -17,6 +21,21 @@ HICON g_iconHandle[TB_MAX_GROUPS]{};
 // Alt+Tab switcher icons (B-04/D-01): one cache slot per visible card.
 ID2D1Bitmap1* g_swIconBitmap[16]{};
 HICON g_swIconHandle[16]{};
+// Start-menu app icons (B-01): one slot per launcher entry; dropped whenever launcher.cpp
+// reports a new scan generation (HICON indices change) or the draw context is rebuilt.
+constexpr int TB_MAX_LAUNCH_ICONS = 1024;
+ID2D1Bitmap1* g_launchIconBitmap[TB_MAX_LAUNCH_ICONS]{};
+HICON g_launchIconHandle[TB_MAX_LAUNCH_ICONS]{};
+int32_t g_launchIconGen = -1;
+ID2D1DeviceContext* g_launchIconDc = nullptr;
+
+void reset_launch_icons() {
+    for (int i = 0; i < TB_MAX_LAUNCH_ICONS; ++i) {
+        if (g_launchIconBitmap[i]) { g_launchIconBitmap[i]->Release(); g_launchIconBitmap[i] = nullptr; }
+        g_launchIconHandle[i] = nullptr;
+    }
+    g_launchIconDc = nullptr;
+}
 
 // Small cache of text formats keyed by quantized size, alignment and weight.
 struct FormatEntry {
@@ -332,6 +351,36 @@ void draw_text_utf8(const uint8_t* data, size_t len, float x, float y, float w, 
     m.dc->DrawText(wbuf, static_cast<UINT32>(wLen), fmt, &rect, m.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
 
+// Start-menu entry icon: draws the real shell HICON extracted by launcher.cpp, centered at
+// (cx, cy) with the given size in DIPs. Returns 1 when a bitmap was drawn, 0 when the entry
+// has no icon (out of range, extraction failed, or the point is off-surface) so the caller
+// can fall back to a letter tile.
+int32_t draw_launch_icon(int32_t index, float cx, float cy, float size) {
+    if (index < 0 || index >= TB_MAX_LAUNCH_ICONS || size <= 0.0f) return 0;
+    SurfaceMap m(cx, cy);
+    if (!m.dc) return 0;
+    const int32_t gen = tb_launch_gen();
+    if (gen != g_launchIconGen || m.dc != g_launchIconDc) {
+        reset_launch_icons();
+        g_launchIconGen = gen;
+        g_launchIconDc = m.dc;
+    }
+    HICON hicon = reinterpret_cast<HICON>(static_cast<INT_PTR>(tb_l_hicon(index)));
+    if (!hicon) return 0;
+    ID2D1Bitmap1* bmp = g_launchIconBitmap[index];
+    if (!bmp || g_launchIconHandle[index] != hicon) {
+        if (g_launchIconBitmap[index]) { g_launchIconBitmap[index]->Release(); g_launchIconBitmap[index] = nullptr; }
+        g_launchIconHandle[index] = nullptr;
+        bmp = create_icon_bitmap(m.dc, hicon);
+        if (bmp) { g_launchIconBitmap[index] = bmp; g_launchIconHandle[index] = hicon; }
+    }
+    if (!bmp) return 0;
+    float px = m.x(cx), py = m.y(cy), half = size * m.s * 0.5f;
+    auto dst = D2D1::RectF(px - half, py - half, px + half, py + half);
+    m.dc->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+    return 1;
+}
+
 } // namespace tbcontent
 
 extern "C" {
@@ -358,6 +407,10 @@ __declspec(dllexport) void tb_draw_win_icon(int index, float cx, float cy, float
 
 __declspec(dllexport) void tb_sw_icon(int32_t i, float cx, float cy, float size) {
     tbcontent::draw_sw_icon(i, cx, cy, size);
+}
+
+__declspec(dllexport) int32_t tb_l_icon(int32_t index, float cx, float cy, float size) {
+    return tbcontent::draw_launch_icon(index, cx, cy, size);
 }
 
 __declspec(dllexport) void tb_draw_text(uint64_t ptr_addr, uint64_t byte_len, float x, float y, float w, float h,

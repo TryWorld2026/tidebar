@@ -16,6 +16,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
 
 #include <algorithm>
 #include <cstring>
@@ -44,6 +46,24 @@ struct AppEntry {
 };
 
 std::vector<AppEntry> g_apps;
+
+// Start-menu icons (B-01): lazily extracted HICON per g_apps entry. `tried` records a
+// failed extraction too, so a missing icon never re-runs the shell lookup on every frame.
+struct AppIconSlot {
+    HICON hicon = nullptr;
+    bool tried = false;
+};
+std::vector<AppIconSlot> g_appIcons;
+int32_t g_appGen = 0;
+
+void clear_app_icons() {
+    for (AppIconSlot& s : g_appIcons) {
+        if (s.hicon) DestroyIcon(s.hicon);
+        s.hicon = nullptr;
+        s.tried = false;
+    }
+    g_appIcons.clear();
+}
 
 template <class T>
 struct Com {
@@ -186,6 +206,8 @@ AppEntry resolve_lnk(const std::wstring& lnk) {
 
 int32_t scan_apps() {
     g_apps.clear();
+    clear_app_icons();
+    ++g_appGen;
     CoGuard co;
     std::vector<std::wstring> files;
     files.reserve(256);
@@ -212,7 +234,49 @@ int32_t scan_apps() {
         return _wcsicmp(a.lnk.c_str(), b.lnk.c_str()) < 0;
     });
     g_apps = std::move(entries);
+    g_appIcons.resize(g_apps.size());
     return static_cast<int32_t>(g_apps.size());
+}
+
+// ---- Start Menu icons ----
+
+// Prefer the shell's 48 px EXTRALARGE image list so 26 DIP rows stay crisp at 125-175% DPI;
+// fall back to the classic 32 px large icon, then ExtractIconExW. Caller owns the HICON.
+HICON shell_icon_from_path(const std::wstring& path) {
+    if (path.empty()) return nullptr;
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
+        IImageList* list = nullptr;
+        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, __uuidof(IImageList),
+                                     reinterpret_cast<void**>(&list))) && list) {
+            HICON icon = nullptr;
+            const HRESULT hr = list->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &icon);
+            list->Release();
+            if (SUCCEEDED(hr) && icon) return icon;
+        }
+    }
+    SHFILEINFOW sfi2{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi2, sizeof(sfi2), SHGFI_ICON | SHGFI_LARGEICON) && sfi2.hIcon) {
+        return sfi2.hIcon;
+    }
+    HICON large = nullptr;
+    if (ExtractIconExW(path.c_str(), 0, &large, nullptr, 1) > 0 && large) return large;
+    return nullptr;
+}
+
+HICON extract_app_icon(const AppEntry& e) {
+    // Resolved target first (real .exe icon), then the shortcut itself (advertised / UWP links
+    // and shortcuts carrying an embedded icon location).
+    const bool distinct_exe = !e.exe.empty() && _wcsicmp(e.exe.c_str(), e.lnk.c_str()) != 0;
+    if (distinct_exe) {
+        if (HICON h = shell_icon_from_path(e.exe)) return h;
+    }
+    if (!e.lnk.empty()) {
+        if (HICON h = shell_icon_from_path(e.lnk)) return h;
+    } else if (!e.exe.empty()) {
+        if (HICON h = shell_icon_from_path(e.exe)) return h;
+    }
+    return nullptr;
 }
 
 // ---- File search ----
@@ -347,6 +411,7 @@ __declspec(dllexport) int32_t tb_launch_scan() {
         return scan_apps();
     } catch (...) {
         g_apps.clear();
+        clear_app_icons();
         return -1;
     }
 }
@@ -379,6 +444,28 @@ __declspec(dllexport) int32_t tb_launch_path(int32_t index, uint8_t* out, uint64
         return write_wide(g_apps[static_cast<size_t>(index)].lnk, out, cap);
     } catch (...) {
         return -1;
+    }
+}
+
+// Bumped by every scan so bitmap caches in content.cpp drop stale entries.
+__declspec(dllexport) int32_t tb_launch_gen() {
+    return g_appGen;
+}
+
+// HICON for launcher entry `index` as an integer address (0 when unavailable). The HICON is
+// cached here (lazily extracted once) and destroyed on the next scan / tb_launch_scan failure.
+__declspec(dllexport) int64_t tb_l_hicon(int32_t index) {
+    try {
+        if (index < 0 || static_cast<size_t>(index) >= g_appIcons.size()) return 0;
+        AppIconSlot& slot = g_appIcons[static_cast<size_t>(index)];
+        if (!slot.tried) {
+            slot.tried = true;
+            CoGuard co;
+            slot.hicon = extract_app_icon(g_apps[static_cast<size_t>(index)]);
+        }
+        return static_cast<int64_t>(reinterpret_cast<INT_PTR>(slot.hicon));
+    } catch (...) {
+        return 0;
     }
 }
 
