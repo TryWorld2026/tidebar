@@ -124,6 +124,8 @@ def _setup_win32() -> None:
     u32.GetWindowRect.restype = wintypes.BOOL
     u32.GetDpiForWindow.argtypes = [wintypes.HWND]
     u32.GetDpiForWindow.restype = ctypes.c_uint
+    u32.GetDpiForSystem.argtypes = []
+    u32.GetDpiForSystem.restype = ctypes.c_uint
     u32.GetForegroundWindow.argtypes = []
     u32.GetForegroundWindow.restype = wintypes.HWND
     u32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -561,12 +563,36 @@ class SoakRunner:
         activated = bool(fg == h)
         self.x.mmove(cx + 16, cy + 12)
         time.sleep(0.2)
-        # Switch back to whatever was foreground before (if the OS allows), else hover the dock
-        # bar without clicking -- never click an arbitrary user window or an app slot.
-        switched_back = False
-        if prev_fg and prev_fg != h and u32.IsWindow(prev_fg):
-            switched_back = bool(u32.SetForegroundWindow(prev_fg))
-        if not switched_back:
+        # "Switch back": prefer the window that was foreground before if it is ours (dock or a
+        # dummy); otherwise click one of our other dummy windows. Never activates or clicks an
+        # arbitrary user window. If the dock was foreground, just hover it and settle.
+        back_target = None
+        if prev_fg == self.hwnd:
+            try:
+                u32.SetForegroundWindow(self.hwnd)
+            except Exception:
+                pass
+        elif prev_fg and prev_fg != h and prev_fg in self.dummy_hwnds and u32.IsWindow(prev_fg):
+            back_target = prev_fg
+        else:
+            for cand in self.dummy_hwnds:
+                if cand and cand != h and u32.IsWindow(cand):
+                    back_target = cand
+                    break
+        if back_target:
+            rcb = wintypes.RECT()
+            u32.GetWindowRect(back_target, ctypes.byref(rcb))
+            bx = (rcb.left + rcb.right) // 2
+            by = (rcb.top + rcb.bottom) // 2
+            u32.SetWindowPos(back_target, wintypes.HWND(0), 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            self.x.mmove(bx - 12, by - 8)
+            time.sleep(0.06)
+            self.x.mmove(bx, by)
+            time.sleep(0.1)
+            self.x.mclick(bx, by, hover=0.06)
+            time.sleep(0.25)
+        else:
             rcw = wintypes.RECT()
             if u32.GetWindowRect(self.hwnd, ctypes.byref(rcw)):
                 s = (u32.GetDpiForWindow(self.hwnd) or 96) / 96.0
@@ -740,9 +766,14 @@ class SoakRunner:
             raise RuntimeError("no clang++/g++ found in PATH (needed to build the dummy windows)")
 
     def backup_config(self) -> None:
-        self.backup = {"existed": os.path.isdir(CFG_DIR), "path": os.path.join(self.tmp, "cfg_backup")}
-        if self.backup["existed"]:
-            shutil.copytree(CFG_DIR, self.backup["path"])
+        existed = os.path.isdir(CFG_DIR)
+        path = os.path.join(self.tmp, "cfg_backup")
+        self.backup = {"existed": existed, "path": path, "ready": False}
+        if existed:
+            # Copy first; if this raises, the original config is still untouched and cleanup
+            # (restore_config) sees ready=False and refuses to delete anything.
+            shutil.copytree(CFG_DIR, path)
+            self.backup["ready"] = True
         if os.path.isdir(CFG_DIR):
             shutil.rmtree(CFG_DIR, ignore_errors=True)
 
@@ -752,19 +783,25 @@ class SoakRunner:
         r = subprocess.run([cc, "-O2", "-mwindows", DUMMY_SRC, "-o", base], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"dummy window compile failed: {(r.stderr or r.stdout).strip()[:400]}")
+        # This script is DPI-aware (SetProcessDPIAware), but dummy_window.cpp is DPI-unaware:
+        # Windows scales its window coordinates by the system DPI. Work in 96-DPI logical units
+        # for the dummy launch args (mirrors tools/verify-x01.py `int(px / sw)`), otherwise on
+        # 125%-200% displays the 3rd/4th dummy lands off-screen and window_switch can never hit it.
+        dpi_sys = u32.GetDpiForSystem() or 96
+        scale = dpi_sys / 96.0
         wa = wintypes.RECT()
         if not u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
-            wa.left, wa.top, wa.right, wa.bottom = 0, 0, 1920, 1080
-        sw = max(800, wa.right - wa.left)
-        col = max(240, (sw - 120) // 4)
+            wa.left, wa.top, wa.right, wa.bottom = 0, 0, int(1920 * scale), int(1080 * scale)
+        lw = max(800.0, (wa.right - wa.left) / scale)
+        col = max(200.0, (lw - 80.0) / 4.0)
         for i in range(4):
             exe = os.path.join(self.tmp, f"soak_app_{i + 1}.exe")
             shutil.copyfile(base, exe)
             title = f"SoakApp-{i + 1}"
             self.dummy_titles.append(title)
-            x = wa.left + 40 + i * col
-            y = wa.top + 80
-            p = subprocess.Popen([exe, title, str(12 + i), str(x), str(y)])
+            x_log = wa.left / scale + 20.0 + i * col
+            y_log = wa.top / scale + 40.0
+            p = subprocess.Popen([exe, title, str(12 + i), str(int(round(x_log))), str(int(round(y_log)))])
             self.dummy_procs.append(p)
             time.sleep(0.3)
         for i, title in enumerate(self.dummy_titles):
@@ -878,6 +915,24 @@ class SoakRunner:
             except Exception:
                 pass
 
+    def actual_elapsed(self) -> float:
+        if not self.t_measure_start:
+            return 0.0
+        end = self.measured_end or time.monotonic()
+        return max(0.0, end - self.t_measure_start)
+
+    def abort_run(self, reason: str, detail: str, sample: dict | None = None, extra: dict | None = None) -> None:
+        """Fail during/before the baseline and still record honest elapsed time + shutdown."""
+        self.fail_now(reason, detail, extra=extra)
+        self.measured_end = time.monotonic()
+        self.report["actual_seconds"] = round(self.actual_elapsed(), 3)
+        if sample is not None:
+            self.report["final"] = public_sample(sample)
+        try:
+            self.shutdown_tidebar(graceful=False)
+        except Exception:
+            pass
+
     def run(self) -> None:
         self.precheck()
         if self.args.minimize_orca:
@@ -898,10 +953,10 @@ class SoakRunner:
         try:
             base = self.take_sample()
         except CrashError as exc:
-            self.fail_now("crash", f"before baseline: {exc}")
+            self.abort_run("crash", f"before baseline: {exc}")
             return
         except Exception as exc:  # noqa: BLE001
-            self.fail_now("baseline_error", repr(exc))
+            self.abort_run("baseline_error", repr(exc))
             return
         self.last_sample = base
         self.report["baseline"] = public_sample(base)
@@ -909,8 +964,8 @@ class SoakRunner:
         self.report["samples"] = self.samples
         self.update_peak(base)
         if not base["heartbeat_ok"]:
-            self.fail_now("unresponsive", f"heartbeat failed at baseline: {base['heartbeat_error']}",
-                          extra={"sample": public_sample(base)})
+            self.abort_run("unresponsive", f"heartbeat failed at baseline: {base['heartbeat_error']}",
+                           sample=base)
             return
         self.baseline = base
         print(
@@ -968,7 +1023,7 @@ class SoakRunner:
                     )
 
         self.measured_end = time.monotonic()
-        self.report["actual_seconds"] = round(self.measured_end - self.t_measure_start, 3)
+        self.report["actual_seconds"] = round(self.actual_elapsed(), 3)
         self.report["measure_finished_at"] = self.utc_now()
         graceful = (not self.failed) or (self.report.get("failure", {}).get("reason") == "threshold_exceeded")
         self.shutdown_tidebar(graceful)
@@ -1198,10 +1253,19 @@ def restore_orca(handles) -> None:
 def restore_config(backup: dict | None) -> None:
     if not backup:
         return
+    existed = bool(backup.get("existed"))
+    path = backup.get("path", "")
+    if not existed:
+        # Config did not exist before the soak: remove whatever the run created.
+        if os.path.isdir(CFG_DIR):
+            shutil.rmtree(CFG_DIR, ignore_errors=True)
+        return
+    if not backup.get("ready") or not os.path.isdir(path):
+        # Backup never completed (e.g. copy failed): keep the user's original config untouched.
+        return
     if os.path.isdir(CFG_DIR):
         shutil.rmtree(CFG_DIR, ignore_errors=True)
-    if backup.get("existed") and os.path.isdir(backup.get("path", "")):
-        shutil.copytree(backup["path"], CFG_DIR)
+    shutil.copytree(path, CFG_DIR)
 
 
 def parse_args(argv=None):
@@ -1295,6 +1359,10 @@ def finalize_report(report: dict, actual_override: float | None = None) -> None:
     report["full_24h_passed"] = bool(report.get("result") == "PASS" and actual >= FULL_24H_MIN_SECONDS)
     baseline = report.get("baseline")
     final = report.get("final")
+    if final is None and baseline is not None:
+        # Aborted right after the baseline with no later sample: mirror the baseline honestly.
+        report["final"] = dict(baseline)
+        final = report["final"]
     if baseline and final:
         report["net_pct"] = {
             "gdi": _pct(final["gdi"], baseline["gdi"]),
@@ -1355,7 +1423,7 @@ def main(argv=None) -> int:
         else:
             shutil.rmtree(tmp, ignore_errors=True)
         if runner is not None:
-            report["actual_seconds"] = round(runner.measured_end - runner.t_measure_start, 3) if runner.measured_end else 0.0
+            report["actual_seconds"] = round(runner.actual_elapsed(), 3)
         finalize_report(report)
         write_report(out_path, report)
         print(

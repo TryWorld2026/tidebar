@@ -99,6 +99,12 @@ def main() -> int:
             calls["n"] += 1
             return SimpleNamespace(returncode=0, stdout="Tidebar 0.1.0\n", stderr="")
 
+        with mock.patch.object(PR, "sha256_file", side_effect=OSError("simulated permission denied")):
+            ok, reason = PR.verify_candidate(fake_exe, good_sha, require_exec_check=True,
+                                             run_version_check=counting_runner)
+        check("verify_candidate returns file_unreadable instead of raising",
+              (not ok) and reason == "file_unreadable", reason)
+
         ok, reason = PR.verify_candidate(fake_exe, bad_sha, require_exec_check=True, run_version_check=counting_runner)
         check("wrong SHA + require_exec_check: rejected before runner", (not ok) and reason == "sha256_mismatch")
         check("wrong SHA: injected version runner call count == 0", calls["n"] == 0, calls)

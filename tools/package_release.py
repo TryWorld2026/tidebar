@@ -260,7 +260,11 @@ def verify_manifest_artifact(file_path, manifest) -> tuple[bool, str]:
         return False, "file_missing"
     if p.stat().st_size != manifest["size_bytes"]:
         return False, "size_mismatch"
-    if sha256_file(p) != normalize_sha256(manifest["sha256"]):
+    try:
+        actual = sha256_file(p)
+    except OSError:
+        return False, "file_unreadable"
+    if actual != normalize_sha256(manifest["sha256"]):
         return False, "sha256_mismatch"
     return True, "ok"
 
@@ -327,9 +331,10 @@ def verify_candidate(file_path, expected_sha256, require_exec_check: bool = Fals
     A SHA-256 mismatch returns (False, "sha256_mismatch") immediately; the runner is NOT called
     and the binary is never executed. `run_version_check` is injectable for tests.
 
-    Returns (ok, reason): "ok" on success; otherwise "file_missing", "sha256_invalid_format",
-    "sha256_mismatch", "version_check_timeout", "version_check_exec_error", "version_check_error",
-    "version_check_failed", "version_mismatch", "version_output_empty".
+    Returns (ok, reason): "ok" on success; otherwise "file_missing", "file_unreadable",
+    "sha256_invalid_format", "sha256_mismatch", "version_check_timeout",
+    "version_check_exec_error", "version_check_error", "version_check_failed",
+    "version_mismatch", "version_output_empty".
     """
     p = Path(file_path)
     if not p.is_file():
@@ -337,7 +342,11 @@ def verify_candidate(file_path, expected_sha256, require_exec_check: bool = Fals
     expected = normalize_sha256(expected_sha256)
     if not is_sha256_hex(expected):
         return False, "sha256_invalid_format"
-    if sha256_file(p) != expected:
+    try:
+        actual = sha256_file(p)
+    except OSError:
+        return False, "file_unreadable"
+    if actual != expected:
         return False, "sha256_mismatch"
     if not require_exec_check:
         return True, "ok"
