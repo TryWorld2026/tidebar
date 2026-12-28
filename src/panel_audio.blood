@@ -1,0 +1,931 @@
+namespace tidebar.panel_audio
+
+// PRD-ID: D-02, X-08
+// Per-application volume mixer panel (panel_id 12, menu cmd 310, 440 x 500 DIP).
+//
+// The module is stateless and never touches a bridge service: main.blood snapshots the audio
+// host (win/net_audio.cpp through tidebar.bridge_na.Native) into the vectors passed to draw()
+// and interprets the ids returned by hit() / decode_action(). Layout, top to bottom:
+//   header   "声音" + subtitle + close x (210)
+//   output   current output device name with < (230) / > (231) cycle buttons; clicking the
+//            name area (232) opens the system sound settings (honest fallback)
+//   master   "主音量" capsule slider: id = 500 + pct (pct rounded to 5)
+//   section  "应用音量" + count
+//   list     6 visible rows (scroll + row), each: app name, thin volume slider
+//            (id = 1000 + r*32 + pct/5, r = screen row 0..5) and a mute speaker button
+//            (id = 5000 + r)
+//   footer   short hint + app count
+//
+// Element id ranges (disjoint):
+//   210           close x
+//   230 / 231     previous / next output endpoint
+//   232           open Windows sound settings (output name area)
+//   500..600      master volume (500 + percent 0..100)
+//   1000..3036    row volume (1000 + row*32 + pct/5; row 0..63, pct step 0..20)
+//   5000..5063    row mute toggle (5000 + row)
+// Row ids carry the SCREEN row; absolute session index = scroll + row.
+
+pub const W: f32 = 440.0
+pub const H: f32 = 500.0
+pub const PAD: f32 = 18.0
+pub const INNER_W: f32 = 404.0
+
+// ---- header ----
+pub const TITLE_X: f32 = 22.0
+pub const TITLE_Y: f32 = 12.0
+pub const TITLE_W: f32 = 52.0
+pub const TITLE_H: f32 = 30.0
+pub const SUB_X: f32 = 76.0
+pub const SUB_W: f32 = 240.0
+pub const CLOSE_X: f32 = 394.0
+pub const CLOSE_Y: f32 = 14.0
+pub const CLOSE_W: f32 = 28.0
+pub const CLOSE_H: f32 = 28.0
+
+// ---- output endpoint row ----
+pub const OUT_X: f32 = 18.0
+pub const OUT_Y: f32 = 52.0
+pub const OUT_W: f32 = 404.0
+pub const OUT_H: f32 = 52.0
+pub const OUT_R: f32 = 16.0
+pub const OUT_BTN: f32 = 36.0
+pub const OUT_PREV_X: f32 = 24.0
+pub const OUT_NEXT_X: f32 = 380.0
+pub const OUT_BTN_Y: f32 = 60.0
+pub const OUT_NAME_X: f32 = 62.0
+pub const OUT_NAME_W: f32 = 316.0
+
+// ---- master volume capsule ----
+pub const MAST_X: f32 = 18.0
+pub const MAST_Y: f32 = 118.0
+pub const MAST_W: f32 = 404.0
+pub const MAST_H: f32 = 40.0
+pub const MAST_R: f32 = 20.0
+pub const MAST_ICON_CX: f32 = 42.0
+pub const MAST_LABEL_X: f32 = 62.0
+pub const MAST_LABEL_W: f32 = 96.0
+pub const MAST_VAL_W: f32 = 64.0
+
+// ---- section header + list ----
+pub const SEC_Y: f32 = 170.0
+pub const SEC_H: f32 = 24.0
+pub const LIST_Y: f32 = 198.0
+pub const ROW_H: f32 = 46.0
+pub const ROW_VIS_H: f32 = 42.0
+pub const ROWS: i32 = 6
+pub const ROW_X: f32 = 18.0
+pub const ROW_W: f32 = 404.0
+pub const ROW_R: f32 = 12.0
+pub const ROW_NAME_X: f32 = 32.0
+pub const ROW_NAME_W: f32 = 160.0
+pub const ROW_SL_X: f32 = 200.0
+pub const ROW_SL_W: f32 = 172.0
+pub const ROW_SL_H: f32 = 6.0
+pub const ROW_SL_HIT_Y: f32 = 6.0
+pub const ROW_SL_HIT_H: f32 = 30.0
+pub const ROW_MUTE_X: f32 = 384.0
+pub const ROW_MUTE_Y_OFF: f32 = 6.0
+pub const ROW_MUTE_W: f32 = 30.0
+pub const ROW_MUTE_H: f32 = 30.0
+pub const ROW_MUTE_R: f32 = 9.0
+
+// ---- footer + empty state ----
+pub const FOOT_Y: f32 = 474.0
+pub const FOOT_H: f32 = 24.0
+pub const EMPTY_ICON_Y: f32 = 306.0
+pub const EMPTY_TITLE_Y: f32 = 350.0
+pub const EMPTY_HINT_Y: f32 = 380.0
+
+// ---- element ids ----
+pub const ID_NONE: i32 = -1
+pub const ID_CLOSE: i32 = 210
+pub const ID_OUT_PREV: i32 = 230
+pub const ID_OUT_NEXT: i32 = 231
+pub const ID_OUT_SETTINGS: i32 = 232
+pub const ID_MASTER_BASE: i32 = 500
+pub const ID_ROW_VOL_BASE: i32 = 1000
+pub const ROW_VOL_STRIDE: i32 = 32
+pub const ROW_PCT_STEPS: i32 = 20
+pub const MAX_ROWS: i32 = 64
+pub const ID_ROW_MUTE_BASE: i32 = 5000
+
+// ---- action kinds (decode_action) ----
+pub const ACT_NONE: i32 = 0
+pub const ACT_CLOSE: i32 = 1
+pub const ACT_OUT_PREV: i32 = 2
+pub const ACT_OUT_NEXT: i32 = 3
+pub const ACT_OUT_SETTINGS: i32 = 4
+pub const ACT_MASTER_SET: i32 = 5
+pub const ACT_ROW_VOL_SET: i32 = 6
+pub const ACT_ROW_MUTE: i32 = 7
+
+pub struct Action { kind: i32, row: i32, value: i32 }
+pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+// ---------- pure value helpers ----------
+
+pub fn clamp_pct(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v }
+}
+
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// Percent (rounded to 5, clamped 0..100) for a point at x on a horizontal slider [x0, x0+w].
+pub fn pct_at(x: f32, x0: f32, w: f32) -> i32 {
+    if w <= 0.0 { return 0 }
+    let rel = (x - x0) / w
+    if rel <= 0.0 { return 0 }
+    if rel >= 1.0 { return 100 }
+    let raw = (rel * 100.0).to_i32()
+    let q = ((raw + 2) / 5) * 5
+    clamp_pct(q)
+}
+
+pub fn pct_step(pct: i32) -> i32 {
+    clamp_pct(pct) / 5
+}
+
+pub fn master_pct(x: f32) -> i32 {
+    pct_at(x, MAST_X, MAST_W)
+}
+
+pub fn row_pct(x: f32) -> i32 {
+    pct_at(x, ROW_SL_X, ROW_SL_W)
+}
+
+pub fn master_id(pct: i32) -> i32 {
+    ID_MASTER_BASE + clamp_pct(pct)
+}
+
+pub fn master_slider_id(x: f32) -> i32 {
+    master_id(master_pct(x))
+}
+
+pub fn row_vol_id(r: i32, pct: i32) -> i32 {
+    ID_ROW_VOL_BASE + r * ROW_VOL_STRIDE + pct_step(pct)
+}
+
+pub fn row_slider_id(r: i32, x: f32) -> i32 {
+    row_vol_id(r, row_pct(x))
+}
+
+pub fn row_mute_id(r: i32) -> i32 {
+    ID_ROW_MUTE_BASE + r
+}
+
+// Screen row encoded in a row-volume id, or -1 when id is not a valid row-volume id.
+pub fn row_vol_row(id: i32) -> i32 {
+    let rel = id - ID_ROW_VOL_BASE
+    if rel < 0 || rel >= MAX_ROWS * ROW_VOL_STRIDE { return -1 }
+    let step = rel % ROW_VOL_STRIDE
+    if step > ROW_PCT_STEPS { return -1 }
+    rel / ROW_VOL_STRIDE
+}
+
+// Screen row encoded in a row-mute id, or -1 when id is not a valid row-mute id.
+pub fn row_mute_row(id: i32) -> i32 {
+    let rel = id - ID_ROW_MUTE_BASE
+    if rel < 0 || rel >= MAX_ROWS { return -1 }
+    rel
+}
+
+// Pure id -> action mapping. Row ids carry the SCREEN row (host adds scroll); `value` is the
+// clamped percent for volume actions and 0 for toggles/navigation.
+pub fn decode_action(id: i32) -> Action {
+    if id == ID_CLOSE { return Action { kind: ACT_CLOSE, row: -1, value: 0 } }
+    if id == ID_OUT_PREV { return Action { kind: ACT_OUT_PREV, row: -1, value: 0 } }
+    if id == ID_OUT_NEXT { return Action { kind: ACT_OUT_NEXT, row: -1, value: 0 } }
+    if id == ID_OUT_SETTINGS { return Action { kind: ACT_OUT_SETTINGS, row: -1, value: 0 } }
+    if id >= ID_MASTER_BASE && id <= ID_MASTER_BASE + 100 {
+        return Action { kind: ACT_MASTER_SET, row: -1, value: clamp_pct(id - ID_MASTER_BASE) }
+    }
+    let vr = row_vol_row(id)
+    if vr >= 0 {
+        let step = (id - ID_ROW_VOL_BASE) % ROW_VOL_STRIDE
+        return Action { kind: ACT_ROW_VOL_SET, row: vr, value: clamp_pct(step * 5) }
+    }
+    let mr = row_mute_row(id)
+    if mr >= 0 {
+        return Action { kind: ACT_ROW_MUTE, row: mr, value: 0 }
+    }
+    Action { kind: ACT_NONE, row: -1, value: 0 }
+}
+
+// Pure click helper: returns the action kind only (host uses decode_action for row/value).
+pub fn click(id: i32) -> i32 {
+    decode_action(id).kind
+}
+
+// ---------- geometry ----------
+
+pub fn in_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+pub fn rect_inside_panel(r: Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= W && r.y + r.h <= H
+}
+
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+pub fn close_rect() -> Rect { Rect { x: CLOSE_X, y: CLOSE_Y, w: CLOSE_W, h: CLOSE_H } }
+pub fn out_rect() -> Rect { Rect { x: OUT_X, y: OUT_Y, w: OUT_W, h: OUT_H } }
+pub fn out_prev_rect() -> Rect { Rect { x: OUT_PREV_X, y: OUT_BTN_Y, w: OUT_BTN, h: OUT_BTN } }
+pub fn out_next_rect() -> Rect { Rect { x: OUT_NEXT_X, y: OUT_BTN_Y, w: OUT_BTN, h: OUT_BTN } }
+pub fn master_rect() -> Rect { Rect { x: MAST_X, y: MAST_Y, w: MAST_W, h: MAST_H } }
+pub fn section_rect() -> Rect { Rect { x: PAD, y: SEC_Y, w: INNER_W, h: SEC_H } }
+pub fn footer_rect() -> Rect { Rect { x: PAD, y: FOOT_Y, w: INNER_W, h: FOOT_H } }
+
+pub fn row_y(r: i32) -> f32 {
+    LIST_Y + r.to_f32() * ROW_H
+}
+
+pub fn row_rect(r: i32) -> Rect {
+    Rect { x: ROW_X, y: row_y(r), w: ROW_W, h: ROW_VIS_H }
+}
+
+pub fn row_slider_rect(r: i32) -> Rect {
+    Rect { x: ROW_SL_X, y: row_y(r) + ROW_SL_HIT_Y, w: ROW_SL_W, h: ROW_SL_HIT_H }
+}
+
+pub fn row_mute_rect(r: i32) -> Rect {
+    Rect { x: ROW_MUTE_X, y: row_y(r) + ROW_MUTE_Y_OFF, w: ROW_MUTE_W, h: ROW_MUTE_H }
+}
+
+// Clamps a first-visible session index so the last page is always full (or 0 at the top).
+pub fn clamp_scroll(scroll: i32, n: i32) -> i32 {
+    let maxs = if n > ROWS { n - ROWS } else { 0 }
+    if scroll < 0 { 0 } else if scroll > maxs { maxs } else { scroll }
+}
+
+pub fn visible_rows(n: i32, scroll: i32) -> i32 {
+    let sc = clamp_scroll(scroll, n)
+    let left = n - sc
+    if left <= 0 { 0 } else if left > ROWS { ROWS } else { left }
+}
+
+// Keyboard selection step with wrap-around; -1 when there are no rows.
+pub fn move_sel(sel: i32, d: i32, n: i32) -> i32 {
+    if n <= 0 { return -1 }
+    if sel < 0 || sel >= n {
+        if d >= 0 { return 0 }
+        return n - 1
+    }
+    let next = sel + d
+    if next < 0 { n - 1 } else if next >= n { 0 } else { next }
+}
+
+// Scroll offset that keeps absolute selection `sel` inside the 6 visible rows.
+pub fn scroll_for(sel: i32, scroll: i32, n: i32) -> i32 {
+    if n <= 0 { return 0 }
+    let s = clamp_scroll(scroll, n)
+    if sel < 0 { return s }
+    if sel < s { return clamp_scroll(sel, n) }
+    if sel >= s + ROWS { return clamp_scroll(sel - ROWS + 1, n) }
+    s
+}
+
+// Element id under a panel-local point, or -1. `n` = session count, `out_n` = output count.
+pub fn hit(x: f32, y: f32, n: i32, scroll: i32, out_n: i32) -> i32 {
+    if x < 0.0 || y < 0.0 || x >= W || y >= H { return ID_NONE }
+    if in_rect(x, y, CLOSE_X, CLOSE_Y, CLOSE_W, CLOSE_H) { return ID_CLOSE }
+    if out_n > 1 {
+        let pr = out_prev_rect()
+        if in_rect(x, y, pr.x, pr.y, pr.w, pr.h) { return ID_OUT_PREV }
+        let nx = out_next_rect()
+        if in_rect(x, y, nx.x, nx.y, nx.w, nx.h) { return ID_OUT_NEXT }
+    }
+    if in_rect(x, y, OUT_X, OUT_Y, OUT_W, OUT_H) { return ID_OUT_SETTINGS }
+    if in_rect(x, y, MAST_X, MAST_Y, MAST_W, MAST_H) { return master_slider_id(x) }
+    let sc = clamp_scroll(scroll, n)
+    let r: i32 = 0
+    while r < ROWS {
+        if sc + r >= n { break }
+        let mr = row_mute_rect(r)
+        if in_rect(x, y, mr.x, mr.y, mr.w, mr.h) { return row_mute_id(r) }
+        let sr = row_slider_rect(r)
+        if in_rect(x, y, sr.x, sr.y, sr.w, sr.h) { return row_slider_id(r, x) }
+        r += 1
+    }
+    ID_NONE
+}
+
+// ---------- text helpers ----------
+
+pub fn out_caption(out_n: i32) -> str {
+    if out_n > 0 { "默认输出设备 · 点击打开系统声音设置" }
+    else { "点击打开系统声音设置" }
+}
+
+pub fn master_value_text(vol: i32) -> str {
+    if vol < 0 { "不可用".clone() } else { "${tidebar.draw.num(clamp_pct(vol))}%" }
+}
+
+pub fn section_count_text(n: i32) -> str {
+    if n <= 0 { "".clone() } else { "${tidebar.draw.num(n)} 个应用" }
+}
+
+pub fn track_fill_w(track_w: f32, pct: i32) -> f32 {
+    track_w * clamp_pct(pct).to_f32() / 100.0
+}
+
+pub fn empty_title() -> str { "当前没有正在播放音频的应用" }
+pub fn empty_hint() -> str { "打开音乐或视频后重新打开此面板" }
+
+// Approximate width of one scalar at `size` DIP (CJK full width, Latin ~0.56 em).
+fn glyph_w(c: i32, size: f32) -> f32 {
+    if c == 9 || c == 10 || c == 13 || c == 32 { return size * 0.30 }
+    if c >= 11896 { return size }
+    if c >= 8192 { return size * 0.62 }
+    size * 0.56
+}
+
+// Trims, flattens control characters to spaces and truncates with "…" to fit `max_width` DIP.
+pub fn fit_text(s: str, max_width: f32, size: f32) -> str {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 || size <= 0.0 || max_width <= 0.0 { return "" }
+    let total: f32 = 0.0
+    for ch in std.text.chars(t) {
+        total += glyph_w(ch.to_i32(), size)
+    }
+    let trunc = total > max_width
+    let limit = max_width
+    if trunc {
+        limit = max_width - size * 0.62
+        if limit < 0.0 { limit = 0.0 }
+    }
+    let b = std.text.Builder.new()
+    let used: f32 = 0.0
+    let full = false
+    for ch in std.text.chars(t) {
+        if !full {
+            let c = ch.to_i32()
+            let w = glyph_w(c, size)
+            if used + w > limit {
+                full = true
+            } else {
+                used += w
+                if c == 9 || c == 10 || c == 13 {
+                    b.push_scalar(32)
+                } else {
+                    b.push_scalar(ch)
+                }
+            }
+        }
+    }
+    if trunc { b.push_scalar(0x2026) }
+    b.finish()
+}
+
+// ---------- colour tokens (Smooth palette tokens, docs/QUALITY-TOKENS.md) ----------
+
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+pub fn card_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 16) } else { 0x75FFFFFFu32 }
+}
+
+pub fn track_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 30) } else { with_alpha(p.text, 20) }
+}
+
+pub fn line_col(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 23) } else { with_alpha(p.text, 20) }
+}
+
+pub fn accent_fill(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.accent, 216) } else { p.accent }
+}
+
+// ---------- vector icons (no emoji glyphs) ----------
+
+priv fn icon_speaker(cx: f32, cy: f32, col: u32, muted: bool)
+    needs { tidebar.bridge.Win } {
+    tidebar.draw.rr(cx - 7.2, cy - 2.3, 4.0, 4.6, 1.4, col)
+    tidebar.draw.rr(cx - 4.4, cy - 4.1, 4.4, 8.2, 2.0, col)
+    if !muted {
+        tidebar.draw.arc(cx + 0.8, cy, 3.5, 42.0, 138.0, 1.5, col)
+        tidebar.draw.arc(cx + 0.8, cy, 6.0, 42.0, 138.0, 1.5, col)
+    }
+}
+
+// ---------- row / panel drawing ----------
+
+priv fn draw_icon_button(px: f32, py: f32, p: tidebar.palette.Palette, r: Rect, label: str,
+                        hovered: bool) needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.rr(px + r.x, py + r.y, r.w, r.h, 11.0,
+                    with_alpha(p.text, if hovered { 40 } else { 18 }))
+    tidebar.draw.label(label, px + r.x, py + r.y, r.w, r.h, 16.0,
+                       if hovered { p.text } else { p.dim }, 1, 1)
+}
+
+priv fn draw_row(px: f32, py: f32, p: tidebar.palette.Palette, r: i32, name: str, vol: i32,
+                 mute: i32, selected: bool, hover: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let rt = row_rect(r)
+    let rx = px + rt.x
+    let ry = py + rt.y
+    let muted = mute > 0
+
+    let row_bg = if selected { with_alpha(p.text, if p.dark { 26 } else { 52 }) } else { card_bg(p) }
+    tidebar.draw.rr(rx, ry, rt.w, rt.h, ROW_R, row_bg)
+    if selected {
+        tidebar.draw.rrs(rx + 0.75, ry + 0.75, rt.w - 1.5, rt.h - 1.5, ROW_R - 0.75, 1.0,
+                         with_alpha(p.accent, 150))
+    }
+
+    // App name (truncated to the name column).
+    let nm = fit_text(name, ROW_NAME_W, 12.5)
+    tidebar.draw.label(nm, px + ROW_NAME_X, ry, ROW_NAME_W, ROW_VIS_H, 12.5,
+                       if muted { p.dim } else { p.text }, 0, 1)
+
+    // Thin volume track + fill + knob. Slider centre y = row centre.
+    let cy = ry + ROW_VIS_H * 0.5
+    let ty = cy - ROW_SL_H * 0.5
+    tidebar.draw.rr(px + ROW_SL_X, ty, ROW_SL_W, ROW_SL_H, ROW_SL_H * 0.5, track_bg(p))
+    let pct = if vol < 0 { 0 } else { clamp_pct(vol) }
+    let fw = track_fill_w(ROW_SL_W, pct)
+    let hov_slider = row_vol_row(hover) == r
+    if vol >= 0 && fw > 0.0 {
+        let fill = if muted { with_alpha(p.accent, 110) }
+            else if hov_slider { with_alpha(p.accent, if p.dark { 236 } else { 255 }) }
+            else { accent_fill(p) }
+        tidebar.draw.rr(px + ROW_SL_X, ty, fw, ROW_SL_H, ROW_SL_H * 0.5, fill)
+    }
+    if vol >= 0 {
+        let kx = clampf(ROW_SL_X + fw, ROW_SL_X + 5.0, ROW_SL_X + ROW_SL_W - 5.0)
+        if hov_slider {
+            tidebar.draw.circle(px + kx, cy, 9.0, with_alpha(p.accent, 54))
+        }
+        let kcol = if muted { p.dim } else { p.text }
+        tidebar.draw.circle(px + kx, cy, 5.5, kcol)
+    }
+
+    // Mute speaker button.
+    let mr = row_mute_rect(r)
+    let mhover = hover == row_mute_id(r)
+    let mfill = if muted { with_alpha(p.accent, 60) }
+        else if mhover { with_alpha(p.text, 40) }
+        else { with_alpha(p.text, if p.dark { 18 } else { 20 }) }
+    tidebar.draw.rr(px + mr.x, py + mr.y, mr.w, mr.h, ROW_MUTE_R, mfill)
+    let mcx = px + mr.x + mr.w * 0.5
+    let mcy = py + mr.y + mr.h * 0.5
+    if muted {
+        icon_speaker(mcx - 3.0, mcy, p.accent, true)
+        tidebar.draw.label("×", mcx + 2.0, mcy - 8.0, 12.0, 16.0, 11.0, p.accent, 1, 1)
+    } else {
+        icon_speaker(mcx - 1.0, mcy, p.text, false)
+    }
+}
+
+priv fn draw_master(px: f32, py: f32, p: tidebar.palette.Palette, master_vol: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let sx = px + MAST_X
+    let sy = py + MAST_Y
+    tidebar.draw.rr(sx, sy, MAST_W, MAST_H, MAST_R, track_bg(p))
+    let ok = master_vol >= 0
+    let pct = if ok { clamp_pct(master_vol) } else { 0 }
+    let fw = track_fill_w(MAST_W, pct)
+    if ok && fw > 0.0 {
+        let rad = if fw * 0.5 < MAST_R { fw * 0.5 } else { MAST_R }
+        tidebar.draw.rr(sx, sy, fw, MAST_H, rad, accent_fill(p))
+    }
+    let icy = sy + MAST_H * 0.5
+    tidebar.draw.circle(px + MAST_ICON_CX, icy, 13.5, with_alpha(p.text, if ok { 26 } else { 14 }))
+    icon_speaker(px + MAST_ICON_CX - 1.0, icy, if ok { p.text } else { p.faint }, !ok)
+
+    let lcol = if !ok { p.faint } else if pct >= 15 { p.on_accent } else { p.text }
+    tidebar.draw.label("主音量", px + MAST_LABEL_X, sy, MAST_LABEL_W, MAST_H, 11.5, lcol, 0, 0)
+    let vcol = if !ok { p.faint } else if pct >= 85 { p.on_accent } else { p.text }
+    tidebar.draw.label(master_value_text(master_vol), sx + MAST_W - 16.0 - MAST_VAL_W, sy,
+                       MAST_VAL_W, MAST_H, 12.5, vcol, 2, 1)
+}
+
+// Paint the whole panel in window DIPs (px, py = panel top-left). All data is supplied by the
+// host: app names/volumes/mutes in session order, output names + selected output index,
+// master volume (-1 = unavailable), keyboard selection (absolute index), scroll (first
+// visible session index) and the hovered element id (-1 none).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, names: Vec<str>, vols: Vec<i32>,
+            mutes: Vec<i32>, out_names: Vec<str>, out_sel: i32, master_vol: i32, sel: i32,
+            scroll: i32, hover: i32) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let n = names.len().to_i32()
+    let on = out_names.len().to_i32()
+
+    // ---- header ----
+    tidebar.draw.label("声音", px + TITLE_X, py + TITLE_Y, TITLE_W, TITLE_H, 17.0, p.text, 0, 1)
+    tidebar.draw.label("每应用音量 · 输出设备", px + SUB_X, py + TITLE_Y + 5.0, SUB_W, 20.0,
+                       10.5, p.dim, 0, 0)
+    let chov = hover == ID_CLOSE
+    tidebar.draw.rr(px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 10.0,
+                    with_alpha(p.text, if chov { 34 } else { 16 }))
+    tidebar.draw.label("×", px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 15.0,
+                       if chov { p.text } else { p.dim }, 1, 1)
+
+    // ---- output endpoint row ----
+    tidebar.draw.rr(px + OUT_X, py + OUT_Y, OUT_W, OUT_H, OUT_R, card_bg(p))
+    if on > 1 {
+        draw_icon_button(px, py, p, out_prev_rect(), "‹", hover == ID_OUT_PREV)
+        draw_icon_button(px, py, p, out_next_rect(), "›", hover == ID_OUT_NEXT)
+    }
+    let oraw = if on <= 0 || out_sel < 0 || out_sel >= on {
+        "系统默认输出".clone()
+    } else {
+        let cand = out_names[out_sel.to_u64()].clone()
+        if std.text.len(cand) == 0 { "系统默认输出".clone() } else { cand }
+    }
+    let onm = fit_text(oraw, OUT_NAME_W, 13.0)
+    tidebar.draw.label(onm, px + OUT_NAME_X, py + OUT_Y + 5.0, OUT_NAME_W, 22.0, 13.0,
+                       if hover == ID_OUT_SETTINGS { p.accent } else if on > 0 { p.text } else { p.dim },
+                       1, 1)
+    tidebar.draw.label(out_caption(on), px + OUT_NAME_X, py + OUT_Y + 27.0, OUT_NAME_W, 16.0,
+                       9.5, p.dim, 1, 0)
+
+    // ---- master volume capsule ----
+    draw_master(px, py, p, master_vol)
+
+    // ---- section header ----
+    tidebar.draw.label("应用音量", px + PAD + 4.0, py + SEC_Y, 140.0, SEC_H, 12.5, p.dim, 0, 1)
+    tidebar.draw.label(section_count_text(n), px + PAD + INNER_W - 140.0, py + SEC_Y, 136.0,
+                       SEC_H, 11.0, p.dim, 2, 0)
+
+    // ---- list / empty state ----
+    if n == 0 {
+        let cx = px + W * 0.5
+        tidebar.draw.circle(cx, py + EMPTY_ICON_Y, 30.0,
+                            with_alpha(p.text, if p.dark { 16 } else { 20 }))
+        icon_speaker(cx - 1.0, py + EMPTY_ICON_Y, p.dim, false)
+        tidebar.draw.label(empty_title(), px + PAD, py + EMPTY_TITLE_Y, INNER_W, 28.0, 14.5,
+                           p.text, 1, 1)
+        tidebar.draw.label(empty_hint(), px + PAD, py + EMPTY_HINT_Y, INNER_W, 22.0, 11.0,
+                           p.dim, 1, 0)
+    } else {
+        let sc = clamp_scroll(scroll, n)
+        let r: i32 = 0
+        while r < ROWS {
+            let abs = sc + r
+            if abs >= n { break }
+            let nm = names[abs.to_u64()].clone()
+            let vv = vols[abs.to_u64()]
+            let mm = mutes[abs.to_u64()]
+            draw_row(px, py, p, r, nm, vv, mm, abs == sel, hover)
+            r += 1
+        }
+    }
+
+    // ---- footer ----
+    tidebar.draw.rr(px + PAD, py + FOOT_Y - 2.0, INNER_W, 1.0, 0.5, line_col(p))
+    tidebar.draw.label("点击滑条调节 · 点击喇叭静音 · ↑↓ 选择", px + PAD + 2.0,
+                       py + FOOT_Y + 2.0, INNER_W * 0.74, FOOT_H, 10.5, p.dim, 0, 0)
+    tidebar.draw.label(section_count_text(n), px + PAD + INNER_W - 120.0, py + FOOT_Y + 2.0,
+                       118.0, FOOT_H, 10.5, p.dim, 2, 0)
+}
+
+// ---------- tests ----------
+
+test "panel_audio ids encode/decode roundtrip" {
+    // master volume 500 + pct
+    let p: i32 = 0
+    while p <= 100 {
+        let id = master_id(p)
+        assert id == 500 + p
+        let a = decode_action(id)
+        assert a.kind == ACT_MASTER_SET
+        assert a.row == -1
+        assert a.value == p
+        p += 5
+    }
+    // row volume 1000 + r*32 + step
+    let r: i32 = 0
+    while r < 6 {
+        let q: i32 = 0
+        while q <= 100 {
+            let id = row_vol_id(r, q)
+            assert id == 1000 + r * 32 + q / 5
+            let a = decode_action(id)
+            assert a.kind == ACT_ROW_VOL_SET
+            assert a.row == r
+            assert a.value == q
+            q += 5
+        }
+        let mid = row_mute_id(r)
+        assert mid == 5000 + r
+        let ma = decode_action(mid)
+        assert ma.kind == ACT_ROW_MUTE
+        assert ma.row == r
+        assert ma.value == 0
+        r += 1
+    }
+    // control ids
+    assert decode_action(ID_CLOSE).kind == ACT_CLOSE
+    assert decode_action(ID_OUT_PREV).kind == ACT_OUT_PREV
+    assert decode_action(ID_OUT_NEXT).kind == ACT_OUT_NEXT
+    assert decode_action(ID_OUT_SETTINGS).kind == ACT_OUT_SETTINGS
+    assert click(ID_CLOSE) == ACT_CLOSE
+    assert click(ID_ROW_MUTE_BASE + 2) == ACT_ROW_MUTE
+}
+
+test "panel_audio rejects invalid ids and isolates id ranges" {
+    assert decode_action(-1).kind == ACT_NONE
+    assert decode_action(0).kind == ACT_NONE
+    assert decode_action(210).kind == ACT_CLOSE
+    assert decode_action(601).kind == ACT_NONE
+    assert decode_action(999).kind == ACT_NONE
+    assert decode_action(3037).kind == ACT_NONE
+    assert decode_action(4999).kind == ACT_NONE
+    assert decode_action(5064).kind == ACT_NONE
+    assert decode_action(99999).kind == ACT_NONE
+    // row volume: step 21..31 is not a valid id
+    assert row_vol_row(1000 + 21) == -1
+    assert decode_action(1000 + 21).kind == ACT_NONE
+    assert decode_action(1000 + 31).kind == ACT_NONE
+    // ranges never overlap
+    assert ID_MASTER_BASE + 100 < ID_ROW_VOL_BASE
+    assert ID_ROW_VOL_BASE + MAX_ROWS * ROW_VOL_STRIDE <= ID_ROW_MUTE_BASE
+    assert ID_ROW_MUTE_BASE + MAX_ROWS < 100000
+    // last valid row id
+    let last = row_vol_id(MAX_ROWS - 1, 100)
+    assert decode_action(last).kind == ACT_ROW_VOL_SET
+    assert decode_action(last).row == MAX_ROWS - 1
+    assert decode_action(last).value == 100
+    // master id never decodes as a row action
+    assert row_vol_row(550) == -1
+    assert row_mute_row(550) == -1
+    assert row_mute_row(5000 + 63) == 63
+    assert row_mute_row(5000 + 64) == -1
+    assert row_mute_row(550) == -1
+}
+
+test "panel_audio slider percent mapping rounds to 5 and clamps" {
+    assert master_pct(MAST_X) == 0
+    assert master_pct(MAST_X - 50.0) == 0
+    assert master_pct(MAST_X + MAST_W) == 100
+    assert master_pct(MAST_X + MAST_W + 80.0) == 100
+    assert master_pct(MAST_X + MAST_W * 0.5) == 50
+    assert master_pct(MAST_X + MAST_W * 0.24) == 25
+    assert master_pct(MAST_X + MAST_W * 0.01) == 0
+    assert master_slider_id(MAST_X + MAST_W * 0.75) == 575
+    assert master_slider_id(MAST_X) == 500
+    assert master_slider_id(MAST_X + MAST_W) == 600
+    // row slider maps its own track interval
+    assert row_pct(ROW_SL_X) == 0
+    assert row_pct(ROW_SL_X + ROW_SL_W) == 100
+    assert row_pct(ROW_SL_X + ROW_SL_W * 0.5) == 50
+    assert row_slider_id(2, ROW_SL_X + ROW_SL_W * 0.4) == row_vol_id(2, 40)
+    assert pct_step(100) == 20
+    assert pct_step(150) == 20
+    assert pct_step(-5) == 0
+}
+
+test "panel_audio hit geometry maps every element" {
+    // close
+    assert hit(400.0, 20.0, 0, 0, 0) == ID_CLOSE
+    // out of panel
+    assert hit(-1.0, 10.0, 3, 0, 2) == ID_NONE
+    assert hit(10.0, H, 3, 0, 2) == ID_NONE
+    assert hit(W, 10.0, 3, 0, 2) == ID_NONE
+    // output row: name area -> settings, arrows only when out_n > 1
+    assert hit(220.0, 70.0, 3, 0, 2) == ID_OUT_SETTINGS
+    assert hit(30.0, 70.0, 3, 0, 2) == ID_OUT_PREV
+    assert hit(396.0, 70.0, 3, 0, 2) == ID_OUT_NEXT
+    assert hit(30.0, 70.0, 3, 0, 1) == ID_OUT_SETTINGS
+    assert hit(396.0, 70.0, 3, 0, 1) == ID_OUT_SETTINGS
+    assert hit(30.0, 70.0, 3, 0, 0) == ID_OUT_SETTINGS
+    // master slider
+    assert hit(MAST_X + 5.0, MAST_Y + 10.0, 3, 0, 2) == 500
+    assert hit(MAST_X + MAST_W * 0.5, MAST_Y + 20.0, 3, 0, 2) == 550
+    assert hit(MAST_X + MAST_W - 4.0, MAST_Y + 30.0, 3, 0, 2) == 600
+    // row 0: slider + mute
+    let sy = row_y(0) + 21.0
+    assert hit(ROW_SL_X + 10.0, sy, 3, 0, 2) == row_vol_id(0, 5)
+    assert hit(ROW_SL_X + ROW_SL_W * 0.5, sy, 3, 0, 2) == row_vol_id(0, 50)
+    assert hit(ROW_MUTE_X + 15.0, sy, 3, 0, 2) == row_mute_id(0)
+    // row 5 uses screen row 5 in the id
+    let sy5 = row_y(5) + 21.0
+    assert hit(ROW_SL_X + ROW_SL_W * 0.25, sy5, 8, 0, 2) == row_vol_id(5, 25)
+    assert hit(ROW_MUTE_X + 15.0, sy5, 8, 0, 2) == row_mute_id(5)
+    // rows beyond n are dead
+    assert hit(ROW_MUTE_X + 15.0, sy, 0, 0, 2) == ID_NONE
+    assert hit(ROW_SL_X + 40.0, sy5, 3, 0, 2) == ID_NONE
+    // footer has no hit targets
+    assert hit(220.0, 488.0, 8, 0, 2) == ID_NONE
+}
+
+test "panel_audio scroll windows rows and maps screen ids" {
+    assert clamp_scroll(-3, 0) == 0
+    assert clamp_scroll(5, 3) == 0
+    assert clamp_scroll(5, 10) == 4
+    assert clamp_scroll(-1, 10) == 0
+    assert visible_rows(0, 0) == 0
+    assert visible_rows(3, 0) == 3
+    assert visible_rows(10, 0) == ROWS
+    assert visible_rows(10, 4) == 6
+    assert visible_rows(10, 9) == 6
+    assert clamp_scroll(4, 5) == 0
+    assert visible_rows(5, 0) == 5
+    assert clamp_scroll(2, 8) == 2
+    assert visible_rows(8, 2) == 6
+    assert move_sel(-1, 1, 0) == -1
+    assert move_sel(-1, 1, 4) == 0
+    assert move_sel(3, 1, 4) == 0
+    assert move_sel(0, -1, 4) == 3
+    assert move_sel(2, 1, 4) == 3
+    assert scroll_for(0, 0, 10) == 0
+    assert scroll_for(7, 0, 10) == 2
+    assert scroll_for(1, 4, 10) == 1
+    assert scroll_for(9, 0, 10) == 4
+    // with scroll = 4, screen row 0 is absolute session 4; hit returns screen-row ids
+    let sy = row_y(0) + 21.0
+    assert hit(ROW_MUTE_X + 15.0, sy, 10, 4, 2) == row_mute_id(0)
+    let a = decode_action(hit(ROW_MUTE_X + 15.0, sy, 10, 4, 2))
+    assert a.row == 0
+    // scroll clamps inside hit: scroll 99 behaves like 4 for n = 10
+    assert hit(ROW_MUTE_X + 15.0, row_y(5) + 21.0, 10, 99, 2) == row_mute_id(5)
+    assert hit(ROW_MUTE_X + 15.0, row_y(0) + 21.0, 10, 99, 2) == row_mute_id(0)
+}
+
+test "panel_audio geometry stays inside the panel and never overlaps" {
+    let rects: Vec<Rect> = Vec.new()
+    rects.push(close_rect())
+    rects.push(out_rect())
+    rects.push(master_rect())
+    rects.push(section_rect())
+    rects.push(footer_rect())
+    let r: i32 = 0
+    while r < ROWS {
+        rects.push(row_rect(r))
+        r += 1
+    }
+    let i: u64 = 0
+    while i < rects.len() {
+        assert rect_inside_panel(rects[i])
+        let j: u64 = i + 1
+        while j < rects.len() {
+            assert !rects_overlap(rects[i], rects[j])
+            j += 1
+        }
+        i += 1
+    }
+    // arrows sit inside the output row; row slider + mute sit inside their row
+    assert OUT_BTN_Y >= OUT_Y && OUT_BTN_Y + OUT_BTN <= OUT_Y + OUT_H
+    assert OUT_PREV_X >= OUT_X && OUT_PREV_X + OUT_BTN <= OUT_X + OUT_W
+    assert OUT_NEXT_X >= OUT_X && OUT_NEXT_X + OUT_BTN <= OUT_X + OUT_W
+    assert ROW_SL_X >= ROW_X && ROW_SL_X + ROW_SL_W <= ROW_X + ROW_W
+    assert ROW_MUTE_X >= ROW_X && ROW_MUTE_X + ROW_MUTE_W <= ROW_X + ROW_W
+    let rr: i32 = 0
+    while rr < ROWS {
+        let sr = row_slider_rect(rr)
+        let mr = row_mute_rect(rr)
+        let row = row_rect(rr)
+        assert rect_inside_panel(sr) && rect_inside_panel(mr)
+        assert !rects_overlap(sr, mr)
+        assert sr.x >= row.x && sr.y >= row.y && sr.x + sr.w <= row.x + row.w && sr.y + sr.h <= row.y + row.h
+        assert mr.x >= row.x && mr.y >= row.y && mr.x + mr.w <= row.x + row.w && mr.y + mr.h <= row.y + row.h
+        rr += 1
+    }
+    // list ends above the footer
+    assert row_y(ROWS - 1) + ROW_VIS_H <= FOOT_Y
+    // header subtitle does not overlap the close button
+    assert SUB_X + 130.0 < CLOSE_X
+}
+
+test "panel_audio text helpers" {
+    assert out_caption(0) == "点击打开系统声音设置"
+    assert std.text.len(out_caption(2)) > 0
+    assert master_value_text(-1) == "不可用"
+    assert master_value_text(0) == "0%"
+    assert master_value_text(65) == "65%"
+    assert master_value_text(150) == "100%"
+    assert std.text.len(section_count_text(0)) == 0
+    assert section_count_text(3) == "3 个应用"
+    assert section_count_text(12) == "12 个应用"
+    assert empty_title() == "当前没有正在播放音频的应用"
+    assert std.text.len(empty_hint()) > 0
+    assert fit_text("  Spotify  ", 100.0, 12.0) == "Spotify"
+    assert fit_text("A-Very-Long-Application-Name", 60.0, 12.0) == "A-Very-…"
+    assert track_fill_w(ROW_SL_W, 50) == ROW_SL_W * 0.5
+    assert track_fill_w(ROW_SL_W, 150) == ROW_SL_W
+    assert track_fill_w(ROW_SL_W, -4) == 0.0
+}
+
+test "panel_audio colour tokens follow dark and light palettes" {
+    let acc = tidebar.palette.rgb(0x6366F1)
+    let dark = tidebar.palette.make(0, true, acc, 0.7)
+    let light = tidebar.palette.make(0, false, acc, 0.7)
+    assert card_bg(dark) == with_alpha(dark.text, 16)
+    assert card_bg(light) == 0x75FFFFFF
+    assert track_bg(dark) == with_alpha(dark.text, 30)
+    assert track_bg(light) == with_alpha(light.text, 20)
+    assert line_col(dark) == with_alpha(dark.text, 23)
+    assert line_col(light) == with_alpha(light.text, 20)
+    assert accent_fill(dark) == with_alpha(dark.accent, 216)
+    assert accent_fill(light) == light.accent
+    assert with_alpha(0xFF112233, 64) == 0x40112233
+    assert with_alpha(0xFF112233, -5) == 0x00112233
+    assert with_alpha(0xFF112233, 999) == 0xFF112233
+}
+
+test "panel_audio id ranges stay disjoint from control ids" {
+    assert ID_CLOSE == 210
+    assert ID_OUT_PREV == 230 && ID_OUT_NEXT == 231 && ID_OUT_SETTINGS == 232
+    assert ID_MASTER_BASE == 500 && ID_ROW_VOL_BASE == 1000 && ID_ROW_MUTE_BASE == 5000
+    // control ids decode only to their own actions
+    assert decode_action(230).kind == ACT_OUT_PREV
+    assert decode_action(231).kind == ACT_OUT_NEXT
+    assert decode_action(232).kind == ACT_OUT_SETTINGS
+    // master 500..600 and row vol 1000..3036 and mute 5000..5063 never collide
+    let m: i32 = 0
+    while m <= 100 {
+        let id = ID_MASTER_BASE + m
+        assert row_vol_row(id) == -1
+        assert row_mute_row(id) == -1
+        m += 1
+    }
+}
+
+test "panel_audio empty list has no row hits but keeps controls live" {
+    let n: i32 = 0
+    assert hit(400.0, 20.0, n, 0, 0) == ID_CLOSE
+    assert hit(220.0, 70.0, n, 0, 0) == ID_OUT_SETTINGS
+    assert hit(MAST_X + MAST_W * 0.5, MAST_Y + 20.0, n, 0, 0) == 550
+    let r: i32 = 0
+    while r < ROWS {
+        let sy = row_y(r) + 21.0
+        assert hit(ROW_MUTE_X + 15.0, sy, n, 0, 0) == ID_NONE
+        assert hit(ROW_SL_X + 30.0, sy, n, 0, 0) == ID_NONE
+        r += 1
+    }
+    assert visible_rows(n, 0) == 0
+    assert move_sel(0, 1, n) == -1
+    assert scroll_for(3, 2, n) == 0
+}
+
+test "panel_audio click helper mirrors decode_action kinds" {
+    let ids: Vec<i32> = Vec.new()
+    ids.push(ID_CLOSE)
+    ids.push(ID_OUT_PREV)
+    ids.push(ID_OUT_NEXT)
+    ids.push(ID_OUT_SETTINGS)
+    ids.push(ID_MASTER_BASE)
+    ids.push(ID_MASTER_BASE + 37)
+    ids.push(ID_MASTER_BASE + 100)
+    ids.push(ID_ROW_VOL_BASE)
+    ids.push(row_vol_id(3, 60))
+    ids.push(row_mute_id(5))
+    ids.push(-1)
+    ids.push(601)
+    ids.push(4999)
+    let i: u64 = 0
+    while i < ids.len() {
+        assert click(ids[i]) == decode_action(ids[i]).kind
+        i += 1
+    }
+    assert click(ID_MASTER_BASE + 42) == ACT_MASTER_SET
+    assert click(row_vol_id(1, 15)) == ACT_ROW_VOL_SET
+    assert click(row_mute_id(1)) == ACT_ROW_MUTE
+    assert click(ID_NONE) == ACT_NONE
+}
+
+test "panel_audio decode clamps percent values in master and row ids" {
+    // decoded master value clamps to 0..100 even for the raw endpoints
+    assert decode_action(ID_MASTER_BASE).value == 0
+    assert decode_action(ID_MASTER_BASE + 100).value == 100
+    // row id at step 20 is 100 %, step 0 is 0 %
+    let r: i32 = 0
+    while r < MAX_ROWS {
+        let lo = decode_action(ID_ROW_VOL_BASE + r * ROW_VOL_STRIDE)
+        let hi = decode_action(ID_ROW_VOL_BASE + r * ROW_VOL_STRIDE + ROW_PCT_STEPS)
+        assert lo.kind == ACT_ROW_VOL_SET && lo.row == r && lo.value == 0
+        assert hi.kind == ACT_ROW_VOL_SET && hi.row == r && hi.value == 100
+        r += 1
+    }
+    // row_vol_id clamps out-of-range percents before encoding
+    assert row_vol_id(2, 150) == row_vol_id(2, 100)
+    assert row_vol_id(2, -20) == row_vol_id(2, 0)
+    assert row_vol_id(2, 45) == row_vol_id(2, 49)
+}
+
+test "panel_audio hit edges use half-open rects" {
+    // close button: top-left inclusive, bottom-right exclusive
+    assert hit(CLOSE_X, CLOSE_Y, 0, 0, 0) == ID_CLOSE
+    assert hit(CLOSE_X + CLOSE_W - 0.01, CLOSE_Y + CLOSE_H - 0.01, 0, 0, 0) == ID_CLOSE
+    assert hit(CLOSE_X + CLOSE_W, CLOSE_Y + 1.0, 0, 0, 0) == ID_NONE
+    // master slider: bottom edge exclusive
+    assert hit(MAST_X + 10.0, MAST_Y, 0, 0, 0) == 500
+    assert hit(MAST_X + 10.0, MAST_Y + MAST_H, 0, 0, 0) == ID_NONE
+    // row slider hit band is taller than the painted 6 DIP track
+    let ry = row_y(1)
+    assert hit(ROW_SL_X + 20.0, ry + 8.0, 4, 0, 0) == row_vol_id(1, 10)
+    assert hit(ROW_SL_X + 20.0, ry + 50.0, 4, 0, 0) == ID_NONE
+    // gap between rows is dead
+    assert hit(ROW_MUTE_X + 15.0, ry + ROW_VIS_H + 1.0, 4, 0, 0) == ID_NONE
+    // mute button bounds
+    assert hit(ROW_MUTE_X, ry + ROW_MUTE_Y_OFF, 4, 0, 0) == row_mute_id(1)
+    assert hit(ROW_MUTE_X + ROW_MUTE_W, ry + ROW_MUTE_Y_OFF + 1.0, 4, 0, 0) == ID_NONE
+}
