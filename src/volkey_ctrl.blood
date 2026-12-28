@@ -1,0 +1,439 @@
+namespace tidebar.volkey_ctrl
+
+// PRD-ID: X-04 (experimental, default OFF)
+// Pure control model for the optional hardware volume-key takeover:
+//   * VkState keeps the opt-in latch, last-known audio caches and the 20 ms merge bucket.
+//   * plan_apply turns one polled hook event into a Core Audio command:
+//       ev = 1 (VK_VOLUME_UP)   -> +STEP (2 %)
+//       ev = -1 (VK_VOLUME_DOWN) -> -STEP (2 %)
+//       ev = 2 (VK_VOLUME_MUTE) -> toggle mute (apply_flag = 2)
+//     Returns (new_vol, new_mute, apply_flag): 0 = ignore, 1 = write volume, 2 = write mute.
+//   * Throttle / merge policy (simple, deterministic):
+//       - The first volume event (never applied yet, clock moved backwards, or >= 20 ms since
+//         the last applied command) folds into accum_step and applies immediately.
+//       - Volume events arriving < 20 ms after the last applied command are added to
+//         accum_step and return apply_flag = 0 (deferred). When the window has passed, the
+//         next event folds its step into the same bucket and applies once, or the host calls
+//         flush() on a later tick to apply the trailing bucket (no step is ever lost).
+//       - Mute events apply immediately (toggle) and do not clear a pending volume bucket;
+//         they do refresh last_apply_ms because they are a real Core Audio write.
+//       - ev <= 0 other than -1 (or unknown codes) is ignored.
+//   * No restore pass exists: every step is applied to the real system volume, so turning
+//     the switch off simply stops intercepting keys. There is no temporary virtual volume.
+//   * st.enabled == false ignores every event and leaves the state untouched.
+//
+// The host calls plan_apply once per tb_vk_poll() event and flush() per tick while pending,
+// using the actual current system volume/mute (win/sys_ext.cpp) as cur_vol/cur_mute.
+
+pub const STEP: i32 = 2
+pub const THROTTLE_MS: i64 = 20
+
+@derive(Copy) pub struct VkState {
+    enabled: bool
+    muted_cache: i32
+    vol_cache: i32
+    accum_step: i32 // pending merged volume delta in percentage points
+    last_apply_ms: i64 // -1 = no command applied yet
+}
+
+pub fn new_state() -> VkState {
+    VkState {
+        enabled: false,
+        muted_cache: 0,
+        vol_cache: 0,
+        accum_step: 0,
+        last_apply_ms: -1,
+    }
+}
+
+// Idempotent opt-in latch. A real transition clears any pending bucket and makes the next
+// volume event apply immediately (last_apply_ms = -1).
+pub fn set_enabled(mut st: VkState, on: bool) {
+    if st.enabled == on { return }
+    st.enabled = on
+    st.accum_step = 0
+    st.last_apply_ms = -1
+}
+
+pub fn pending_step(st: VkState) -> i32 {
+    st.accum_step
+}
+
+priv fn clamp_vol(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v }
+}
+
+priv fn window_open(st: VkState, now_ms: i64) -> bool {
+    if st.last_apply_ms < 0 { return true }
+    if now_ms < st.last_apply_ms { return true }
+    now_ms - st.last_apply_ms >= THROTTLE_MS
+}
+
+// Apply the pending bucket (if non-zero) against the host's current volume.
+priv fn apply_accum(mut st: VkState, now_ms: i64, cur_vol: i32, cur_mute: i32) -> (i32, i32, i32) {
+    let step = st.accum_step
+    st.accum_step = 0
+    st.last_apply_ms = now_ms
+    st.vol_cache = cur_vol
+    st.muted_cache = cur_mute
+    if step == 0 { return (cur_vol, cur_mute, 0) }
+    let nv = clamp_vol(cur_vol + step)
+    st.vol_cache = nv
+    (nv, cur_mute, 1)
+}
+
+// Turn one hook event into a Core Audio command. See the file header for the merge policy.
+pub fn plan_apply(mut st: VkState, ev: i32, now_ms: i64, cur_vol: i32, cur_mute: i32) -> (i32, i32, i32) {
+    if !st.enabled { return (cur_vol, cur_mute, 0) }
+    if ev == 2 {
+        let nm = if cur_mute != 0 { 0 } else { 1 }
+        st.vol_cache = cur_vol
+        st.muted_cache = nm
+        st.last_apply_ms = now_ms
+        return (cur_vol, nm, 2)
+    }
+    if ev != 1 && ev != -1 { return (cur_vol, cur_mute, 0) }
+    let delta = if ev == 1 { STEP } else { -STEP }
+    st.accum_step += delta
+    if !window_open(st, now_ms) { return (cur_vol, cur_mute, 0) }
+    apply_accum(mut st, now_ms, cur_vol, cur_mute)
+}
+
+// Host tick helper: apply a deferred volume bucket once the 20 ms merge window has passed.
+// A no-op while disabled, empty, or still inside the window.
+pub fn flush(mut st: VkState, now_ms: i64, cur_vol: i32, cur_mute: i32) -> (i32, i32, i32) {
+    if !st.enabled { return (cur_vol, cur_mute, 0) }
+    if st.accum_step == 0 { return (cur_vol, cur_mute, 0) }
+    if !window_open(st, now_ms) { return (cur_vol, cur_mute, 0) }
+    apply_accum(mut st, now_ms, cur_vol, cur_mute)
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "defaults are disabled with a two percent step and no pending bucket" {
+    let st = new_state()
+    assert !st.enabled
+    assert st.accum_step == 0 && pending_step(st) == 0
+    assert st.last_apply_ms == -1
+    assert st.vol_cache == 0 && st.muted_cache == 0
+    assert STEP == 2 && THROTTLE_MS == 20
+}
+
+test "disabled state returns inputs untouched and never mutates" {
+    let st = new_state()
+    let (v1, m1, a1) = plan_apply(mut st, 1, 100, 40, 0)
+    assert v1 == 40 && m1 == 0 && a1 == 0
+    let (v2, m2, a2) = plan_apply(mut st, -1, 120, 40, 1)
+    assert v2 == 40 && m2 == 1 && a2 == 0
+    let (v3, m3, a3) = plan_apply(mut st, 2, 140, 40, 1)
+    assert v3 == 40 && m3 == 1 && a3 == 0
+    assert st.accum_step == 0 && st.last_apply_ms == -1
+    assert st.vol_cache == 0 && st.muted_cache == 0
+}
+
+test "enable and disable are idempotent" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    assert st.enabled
+    set_enabled(mut st, true)
+    assert st.enabled && st.last_apply_ms == -1
+    set_enabled(mut st, false)
+    assert !st.enabled
+    set_enabled(mut st, false)
+    assert !st.enabled && st.accum_step == 0 && st.last_apply_ms == -1
+}
+
+test "first volume up applies immediately even at a tiny clock" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v, m, a) = plan_apply(mut st, 1, 5, 50, 0)
+    assert v == 52 && m == 0 && a == 1
+    assert st.accum_step == 0 && st.last_apply_ms == 5
+    assert st.vol_cache == 52 && st.muted_cache == 0
+}
+
+test "first volume down applies immediately" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v, m, a) = plan_apply(mut st, -1, 5, 50, 0)
+    assert v == 48 && m == 0 && a == 1
+    assert st.vol_cache == 48 && st.last_apply_ms == 5
+}
+
+test "volume clamps at 100 on the upper bound" {
+    let a = new_state()
+    set_enabled(mut a, true)
+    let (v1, m1, f1) = plan_apply(mut a, 1, 100, 99, 0)
+    assert v1 == 100 && m1 == 0 && f1 == 1
+    let b = new_state()
+    set_enabled(mut b, true)
+    let (v2, m2, f2) = plan_apply(mut b, 1, 100, 100, 0)
+    assert v2 == 100 && m2 == 0 && f2 == 1
+    let c = new_state()
+    set_enabled(mut c, true)
+    let (v3, _m3, f3) = plan_apply(mut c, -1, 100, 100, 0)
+    assert v3 == 98 && f3 == 1
+}
+
+test "volume clamps at 0 on the lower bound" {
+    let a = new_state()
+    set_enabled(mut a, true)
+    let (v1, m1, f1) = plan_apply(mut a, -1, 100, 1, 0)
+    assert v1 == 0 && m1 == 0 && f1 == 1
+    let b = new_state()
+    set_enabled(mut b, true)
+    let (v2, _m2, f2) = plan_apply(mut b, -1, 100, 0, 0)
+    assert v2 == 0 && f2 == 1
+    let c = new_state()
+    set_enabled(mut c, true)
+    let (v3, _m3, f3) = plan_apply(mut c, 1, 100, 0, 0)
+    assert v3 == 2 && f3 == 1
+}
+
+test "mute toggles with apply flag 2 and leaves volume alone" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, m1, a1) = plan_apply(mut st, 2, 100, 37, 0)
+    assert v1 == 37 && m1 == 1 && a1 == 2
+    assert st.muted_cache == 1 && st.vol_cache == 37 && st.last_apply_ms == 100
+    let (v2, m2, a2) = plan_apply(mut st, 2, 200, 37, 1)
+    assert v2 == 37 && m2 == 0 && a2 == 2
+    assert st.muted_cache == 0 && st.vol_cache == 37 && st.last_apply_ms == 200
+}
+
+test "mute is not throttled" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, m1, a1) = plan_apply(mut st, 2, 100, 50, 0)
+    assert m1 == 1 && a1 == 2
+    let (_v2, m2, a2) = plan_apply(mut st, 2, 101, 50, 1)
+    assert m2 == 0 && a2 == 2 && st.last_apply_ms == 101
+}
+
+test "rapid up events merge into accum_step and flush after the window" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert v1 == 52 && a1 == 1 && pending_step(st) == 0
+    let (v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert v2 == 52 && a2 == 0 && pending_step(st) == 2
+    let (v3, _m3, a3) = plan_apply(mut st, 1, 110, 52, 0)
+    assert v3 == 52 && a3 == 0 && pending_step(st) == 4
+    let (v4, _m4, a4) = plan_apply(mut st, 1, 115, 52, 0)
+    assert v4 == 52 && a4 == 0 && pending_step(st) == 6
+    assert st.last_apply_ms == 100
+    let (fv, fm, fa) = flush(mut st, 119, 52, 0)
+    assert fv == 52 && fm == 0 && fa == 0 && pending_step(st) == 6
+    let (fv2, fm2, fa2) = flush(mut st, 120, 52, 0)
+    assert fv2 == 58 && fm2 == 0 && fa2 == 1
+    assert pending_step(st) == 0 && st.last_apply_ms == 120 && st.vol_cache == 58
+}
+
+test "event after the window folds its own step into the merged bucket" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert v1 == 52 && a1 == 1
+    let (v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert v2 == 52 && a2 == 0 && pending_step(st) == 2
+    let (v3, _m3, a3) = plan_apply(mut st, 1, 125, 52, 0)
+    assert v3 == 56 && a3 == 1 && pending_step(st) == 0 && st.last_apply_ms == 125
+}
+
+test "exactly twenty milliseconds after apply is already due" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert v1 == 52 && a1 == 1
+    let (v2, _m2, a2) = plan_apply(mut st, 1, 120, 52, 0)
+    assert v2 == 54 && a2 == 1 && st.last_apply_ms == 120 && pending_step(st) == 0
+}
+
+test "opposite steps within the window cancel to a no-op" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert v1 == 52 && a1 == 1
+    let (v2, _m2, a2) = plan_apply(mut st, -1, 105, 52, 0)
+    assert v2 == 52 && a2 == 0 && pending_step(st) == -2
+    let (v3, _m3, a3) = plan_apply(mut st, 1, 108, 52, 0)
+    assert v3 == 52 && a3 == 0 && pending_step(st) == 0
+    let (fv, fm, fa) = flush(mut st, 200, 52, 0)
+    assert fv == 52 && fm == 0 && fa == 0 && pending_step(st) == 0 && st.last_apply_ms == 100
+}
+
+test "merged down steps apply together after the window" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert v1 == 52 && a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, -1, 105, 52, 0)
+    assert a2 == 0 && pending_step(st) == -2
+    let (_v3, _m3, a3) = plan_apply(mut st, -1, 110, 52, 0)
+    assert a3 == 0 && pending_step(st) == -4
+    let (fv, fm, fa) = flush(mut st, 200, 52, 0)
+    assert fv == 48 && fm == 0 && fa == 1 && pending_step(st) == 0
+}
+
+test "mixed sequence accumulates net step" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, -1, 105, 52, 0)
+    let (_v3, _m3, a3) = plan_apply(mut st, -1, 108, 52, 0)
+    let (_v4, _m4, a4) = plan_apply(mut st, 1, 111, 52, 0)
+    assert a2 == 0 && a3 == 0 && a4 == 0 && pending_step(st) == -2
+    let (fv, _fm, fa) = flush(mut st, 200, 52, 0)
+    assert fv == 50 && fa == 1 && pending_step(st) == 0
+}
+
+test "flush before the window is due keeps the bucket" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert a2 == 0 && pending_step(st) == 2
+    let (f1v, f1m, f1a) = flush(mut st, 110, 52, 0)
+    assert f1v == 52 && f1m == 0 && f1a == 0 && pending_step(st) == 2
+    let (f2v, f2m, f2a) = flush(mut st, 119, 52, 0)
+    assert f2v == 52 && f2m == 0 && f2a == 0 && pending_step(st) == 2
+    let (f3v, f3m, f3a) = flush(mut st, 120, 52, 0)
+    assert f3v == 54 && f3m == 0 && f3a == 1 && pending_step(st) == 0
+}
+
+test "flush without pending work is a no-op" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v, m, a) = flush(mut st, 100, 50, 0)
+    assert v == 50 && m == 0 && a == 0
+    assert st.last_apply_ms == -1 && st.accum_step == 0 && st.vol_cache == 0
+}
+
+test "flush while disabled is ignored and keeps the state" {
+    let st = VkState { enabled: false, muted_cache: 1, vol_cache: 40, accum_step: 4, last_apply_ms: 100 }
+    let (v, m, a) = flush(mut st, 500, 50, 0)
+    assert v == 50 && m == 0 && a == 0
+    assert st.accum_step == 4 && st.last_apply_ms == 100 && st.vol_cache == 40
+}
+
+test "clock moving backwards applies immediately" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v1, _m1, a1) = plan_apply(mut st, 1, 500, 50, 0)
+    assert v1 == 52 && a1 == 1
+    let (v2, _m2, a2) = plan_apply(mut st, 1, 400, 52, 0)
+    assert v2 == 54 && a2 == 1 && st.last_apply_ms == 400
+}
+
+test "mute updates the window and keeps pending volume accumulation" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert a2 == 0 && pending_step(st) == 2
+    let (mv, mm, ma) = plan_apply(mut st, 2, 110, 52, 0)
+    assert mv == 52 && mm == 1 && ma == 2 && pending_step(st) == 2 && st.last_apply_ms == 110
+    let (f1v, f1m, f1a) = flush(mut st, 115, 52, 1)
+    assert f1v == 52 && f1m == 1 && f1a == 0 && pending_step(st) == 2
+    let (f2v, f2m, f2a) = flush(mut st, 130, 52, 1)
+    assert f2v == 54 && f2m == 1 && f2a == 1 && pending_step(st) == 0
+}
+
+test "accumulated bucket clamps at both bounds" {
+    let a = new_state()
+    set_enabled(mut a, true)
+    let (v1, _m1, f1) = plan_apply(mut a, -1, 100, 3, 0)
+    assert v1 == 1 && f1 == 1
+    let (_v2, _m2, f2) = plan_apply(mut a, -1, 105, 1, 0)
+    assert f2 == 0 && pending_step(a) == -2
+    let (fv, _fm, fa) = flush(mut a, 200, 1, 0)
+    assert fv == 0 && fa == 1 && pending_step(a) == 0
+    let b = new_state()
+    set_enabled(mut b, true)
+    let (w1, _x1, g1) = plan_apply(mut b, 1, 100, 99, 0)
+    assert w1 == 100 && g1 == 1
+    let (_w2, _x2, g2) = plan_apply(mut b, 1, 105, 100, 0)
+    assert g2 == 0 && pending_step(b) == 2
+    let (fw, _fx, fg) = flush(mut b, 200, 100, 0)
+    assert fw == 100 && fg == 1 && pending_step(b) == 0
+}
+
+test "pending_step tracks deferred volume steps and clears on apply" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    assert pending_step(st) == 0
+    let (_v1, _m1, _a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert pending_step(st) == 0
+    let (_v2, _m2, _a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert pending_step(st) == 2
+    let (_v3, _m3, _a3) = plan_apply(mut st, 1, 110, 52, 0)
+    assert pending_step(st) == 4
+    let (_fv, _fm, _fa) = flush(mut st, 200, 52, 0)
+    assert pending_step(st) == 0
+}
+
+test "re-enable resets throttle and clears old accumulation" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert a2 == 0 && pending_step(st) == 2
+    set_enabled(mut st, false)
+    set_enabled(mut st, true)
+    assert st.enabled && pending_step(st) == 0 && st.last_apply_ms == -1
+    let (v, _m, a) = plan_apply(mut st, 1, 106, 50, 0)
+    assert v == 52 && a == 1 && st.last_apply_ms == 106
+}
+
+test "disabling clears pending steps and subsequent events are ignored" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, a1) = plan_apply(mut st, 1, 100, 50, 0)
+    assert a1 == 1
+    let (_v2, _m2, a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert a2 == 0 && pending_step(st) == 2
+    set_enabled(mut st, false)
+    assert pending_step(st) == 0 && st.last_apply_ms == -1
+    let (v, m, a) = plan_apply(mut st, 1, 200, 52, 0)
+    assert v == 52 && m == 0 && a == 0 && pending_step(st) == 0
+    let (fv, fm, fa) = flush(mut st, 300, 52, 0)
+    assert fv == 52 && fm == 0 && fa == 0
+}
+
+test "enabling again while already enabled preserves pending accumulation" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, _a1) = plan_apply(mut st, 1, 100, 50, 0)
+    let (_v2, _m2, _a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert pending_step(st) == 2 && st.last_apply_ms == 100
+    set_enabled(mut st, true)
+    assert pending_step(st) == 2 && st.last_apply_ms == 100
+    let (fv, _fm, fa) = flush(mut st, 120, 52, 0)
+    assert fv == 54 && fa == 1
+}
+
+test "unknown event codes are ignored" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (v0, m0, a0) = plan_apply(mut st, 0, 100, 50, 0)
+    assert v0 == 50 && m0 == 0 && a0 == 0
+    let (v1, m1, a1) = plan_apply(mut st, 7, 100, 50, 1)
+    assert v1 == 50 && m1 == 1 && a1 == 0
+    assert st.last_apply_ms == -1 && pending_step(st) == 0 && st.vol_cache == 0
+}
+
+test "flush uses the updated current volume supplied by the host" {
+    let st = new_state()
+    set_enabled(mut st, true)
+    let (_v1, _m1, _a1) = plan_apply(mut st, 1, 100, 50, 0)
+    let (_v2, _m2, _a2) = plan_apply(mut st, 1, 105, 52, 0)
+    assert pending_step(st) == 2
+    let (fv, fm, fa) = flush(mut st, 200, 60, 0)
+    assert fv == 62 && fm == 0 && fa == 1 && st.vol_cache == 62
+}
