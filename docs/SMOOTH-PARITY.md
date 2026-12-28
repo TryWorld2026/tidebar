@@ -67,5 +67,28 @@
 - 2026-12-28 · omp：完成 Smooth 拆解（§1/§2）、建立本文件与 pi 会话 `tidebar-collab`；派出 P1（Alt+Tab），自己开工 M1（Bar 环/折线 + 面板弹簧出场）。
 - 2026-12-28 · pi（`tidebar-collab` 会话 + `.collab/` 协作板）：读完仓库后提出更优的 Alt+Tab 方案并落成契约 `.collab/CONTRACT.md`：复用主 HWND 的 overlay 模式（`tb_set_overlay` + surface 12，不新建 HWND/TU）、`tb_sw_thumb` 注册任意 HWND 的 DWM 实时缩略图、钩子新事件 kind 3（Alt+Tab/Shift+Alt+Tab）、7（Alt 松开 commit）、8（overlay 按键）；pi 拥有 win/comp_host.cpp、win/win_enum.cpp、win/content.cpp、win/hotkeys.cpp、win/native.h、src/main.blood、tools/verify-switcher.py；omp 负责 Blood 纯模型 `src/switcher.blood` + `src/switcher_bridge.blood`（工作树 E:/CodingXM/Tidebar-omp 产出 6/6 测试，已并入主工作区）。
 - 2026-12-28 · omp（M1 并行）：新增 `src/widgets.blood`（折线柱/圆环弧角/严重度配色数学，4/4 测试）、`win/draw_extra.cpp`（`tb_draw_arc` 圆环弧线原语，独立 TU 走 tbhost）、`bridge.blood`/`draw.blood` 的 `draw_arc`/`draw.arc`；待 pi 完成主循环接线后把 CPU 折线 + 内存圆环画进系统信息胶囊。
-- 2026-12-28 · pi（续）：继续完成 Alt+Tab overlay 接线、构建与 `tools/verify-switcher.py` 实机验证。
-EOF
+- 2026-12-28 · pi（续）：继续完成 Alt+Tab overlay 接线、构建与 `tools/verify-switcher.py` 实机验证 → **已交付**：`blood test` 344/344、`verify-switcher.py` 18/18、截图 `docs/verify/m1/alt-tab-*.png`；主工作区提交 `d7987ddd`。
+- 2026-12-28 · omp（M1 完成）：`main.blood` 系统信息胶囊升级为 **内存圆环（描边弧线+百分比）+ CPU% 与 16 柱滚动折线（按年龄渐隐）+ 网络/磁盘行**；`verify-sysinfo.py` 15/15，截图 `docs/verify/m1/e01-sysinfo-ring.png`。
+- 2026-12-28 · 用户补充参考 `https://github.com/tuancookiez-hub/blood-bar`（GPL-3.0，仅取行为规格）：见 §6。
+
+## 6. blood-bar 参考（只取行为规格，不抄代码）
+
+blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATURES.md` 给出与 Smooth 对标的逐项清单。对我们有增量价值的交互规格：
+
+| 类别 | blood-bar 规格 | Tidebar 现状 | 归入 |
+|---|---|---|---|
+| 液态交互 | 岛被指针拉伸成丝、拉断回滴、按压双心跳、静置凝暗；**通知到来时岛屿分开让出空隙** | 有 Blood 预设色板、点击涟漪；无拉伸/分离 | A-01/F-04（可选血系交互）；C-04 通知 |
+| 首启向导 | 首启逐项勾选岛屿→血丝流下成形→拖拽排序；右键菜单可重开 Onboarding | 无（PRD A-10 含首启） | A-10 |
+| Quick settings | 铅笔进入编辑：磁贴拖入/拖出/排序；Dark/Light 与勿扰开关 | 只有固定磁贴；无编辑/勿扰 | D-02/X-08 |
+| 应用 | 悬停显示应用名（可关）；前台应用图标后「盘」显示多窗口堆叠；图标角标（程序自报计数/点，非 Smooth 的）；中键新窗口；图标弹跳直到窗口出现 | 有悬停放大/按压/跳动/角标琥珀闪；无悬停名/堆叠盘/计数角标 | A-04/A-05/X-01 |
+| 窗口拉出 | 从 Alt+Tab/图标/预览直接把窗口拉到屏幕边缘、角落或顶部分屏布局，并补全其余窗口；`Win+Alt+Tab` 常开全窗口整理 | Alt+Tab 有实时缩略图；无拖出/全窗口整理 | X-07/D-01 |
+| 系统岛 | 内存/CPU 岛带 Top 进程列表、磁盘带清理链接、网络速率、屏幕使用时间、壁纸更换 | 胶囊已有内存圆环/CPU 折线/网络/磁盘；无明细列表（E-01 剩余） | E-01/E-03 |
+| 音乐/活动 | 封面主色给 bar 上色、长标题滚动、音量变化在 bar 内提示而非系统气泡、麦克风/摄像头占用、验证码一键复制 | 媒体面板有曲目/进度/波形；胶囊状态机未做 | C-02/C-01/C-05/X-04 |
+| 开始菜单 | 词义快捷（`timer 10`、`focus 25`、`yt/gh/wiki/maps`）、电源动作菜单（锁屏/睡眠/重启/关机）、右键卸载带确认 | 搜索有算式/单位/深链/URL/文件；无词义/电源/右键 | B-02/B-04 |
+| 安全与保养 | 隐藏任务栏 / Win 键 / Alt+Tab / Win+Alt+Tab **各自独立开关且默认关**；隐藏任务栏给 30 秒反悔；guard 进程；`--restore` | 模块已齐（32/32 单测），未接主程序 | A-03/X-11/A-10 |
+| 本地优先 | 不链网络库；天气/GitHub 明确拒绝 | 我们默认 `local_first`，天气/GitHub 默认关 | F-05 |
+
+**队列（2026-12-28 定）**
+- chiton：`src/motion.blood`（Smooth 运动内核：解析解弹簧/carrier/图标两层/按压光/五参数成长）+ `src/pill.blood`（中央胶囊状态机）。
+- pi（下一轮）：**G3 面板出场/收起弹簧动画 + bar 岛 hover 抬升**（复用 physics.blood 与 chiton 的 motion 内核）；随后 **G4 Home 面板对标版重排**（问候+音乐卡+芯片行+标签页+日历条+日程+一句添加）。
+- omp：M1 收尾（圆环/折线接入其它环：磁盘、AI 用量）；随后 **G7 i18n 接线 / G8 生存闭环接线（--guard/--trial/--restore，参考 blood-bar 默认全关）**。
