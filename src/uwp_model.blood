@@ -1,0 +1,502 @@
+namespace tidebar.uwp_model
+
+// PRD-ID: B-01 (UWP remainder)
+// Pure model that folds cached UWP apps into the Start-menu search affordances without any
+// I/O. Two integration paths are provided:
+//   1. combine_apps(lnk_names, uwp_names, uwp_aumids) -> (apps, uwp_map):
+//      the RECOMMENDED path. `apps` keeps the launcher .lnk names at indices 0..lnk_n-1
+//      (so panel_start.draw's launcher.icon(index), pinned/recent indices and
+//      launcher.open(index) stay valid) and appends deduplicated UWP display names.
+//      `uwp_map[k]` maps combined index `lnk_n + k` back to the original tb_uwp index, so
+//      activation launches UWP through tb_uwp_launch(uwp_map[k]), never a .lnk entry.
+//   2. merge_uwp_into_results(query, uwp_names, uwp_aumids, existing) -> Vec<SearchResult>:
+//      standalone SearchResult list with KIND_UWP rows (title = display name,
+//      subtitle = "UWP 应用", value = AUMID) for grids that render result vectors directly.
+//
+// Query matching is case-insensitive: fuzzy name score from tidebar.search.score_name first,
+// then an AUMID substring match below any name match, empty query matches everything.
+
+pub const KIND_UWP: i32 = 8
+pub const SUBTITLE: str = "UWP 应用"
+pub const MAX_RESULTS: i32 = 256
+// AUMID-only matches rank below every name match (search.score_name's lowest tier is 100000)
+// and above non-matches (-1).
+pub const AUMID_MATCH_SCORE: i32 = 50000
+
+// ---------- byte helpers ----------
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn dup(s: str) -> str {
+    let out = ""
+    let n = std.text.len(s)
+    let i: u64 = 0
+    while i < n {
+        std.text.push_byte(mut out, std.text.byte(s, i))
+        i += 1
+    }
+    out
+}
+
+fn lower(s: str) -> str {
+    let out = ""
+    let n = std.text.len(s)
+    let i: u64 = 0
+    while i < n {
+        std.text.push_byte(mut out, fold_byte(std.text.byte(s, i)))
+        i += 1
+    }
+    out
+}
+
+fn trim_dup(s: str) -> str {
+    dup(std.text.trim(s))
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    let na = std.text.len(a)
+    if na != std.text.len(b) { return false }
+    let i: u64 = 0
+    while i < na {
+        if std.text.byte(a, i) != std.text.byte(b, i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn contains_ci(hay: str, needle: str) -> bool {
+    let h = lower(hay)
+    let nd = lower(needle)
+    let hn = std.text.len(h)
+    let nn = std.text.len(nd)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let i: u64 = 0
+    let found = false
+    while i + nn <= hn && !found {
+        let j: u64 = 0
+        let ok = true
+        while j < nn && ok {
+            if std.text.byte(h, i + j) != std.text.byte(nd, j) { ok = false }
+            j += 1
+        }
+        if ok { found = true }
+        i += 1
+    }
+    found
+}
+
+fn list_has_ci(list: Vec<str>, key_lower: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if str_eq(list[i], key_lower) { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------- validation / scoring ----------
+
+// True for `<FamilyName>!<AppId>`: exactly one '!', non-empty sides, no whitespace/control.
+pub fn is_uwp_aumid(s: str) -> bool {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n < 3 { return false }
+    let bang: i64 = -1
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(t, i)
+        if b == 33 {
+            bang = i.to_i64()
+            count += 1
+        } else if b <= 32 {
+            return false
+        }
+        i += 1
+    }
+    if count != 1 { return false }
+    let bp = bang.to_u64()
+    bp > 0 && bp + 1 < n
+}
+
+// Match score for one UWP entry against `query`. 0 = empty query (match), -1 = no match.
+pub fn query_score(name: str, aumid: str, query: str) -> i32 {
+    let q = std.text.trim(query)
+    if std.text.len(q) == 0 { return 0 }
+    let ns = tidebar.search.score_name(name, q)
+    if ns >= 0 { return ns }
+    if !is_uwp_aumid(aumid) { return -1 }
+    if contains_ci(aumid, q) { return AUMID_MATCH_SCORE }
+    -1
+}
+
+fn name_valid(name: str, aumid: str) -> bool {
+    std.text.len(std.text.trim(name)) > 0 && is_uwp_aumid(aumid)
+}
+
+// ---------- path 1: combined apps list for panel_start.build / draw ----------
+
+// Returns (combined_names, uwp_map). combined_names = lnk_names at unchanged indices followed
+// by unique valid UWP display names; uwp_map[k] is the original tb_uwp index of combined
+// entry len(lnk_names) + k. UWP names colliding (case-insensitive) with an existing .lnk name
+// or an earlier UWP name are skipped so .lnk entries win duplicates.
+pub fn combine_apps(lnk_names: Vec<str>, uwp_names: Vec<str>, uwp_aumids: Vec<str>) -> (Vec<str>, Vec<i32>) {
+    let combined: Vec<str> = Vec.with_capacity(lnk_names.len() + uwp_names.len())
+    let seen: Vec<str> = Vec.with_capacity(lnk_names.len() + uwp_names.len())
+    let map: Vec<i32> = Vec.with_capacity(uwp_names.len())
+    let li: u64 = 0
+    while li < lnk_names.len() {
+        combined.push(trim_dup(lnk_names[li]))
+        seen.push(lower(std.text.trim(lnk_names[li])))
+        li += 1
+    }
+    let ui: i32 = 0
+    let un = uwp_names.len().to_i32()
+    let an = uwp_aumids.len().to_i32()
+    while ui < un {
+        let nm = trim_dup(uwp_names[ui.to_u64()])
+        let aumid = if ui < an { std.text.trim(uwp_aumids[ui.to_u64()]) } else { "" }
+        if name_valid(nm, aumid) {
+            let key = lower(nm)
+            if !list_has_ci(seen, key) {
+                seen.push(key)
+                combined.push(nm)
+                map.push(ui)
+            }
+        }
+        ui += 1
+    }
+    (combined, map)
+}
+
+// Original tb_uwp index for a combined `apps` index (>= lnk_count), or -1 when the index is a
+// launcher entry / out of range.
+pub fn uwp_index_for(combined_index: i32, lnk_count: i32, uwp_map: Vec<i32>) -> i32 {
+    if combined_index < lnk_count || lnk_count < 0 { return -1 }
+    let k = (combined_index - lnk_count).to_u64()
+    if k >= uwp_map.len() { return -1 }
+    uwp_map[k]
+}
+
+// ---------- path 2: SearchResult merge ----------
+
+fn candidate_score(name: str, aumid: str, query: str) -> i32 {
+    if !name_valid(name, aumid) { return -1 }
+    query_score(name, aumid, query)
+}
+
+fn insert_sorted(mut items: Vec<i32>, mut scores: Vec<i32>, names: Vec<str>, item: i32, score: i32) {
+    let pos: u64 = items.len()
+    let key = lower(names[item.to_u64()])
+    let i: u64 = 0
+    let placed = false
+    while i < items.len() && !placed {
+        let s = scores[i]
+        let nkey = lower(names[items[i].to_u64()])
+        let compare: i32 = if score > s { -1 } else if score < s { 1 } else if key < nkey { -1 } else if key > nkey { 1 } else { 0 }
+        if compare < 0 {
+            pos = i
+            placed = true
+        }
+        i += 1
+    }
+    let _ = items.insert(pos, item) ?? ()
+    let _ = scores.insert(pos, score) ?? ()
+}
+
+// Merges matching UWP entries into existing SearchResults as KIND_UWP rows. Existing rows are
+// preserved in order; UWP rows append after them, deduplicated by display name against the
+// existing titles and each other, sorted by descending score then case-insensitive name.
+pub fn merge_uwp_into_results(query: str, uwp_names: Vec<str>, uwp_aumids: Vec<str>,
+                              existing: Vec<tidebar.search.SearchResult>) -> Vec<tidebar.search.SearchResult> {
+    let out: Vec<tidebar.search.SearchResult> = Vec.with_capacity(existing.len() + 16)
+    let seen: Vec<str> = Vec.with_capacity(existing.len() + uwp_names.len())
+    let ei: u64 = 0
+    while ei < existing.len() {
+        let r = existing[ei]
+        out.push(tidebar.search.SearchResult {
+            kind: r.kind,
+            title: r.title.clone(),
+            subtitle: r.subtitle.clone(),
+            value: r.value.clone(),
+            score: r.score,
+        })
+        let t = lower(std.text.trim(r.title))
+        if std.text.len(t) > 0 { seen.push(t) }
+        ei += 1
+    }
+    let un = uwp_names.len().to_i32()
+    let an = uwp_aumids.len().to_i32()
+    let names: Vec<str> = Vec.with_capacity(uwp_names.len())
+    let uaumids: Vec<str> = Vec.with_capacity(uwp_names.len())
+    let ui: i32 = 0
+    while ui < un {
+        names.push(trim_dup(uwp_names[ui.to_u64()]))
+        uaumids.push(if ui < an { trim_dup(uwp_aumids[ui.to_u64()]) } else { "" })
+        ui += 1
+    }
+    let items: Vec<i32> = Vec.with_capacity(un.to_u64())
+    let scores: Vec<i32> = Vec.with_capacity(un.to_u64())
+    let qi: i32 = 0
+    while qi < un {
+        let nm = names[qi.to_u64()]
+        let aumid = uaumids[qi.to_u64()]
+        let sc = candidate_score(nm, aumid, query)
+        if sc >= 0 {
+            let key = lower(nm)
+            if !list_has_ci(seen, key) {
+                seen.push(key)
+                insert_sorted(mut items, mut scores, names, qi, sc)
+            }
+        }
+        qi += 1
+    }
+    let k: u64 = 0
+    while k < items.len() {
+        let kk = k.to_i32()
+        if kk < MAX_RESULTS {
+            let idx = items[k].to_u64()
+            out.push(tidebar.search.SearchResult {
+                kind: KIND_UWP,
+                title: names[idx].clone(),
+                subtitle: SUBTITLE.clone(),
+                value: uaumids[idx].clone(),
+                score: scores[k],
+            })
+        }
+        k += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+fn names4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v.push(d.clone())
+    v
+}
+
+fn names2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn res1(kind: i32, title: str, value: str) -> Vec<tidebar.search.SearchResult> {
+    let v: Vec<tidebar.search.SearchResult> = Vec.new()
+    v.push(tidebar.search.SearchResult {
+        kind: kind,
+        title: title.clone(),
+        subtitle: "s".clone(),
+        value: value.clone(),
+        score: 7,
+    })
+    v
+}
+
+test "uwp_model: KIND_UWP is distinct from existing search kinds" {
+    assert KIND_UWP == 8
+    assert KIND_UWP != tidebar.search.KIND_APPS
+    assert KIND_UWP != tidebar.search.KIND_CALC
+    assert KIND_UWP != tidebar.search.KIND_UNIT
+    assert KIND_UWP != tidebar.search.KIND_URL
+    assert KIND_UWP != tidebar.search.KIND_PATH
+    assert KIND_UWP != tidebar.search.KIND_DEEPLINK
+    assert KIND_UWP != tidebar.search.KIND_FILE
+    assert KIND_UWP != tidebar.search.KIND_QUERY
+}
+
+test "uwp_model: is_uwp_aumid validates exact single-bang shape" {
+    assert is_uwp_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert is_uwp_aumid("Claude_pzs8sxrjxfjjc!Claude")
+    assert !is_uwp_aumid("")
+    assert !is_uwp_aumid("NoBang")
+    assert !is_uwp_aumid("!App")
+    assert !is_uwp_aumid("Family!")
+    assert !is_uwp_aumid("A!B!C")
+    assert !is_uwp_aumid("Family!App Name")
+    assert !is_uwp_aumid("Family!App\tName")
+}
+
+test "uwp_model: combine_apps keeps launcher indices first and maps UWP sources" {
+    let lnk = names2("Chrome", "Notepad")
+    let uwp = names2("Calculator", "Photos")
+    let ids = names2("Calc_fam!App", "Photos_fam!App")
+    let (apps, m) = combine_apps(lnk, uwp, ids)
+    assert apps.len() == 4
+    assert apps[0] == "Chrome" && apps[1] == "Notepad"
+    assert apps[2] == "Calculator" && apps[3] == "Photos"
+    assert m.len() == 2 && m[0] == 0 && m[1] == 1
+    assert uwp_index_for(0, 2, m) == -1
+    assert uwp_index_for(1, 2, m) == -1
+    assert uwp_index_for(2, 2, m) == 0
+    assert uwp_index_for(3, 2, m) == 1
+    assert uwp_index_for(4, 2, m) == -1
+}
+
+test "uwp_model: combine_apps dedups UWP against lnk names case-insensitively" {
+    let lnk = names2("Notepad", "Calculator")
+    let uwp = names4("Calculator", "Claude", "notepad", "Blender")
+    let ids = names4("Calc_fam!App", "Claude_fam!Claude", "Np_fam!App", "Blender_fam!BLENDER")
+    let (apps, m) = combine_apps(lnk, uwp, ids)
+    assert apps.len() == 4
+    assert apps[2] == "Claude" && apps[3] == "Blender"
+    // Source map points at original UWP indices 1 and 3 (skipped ones are not remapped).
+    assert m.len() == 2 && m[0] == 1 && m[1] == 3
+    assert uwp_index_for(2, 2, m) == 1
+    assert uwp_index_for(3, 2, m) == 3
+}
+
+test "uwp_model: combine_apps skips invalid AUMIDs empty names and duplicates within UWP" {
+    let lnk = names2("Chrome", "Steam")
+    let uwp = names4("Alpha", "Beta", "alpha", "Gamma")
+    let ids = names4("Fam!A", "bad", "Fam!Alpha", "Fam!G")
+    let (apps, m) = combine_apps(lnk, uwp, ids)
+    assert apps.len() == 4
+    assert apps[2] == "Alpha" && apps[3] == "Gamma"
+    assert m.len() == 2 && m[0] == 0 && m[1] == 3
+}
+
+test "uwp_model: combine_apps trims names and handles short parallel arrays" {
+    let lnk = names2("A", "B")
+    let uwp = names2("  Padded  ", "MissingAumid")
+    let ids: Vec<str> = Vec.new()
+    ids.push("Fam!P".clone())
+    let (apps, m) = combine_apps(lnk, uwp, ids)
+    assert apps.len() == 3
+    assert apps[2] == "Padded"
+    assert m.len() == 1 && m[0] == 0
+}
+
+test "uwp_model: query_score handles empty name fuzzy and AUMID substring tiers" {
+    assert query_score("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "") == 0
+    assert query_score("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "   ") == 0
+    let exact = query_score("Calculator", "Fam!App", "calculator")
+    let aumid_only = query_score("Zeta", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "windowscalculator")
+    assert exact > 0
+    assert aumid_only == AUMID_MATCH_SCORE
+    assert exact > aumid_only
+    assert query_score("Calculator", "Fam!App", "zzz") == -1
+    assert query_score("Notepad", "Fam!App", "note") > 0
+    assert query_score("Notepad", "Fam!App", "npad") > 0
+}
+
+test "uwp_model: merge_uwp_into_results keeps existing rows and appends matches" {
+    let existing = res1(tidebar.search.KIND_QUERY, "calc", "calc")
+    let uwp = names2("Calculator", "Photos")
+    let ids = names2("Calc_fam!App", "Photos_fam!App")
+    let merged = merge_uwp_into_results("calc", uwp, ids, existing)
+    assert merged.len() == 2
+    assert merged[0].kind == tidebar.search.KIND_QUERY && merged[0].title == "calc"
+    assert merged[1].kind == KIND_UWP
+    assert merged[1].title == "Calculator"
+    assert merged[1].subtitle == "UWP 应用"
+    assert merged[1].value == "Calc_fam!App"
+    assert merged[1].score > 0
+}
+
+test "uwp_model: merge empty query returns every valid UWP entry sorted by name" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp = names4("Zeta", "alpha", "Beta", "Bad")
+    let ids = names4("F!Z", "F!A", "F!B", "nope")
+    let merged = merge_uwp_into_results("", uwp, ids, existing)
+    assert merged.len() == 3
+    assert merged[0].title == "alpha"
+    assert merged[1].title == "Beta"
+    assert merged[2].title == "Zeta"
+    assert merged[0].kind == KIND_UWP && merged[2].kind == KIND_UWP
+}
+
+test "uwp_model: merge dedups UWP titles against existing result titles" {
+    let existing = res1(tidebar.search.KIND_CALC, "Calculator", "42")
+    let uwp = names2("calculator", "Clock")
+    let ids = names2("Calc_fam!App", "Clock_fam!App")
+    let merged = merge_uwp_into_results("", uwp, ids, existing)
+    assert merged.len() == 2
+    assert merged[0].title == "Calculator" && merged[0].kind == tidebar.search.KIND_CALC
+    assert merged[1].title == "Clock" && merged[1].kind == KIND_UWP
+}
+
+test "uwp_model: merge dedups duplicate UWP names keeping the highest score" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp = names2("Claude", "claude")
+    let ids = names2("Claude_a!App", "Claude_b!App")
+    let merged = merge_uwp_into_results("clau", uwp, ids, existing)
+    assert merged.len() == 1
+    assert merged[0].title == "Claude"
+    assert merged[0].value == "Claude_a!App"
+}
+
+test "uwp_model: merge matches AUMID substrings and keeps query results ordered" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp = names4("Calculator", "Clock", "Paint", "Notepad")
+    let ids = names4("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                     "Microsoft.WindowsClock_8wekyb3d8bbwe!App",
+                     "Microsoft.Paint_8wekyb3d8bbwe!App",
+                     "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")
+    let merged = merge_uwp_into_results("microsoft", uwp, ids, existing)
+    assert merged.len() == 4
+    // All matches come from AUMID only; order is deterministic case-insensitive by name.
+    assert merged[0].title == "Calculator"
+    assert merged[1].title == "Clock"
+    assert merged[2].title == "Notepad"
+    assert merged[3].title == "Paint"
+    let none = merge_uwp_into_results("zzzz", uwp, ids, existing)
+    assert none.len() == 0
+}
+
+test "uwp_model: merge ranks name matches above AUMID-only matches" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp = names2("Zeta", "Microsoft Windows Calculator")
+    let ids = names2("Microsoft.WindowsZeta_8wekyb3d8bbwe!App", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    let merged = merge_uwp_into_results("windows", uwp, ids, existing)
+    assert merged.len() == 2
+    assert merged[0].title == "Microsoft Windows Calculator"
+    assert merged[1].title == "Zeta"
+    assert merged[0].score > merged[1].score
+    assert merged[1].score == AUMID_MATCH_SCORE
+}
+
+test "uwp_model: merge handles short aumid arrays without out-of-bounds" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp = names2("Alpha", "Beta")
+    let ids: Vec<str> = Vec.new()
+    ids.push("F!A".clone())
+    let merged = merge_uwp_into_results("", uwp, ids, existing)
+    assert merged.len() == 1
+    assert merged[0].title == "Alpha" && merged[0].value == "F!A"
+    assert uwp_index_for(-1, 0, Vec.new<i32>()) == -1
+}
+
+test "uwp_model: merge caps added UWP rows at MAX_RESULTS" {
+    let existing: Vec<tidebar.search.SearchResult> = Vec.new()
+    let uwp: Vec<str> = Vec.with_capacity(300)
+    let ids: Vec<str> = Vec.with_capacity(300)
+    let i: i32 = 0
+    while i < 300 {
+        uwp.push("UwpApp${i}")
+        ids.push("Fam${i}!App")
+        i += 1
+    }
+    let merged = merge_uwp_into_results("", uwp, ids, existing)
+    assert merged.len() == 256
+    assert merged[0].kind == KIND_UWP && merged[255].kind == KIND_UWP
+}
+
+test "uwp_model: is_uwp_aumid trims outer whitespace before validating" {
+    assert is_uwp_aumid("  Fam!App  ")
+    let lnk: Vec<str> = Vec.new()
+    let uwp = names2("Trimmed", "Bad")
+    let ids = names2("  Fam!Trimmed  ", "  Fam!App  ")
+    let (apps, m) = combine_apps(lnk, uwp, ids)
+    assert apps.len() == 2 && apps[0] == "Trimmed" && apps[1] == "Bad"
+    assert m[0] == 0 && m[1] == 1
+}
