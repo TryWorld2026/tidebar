@@ -1,0 +1,1544 @@
+namespace tidebar.shortcuts
+
+// PRD-ID: B-02
+// Pure semantic-shortcut layer for the Start menu, plus the power-action confirmation
+// model and the safe uninstall matcher.
+//
+//   parse(query)             timer / focus / web-engine shortcuts (ASCII + Chinese aliases)
+//   append_to_results()      prepends shortcut rows to search.evaluate()'s result vector
+//   power_menu_items()       catalog of the five power actions + inert shell targets
+//   ConfirmState / request / confirm / cancel   5 s one-shot confirmation state machine
+//   plan_uninstall()         registry-name matching with ambiguity protection
+//
+// This module has NO `needs`/extern calls and never touches the OS: every function is
+// pure and returns data to the host. Every destructive action carries an explicit
+// `needs_confirm` flag (or an inert target string) and is executed only by the host
+// after the user confirms — nothing here ever launches a process or ShellExecute.
+
+// ── result kinds (special rows) ─────────────────────────────────────────────────────
+// `panel_start.is_special_row()` treats every kind other than KIND_APPS / KIND_QUERY as
+// a special row, so these kinds join the special section without touching search.blood.
+pub const KIND_TIMER: i32 = 8
+pub const KIND_FOCUS: i32 = 9
+pub const KIND_WEB: i32 = 10
+pub const KIND_POWER: i32 = 11
+pub const KIND_TIP: i32 = 12
+
+// Web engines
+pub const WEB_NONE: i32 = 0
+pub const WEB_YOUTUBE: i32 = 1
+pub const WEB_GITHUB: i32 = 2
+pub const WEB_WIKI: i32 = 3
+pub const WEB_MAPS: i32 = 4
+pub const WEB_BAIDU: i32 = 5
+
+pub const TIMER_DEFAULT_SECONDS: i64 = 600
+pub const TIMER_MAX_SECONDS: i64 = 86400
+pub const FOCUS_DEFAULT_MINUTES: i64 = 25
+pub const FOCUS_MAX_MINUTES: i64 = 180
+
+// Power action kinds
+pub const PW_LOCK: i32 = 1
+pub const PW_SLEEP: i32 = 2
+pub const PW_RESTART: i32 = 3
+pub const PW_SHUTDOWN: i32 = 4
+pub const PW_SIGNOUT: i32 = 5
+pub const CONFIRM_TIMEOUT_MS: i64 = 5000
+
+// Uninstall plan kinds
+pub const UN_NONE: i32 = 0
+pub const UN_SETTINGS: i32 = 1
+pub const UN_UNINSTALLER: i32 = 2
+pub const UN_STEAM: i32 = 3
+
+pub const SETTINGS_APPS_URI: str = "ms-settings:appsfeatures"
+
+// ── text helpers ────────────────────────────────────────────────────────────────────
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn sub(s: str, a: u64, b: u64) -> str {
+    let n = std.text.len(s)
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else if b < lo { lo } else { b }
+    let bs = Vec.new<u8>()
+    let i = lo
+    while i < hi {
+        bs.push(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bs)
+}
+
+// Lowercase ASCII letters in place, preserving all other UTF-8 bytes (CJK safe).
+pub fn ascii_lower(s: str) -> str {
+    let n = std.text.len(s)
+    let bs = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 { bs.push(b + 32) } else { bs.push(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(bs)
+}
+
+// Collapse whitespace runs to single spaces and trim the ends (keeps non-ASCII bytes).
+pub fn collapse_ws(s: str) -> str {
+    let b = std.text.Builder.new()
+    let started = false
+    let gap = false
+    for ch in std.text.chars(s) {
+        let c = ch.to_i32()
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started { gap = true }
+        } else {
+            if gap {
+                b.push_scalar(32)
+                gap = false
+            }
+            b.push_scalar(ch)
+            started = true
+        }
+    }
+    b.finish()
+}
+
+pub fn int_text(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+// ── URL percent-encoding ────────────────────────────────────────────────────────────
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 { (48 + v).to_u8() } else { (65 + v - 10).to_u8() }
+}
+
+// UTF-8 percent-encoding: RFC 3986 unreserved bytes [A-Za-z0-9-_.~] stay as-is, every
+// other byte (including spaces -> %20 and multi-byte CJK sequences) becomes %XX upper.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let n = std.text.len(s)
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i).to_i32()
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 95 || b == 46 || b == 126
+        if plain {
+            std.text.push_byte(mut out, b.to_u8())
+        } else {
+            std.text.push_byte(mut out, 37u8)
+            std.text.push_byte(mut out, hex_digit((b >> 4) & 15))
+            std.text.push_byte(mut out, hex_digit(b & 15))
+        }
+        i += 1
+    }
+    out
+}
+
+// ── keyword prefix matching ─────────────────────────────────────────────────────────
+
+// Case-insensitive ASCII prefix; returns the matched byte length or 0.
+fn prefix_len_ci(s: str, kw: str) -> u64 {
+    let n = std.text.len(s)
+    let m = std.text.len(kw)
+    if n < m { return 0 }
+    let i: u64 = 0
+    while i < m {
+        if fold_byte(std.text.byte(s, i)) != fold_byte(std.text.byte(kw, i)) { return 0 }
+        i += 1
+    }
+    m
+}
+
+// Matches `kw` at the start of `q`. ASCII keywords must end on a word boundary (end of
+// string or a non-alphanumeric byte) so "browser" is not a Baidu shortcut and "front" is
+// not a focus shortcut. CJK keywords need no boundary, so "计时10" also works.
+fn kw_match(q: str, kw: str) -> Option<u64> {
+    let m = prefix_len_ci(q, kw)
+    if m == 0 { return Option.None }
+    let n = std.text.len(q)
+    if m == n { return Option.Some(m) }
+    let last = std.text.byte(kw, m - 1)
+    if last >= 128 { return Option.Some(m) }
+    let nextb = std.text.byte(q, m)
+    if is_ws(nextb) || !(is_alpha(nextb) || is_digit(nextb)) { return Option.Some(m) }
+    Option.None
+}
+
+struct RestMatch { hit: bool, rest: str }
+
+struct WebMatch { engine: i32, rest: str }
+
+fn rest_after(q: str, m: u64) -> RestMatch {
+    RestMatch { hit: true, rest: std.text.trim(sub(q, m, std.text.len(q))) }
+}
+
+fn timer_match(q: str) -> RestMatch {
+    if kw_match(q, "计时器") is .Some(m1) { return rest_after(q, m1) }
+    if kw_match(q, "计时") is .Some(m2) { return rest_after(q, m2) }
+    if kw_match(q, "timer") is .Some(m3) { return rest_after(q, m3) }
+    RestMatch { hit: false, rest: "" }
+}
+
+fn focus_match(q: str) -> RestMatch {
+    if kw_match(q, "focus") is .Some(m1) { return rest_after(q, m1) }
+    if kw_match(q, "专注") is .Some(m2) { return rest_after(q, m2) }
+    RestMatch { hit: false, rest: "" }
+}
+
+fn web_after(engine: i32, q: str, m: u64) -> WebMatch {
+    WebMatch { engine: engine, rest: std.text.trim(sub(q, m, std.text.len(q))) }
+}
+
+fn web_match(q: str) -> WebMatch {
+    if kw_match(q, "youtube") is .Some(m1) { return web_after(WEB_YOUTUBE, q, m1) }
+    if kw_match(q, "yt") is .Some(m2) { return web_after(WEB_YOUTUBE, q, m2) }
+    if kw_match(q, "github") is .Some(m3) { return web_after(WEB_GITHUB, q, m3) }
+    if kw_match(q, "gh") is .Some(m4) { return web_after(WEB_GITHUB, q, m4) }
+    if kw_match(q, "wikipedia") is .Some(m5) { return web_after(WEB_WIKI, q, m5) }
+    if kw_match(q, "wiki") is .Some(m6) { return web_after(WEB_WIKI, q, m6) }
+    if kw_match(q, "maps") is .Some(m7) { return web_after(WEB_MAPS, q, m7) }
+    if kw_match(q, "baidu") is .Some(m8) { return web_after(WEB_BAIDU, q, m8) }
+    if kw_match(q, "bd") is .Some(m9) { return web_after(WEB_BAIDU, q, m9) }
+    if kw_match(q, "b") is .Some(m10) { return web_after(WEB_BAIDU, q, m10) }
+    WebMatch { engine: WEB_NONE, rest: "" }
+}
+
+// ── duration parsing ────────────────────────────────────────────────────────────────
+
+fn parse_uint(s: str) -> Option<i64> {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n == 0 || n > 9 { return Option.None }
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(t, i)
+        if !is_digit(b) { return Option.None }
+        v = v * 10 + (b.to_i32() - 48).to_i64()
+        i += 1
+    }
+    Option.Some(v)
+}
+
+fn unit_seconds(u: str) -> i64 {
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" { return 3600 }
+    if u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes" { return 60 }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" { return 1 }
+    -1
+}
+
+// Parses "10" (minutes), "5m", "90s", "1h 30m", "1h30m", "2 hr", "1 hour" into seconds.
+// Rejects negatives, decimals, unknown units, bare numbers mixed with unit tokens,
+// zero and anything above TIMER_MAX_SECONDS.
+pub fn parse_duration_seconds(raw: str) -> Option<i64> {
+    let s = std.text.trim(raw)
+    let n = std.text.len(s)
+    if n == 0 { return Option.None }
+    let pos: u64 = 0
+    let total: i64 = 0
+    let tokens: i32 = 0
+    while pos < n {
+        while pos < n && is_ws(std.text.byte(s, pos)) { pos += 1 }
+        if pos >= n { break }
+        let val: i64 = 0
+        let digits: i32 = 0
+        while pos < n && is_digit(std.text.byte(s, pos)) {
+            val = val * 10 + (std.text.byte(s, pos).to_i32() - 48).to_i64()
+            pos += 1
+            digits += 1
+            if digits > 9 { return Option.None }
+        }
+        if digits == 0 { return Option.None }
+        while pos < n && is_ws(std.text.byte(s, pos)) { pos += 1 }
+        let ustart = pos
+        while pos < n && is_alpha(std.text.byte(s, pos)) { pos += 1 }
+        let mult: i64 = if pos == ustart {
+            // No unit: default minutes, valid only as the sole token.
+            if tokens > 0 || std.text.len(std.text.trim(sub(s, pos, n))) > 0 { return Option.None }
+            60
+        } else {
+            let u = ascii_lower(sub(s, ustart, pos))
+            let m = unit_seconds(u)
+            if m < 0 { return Option.None }
+            m
+        }
+        if pos < n && !(is_ws(std.text.byte(s, pos)) || is_digit(std.text.byte(s, pos))) { return Option.None }
+        total += val * mult
+        if total > TIMER_MAX_SECONDS { return Option.None }
+        tokens += 1
+    }
+    if tokens == 0 || total <= 0 { return Option.None }
+    Option.Some(total)
+}
+
+pub fn format_span(secs: i64) -> str {
+    if secs <= 0 { return "0 秒" }
+    if secs % 3600 == 0 {
+        let h = int_text(secs / 3600)
+        return "${h} 小时"
+    }
+    if secs % 60 == 0 {
+        let m = int_text(secs / 60)
+        return "${m} 分钟"
+    }
+    if secs < 60 {
+        let s = int_text(secs)
+        return "${s} 秒"
+    }
+    let m = int_text(secs / 60)
+    let s = int_text(secs % 60)
+    "${m} 分 ${s} 秒"
+}
+
+// ── web engines ─────────────────────────────────────────────────────────────────────
+
+pub fn web_name(engine: i32) -> str {
+    if engine == WEB_YOUTUBE { return "YouTube" }
+    if engine == WEB_GITHUB { return "GitHub" }
+    if engine == WEB_WIKI { return "维基百科" }
+    if engine == WEB_MAPS { return "Google 地图" }
+    if engine == WEB_BAIDU { return "百度" }
+    ""
+}
+
+pub fn web_hint(engine: i32) -> str {
+    if engine == WEB_YOUTUBE { return "格式示例：yt 关键词" }
+    if engine == WEB_GITHUB { return "格式示例：gh 关键词" }
+    if engine == WEB_WIKI { return "格式示例：wiki 关键词" }
+    if engine == WEB_MAPS { return "格式示例：maps 地点" }
+    if engine == WEB_BAIDU { return "格式示例：b 关键词" }
+    "格式示例：yt 关键词"
+}
+
+// Search URL for `term` on `engine` (wiki goes to zh.wikipedia.org).
+pub fn web_url(engine: i32, term: str) -> str {
+    let enc = url_encode(std.text.trim(term))
+    if engine == WEB_YOUTUBE { return "https://www.youtube.com/results?search_query=${enc}" }
+    if engine == WEB_GITHUB { return "https://github.com/search?q=${enc}" }
+    if engine == WEB_WIKI { return "https://zh.wikipedia.org/w/index.php?search=${enc}" }
+    if engine == WEB_MAPS { return "https://www.google.com/maps/search/?api=1&query=${enc}" }
+    if engine == WEB_BAIDU { return "https://www.baidu.com/s?wd=${enc}" }
+    ""
+}
+
+fn web_result(engine: i32, term: str) -> tidebar.search.SearchResult {
+    let name = web_name(engine)
+    let title = "${name} 搜索：${term}"
+    let url = web_url(engine, term)
+    tidebar.search.SearchResult {
+        kind: KIND_WEB,
+        title: title,
+        subtitle: "网页搜索（浏览器打开）",
+        value: url,
+        score: 1000000,
+    }
+}
+
+fn tip_row(text: str) -> tidebar.search.SearchResult {
+    tidebar.search.SearchResult {
+        kind: KIND_TIP,
+        title: text.clone(),
+        subtitle: "快捷指令",
+        value: "",
+        score: 0,
+    }
+}
+
+// Numeric value encoded in a KIND_TIMER / KIND_FOCUS / KIND_POWER row (`value` field is
+// decimal text); 0 when the text is not a plain non-negative integer.
+pub fn value_i64(s: str) -> i64 {
+    if parse_uint(s) is .Some(v) { v } else { 0 }
+}
+
+// ── power actions ───────────────────────────────────────────────────────────────────
+
+pub struct PowerAction {
+    kind: i32
+    title: str
+    needs_confirm: bool
+    confirm_title: str
+    shell_target: str
+    bridge_op: i32
+}
+
+// Catalog entry for one power action (zeroed for invalid kinds). `shell_target` is an
+// inert command line for ShellExecute/CreateProcess after confirmation; `bridge_op` is
+// the opcode for the recommended Win32 bridge `tb_power_do(int32_t)` (see contract).
+pub fn power_action(kind: i32) -> PowerAction {
+    if kind == PW_LOCK {
+        return PowerAction {
+            kind: PW_LOCK,
+            title: "锁定屏幕",
+            needs_confirm: false,
+            confirm_title: "锁定屏幕",
+            shell_target: "rundll32.exe user32.dll,LockWorkStation",
+            bridge_op: PW_LOCK,
+        }
+    }
+    if kind == PW_SLEEP {
+        return PowerAction {
+            kind: PW_SLEEP,
+            title: "睡眠",
+            needs_confirm: true,
+            confirm_title: "确认进入睡眠？",
+            shell_target: "rundll32.exe powrprof.dll,SetSuspendState 0,1,0",
+            bridge_op: PW_SLEEP,
+        }
+    }
+    if kind == PW_RESTART {
+        return PowerAction {
+            kind: PW_RESTART,
+            title: "重启",
+            needs_confirm: true,
+            confirm_title: "确认重启？",
+            shell_target: "shutdown.exe /r /t 0",
+            bridge_op: PW_RESTART,
+        }
+    }
+    if kind == PW_SHUTDOWN {
+        return PowerAction {
+            kind: PW_SHUTDOWN,
+            title: "关机",
+            needs_confirm: true,
+            confirm_title: "确认关机？",
+            shell_target: "shutdown.exe /s /t 0",
+            bridge_op: PW_SHUTDOWN,
+        }
+    }
+    if kind == PW_SIGNOUT {
+        return PowerAction {
+            kind: PW_SIGNOUT,
+            title: "注销",
+            needs_confirm: true,
+            confirm_title: "确认注销？",
+            shell_target: "shutdown.exe /l",
+            bridge_op: PW_SIGNOUT,
+        }
+    }
+    PowerAction { kind: 0, title: "", needs_confirm: false, confirm_title: "", shell_target: "", bridge_op: 0 }
+}
+
+// The five menu rows (lock, sleep, restart, shutdown, sign out). "取消" is the menu's
+// dismiss action and maps to ConfirmState returning 0.
+pub fn power_menu_items() -> Vec<PowerAction> {
+    let out: Vec<PowerAction> = Vec.new()
+    out.push(power_action(PW_LOCK))
+    out.push(power_action(PW_SLEEP))
+    out.push(power_action(PW_RESTART))
+    out.push(power_action(PW_SHUTDOWN))
+    out.push(power_action(PW_SIGNOUT))
+    out
+}
+
+// Inert target string only — the module never executes it.
+pub fn power_shell_target(kind: i32) -> str {
+    let a = power_action(kind)
+    a.shell_target.clone()
+}
+
+pub fn power_title(kind: i32) -> str {
+    let a = power_action(kind)
+    a.title.clone()
+}
+
+pub fn power_needs_confirm(kind: i32) -> bool {
+    let a = power_action(kind)
+    a.needs_confirm
+}
+
+pub fn power_confirm_title(kind: i32) -> str {
+    let a = power_action(kind)
+    a.confirm_title.clone()
+}
+
+// Whole-word power query mapping: lock / sleep / restart / shutdown / sign out (ASCII +
+// Chinese, case-insensitive). Returns 0 when the word is not a power action.
+pub fn power_kind_of_word(word: str) -> i32 {
+    let w = collapse_ws(ascii_lower(std.text.trim(word)))
+    if w == "lock" || w == "锁屏" || w == "锁定" || w == "锁定屏幕" { return PW_LOCK }
+    if w == "sleep" || w == "睡眠" || w == "休眠" { return PW_SLEEP }
+    if w == "restart" || w == "reboot" || w == "重启" || w == "重新启动" { return PW_RESTART }
+    if w == "shutdown" || w == "shut down" || w == "关机" { return PW_SHUTDOWN }
+    if w == "signout" || w == "sign out" || w == "logoff" || w == "log off"
+        || w == "注销" || w == "注销用户" { return PW_SIGNOUT }
+    0
+}
+
+fn power_result(kind: i32) -> tidebar.search.SearchResult {
+    let a = power_action(kind)
+    let sub = if a.needs_confirm { "电源动作 · 需二次确认".clone() } else { "电源动作".clone() }
+    tidebar.search.SearchResult {
+        kind: KIND_POWER,
+        title: a.title.clone(),
+        subtitle: sub,
+        value: int_text(kind.to_i64()),
+        score: 1000000,
+    }
+}
+
+fn power_results(q: str) -> Vec<tidebar.search.SearchResult> {
+    let out: Vec<tidebar.search.SearchResult> = Vec.new()
+    let nq = collapse_ws(ascii_lower(std.text.trim(q)))
+    if nq == "power" || nq == "电源" || nq == "电源菜单" || nq == "电源操作" {
+        let items = power_menu_items()
+        let i: u64 = 0
+        while i < items.len() {
+            out.push(power_result(items[i].kind))
+            i += 1
+        }
+        return out
+    }
+    let k = power_kind_of_word(nq)
+    if k != 0 { out.push(power_result(k)) }
+    out
+}
+
+// ── power confirmation state machine ────────────────────────────────────────────────
+
+pub struct ConfirmState {
+    pending_kind: i32
+    requested_ms: i64
+}
+
+pub fn confirm_idle() -> ConfirmState {
+    ConfirmState { pending_kind: 0, requested_ms: 0 }
+}
+
+// Arms the 5 s confirmation window for a valid power kind; anything else disarms.
+pub fn request(kind: i32, now_ms: i64) -> ConfirmState {
+    if kind < PW_LOCK || kind > PW_SIGNOUT { return confirm_idle() }
+    ConfirmState { pending_kind: kind, requested_ms: now_ms }
+}
+
+// One-shot: consumes the pending action and returns its kind, or 0 when idle, expired
+// (now - requested_ms > 5000) or when the clock went backwards. Cancelling and timing
+// out both leave an idle state — a second confirm never replays the action.
+pub fn confirm(mut cs: ConfirmState, now_ms: i64) -> i32 {
+    if cs.pending_kind == 0 { return 0 }
+    let k = cs.pending_kind
+    let req = cs.requested_ms
+    cs.pending_kind = 0
+    cs.requested_ms = 0
+    if now_ms < req { return 0 }
+    if now_ms - req > CONFIRM_TIMEOUT_MS { return 0 }
+    k
+}
+
+pub fn cancel(mut cs: ConfirmState) {
+    cs.pending_kind = 0
+    cs.requested_ms = 0
+}
+
+pub fn is_pending(cs: ConfirmState) -> bool { cs.pending_kind != 0 }
+
+pub fn pending_kind(cs: ConfirmState) -> i32 { cs.pending_kind }
+
+// Milliseconds left in the confirmation window (0 when idle, expired or clock skew).
+pub fn remaining_ms(cs: ConfirmState, now_ms: i64) -> i64 {
+    if cs.pending_kind == 0 { return 0 }
+    if now_ms < cs.requested_ms { return 0 }
+    let left = CONFIRM_TIMEOUT_MS - (now_ms - cs.requested_ms)
+    if left <= 0 { 0 } else { left }
+}
+
+pub fn pending_title(cs: ConfirmState) -> str {
+    if cs.pending_kind == 0 { return "" }
+    power_confirm_title(cs.pending_kind)
+}
+
+// ── safe uninstall matcher ──────────────────────────────────────────────────────────
+
+pub struct InstalledApp {
+    name: str
+    display_icon: str
+    uninstall_string: str
+    install_location: str
+}
+
+pub struct SteamApp {
+    appid: i32
+    name: str
+}
+
+pub struct UninstallPlan {
+    kind: i32
+    target: str
+    confirm_text: str
+    needs_confirm: bool
+    ambiguous: bool
+    matched_index: i32
+    steam_appid: i32
+}
+
+fn un_plan(kind: i32, target: str, confirm_text: str, needs_confirm: bool, ambiguous: bool,
+           matched_index: i32, steam_appid: i32) -> UninstallPlan {
+    UninstallPlan {
+        kind: kind,
+        target: target.clone(),
+        confirm_text: confirm_text.clone(),
+        needs_confirm: needs_confirm,
+        ambiguous: ambiguous,
+        matched_index: matched_index,
+        steam_appid: steam_appid,
+    }
+}
+
+fn un_settings(display: str, ambiguous: bool) -> UninstallPlan {
+    un_plan(UN_SETTINGS, SETTINGS_APPS_URI.clone(), display.clone(), false, ambiguous, -1, 0)
+}
+
+fn is_arch_tag(t: str) -> bool {
+    if t == "x64" || t == "x86" || t == "x64-bit" || t == "arm64" || t == "amd64" { return true }
+    if t == "64-bit" || t == "32-bit" || t == "64 bit" || t == "32 bit" { return true }
+    if t == "64bit" || t == "32bit" { return true }
+    false
+}
+
+// A trailing version token: "v2", "v1.2.3", "1.2.3", "120.0.2210.91" (digits and dots;
+// a bare number without a dot only counts when prefixed with "v").
+fn is_version_token(t: str) -> bool {
+    let n = std.text.len(t)
+    if n == 0 { return false }
+    let start: u64 = if std.text.byte(t, 0) == 118 { 1 } else { 0 }
+    if start >= n { return false }
+    let has_digit = false
+    let has_dot = false
+    let i = start
+    while i < n {
+        let b = std.text.byte(t, i)
+        if is_digit(b) {
+            has_digit = true
+        } else if b == 46 {
+            has_dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if !has_digit { return false }
+    if start == 0 && !has_dot { return false }
+    true
+}
+
+fn trim_tail_dash(s: str) -> str {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    while n > 0 && (std.text.byte(t, n - 1) == 45 || std.text.byte(t, n - 1) == 32) {
+        t = std.text.trim(sub(t, 0, n - 1))
+        n = std.text.len(t)
+    }
+    t
+}
+
+// Removes one trailing edition/version decoration, or returns None when nothing applies.
+fn strip_one_suffix(t: str) -> Option<str> {
+    let n = std.text.len(t)
+    if n < 2 { return Option.None }
+    // " (64-bit)" / " (x86)" / " (x64)"
+    if std.text.byte(t, n - 1) == 41 {
+        let lp: i64 = -1
+        let i: u64 = 0
+        while i < n {
+            if std.text.byte(t, i) == 40 { lp = i.to_i64() }
+            i += 1
+        }
+        if lp >= 0 {
+            let li = lp.to_u64()
+            let inner = std.text.trim(sub(t, li + 1, n - 1))
+            if is_arch_tag(inner) {
+                let head = trim_tail_dash(std.text.trim(sub(t, 0, li)))
+                if std.text.len(head) > 0 { return Option.Some(head) }
+            }
+        }
+        return Option.None
+    }
+    // " - x64" / " v1.2.3" / " 1.2.3" / " final version 1.0"
+    let sp: i64 = -1
+    let j: u64 = 0
+    while j < n {
+        if is_ws(std.text.byte(t, j)) { sp = j.to_i64() }
+        j += 1
+    }
+    if sp < 0 { return Option.None }
+    let si = sp.to_u64()
+    let token = std.text.trim(sub(t, si + 1, n))
+    if std.text.len(token) == 0 { return Option.None }
+    if !(is_arch_tag(token) || is_version_token(token)) { return Option.None }
+    let head0 = std.text.trim(sub(t, 0, si))
+    let head = head0
+    if is_version_token(token) {
+        let hn = std.text.len(head)
+        if hn > 8 && sub(head, hn - 8, hn) == " version" {
+            head = std.text.trim(sub(head, 0, hn - 8))
+        }
+    }
+    let trimmed = trim_tail_dash(head)
+    if std.text.len(trimmed) == 0 { return Option.None }
+    Option.Some(trimmed)
+}
+
+// Lowercase ASCII, collapse spaces, then strip trailing version / arch decorations until
+// stable. Never strips a name down to empty.
+pub fn normalize_name(s: str) -> str {
+    let raw = collapse_ws(ascii_lower(std.text.trim(s)))
+    if std.text.len(raw) == 0 { return "" }
+    let cur = raw.clone()
+    let changed = true
+    while changed {
+        changed = false
+        if strip_one_suffix(cur) is .Some(nxt) {
+            if std.text.len(nxt) > 0 {
+                cur = nxt
+                changed = true
+            }
+        }
+    }
+    if std.text.len(cur) == 0 { raw } else { cur }
+}
+
+fn word_prefix(long: str, short: str) -> bool {
+    let ns = std.text.len(short)
+    let nl = std.text.len(long)
+    if ns == 0 || ns >= nl { return false }
+    let i: u64 = 0
+    while i < ns {
+        if std.text.byte(long, i) != std.text.byte(short, i) { return false }
+        i += 1
+    }
+    std.text.byte(long, ns) == 32
+}
+
+// Equal, or one name is a whole-word prefix of the other ("git" ~ "git bash").
+fn names_related(a: str, b: str) -> bool {
+    if a == b { return true }
+    if std.text.len(a) < std.text.len(b) { return word_prefix(b, a) }
+    word_prefix(a, b)
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n >= 2 && std.text.byte(t, 0) == 34 && std.text.byte(t, n - 1) == 34 {
+        return std.text.trim(sub(t, 1, n - 1))
+    }
+    t
+}
+
+// Lowercase ASCII, forward slashes to backslashes, trailing separators removed.
+pub fn norm_folder(p: str) -> str {
+    let t = strip_quotes(p)
+    let bs = Vec.new<u8>()
+    let n = std.text.len(t)
+    let i: u64 = 0
+    while i < n {
+        let raw = std.text.byte(t, i)
+        if raw == 47 { bs.push(92) } else if raw >= 65 && raw <= 90 { bs.push(raw + 32) } else { bs.push(raw) }
+        i += 1
+    }
+    let out = std.text.from_utf8_lossy(bs)
+    let m = std.text.len(out)
+    let end = m
+    while end > 0 && std.text.byte(out, end - 1) == 92 { end -= 1 }
+    if end == m { return out }
+    sub(out, 0, end)
+}
+
+// Normalized directory part of a path ("" when there is no separator).
+pub fn dir_of(p: str) -> str {
+    let f = norm_folder(p)
+    let n = std.text.len(f)
+    let cut: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(f, i) == 92 { cut = i.to_i64() }
+        i += 1
+    }
+    if cut <= 0 { return "" }
+    let end = cut.to_u64()
+    sub(f, 0, end)
+}
+
+// True when `folder` holds two or more entries with different normalized names; such a
+// shared folder is never treated as uninstall evidence.
+pub fn folder_shared(apps: Vec<InstalledApp>, folder: str) -> bool {
+    let fnorm = norm_folder(folder)
+    if std.text.len(fnorm) == 0 { return false }
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < apps.len() {
+        let a = apps[i]
+        let loc = norm_folder(a.install_location.clone())
+        let ico = dir_of(a.display_icon.clone())
+        if (std.text.len(loc) > 0 && loc == fnorm) || (std.text.len(ico) > 0 && ico == fnorm) {
+            let nn = normalize_name(a.name.clone())
+            let seen = false
+            let k: u64 = 0
+            while k < names.len() {
+                if names[k] == nn { seen = true }
+                k += 1
+            }
+            if !seen { names.push(nn) }
+        }
+        i += 1
+    }
+    names.len() > 1
+}
+
+// Name-based plan: related candidates among installed apps (ambiguity refused), then
+// Steam appids, then the Windows "Installed apps" settings fallback.
+//
+// `source_icon_dir` is the directory of the icon the user invoked uninstall from ("" when
+// unknown). When both it and the registry entry's display_icon directory are known they
+// must agree, otherwise the match is refused as ambiguous.
+pub fn plan_uninstall(app_name: str, source_icon_dir: str, apps: Vec<InstalledApp>,
+                      steam_apps: Vec<SteamApp>) -> UninstallPlan {
+    let qn = normalize_name(app_name)
+    if std.text.len(qn) == 0 { return un_plan(UN_NONE, "", "", false, false, -1, 0) }
+
+    let matches: Vec<i32> = Vec.new()
+    let i: u64 = 0
+    while i < apps.len() {
+        let a = apps[i]
+        let nn = normalize_name(a.name.clone())
+        if names_related(qn, nn) { matches.push(i.to_i32()) }
+        i += 1
+    }
+
+    if matches.len() > 1 {
+        return un_settings(std.text.trim(app_name), true)
+    }
+    if matches.len() == 1 {
+        let idx = matches[0]
+        let a = apps[idx.to_u64()]
+        let sdir = norm_folder(source_icon_dir)
+        let idir = dir_of(a.display_icon.clone())
+        if std.text.len(sdir) > 0 && std.text.len(idir) > 0 && sdir != idir {
+            return un_settings(a.name.clone(), true)
+        }
+        if std.text.len(std.text.trim(a.uninstall_string.clone())) == 0 {
+            return un_settings(a.name.clone(), false)
+        }
+        return un_plan(UN_UNINSTALLER, a.uninstall_string.clone(), a.name.clone(), true, false, idx, 0)
+    }
+
+    let smatches: Vec<i32> = Vec.new()
+    let j: u64 = 0
+    while j < steam_apps.len() {
+        let sa = steam_apps[j]
+        if normalize_name(sa.name.clone()) == qn { smatches.push(j.to_i32()) }
+        j += 1
+    }
+    if smatches.len() > 1 {
+        return un_settings(std.text.trim(app_name), true)
+    }
+    if smatches.len() == 1 {
+        let sj = smatches[0].to_u64()
+        let sa = steam_apps[sj]
+        let appid = int_text(sa.appid.to_i64())
+        return un_plan(UN_STEAM, "steam://uninstall/${appid}", sa.name.clone(), true, false, -1, sa.appid)
+    }
+
+    un_settings(std.text.trim(app_name), false)
+}
+
+// Convenience wrapper for callers without icon evidence or a Steam list.
+pub fn plan_uninstall_name(app_name: str, apps: Vec<InstalledApp>) -> UninstallPlan {
+    let steam: Vec<SteamApp> = Vec.new()
+    plan_uninstall(app_name, "", apps, steam)
+}
+
+// Folder-based plan: unique entry in the folder -> its uninstaller; nothing in the folder
+// -> settings fallback; several entries (a shared folder) -> refused as ambiguous.
+pub fn plan_uninstall_by_folder(folder: str, apps: Vec<InstalledApp>) -> UninstallPlan {
+    let fnorm = norm_folder(folder)
+    if std.text.len(fnorm) == 0 { return un_plan(UN_NONE, "", "", false, false, -1, 0) }
+    let count: i32 = 0
+    let last_idx: i32 = -1
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < apps.len() {
+        let a = apps[i]
+        let loc = norm_folder(a.install_location.clone())
+        let ico = dir_of(a.display_icon.clone())
+        if (std.text.len(loc) > 0 && loc == fnorm) || (std.text.len(ico) > 0 && ico == fnorm) {
+            count += 1
+            last_idx = i.to_i32()
+            let nn = normalize_name(a.name.clone())
+            let seen = false
+            let k: u64 = 0
+            while k < names.len() {
+                if names[k] == nn { seen = true }
+                k += 1
+            }
+            if !seen { names.push(nn) }
+        }
+        i += 1
+    }
+    if count == 0 { return un_settings("", false) }
+    if count > 1 || names.len() > 1 {
+        let a = apps[last_idx.to_u64()]
+        return un_settings(a.name.clone(), true)
+    }
+    let a = apps[last_idx.to_u64()]
+    if std.text.len(std.text.trim(a.uninstall_string.clone())) == 0 {
+        return un_settings(a.name.clone(), false)
+    }
+    un_plan(UN_UNINSTALLER, a.uninstall_string.clone(), a.name.clone(), true, false, last_idx, 0)
+}
+
+// ── query parsing ───────────────────────────────────────────────────────────────────
+
+// Parses one Start-menu query into shortcut rows (possibly none). Non-command queries
+// return an empty vector so the normal app search is untouched. Invalid timer/focus/web
+// arguments yield a single KIND_TIP hint row instead of a fake action.
+pub fn parse(raw: str) -> Vec<tidebar.search.SearchResult> {
+    let out: Vec<tidebar.search.SearchResult> = Vec.new()
+    let q = std.text.trim(raw)
+    if std.text.len(q) == 0 { return out }
+
+    let pr = power_results(q)
+    if pr.len() > 0 { return pr }
+
+    let tr = timer_match(q)
+    if tr.hit {
+        if std.text.len(tr.rest) == 0 {
+            out.push(tip_row("格式示例：timer 10（分钟）"))
+        } else if parse_duration_seconds(tr.rest.clone()) is .Some(secs) {
+            let span = format_span(secs)
+            let title = "启动倒计时 ${span}"
+            out.push(tidebar.search.SearchResult {
+                kind: KIND_TIMER,
+                title: title,
+                subtitle: "Timer",
+                value: int_text(secs),
+                score: 1000000,
+            })
+        } else {
+            out.push(tip_row("格式示例：timer 10（分钟）"))
+        }
+        return out
+    }
+
+    let fr = focus_match(q)
+    if fr.hit {
+        let mins: i64 = FOCUS_DEFAULT_MINUTES
+        let ok = true
+        if std.text.len(fr.rest) > 0 {
+            if parse_uint(fr.rest.clone()) is .Some(v) { mins = v } else { ok = false }
+        }
+        if !ok || mins < 1 || mins > FOCUS_MAX_MINUTES {
+            out.push(tip_row("格式示例：focus 25（分钟）"))
+        } else {
+            let ms = int_text(mins)
+            let title = "开始专注 ${ms} 分钟"
+            out.push(tidebar.search.SearchResult {
+                kind: KIND_FOCUS,
+                title: title,
+                subtitle: "Focus",
+                value: int_text(mins),
+                score: 1000000,
+            })
+        }
+        return out
+    }
+
+    let wr = web_match(q)
+    if wr.engine != WEB_NONE {
+        if std.text.len(wr.rest) == 0 {
+            out.push(tip_row(web_hint(wr.engine)))
+        } else {
+            out.push(web_result(wr.engine, wr.rest))
+        }
+        return out
+    }
+
+    out
+}
+
+// Prepends shortcut rows to the result vector returned by panel_start.build / search.evaluate.
+// Existing rows (including the trailing KIND_QUERY placeholder) are preserved in order so
+// `panel_start.app_query` still ranks apps on the raw query text.
+pub fn append_to_results(query: str, res: Vec<tidebar.search.SearchResult>) -> Vec<tidebar.search.SearchResult> {
+    let extra = parse(query)
+    if extra.len() == 0 { return res.clone() }
+    let out: Vec<tidebar.search.SearchResult> = Vec.with_capacity(extra.len() + res.len())
+    let i: u64 = 0
+    while i < extra.len() {
+        let e = extra[i]
+        out.push(tidebar.search.SearchResult {
+            kind: e.kind,
+            title: e.title.clone(),
+            subtitle: e.subtitle.clone(),
+            value: e.value.clone(),
+            score: e.score,
+        })
+        i += 1
+    }
+    let j: u64 = 0
+    while j < res.len() {
+        let r = res[j]
+        out.push(tidebar.search.SearchResult {
+            kind: r.kind,
+            title: r.title.clone(),
+            subtitle: r.subtitle.clone(),
+            value: r.value.clone(),
+            score: r.score,
+        })
+        j += 1
+    }
+    out
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────────────
+
+fn opt_i64(v: Option<i64>, want: i64) -> bool {
+    match v {
+        .Some(x) => x == want,
+        .None => false,
+    }
+}
+
+fn opt_none_i64(v: Option<i64>) -> bool {
+    match v {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+fn mk_app(name: str, icon: str, uninstall: str, loc: str) -> InstalledApp {
+    InstalledApp {
+        name: name.clone(),
+        display_icon: icon.clone(),
+        uninstall_string: uninstall.clone(),
+        install_location: loc.clone(),
+    }
+}
+
+fn mk_steam(appid: i32, name: str) -> SteamApp {
+    SteamApp { appid: appid, name: name.clone() }
+}
+
+test "shortcuts url encoding percent escapes utf8 and unreserved bytes" {
+    assert url_encode("") == ""
+    assert url_encode("hello-_.~") == "hello-_.~"
+    assert url_encode("a b") == "a%20b"
+    // 咖啡 is E5 92 96 E5 95 A1 -> %E5%92%96%E5%95%A1 (18 chars)
+    let kf = url_encode("咖啡")
+    assert kf == "%E5%92%96%E5%95%A1"
+    assert std.text.len(kf) == 18
+    assert url_encode("C++") == "C%2B%2B"
+    assert url_encode("a/b?c=d&e") == "a%2Fb%3Fc%3Dd%26e"
+    assert url_encode("咖啡 2") == "%E5%92%96%E5%95%A1%202"
+    assert url_encode("100%") == "100%25"
+}
+
+test "shortcuts timer aliases default minutes and combined units" {
+    let r1 = parse("timer 10")
+    assert r1.len() == 1
+    assert r1[0].kind == KIND_TIMER
+    assert r1[0].title == "启动倒计时 10 分钟"
+    assert r1[0].subtitle == "Timer"
+    assert r1[0].value == "600"
+
+    let r2 = parse("计时 10")
+    assert r2.len() == 1 && r2[0].kind == KIND_TIMER && r2[0].value == "600"
+    let r3 = parse("计时器 5m")
+    assert r3.len() == 1 && r3[0].kind == KIND_TIMER && r3[0].value == "300"
+    let r4 = parse("TIMER 90s")
+    assert r4.len() == 1 && r4[0].kind == KIND_TIMER && r4[0].value == "90"
+    assert r4[0].title == "启动倒计时 1 分 30 秒"
+    let r5 = parse("timer 1h 30m")
+    assert r5.len() == 1 && r5[0].value == "5400" && r5[0].title == "启动倒计时 90 分钟"
+    let r6 = parse("  timer   1h  ")
+    assert r6.len() == 1 && r6[0].value == "3600" && r6[0].title == "启动倒计时 1 小时"
+}
+
+test "shortcuts duration parser accepts units combinations and rejects malformed input" {
+    assert opt_i64(parse_duration_seconds("10"), 600)
+    assert opt_i64(parse_duration_seconds("5m"), 300)
+    assert opt_i64(parse_duration_seconds("90s"), 90)
+    assert opt_i64(parse_duration_seconds("1h"), 3600)
+    assert opt_i64(parse_duration_seconds("1h 30m"), 5400)
+    assert opt_i64(parse_duration_seconds("1h30m"), 5400)
+    assert opt_i64(parse_duration_seconds("2 hr"), 7200)
+    assert opt_i64(parse_duration_seconds("1 hour"), 3600)
+    assert opt_i64(parse_duration_seconds("30 min"), 1800)
+    assert opt_i64(parse_duration_seconds("45 sec"), 45)
+    assert opt_i64(parse_duration_seconds("1m 2s"), 62)
+    assert opt_none_i64(parse_duration_seconds(""))
+    assert opt_none_i64(parse_duration_seconds("abc"))
+    assert opt_none_i64(parse_duration_seconds("-5"))
+    assert opt_none_i64(parse_duration_seconds("0"))
+    assert opt_none_i64(parse_duration_seconds("1x"))
+    assert opt_none_i64(parse_duration_seconds("10 20"))
+    assert opt_none_i64(parse_duration_seconds("1h30"))
+    assert opt_none_i64(parse_duration_seconds("3.5m"))
+    assert opt_none_i64(parse_duration_seconds("99999h"))
+}
+
+test "shortcuts timer invalid arguments show a format hint instead of a fake action" {
+    let bad1 = parse("timer -5")
+    assert bad1.len() == 1 && bad1[0].kind == KIND_TIP
+    assert bad1[0].title == "格式示例：timer 10（分钟）"
+    assert bad1[0].value == ""
+    let bad2 = parse("timer abc")
+    assert bad2.len() == 1 && bad2[0].kind == KIND_TIP
+    let bad3 = parse("timer 0")
+    assert bad3.len() == 1 && bad3[0].kind == KIND_TIP
+    let bad4 = parse("timer")
+    assert bad4.len() == 1 && bad4[0].kind == KIND_TIP
+    let bad5 = parse("计时")
+    assert bad5.len() == 1 && bad5[0].kind == KIND_TIP
+    // Valid neighbours still produce actions.
+    let ok = parse("timer 5")
+    assert ok.len() == 1 && ok[0].kind == KIND_TIMER
+}
+
+test "shortcuts focus defaults to 25 minutes and validates custom values" {
+    let f0 = parse("focus")
+    assert f0.len() == 1 && f0[0].kind == KIND_FOCUS
+    assert f0[0].title == "开始专注 25 分钟"
+    assert f0[0].subtitle == "Focus"
+    assert f0[0].value == "25"
+    let f1 = parse("focus 25")
+    assert f1.len() == 1 && f1[0].value == "25" && f1[0].title == "开始专注 25 分钟"
+    let f2 = parse("专注 50")
+    assert f2.len() == 1 && f2[0].kind == KIND_FOCUS && f2[0].value == "50"
+    assert f2[0].title == "开始专注 50 分钟"
+    let f3 = parse("FOCUS 30")
+    assert f3.len() == 1 && f3[0].value == "30"
+    let f4 = parse("focus 180")
+    assert f4.len() == 1 && f4[0].kind == KIND_FOCUS
+    let b1 = parse("focus 0")
+    assert b1.len() == 1 && b1[0].kind == KIND_TIP && b1[0].title == "格式示例：focus 25（分钟）"
+    let b2 = parse("focus -5")
+    assert b2.len() == 1 && b2[0].kind == KIND_TIP
+    let b3 = parse("focus abc")
+    assert b3.len() == 1 && b3[0].kind == KIND_TIP
+    let b4 = parse("focus 999")
+    assert b4.len() == 1 && b4[0].kind == KIND_TIP
+    let b5 = parse("专注 0")
+    assert b5.len() == 1 && b5[0].kind == KIND_TIP
+}
+
+test "shortcuts web engines build encoded urls for every keyword alias" {
+    let yt = parse("yt 咖啡")
+    assert yt.len() == 1 && yt[0].kind == KIND_WEB
+    assert yt[0].title == "YouTube 搜索：咖啡"
+    assert yt[0].subtitle == "网页搜索（浏览器打开）"
+    assert yt[0].value == "https://www.youtube.com/results?search_query=%E5%92%96%E5%95%A1"
+
+    let yt2 = parse("YOUTUBE lofi beats")
+    assert yt2.len() == 1 && yt2[0].value == "https://www.youtube.com/results?search_query=lofi%20beats"
+
+    let gh = parse("gh rust lang")
+    assert gh.len() == 1 && gh[0].value == "https://github.com/search?q=rust%20lang"
+    let gh2 = parse("github tidebar")
+    assert gh2.len() == 1 && gh2[0].value == "https://github.com/search?q=tidebar"
+
+    let wk = parse("wiki 量子计算")
+    assert wk.len() == 1 && wk[0].value == "https://zh.wikipedia.org/w/index.php?search=%E9%87%8F%E5%AD%90%E8%AE%A1%E7%AE%97"
+    let wk2 = parse("wikipedia Rust")
+    assert wk2.len() == 1 && wk2[0].value == "https://zh.wikipedia.org/w/index.php?search=Rust"
+
+    let mp = parse("maps 上海外滩")
+    assert mp.len() == 1 && mp[0].value == "https://www.google.com/maps/search/?api=1&query=%E4%B8%8A%E6%B5%B7%E5%A4%96%E6%BB%A9"
+    assert mp[0].title == "Google 地图 搜索：上海外滩"
+
+    let bd = parse("b 测试")
+    assert bd.len() == 1 && bd[0].kind == KIND_WEB && bd[0].value == "https://www.baidu.com/s?wd=%E6%B5%8B%E8%AF%95"
+    let bd2 = parse("bd tea")
+    assert bd2.len() == 1 && bd2[0].value == "https://www.baidu.com/s?wd=tea"
+    let bd3 = parse("baidu 天气")
+    assert bd3.len() == 1 && bd3[0].value == "https://www.baidu.com/s?wd=%E5%A4%A9%E6%B0%94"
+}
+
+test "shortcuts web keywords require a search term and give format hints" {
+    let a = parse("yt")
+    assert a.len() == 1 && a[0].kind == KIND_TIP && a[0].title == "格式示例：yt 关键词"
+    let b = parse("gh   ")
+    assert b.len() == 1 && b[0].kind == KIND_TIP && b[0].title == "格式示例：gh 关键词"
+    let c = parse("wiki")
+    assert c.len() == 1 && c[0].kind == KIND_TIP && c[0].title == "格式示例：wiki 关键词"
+    let d = parse("maps")
+    assert d.len() == 1 && d[0].kind == KIND_TIP && d[0].title == "格式示例：maps 地点"
+    let e = parse("b")
+    assert e.len() == 1 && e[0].kind == KIND_TIP && e[0].title == "格式示例：b 关键词"
+}
+
+test "shortcuts non command queries return an empty vector" {
+    assert parse("").len() == 0
+    assert parse("   ").len() == 0
+    assert parse("chrome").len() == 0
+    assert parse("Calculator").len() == 0
+    assert parse("微信").len() == 0
+    assert parse("hello world").len() == 0
+    assert parse("timerx").len() == 0
+    assert parse("browser").len() == 0
+    assert parse("yellow").len() == 0
+    assert parse("gitter").len() == 0
+    assert parse("focusx").len() == 0
+    assert parse("power off").len() == 0
+}
+
+test "shortcuts power menu catalog has five actions with confirm flags" {
+    let items = power_menu_items()
+    assert items.len() == 5
+    assert items[0].kind == PW_LOCK && items[0].title == "锁定屏幕" && !items[0].needs_confirm
+    assert items[1].kind == PW_SLEEP && items[1].title == "睡眠" && items[1].needs_confirm
+    assert items[2].kind == PW_RESTART && items[2].title == "重启" && items[2].needs_confirm
+    assert items[3].kind == PW_SHUTDOWN && items[3].title == "关机" && items[3].needs_confirm
+    assert items[4].kind == PW_SIGNOUT && items[4].title == "注销" && items[4].needs_confirm
+    let i: u64 = 0
+    while i < items.len() {
+        assert items[i].bridge_op == items[i].kind
+        assert std.text.len(items[i].shell_target) > 0
+        assert std.text.len(items[i].confirm_title) > 0
+        i += 1
+    }
+    assert power_needs_confirm(PW_SLEEP) && power_needs_confirm(PW_SIGNOUT)
+    assert !power_needs_confirm(PW_LOCK)
+    assert !power_needs_confirm(99)
+}
+
+test "shortcuts power shell targets are inert command strings only" {
+    assert power_shell_target(PW_LOCK) == "rundll32.exe user32.dll,LockWorkStation"
+    assert power_shell_target(PW_SLEEP) == "rundll32.exe powrprof.dll,SetSuspendState 0,1,0"
+    assert power_shell_target(PW_RESTART) == "shutdown.exe /r /t 0"
+    assert power_shell_target(PW_SHUTDOWN) == "shutdown.exe /s /t 0"
+    assert power_shell_target(PW_SIGNOUT) == "shutdown.exe /l"
+    assert power_shell_target(0) == ""
+    assert power_shell_target(99) == ""
+    let bad = power_action(42)
+    assert bad.kind == 0 && bad.title == "" && bad.shell_target == "" && bad.bridge_op == 0
+    assert power_title(PW_RESTART) == "重启"
+    assert power_confirm_title(PW_RESTART) == "确认重启？"
+    assert value_i64("600") == 600
+    assert value_i64("25") == 25
+    assert value_i64("-5") == 0
+    assert value_i64("abc") == 0
+    assert value_i64("") == 0
+}
+
+test "shortcuts power query maps words and lists the whole catalog" {
+    let l1 = parse("锁屏")
+    assert l1.len() == 1 && l1[0].kind == KIND_POWER && l1[0].title == "锁定屏幕" && l1[0].value == "1"
+    let l2 = parse("lock")
+    assert l2.len() == 1 && l2[0].value == "1" && l2[0].subtitle == "电源动作"
+    let s1 = parse("睡眠")
+    assert s1.len() == 1 && s1[0].value == "2" && s1[0].subtitle == "电源动作 · 需二次确认"
+    let s2 = parse("Sleep")
+    assert s2.len() == 1 && s2[0].value == "2"
+    let r1 = parse("重启")
+    assert r1.len() == 1 && r1[0].value == "3" && r1[0].title == "重启"
+    let r2 = parse("restart")
+    assert r2.len() == 1 && r2[0].value == "3"
+    let r3 = parse("reboot")
+    assert r3.len() == 1 && r3[0].value == "3"
+    let d1 = parse("关机")
+    assert d1.len() == 1 && d1[0].value == "4" && d1[0].title == "关机"
+    let d2 = parse("shutdown")
+    assert d2.len() == 1 && d2[0].value == "4"
+    let o1 = parse("注销")
+    assert o1.len() == 1 && o1[0].value == "5" && o1[0].title == "注销"
+    let o2 = parse("sign out")
+    assert o2.len() == 1 && o2[0].value == "5"
+    let all1 = parse("power")
+    assert all1.len() == 5
+    let all2 = parse("  POWER  ")
+    assert all2.len() == 5 && all2[0].value == "1" && all2[4].value == "5"
+    let all3 = parse("电源")
+    assert all3.len() == 5
+}
+
+test "shortcuts confirm state machine is one shot with a five second timeout" {
+    let cs = request(PW_RESTART, 1000)
+    assert is_pending(cs) && cs.pending_kind == PW_RESTART && cs.requested_ms == 1000
+    assert pending_kind(cs) == PW_RESTART
+    assert remaining_ms(cs, 1000) == 5000
+    assert remaining_ms(cs, 3500) == 2500
+    let k1 = confirm(mut cs, 2000)
+    assert k1 == PW_RESTART
+    assert !is_pending(cs) && cs.pending_kind == 0 && cs.requested_ms == 0
+    // One-shot: a second confirm returns 0 without a new request.
+    let k2 = confirm(mut cs, 2100)
+    assert k2 == 0
+
+    // Exactly 5000 ms is still valid; 5001 ms is expired.
+    let cs2 = request(PW_SHUTDOWN, 10000)
+    let k3 = confirm(mut cs2, 15000)
+    assert k3 == PW_SHUTDOWN
+    let cs3 = request(PW_SHUTDOWN, 10000)
+    let k4 = confirm(mut cs3, 15001)
+    assert k4 == 0 && cs3.pending_kind == 0
+    assert remaining_ms(cs3, 15001) == 0
+
+    // Idle and invalid requests stay inert.
+    let idle = confirm_idle()
+    assert confirm(mut idle, 500) == 0
+    let bad = request(99, 500)
+    assert !is_pending(bad) && bad.pending_kind == 0
+    let bad2 = request(0, 500)
+    assert !is_pending(bad2)
+
+    // Cancel disarms manually; backwards clock is rejected.
+    let cs4 = request(PW_SLEEP, 5000)
+    cancel(mut cs4)
+    assert !is_pending(cs4) && confirm(mut cs4, 5100) == 0
+    let cs5 = request(PW_SLEEP, 5000)
+    assert confirm(mut cs5, 4000) == 0 && !is_pending(cs5)
+}
+
+test "shortcuts confirm dialog title follows the pending power action" {
+    let cs = request(PW_RESTART, 100)
+    assert pending_title(cs) == "确认重启？"
+    let cs2 = request(PW_SHUTDOWN, 100)
+    assert pending_title(cs2) == "确认关机？"
+    let cs3 = request(PW_SLEEP, 100)
+    assert pending_title(cs3) == "确认进入睡眠？"
+    let cs4 = request(PW_SIGNOUT, 100)
+    assert pending_title(cs4) == "确认注销？"
+    assert pending_title(confirm_idle()) == ""
+}
+
+test "shortcuts append_to_results prepends shortcut rows and keeps existing rows" {
+    let base = tidebar.search.evaluate("timer 10")
+    assert base.len() == 1 && base[0].kind == tidebar.search.KIND_QUERY
+    let merged = append_to_results("timer 10", base)
+    assert merged.len() == 2
+    assert merged[0].kind == KIND_TIMER && merged[0].value == "600"
+    assert merged[1].kind == tidebar.search.KIND_QUERY && merged[1].value == "timer 10"
+
+    // New kinds count as special rows for panel_start and keep app_query on the raw text.
+    assert tidebar.panel_start.is_special_row(merged, 0)
+    assert !tidebar.panel_start.is_special_row(merged, 1)
+    assert tidebar.panel_start.special_count(merged) == 1
+    assert tidebar.panel_start.app_query("timer 10", merged) == "timer 10"
+
+    let plain = tidebar.search.evaluate("chrome")
+    let same = append_to_results("chrome", plain)
+    assert same.len() == 1 && same[0].kind == tidebar.search.KIND_QUERY
+
+    let empty: Vec<tidebar.search.SearchResult> = Vec.new()
+    let one = append_to_results("yt coffee", empty)
+    assert one.len() == 1 && one[0].kind == KIND_WEB
+
+    let multi = append_to_results("power", tidebar.search.evaluate("power"))
+    assert multi.len() == 6
+    assert tidebar.panel_start.special_count(multi) == 5
+    assert tidebar.panel_start.special_at(multi, 4).kind == KIND_POWER
+}
+
+test "shortcuts normalize_name strips versions arch tags and extra spaces" {
+    assert normalize_name("Git 2.44.0 (64-bit)") == "git"
+    assert normalize_name("Git - x64") == "git"
+    assert normalize_name("Git (x86)") == "git"
+    assert normalize_name("Git - 64-bit") == "git"
+    assert normalize_name("Google Chrome 120.0.2210.91") == "google chrome"
+    assert normalize_name("Foo   Bar  v1.2.3") == "foo bar"
+    assert normalize_name("App Version 1.0.0") == "app"
+    assert normalize_name("微信 3.9.10") == "微信"
+    assert normalize_name("7-Zip") == "7-zip"
+    assert normalize_name("Visual Studio 2022") == "visual studio 2022"
+    assert normalize_name("WinRAR") == "winrar"
+    assert normalize_name("  ") == ""
+    assert normalize_name("v2") == "v2"
+    assert normalized_names_equal("Notepad++", "notepad++")
+}
+
+fn normalized_names_equal(a: str, b: str) -> bool {
+    normalize_name(a) == normalize_name(b)
+}
+
+test "shortcuts folder and dir helpers normalize paths" {
+    assert dir_of("C:\\Program Files\\Git\\git.ico") == "c:\\program files\\git"
+    assert dir_of("\"C:/Program Files/Git/git.ico\"") == "c:\\program files\\git"
+    assert dir_of("git.ico") == ""
+    assert dir_of("") == ""
+    assert norm_folder("C:\\Program Files\\Git\\") == "c:\\program files\\git"
+    assert norm_folder("C:/Apps/Suite") == "c:\\apps\\suite"
+    assert norm_folder("\"C:\\Apps\\Suite\"") == "c:\\apps\\suite"
+    assert norm_folder("") == ""
+}
+
+test "shortcuts uninstall unique name uses the official display name" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Git", "C:\\Program Files\\Git\\git.ico",
+                     "\"C:\\Program Files\\Git\\unins000.exe\" /SILENT", "C:\\Program Files\\Git"))
+    // Query "Git Bash" resolves to the single related registry entry "Git": the confirm
+    // dialog must show the entry's official name, not the typed query.
+    let p = plan_uninstall_name("Git Bash", apps)
+    assert p.kind == UN_UNINSTALLER
+    assert p.target == "\"C:\\Program Files\\Git\\unins000.exe\" /SILENT"
+    assert p.confirm_text == "Git"
+    assert p.needs_confirm == true
+    assert p.ambiguous == false
+    assert p.matched_index == 0
+    assert p.steam_appid == 0
+    // Version-stripped query still matches.
+    let apps2: Vec<InstalledApp> = Vec.new()
+    apps2.push(mk_app("Git", "C:\\Program Files\\Git\\git.ico", "unins000.exe", "C:\\Program Files\\Git"))
+    let p2 = plan_uninstall_name("git 2.44.0 (64-bit)", apps2)
+    assert p2.kind == UN_UNINSTALLER && p2.confirm_text == "Git"
+}
+
+test "shortcuts uninstall refuses ambiguous git and git bash candidates" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Git", "C:\\Program Files\\Git\\git.ico", "git-uninstall.exe", "C:\\Program Files\\Git"))
+    apps.push(mk_app("Git Bash", "C:\\Program Files\\Git\\bash.ico", "bash-uninstall.exe", "C:\\Program Files\\Git"))
+    let p1 = plan_uninstall_name("Git", apps)
+    assert p1.kind == UN_SETTINGS && p1.ambiguous == true
+    assert p1.target == "ms-settings:appsfeatures"
+    assert p1.needs_confirm == false
+    assert p1.matched_index == -1 && p1.confirm_text == "Git"
+    let p2 = plan_uninstall_name("Git Bash", apps)
+    assert p2.kind == UN_SETTINGS && p2.ambiguous == true
+    let p3 = plan_uninstall_name("gitb", apps)
+    assert p3.kind == UN_SETTINGS && p3.ambiguous == false
+}
+
+test "shortcuts uninstall checks icon directory evidence" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Git", "C:\\Program Files\\Git\\git.ico", "git-uninstall.exe", "C:\\Program Files\\Git"))
+    // Same icon directory -> strong match.
+    let strong = plan_uninstall("Git", "C:\\Program Files\\Git", apps, empty_steam())
+    assert strong.kind == UN_UNINSTALLER && !strong.ambiguous && strong.confirm_text == "Git"
+    // Different icon directory -> no strong evidence, refuse and fall back.
+    let weak = plan_uninstall("Git", "C:\\Program Files\\Git\\cmd", apps, empty_steam())
+    assert weak.kind == UN_SETTINGS && weak.ambiguous == true && weak.matched_index == -1
+    // No icon evidence at all -> unique normalized name match is accepted.
+    let plain = plan_uninstall("Git", "", apps, empty_steam())
+    assert plain.kind == UN_UNINSTALLER && plain.confirm_text == "Git"
+}
+
+fn empty_steam() -> Vec<SteamApp> {
+    let v: Vec<SteamApp> = Vec.new()
+    v
+}
+
+test "shortcuts uninstall empty uninstall string falls back to settings" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Orphan App", "C:\\Apps\\Orphan\\orphan.ico", "   ", "C:\\Apps\\Orphan"))
+    let p = plan_uninstall_name("Orphan App", apps)
+    assert p.kind == UN_SETTINGS && p.ambiguous == false && p.needs_confirm == false
+    assert p.target == "ms-settings:appsfeatures"
+    assert p.confirm_text == "Orphan App"
+}
+
+test "shortcuts uninstall missing match falls back to installed apps settings" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Foo", "C:\\Apps\\Foo\\foo.ico", "foo-uninstall.exe", "C:\\Apps\\Foo"))
+    let p = plan_uninstall_name("Bar", apps)
+    assert p.kind == UN_SETTINGS
+    assert p.target == "ms-settings:appsfeatures"
+    assert p.confirm_text == "Bar"
+    assert p.needs_confirm == false
+    assert p.ambiguous == false
+    assert p.matched_index == -1
+    assert p.steam_appid == 0
+}
+
+test "shortcuts uninstall matches steam appids and refuses duplicate steam names" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    let steam: Vec<SteamApp> = Vec.new()
+    steam.push(mk_steam(1091500, "Cyberpunk 2077"))
+    steam.push(mk_steam(570, "Dota 2"))
+    let p = plan_uninstall("dota 2", "", apps, steam)
+    assert p.kind == UN_STEAM
+    assert p.target == "steam://uninstall/570"
+    assert p.confirm_text == "Dota 2"
+    assert p.needs_confirm == true
+    assert p.ambiguous == false
+    assert p.steam_appid == 570
+    assert p.matched_index == -1
+
+    let steam2: Vec<SteamApp> = Vec.new()
+    steam2.push(mk_steam(10, "Dota 2"))
+    steam2.push(mk_steam(20, "Dota 2"))
+    let dup = plan_uninstall("Dota 2", "", apps, steam2)
+    assert dup.kind == UN_SETTINGS && dup.ambiguous == true && dup.needs_confirm == false
+}
+
+test "shortcuts uninstall prefers an installed app over steam and rejects shared folders" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Dota 2", "C:\\Steam\\dota.ico", "dota-uninstall.exe", "C:\\Steam"))
+    let steam: Vec<SteamApp> = Vec.new()
+    steam.push(mk_steam(570, "Dota 2"))
+    let p = plan_uninstall("Dota 2", "", apps, steam)
+    assert p.kind == UN_UNINSTALLER && p.target == "dota-uninstall.exe" && p.steam_appid == 0
+
+    let suite: Vec<InstalledApp> = Vec.new()
+    suite.push(mk_app("Foo", "C:\\Apps\\Suite\\foo.ico", "foo-uninstall.exe", "C:\\Apps\\Suite"))
+    suite.push(mk_app("Bar", "C:\\Apps\\Suite\\bar.ico", "bar-uninstall.exe", "C:\\Apps\\Suite"))
+    suite.push(mk_app("Baz", "C:\\Apps\\Baz\\baz.ico", "baz-uninstall.exe", "C:\\Apps\\Baz"))
+    assert folder_shared(suite, "C:\\Apps\\Suite")
+    assert !folder_shared(suite, "C:\\Apps\\Baz")
+    assert !folder_shared(suite, "C:\\Apps\\Missing")
+    let shared = plan_uninstall_by_folder("C:\\Apps\\Suite", suite)
+    assert shared.kind == UN_SETTINGS && shared.ambiguous == true && shared.needs_confirm == false
+    let single = plan_uninstall_by_folder("C:\\Apps\\Baz", suite)
+    assert single.kind == UN_UNINSTALLER && single.target == "baz-uninstall.exe"
+    assert single.confirm_text == "Baz" && single.needs_confirm == true
+    let missing = plan_uninstall_by_folder("C:\\Apps\\Missing", suite)
+    assert missing.kind == UN_SETTINGS && missing.ambiguous == false
+    let none = plan_uninstall_by_folder("", suite)
+    assert none.kind == UN_NONE && none.target == ""
+}
+
+test "shortcuts uninstall plans are pure data and never auto execute" {
+    let apps: Vec<InstalledApp> = Vec.new()
+    apps.push(mk_app("Git", "C:\\Program Files\\Git\\git.ico", "git-uninstall.exe", "C:\\Program Files\\Git"))
+    let p_un = plan_uninstall_name("Git", apps)
+    // Running a vendor uninstaller always requires the host's confirmation gate.
+    assert p_un.kind == UN_UNINSTALLER && p_un.needs_confirm == true
+    assert p_un.confirm_text == "Git"
+    // Settings fallback is harmless navigation and carries no confirm flag.
+    let p_set = plan_uninstall_name("Unknown App", apps)
+    assert p_set.kind == UN_SETTINGS && p_set.needs_confirm == false
+    assert p_set.target == "ms-settings:appsfeatures"
+    // Empty queries return no plan at all.
+    let p_none = plan_uninstall_name("   ", apps)
+    assert p_none.kind == UN_NONE && p_none.target == "" && p_none.confirm_text == ""
+    assert p_none.needs_confirm == false && p_none.ambiguous == false && p_none.matched_index == -1
+    // Power: destructive actions are flagged, lock is the only one-shot action.
+    let items = power_menu_items()
+    let flags: i32 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].needs_confirm { flags += 1 }
+        i += 1
+    }
+    assert flags == 4
+}
+
+test "shortcuts parse trims query and is case insensitive on every keyword" {
+    let a = parse("  TIMER 10  ")
+    assert a.len() == 1 && a[0].kind == KIND_TIMER && a[0].value == "600"
+    let b = parse("Yt Coffee")
+    assert b.len() == 1 && b[0].kind == KIND_WEB
+    assert b[0].value == "https://www.youtube.com/results?search_query=Coffee"
+    let c = parse("GH rust")
+    assert c.len() == 1 && c[0].value == "https://github.com/search?q=rust"
+    let d = parse("WIKI Rust")
+    assert d.len() == 1 && d[0].value == "https://zh.wikipedia.org/w/index.php?search=Rust"
+    let e = parse("MAPS 北京")
+    assert e.len() == 1 && e[0].value == "https://www.google.com/maps/search/?api=1&query=%E5%8C%97%E4%BA%AC"
+    let f = parse("Focus 45")
+    assert f.len() == 1 && f[0].kind == KIND_FOCUS && f[0].value == "45"
+    let g = parse("专注 15")
+    assert g.len() == 1 && g[0].value == "15"
+}
