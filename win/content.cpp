@@ -14,6 +14,9 @@ namespace {
 IDWriteFactory* g_dw = nullptr;
 ID2D1Bitmap1* g_iconBitmap[TB_MAX_GROUPS]{};
 HICON g_iconHandle[TB_MAX_GROUPS]{};
+// Alt+Tab switcher icons (B-04/D-01): one cache slot per visible card.
+ID2D1Bitmap1* g_swIconBitmap[16]{};
+HICON g_swIconHandle[16]{};
 
 // Small cache of text formats keyed by quantized size, alignment and weight.
 struct FormatEntry {
@@ -182,6 +185,10 @@ void release_resources() {
         if (g_iconBitmap[i]) { g_iconBitmap[i]->Release(); g_iconBitmap[i] = nullptr; }
         g_iconHandle[i] = nullptr;
     }
+    for (int i = 0; i < 16; ++i) {
+        if (g_swIconBitmap[i]) { g_swIconBitmap[i]->Release(); g_swIconBitmap[i] = nullptr; }
+        g_swIconHandle[i] = nullptr;
+    }
     if (g_dw) { g_dw->Release(); g_dw = nullptr; }
 }
 
@@ -287,6 +294,25 @@ void draw_win_icon(int index, float cx, float cy, float size) {
     m.dc->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
 }
 
+void draw_sw_icon(int slot, float cx, float cy, float size) {
+    if (slot < 0 || slot >= 16 || size <= 0.0f) return;
+    HICON hicon = tbenum::sw_icon(slot);
+    if (!hicon) return;
+    SurfaceMap m(cx, cy);
+    if (!m.dc) return;
+    ID2D1Bitmap1* bmp = g_swIconBitmap[slot];
+    if (!bmp || g_swIconHandle[slot] != hicon) {
+        if (g_swIconBitmap[slot]) { g_swIconBitmap[slot]->Release(); g_swIconBitmap[slot] = nullptr; }
+        g_swIconHandle[slot] = nullptr;
+        bmp = create_icon_bitmap(m.dc, hicon);
+        if (bmp) { g_swIconBitmap[slot] = bmp; g_swIconHandle[slot] = hicon; }
+    }
+    if (!bmp) return;
+    float px = m.x(cx), py = m.y(cy), half = size * m.s * 0.5f;
+    auto dst = D2D1::RectF(px - half, py - half, px + half, py + half);
+    m.dc->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+}
+
 void draw_text_utf8(const uint8_t* data, size_t len, float x, float y, float w, float h,
                     float size, uint32_t argb, int align, int weight) {
     if (!data || len == 0 || size <= 0.0f || (argb >> 24) == 0) return;
@@ -328,6 +354,10 @@ __declspec(dllexport) void tb_draw_glow(float cx, float cy, float radius, uint32
 
 __declspec(dllexport) void tb_draw_win_icon(int index, float cx, float cy, float size) {
     tbcontent::draw_win_icon(index, cx, cy, size);
+}
+
+__declspec(dllexport) void tb_sw_icon(int32_t i, float cx, float cy, float size) {
+    tbcontent::draw_sw_icon(i, cx, cy, size);
 }
 
 __declspec(dllexport) void tb_draw_text(uint64_t ptr_addr, uint64_t byte_len, float x, float y, float w, float h,

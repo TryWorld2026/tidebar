@@ -30,6 +30,8 @@ constexpr int32_t K_ALT_TAB = 3;   // Tab down while Alt held; flags bit0 = shif
 constexpr int32_t K_SHOT = 4;      // screenshot combo; flags: 0 Alt+Shift+S, 1 Win+Shift+S, 2 PrtSc
 constexpr int32_t K_WIN_V = 5;     // Win+V clipboard (no Ctrl held)
 constexpr int32_t K_ESC = 6;       // Esc down (never suppressed, observer only)
+constexpr int32_t K_ALT_UP = 7;    // Alt fully released (Alt+Tab switcher commits)
+constexpr int32_t K_SW_KEY = 8;    // keydown while Alt+Tab switcher open (vk + MOD_* flags)
 
 // ---- tb_hotkeys_config bit groups ----
 constexpr int32_t CFG_WIN_TAP = 1;      // bit0: consume single Win tap (suppress Win keyup)
@@ -38,6 +40,7 @@ constexpr int32_t CFG_SHOT = 4;         // bit2: consume Alt+Shift+S and Win+Shi
 constexpr int32_t CFG_WIN_V = 8;        // bit3: consume Win+V (clipboard history)
 constexpr int32_t CFG_WIN_TABLE = 16;   // bit4: also consume Tidebar-owned Win+key combos
 constexpr int32_t CFG_PRINTSCREEN = 32; // bit5: consume PrintScreen (screenshot)
+constexpr int32_t CFG_SWITCHER = 64;    // bit6: switcher open; forward every keydown as K_SW_KEY
 constexpr int32_t CFG_DEFAULT = CFG_WIN_TAP | CFG_ALT_TAB | CFG_SHOT | CFG_WIN_V;
 
 // Modifier bits carried in event flags (mirrored in src/hotkeys.blood MOD_*).
@@ -86,6 +89,7 @@ bool g_win_used = false;
 bool g_win_consumed = false;
 int g_win_vk = 0;
 uint32_t g_win_t = 0;
+bool g_alt_tab_used = false; // an Alt+Tab chord was consumed during this Alt hold
 
 bool is_win_vk(int vk) { return vk == VK_LWIN || vk == VK_RWIN; }
 
@@ -188,6 +192,7 @@ void reset_hook_state() {
     g_win_consumed = false;
     g_win_vk = 0;
     g_win_t = 0;
+    g_alt_tab_used = false;
 }
 
 LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
@@ -218,6 +223,16 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     const int mods = cur_mods(); // modifiers held before this event
     const bool was_down = g_down[vk];
     g_down[vk] = is_down;
+    // Keep modifier aliases in sync: Windows may report e.g. VK_MENU on the way down
+    // and VK_LMENU/VK_RMENU on the way up (keybd_event/SendInput does this), which
+    // would otherwise leave the generic alias stuck down and break Alt-up commit.
+    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+        g_down[VK_MENU] = is_down; g_down[VK_LMENU] = is_down; g_down[VK_RMENU] = is_down;
+    } else if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        g_down[VK_SHIFT] = is_down; g_down[VK_LSHIFT] = is_down; g_down[VK_RSHIFT] = is_down;
+    } else if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) {
+        g_down[VK_CONTROL] = is_down; g_down[VK_LCONTROL] = is_down; g_down[VK_RCONTROL] = is_down;
+    }
 
     if (foreground_blocks_us()) {
         // Pass everything through; keep our state from going stale.
@@ -227,6 +242,7 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
                 g_win_used = false;
                 g_win_consumed = false;
             }
+            if ((vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) && (cur_mods() & TB_MOD_ALT) == 0) g_alt_tab_used = false;
             g_swallowed[vk] = false;
         }
         return CallNextHookEx(nullptr, code, wp, lp);
@@ -249,6 +265,19 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
             }
             return CallNextHookEx(nullptr, code, wp, lp);
         }
+        if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+            // Alt released: commit the Alt+Tab switcher (if any) and swallow the release so
+            // the foreground window does not enter its menu bar after a consumed Alt+Tab.
+            const bool alt_still = (cur_mods() & TB_MOD_ALT) != 0;
+            if (!alt_still) {
+                if (g_alt_tab_used || (cfg & CFG_SWITCHER) != 0) push_event(K_ALT_UP, vk, 0, ts_ms);
+                if (g_alt_tab_used) {
+                    g_alt_tab_used = false;
+                    g_swallowed[vk] = false;
+                    return 1;
+                }
+            }
+        }
         if (g_swallowed[vk]) {
             g_swallowed[vk] = false;
             return 1;
@@ -257,8 +286,21 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     }
 
     // ---- key down ----
-    if (g_swallowed[vk]) return 1; // auto-repeat of a key we already consumed
-    if (was_down) return CallNextHookEx(nullptr, code, wp, lp); // repeated keydown: ignore
+    if (was_down) {
+        // Auto-repeat: holding Tab cycles the Alt+Tab switcher; held keys inside the
+        // switcher repeat as K_SW_KEY (backspace, arrows). Other repeats are ignored.
+        if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0) {
+            push_event(K_ALT_TAB, vk, ((mods & TB_MOD_SHIFT) != 0) ? 1 : 0, ts_ms);
+            g_alt_tab_used = true;
+            return 1;
+        }
+        if (g_swallowed[vk]) {
+            if ((cfg & CFG_SWITCHER) != 0) push_event(K_SW_KEY, vk, mods, ts_ms);
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, wp, lp); // repeated keydown: ignore
+    }
+    if (g_swallowed[vk]) return 1; // stray down of a consumed key
 
     if (is_win_vk(vk)) {
         if (!g_win_down) {
@@ -273,6 +315,20 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
         return CallNextHookEx(nullptr, code, wp, lp);
     }
     if (is_modifier_vk(vk)) return CallNextHookEx(nullptr, code, wp, lp);
+
+    // Alt+Tab switcher (D-01 / B-04): consume Tab while Alt is held.
+    if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0) {
+        push_event(K_ALT_TAB, vk, ((mods & TB_MOD_SHIFT) != 0) ? 1 : 0, ts_ms);
+        g_alt_tab_used = true;
+        g_swallowed[vk] = true;
+        return 1;
+    }
+    // While the switcher is open every other non-modifier keydown belongs to it.
+    if ((cfg & CFG_SWITCHER) != 0) {
+        push_event(K_SW_KEY, vk, mods, ts_ms);
+        g_swallowed[vk] = true;
+        return 1;
+    }
 
     if (g_win_down) {
         if (g_win_consumed) {
@@ -307,11 +363,6 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     }
 
     // Win not held.
-    if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0) {
-        push_event(K_ALT_TAB, vk, ((mods & TB_MOD_SHIFT) != 0) ? 1 : 0, ts_ms);
-        g_swallowed[vk] = true;
-        return 1;
-    }
     if (vk == 'S' && (mods & TB_MOD_ALT) != 0 && (mods & TB_MOD_SHIFT) != 0 && (cfg & CFG_SHOT) != 0) {
         push_event(K_SHOT, vk, 0, ts_ms);
         g_swallowed[vk] = true;

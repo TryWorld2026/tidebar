@@ -208,6 +208,11 @@ int g_win_pos = 0; // 0 = bottom edge, 1 = top edge
 float g_win_margin_dip = 12.0f;
 float g_win_xoff_dip = 0.0f; // horizontal offset from the centered position (X-02 drag)
 float g_win_tuck_dip = 0.0f; // vertical auto-hide slide in DIP (A-09): 0 shown, h+margin-3 hidden
+// Alt+Tab switcher overlay (D-01 / B-04): when on, the main HWND is temporarily moved/resized
+// to a centered overlay (surface 12) instead of the bar; place_windows/apply_surface use these.
+bool g_overlay = false;
+float g_ov_w_dip = 1100.0f;
+float g_ov_h_dip = 720.0f;
 
 TbSurfSpec g_spec[TB_MAX_SURFACES];
 bool g_region_dirty = true;
@@ -312,6 +317,25 @@ void preview_unregister_all() {
         g_prevThumbs[i] = PrevThumb{};
     }
 }
+
+// Alt+Tab switcher live thumbnails (D-01 / X-07): one DWM thumbnail per visible card, any HWND.
+constexpr int TB_SW_SLOTS = 16;
+struct SwThumb {
+    HTHUMBNAIL th = nullptr;
+    HWND src = nullptr;
+    RECT rc{0, 0, 0, 0};
+};
+SwThumb g_swThumbs[TB_SW_SLOTS];
+
+void sw_unregister_all() {
+    for (int i = 0; i < TB_SW_SLOTS; ++i) {
+        if (g_swThumbs[i].th && g_hwnd) DwmUnregisterThumbnail(g_swThumbs[i].th);
+        g_swThumbs[i] = SwThumb{};
+    }
+}
+
+inline float eff_win_w() { return g_overlay ? g_ov_w_dip : g_win_w_dip; }
+inline float eff_win_h() { return g_overlay ? g_ov_h_dip : g_win_h_dip; }
 
 } // namespace
 
@@ -717,8 +741,8 @@ void apply_surface(int i) {
     if (rr > s.h * 0.5f) rr = s.h * 0.5f;
     float r = rr * S;
     if (r < 0.0f) r = 0.0f;
-    float winW = g_win_w_dip * S;
-    float winH = g_win_h_dip * S;
+    float winW = eff_win_w() * S;
+    float winH = eff_win_h() * S;
     bool vis = s.visible && s.w > 0.5f && s.h > 0.5f;
 
     L.root.IsVisible(vis);
@@ -760,8 +784,8 @@ void apply_surface(int i) {
 
 void build_surface(Surface& L, int index) {
     (void)index;
-    float winW = g_win_w_dip * g_scale;
-    float winH = g_win_h_dip * g_scale;
+    float winW = eff_win_w() * g_scale;
+    float winH = eff_win_h() * g_scale;
 
     L.root = g_comp.CreateContainerVisual();
     L.root.Size(float2{winW, winH});
@@ -891,9 +915,9 @@ void update_shadow_visuals() {
 // Recompute monitor placement for the configured size/position and move both windows.
 void place_windows(bool rebuild_wp) {
     if (!g_hwnd) return;
-    if (!g_bar_visible) return;
-    int pw = static_cast<int>(std::round(g_win_w_dip * g_scale));
-    int ph = static_cast<int>(std::round(g_win_h_dip * g_scale));
+    if (!g_bar_visible && !g_overlay) return;
+    int pw = static_cast<int>(std::round(eff_win_w() * g_scale));
+    int ph = static_cast<int>(std::round(eff_win_h() * g_scale));
     if (pw < 8) pw = 8;
     if (ph < 8) ph = 8;
     MONITORINFO mi{};
@@ -901,11 +925,19 @@ void place_windows(bool rebuild_wp) {
     HMONITOR hm = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
     if (!hm) hm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     GetMonitorInfoW(hm, &mi);
-    int gx = bar_x_on_work(mi.rcWork, pw);
-    int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
-    int gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
-    int tuck = static_cast<int>(std::lround(g_win_tuck_dip * g_scale));
-    if (g_win_pos == 1) gy -= tuck; else gy += tuck;
+    int gx = 0;
+    int gy = 0;
+    if (g_overlay) {
+        // Centered overlay on the monitor work area (Alt+Tab switcher).
+        gx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - pw) / 2;
+        gy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - ph) / 2;
+    } else {
+        gx = bar_x_on_work(mi.rcWork, pw);
+        int margin = static_cast<int>(std::round(g_win_margin_dip * g_scale));
+        gy = (g_win_pos == 1) ? (mi.rcWork.top + margin) : (mi.rcWork.bottom - ph - margin);
+        int tuck = static_cast<int>(std::lround(g_win_tuck_dip * g_scale));
+        if (g_win_pos == 1) gy -= tuck; else gy += tuck;
+    }
 
     bool moved = false;
     RECT cur{};
@@ -1185,6 +1217,7 @@ void destroy_resources() {
     g_wpSurfH = 0;
     g_wpSampled = false;
     preview_unregister_all();
+    sw_unregister_all();
     tbcontent::release_resources();
     tbenum::cleanup();
     g_backRoot = nullptr;
@@ -1457,7 +1490,7 @@ __declspec(dllexport) void tb_set_window(float w, float h, int32_t pos, float ma
     g_win_h_dip = nh;
     g_win_pos = np;
     g_win_margin_dip = nm;
-    if (!g_inited) return;
+    if (!g_inited || g_overlay) return;
     place_windows(true);
     tbhost::rebuild_all_surfaces();
     g_region_dirty = true;
@@ -1471,7 +1504,7 @@ __declspec(dllexport) void tb_set_xoff(float dip) {
     if (dip > 2000.0f) dip = 2000.0f;
     if (dip == g_win_xoff_dip) return;
     g_win_xoff_dip = dip;
-    if (!g_inited) return;
+    if (!g_inited || g_overlay) return;
     place_windows(true);
     g_dirty_flag = true;
 }
@@ -1488,8 +1521,90 @@ __declspec(dllexport) void tb_set_tuck(float dip) {
     if (dip > lim) dip = lim;
     if (dip == g_win_tuck_dip) return;
     g_win_tuck_dip = dip;
-    if (!g_inited) return;
+    if (!g_inited || g_overlay) return;
     place_windows(false);
+}
+
+// ---- Alt+Tab switcher overlay + window list (D-01 / B-04 / X-07) ----
+// Turns the main HWND into a centered overlay of size w x h DIP (on != 0), or restores the bar.
+__declspec(dllexport) void tb_set_overlay(float w, float h, int32_t on) {
+    const bool n_on = on != 0;
+    float nw = w > 100.0f ? w : 1100.0f;
+    float nh = h > 100.0f ? h : 720.0f;
+    if (g_overlay == n_on && (!n_on || (g_ov_w_dip == nw && g_ov_h_dip == nh))) return;
+    g_overlay = n_on;
+    if (n_on) { g_ov_w_dip = nw; g_ov_h_dip = nh; }
+    if (!g_inited) return;
+    place_windows(true);
+    tbhost::rebuild_all_surfaces();
+    g_region_dirty = true;
+    g_dirty_flag = true;
+}
+
+// Rescans visible top-level windows in z-order; returns the entry count.
+__declspec(dllexport) int32_t tb_sw_scan() { return tbenum::sw_scan(); }
+__declspec(dllexport) uint64_t tb_sw_hwnd(int32_t i) { return tbenum::sw_hwnd(i); }
+__declspec(dllexport) int32_t tb_sw_title_text(int32_t i, uint8_t* out, size_t cap) {
+    return tbenum::sw_title_text(i, out, cap);
+}
+__declspec(dllexport) int32_t tb_sw_activate(int32_t i) {
+    int r = tbenum::sw_activate(i);
+    g_dirty_flag = true;
+    return r;
+}
+__declspec(dllexport) int32_t tb_sw_close(int32_t i) {
+    int r = tbenum::sw_close(i);
+    g_dirty_flag = true;
+    return r;
+}
+__declspec(dllexport) int32_t tb_sw_remove(int32_t i) { return tbenum::sw_remove(i); }
+
+// Registers / updates / releases one DWM live thumbnail for switcher card `slot` (0..15).
+__declspec(dllexport) int32_t tb_sw_thumb(int32_t slot, uint64_t hwnd_addr, float x, float y, float w, float h) {
+    if (!g_inited || !g_hwnd || slot < 0 || slot >= TB_SW_SLOTS) return 0;
+    HWND src = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_addr));
+    SwThumb& P = g_swThumbs[slot];
+    if (!src || !IsWindow(src) || w <= 1.0f || h <= 1.0f) {
+        if (P.th) { DwmUnregisterThumbnail(P.th); P = SwThumb{}; }
+        return 0;
+    }
+    RECT rc{};
+    rc.left = static_cast<LONG>(std::lround(x * g_scale));
+    rc.top = static_cast<LONG>(std::lround(y * g_scale));
+    rc.right = static_cast<LONG>(std::lround((x + w) * g_scale));
+    rc.bottom = static_cast<LONG>(std::lround((y + h) * g_scale));
+    if (P.th && P.src == src) {
+        if (P.rc.left == rc.left && P.rc.top == rc.top && P.rc.right == rc.right && P.rc.bottom == rc.bottom) return 1;
+        DWM_THUMBNAIL_PROPERTIES tp{};
+        tp.dwFlags = DWM_TNP_RECTDESTINATION;
+        tp.rcDestination = rc;
+        DwmUpdateThumbnailProperties(P.th, &tp);
+        P.rc = rc;
+        return 1;
+    }
+    if (P.th) { DwmUnregisterThumbnail(P.th); P = SwThumb{}; }
+    HTHUMBNAIL th = nullptr;
+    if (FAILED(DwmRegisterThumbnail(g_hwnd, src, &th)) || !th) return 0;
+    DWM_THUMBNAIL_PROPERTIES tp{};
+    tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    tp.rcDestination = rc;
+    tp.fVisible = TRUE;
+    tp.opacity = 255;
+    tp.fSourceClientAreaOnly = FALSE;
+    if (FAILED(DwmUpdateThumbnailProperties(th, &tp))) {
+        DwmUnregisterThumbnail(th);
+        return 0;
+    }
+    P.th = th;
+    P.src = src;
+    P.rc = rc;
+    g_dirty_flag = true;
+    return 1;
+}
+
+__declspec(dllexport) void tb_sw_clear() {
+    sw_unregister_all();
+    g_dirty_flag = true;
 }
 
 // Smart auto-hide probe (A-09): 1 when a maximized / near-fullscreen window covers the dock.

@@ -1634,6 +1634,124 @@ int prompt_hex_color(int initial) {
     return g_hex_result;
 }
 
+
+// ---- Alt+Tab switcher window list (B-04 / D-01 / X-07) ----
+// Enumerated in EnumWindows (z-order) order; index 0 is the top-most/foreground window,
+// index 1 is the "previous" window selected when the switcher opens.
+struct SwWindow {
+    HWND hwnd = nullptr;
+    std::wstring title;
+    HICON icon = nullptr;
+    bool iconOwned = false;
+};
+std::vector<SwWindow> g_sw;
+
+void sw_clear() {
+    for (auto& w : g_sw) {
+        if (w.iconOwned && w.icon) DestroyIcon(w.icon);
+    }
+    g_sw.clear();
+}
+
+bool sw_candidate(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || hwnd == tbhost::hwnd()) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) return false;
+    wchar_t cls[128]{};
+    GetClassNameW(hwnd, cls, 128);
+    static const std::wstring only_class = [] {
+        wchar_t b[128]{};
+        DWORD n = GetEnvironmentVariableW(L"TIDEBAR_TEST_CLASS", b, 128);
+        return (n > 0 && n < 128) ? std::wstring(b, n) : std::wstring();
+    }();
+    if (!only_class.empty() && only_class != cls) return false;
+    if (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcsncmp(cls, L"Xaml_", 5) == 0) {
+        return false;
+    }
+    if (!IsWindowVisible(hwnd) || is_cloaked(hwnd)) return false;
+    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
+    if (GetWindowTextLengthW(hwnd) <= 0) return false;
+    return true;
+}
+
+BOOL CALLBACK sw_enum_proc(HWND hwnd, LPARAM) {
+    if (g_sw.size() >= 16) return FALSE;
+    if (!sw_candidate(hwnd)) return TRUE;
+    wchar_t buf[512]{};
+    int n = GetWindowTextW(hwnd, buf, 511);
+    if (n <= 0) return TRUE;
+    SwWindow w;
+    w.hwnd = hwnd;
+    w.title.assign(buf, static_cast<size_t>(n));
+    g_sw.push_back(w);
+    return TRUE;
+}
+
+int sw_scan() {
+    sw_clear();
+    EnumWindows(sw_enum_proc, 0);
+    return static_cast<int>(g_sw.size());
+}
+
+uint64_t sw_hwnd(int i) {
+    if (i < 0 || i >= static_cast<int>(g_sw.size())) return 0;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_sw[static_cast<size_t>(i)].hwnd));
+}
+
+int sw_title_text(int i, uint8_t* out, size_t cap) {
+    if (!out || cap == 0 || i < 0 || i >= static_cast<int>(g_sw.size())) return 0;
+    const std::wstring& t = g_sw[static_cast<size_t>(i)].title;
+    if (t.empty()) return 0;
+    int need = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return 0;
+    int room = static_cast<int>(cap > 4096 ? 4096 : cap);
+    if (need > room) need = room;
+    int got = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), reinterpret_cast<char*>(out), need, nullptr, nullptr);
+    return got > 0 ? got : 0;
+}
+
+HICON sw_icon(int i) {
+    if (i < 0 || i >= static_cast<int>(g_sw.size())) return nullptr;
+    SwWindow& w = g_sw[static_cast<size_t>(i)];
+    if (!w.icon) {
+        bool owned = false;
+        std::wstring exe = query_exe_path(w.hwnd);
+        w.icon = extract_hicon(w.hwnd, exe, owned);
+        w.iconOwned = owned;
+    }
+    return w.icon;
+}
+
+int sw_activate(int i) {
+    if (i < 0 || i >= static_cast<int>(g_sw.size())) return 0;
+    HWND h = g_sw[static_cast<size_t>(i)].hwnd;
+    if (!h || !IsWindow(h)) return 0;
+    bring_to_front(h);
+    ++g_epoch;
+    return 1;
+}
+
+int sw_close(int i) {
+    if (i < 0 || i >= static_cast<int>(g_sw.size())) return 0;
+    HWND h = g_sw[static_cast<size_t>(i)].hwnd;
+    if (!h || !IsWindow(h)) return 0;
+    PostMessageW(h, WM_SYSCOMMAND, SC_CLOSE, 0);
+    return 1;
+}
+
+int sw_remove(int i) {
+    if (i < 0 || i >= static_cast<int>(g_sw.size())) return static_cast<int>(g_sw.size());
+    SwWindow& w = g_sw[static_cast<size_t>(i)];
+    if (w.iconOwned && w.icon) DestroyIcon(w.icon);
+    g_sw.erase(g_sw.begin() + static_cast<std::ptrdiff_t>(i));
+    ++g_epoch;
+    return static_cast<int>(g_sw.size());
+}
+
 } // namespace tbenum
 
 int tb_enum_middle_click(int index) {

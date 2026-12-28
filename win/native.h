@@ -96,6 +96,14 @@ int reset_icon(int index);
 int flashing(int index);
 void flash_note(HWND h);
 void flash_clear(HWND h);
+// D-01/B-04 Alt+Tab switcher window list (z-order, visible top-level windows).
+int sw_scan();
+uint64_t sw_hwnd(int i);
+int sw_title_text(int i, uint8_t* out, size_t cap);
+HICON sw_icon(int i);
+int sw_activate(int i);
+int sw_close(int i);
+int sw_remove(int i);
 // F-04 accent sources: DWM colorization colour, screen eyedropper, hex input dialog.
 int win_accent_color();
 int pick_screen_color();
@@ -114,6 +122,7 @@ void draw_round_stroke(float x, float y, float w, float h, float radius, float t
 void draw_circle(float cx, float cy, float r, uint32_t argb);
 void draw_glow(float cx, float cy, float radius, uint32_t argb);
 void draw_win_icon(int index, float cx, float cy, float size);
+void draw_sw_icon(int slot, float cx, float cy, float size);
 void draw_text_utf8(const uint8_t* data, size_t len, float x, float y, float w, float h,
                     float size, uint32_t argb, int align, int weight);
 
