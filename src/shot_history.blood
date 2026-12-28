@@ -1,0 +1,770 @@
+namespace tidebar.shot_history
+
+// PRD-ID: E-04
+// Pure model for the screenshot card lifecycle that complements (does not duplicate)
+// tidebar.screenshot.History:
+//
+//   * tidebar.screenshot.History is a tiny in-memory ring (cap 50: path + unix time) that
+//     lives only for the process lifetime.
+//   * tidebar.shot_history.Hist is the cross-restart PNG *index* persisted to
+//     %APPDATA%\Tidebar\shot-history.json: path, pixel size, minute stamp and source tag
+//     ("region" / "window" / "fullscreen"), newest first, default cap 60 (clamped 1..500),
+//     deduped by path (re-pushing updates time/size and moves it to the front).
+//     FILES ON DISK ARE NEVER TOUCHED: remove() only drops the index row; the PNGs stay in
+//     %USERPROFILE%\Pictures\Tidebar and are managed by the user (safe-by-default).
+//
+//   * FlyAnim: pure cubic ease-out flight of the saved-shot thumbnail from the capture
+//     region/pointer to the pill/corner target (x, y, scale 1.0 -> 48/start_w clamped) with
+//     a reduced-motion snap (dur 0, done immediately).
+//   * AutoHide: "show the shot card for N ms, then tuck away by itself" one-shot countdown.
+//
+// Zero extern services, zero disk access, zero UI: the host supplies timestamps and
+// executes the actions. Notes: `open_ms` in AutoHide is the displayed duration (ms) and
+// `started_ms` is the countdown start timestamp; `fly_start` keeps start_ms = 0 (suitable
+// for 0-based clocks/tests) while `fly_start_at` records an absolute/monotonic now_ms.
+
+pub const MAX_KEEP_DEFAULT: i32 = 60
+pub const MAX_KEEP_MAX: i32 = 500
+
+pub const TAG_REGION: str = "region"
+pub const TAG_WINDOW: str = "window"
+pub const TAG_FULLSCREEN: str = "fullscreen"
+
+pub const FLY_DUR_MS: i64 = 380
+pub const FLY_TARGET_W: f32 = 48.0
+pub const FLY_MIN_SCALE: f32 = 0.1
+
+pub const AUTO_HIDE_MS: i64 = 6000
+
+// ---- screenshot index entries and history ----
+
+@derive(std.Json) pub struct ShotEntry {
+    id: i32
+    path: str
+    w: i32
+    h: i32
+    saved_min: i32 // absolute minute stamp (owner picks the epoch)
+    tag: str // "region" | "window" | "fullscreen"
+}
+
+@derive(std.Json) pub struct Hist {
+    items: Vec<ShotEntry> // newest first; the tail is the oldest and gets evicted first
+    next_id: i32 // monotonically increasing from 1
+    max_keep: i32 // 1..500, default 60
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if std.text.len(a) != std.text.len(b) { return false }
+    let n = std.text.len(a)
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// 0 / negative -> default 60; positive values clamp to 1..500.
+pub fn clamp_keep(k: i32) -> i32 {
+    if k <= 0 { return MAX_KEEP_DEFAULT }
+    if k > MAX_KEEP_MAX { return MAX_KEEP_MAX }
+    if k < 1 { 1 } else { k }
+}
+
+// Empty / unknown tags fall back to "region", so persisted data always has one of the
+// three known source markers.
+pub fn clamp_tag(tag: str) -> str {
+    let t = std.text.trim(tag)
+    if str_eq(t, TAG_WINDOW) { return "window".clone() }
+    if str_eq(t, TAG_FULLSCREEN) { return "fullscreen".clone() }
+    "region".clone()
+}
+
+pub fn hist_new(max_keep: i32) -> Hist {
+    Hist { items: Vec.new(), next_id: 1, max_keep: clamp_keep(max_keep) }
+}
+
+pub fn count(h: Hist) -> i32 {
+    h.items.len().to_i32()
+}
+
+priv fn find_index(h: Hist, id: i32) -> i64 {
+    let i: u64 = 0
+    while i < h.items.len() {
+        if h.items[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+// Index of the first entry with the same trimmed path, or -1.
+pub fn find_path(h: Hist, path: str) -> i64 {
+    let p = std.text.trim(path)
+    let i: u64 = 0
+    while i < h.items.len() {
+        if str_eq(h.items[i].path, p) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn insert_front(mut h: Hist, item: ShotEntry) {
+    let out: Vec<ShotEntry> = Vec.new()
+    out.push(item.clone())
+    let i: u64 = 0
+    while i < h.items.len() {
+        out.push(h.items[i].clone())
+        i += 1
+    }
+    h.items = out
+}
+
+// Adds a saved-shot index entry at the front (newest first).
+//   * trim(path) empty, or w <= 0, or h <= 0 -> rejected with 0 (no id consumed);
+//   * same path already indexed -> updates w/h/saved_min/tag in place, moves that row to
+//     the front and returns its existing id (never duplicates);
+//   * otherwise allocates the next id (starting at 1), inserts at the front, then evicts
+//     the oldest rows from the tail while count > max_keep (new entries are never evicted).
+// Only index rows are managed here: no PNG file is created, moved or deleted.
+pub fn push(mut h: Hist, path: str, w: i32, h_px: i32, min: i32, tag: str) -> i32 {
+    let p = std.text.trim(path)
+    if std.text.len(p) == 0 || w <= 0 || h_px <= 0 { return 0 }
+    let tg = clamp_tag(tag)
+    let cap = clamp_keep(h.max_keep)
+    h.max_keep = cap
+
+    let fi = find_path(h, p)
+    if fi >= 0 {
+        let idx = fi.to_u64()
+        let old_id = h.items[idx].id
+        let _ = h.items.try_remove(idx)
+        let moved = ShotEntry { id: old_id, path: p.clone(), w: w, h: h_px, saved_min: min, tag: tg }
+        insert_front(mut h, moved)
+        return old_id
+    }
+
+    let id = if h.next_id < 1 { 1 } else { h.next_id }
+    h.next_id = id + 1
+    insert_front(mut h, ShotEntry { id: id, path: p.clone(), w: w, h: h_px, saved_min: min, tag: tg })
+    while h.items.len().to_i32() > cap {
+        let last = h.items.len() - 1
+        let _ = h.items.try_remove(last)
+    }
+    id
+}
+
+// Removes ONLY the index row with `id`; the PNG on disk is intentionally left alone.
+// Returns true when a row was removed, false when the id is unknown.
+pub fn remove(mut h: Hist, id: i32) -> bool {
+    let fi = find_index(h, id)
+    if fi < 0 { return false }
+    let _ = h.items.try_remove(fi.to_u64())
+    true
+}
+
+// Paths of the newest n entries (clamped to the list length; n <= 0 -> empty).
+pub fn recent_paths(h: Hist, n: i32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let want = if n <= 0 { 0 } else if n.to_u64() > h.items.len() { h.items.len() } else { n.to_u64() }
+    let i: u64 = 0
+    while i < want {
+        out.push(h.items[i].path.clone())
+        i += 1
+    }
+    out
+}
+
+// Repairs decoded data: clamps max_keep to 1..500, drops rows with blank path / non-positive
+// size / non-positive id, drops duplicate paths (first/newest wins) and duplicate ids, caps
+// the list at max_keep, and lifts next_id above the highest surviving id.
+pub fn sanitize(h: Hist) -> Hist {
+    let cap = clamp_keep(h.max_keep)
+    let out: Vec<ShotEntry> = Vec.new()
+    let max_id: i32 = 0
+    let i: u64 = 0
+    while i < h.items.len() && out.len().to_i32() < cap {
+        let it = h.items[i].clone()
+        let p = std.text.trim(it.path)
+        let ok = std.text.len(p) > 0 && it.w > 0 && it.h > 0 && it.id > 0
+        if ok {
+            let dup = false
+            let j: u64 = 0
+            while j < out.len() {
+                if str_eq(out[j].path, p) || out[j].id == it.id {
+                    dup = true
+                    break
+                }
+                j += 1
+            }
+            if !dup {
+                out.push(ShotEntry { id: it.id, path: p.clone(), w: it.w, h: it.h, saved_min: it.saved_min, tag: clamp_tag(it.tag) })
+                if it.id > max_id { max_id = it.id }
+            }
+        }
+        i += 1
+    }
+    let nid = if h.next_id > max_id + 1 { h.next_id } else { max_id + 1 }
+    Hist { items: out, next_id: if nid < 1 { 1 } else { nid }, max_keep: cap }
+}
+
+// Persisted form: {"items":[{...}],"next_id":N,"max_keep":M} (sanitized before encoding).
+pub fn to_json(h: Hist) -> str {
+    std.json.encode(sanitize(h))
+}
+
+// Parses persisted JSON; junk / non-object / wrong shape yields an empty default Hist.
+pub fn from_json(s: str) -> Hist {
+    let t = std.text.trim(s)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") {
+        return hist_new(MAX_KEEP_DEFAULT)
+    }
+    let decoded = std.json.decode<Hist>(t) catch {
+        std.json.Bad { .. } => { return hist_new(MAX_KEEP_DEFAULT) }
+    }
+    sanitize(decoded)
+}
+
+// ---- fly-in animation (pure numeric interpolation) ----
+
+@derive(Copy) pub struct FlyAnim {
+    active: bool
+    start_ms: i64 // timestamp of frame 0 (fly_start keeps 0; fly_start_at records now_ms)
+    elapsed_ms: i64 // last elapsed value written by fly_tick (0 on start)
+    dur_ms: i64 // 0 for reduced motion -> immediately at the target
+    from_x: f32
+    from_y: f32
+    to_x: f32
+    to_y: f32
+    start_w: f32 // source thumbnail width in DIP, used for the target scale
+}
+
+// Standard ease-out cubic: 1 - (1 - t)^3 (monotone, fast start, soft landing; t in 0..1).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let tt: f32 = if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { t }
+    let inv = 1.0 - tt
+    1.0 - inv * inv * inv
+}
+
+// Target scale when the shot thumbnail lands: 48 DIP wide relative to start_w, clamped to
+// [0.1, 1.0] so tiny captures never grow and huge ones never vanish.
+pub fn fly_target_scale(start_w: f32) -> f32 {
+    let w: f32 = if start_w < 1.0 { 1.0 } else { start_w }
+    let s = FLY_TARGET_W / w
+    if s < FLY_MIN_SCALE { FLY_MIN_SCALE } else if s > 1.0 { 1.0 } else { s }
+}
+
+// Arms a fly-in from (fx, fy) to (tx, ty) with start_ms = 0 (0-based clocks/tests).
+// reduced = true: dur_ms = 0 and active = false; fly_pos() then reports the target at once.
+pub fn fly_start(fx: f32, fy: f32, tx: f32, ty: f32, start_w: f32, reduced: bool) -> FlyAnim {
+    let sw: f32 = if start_w < 1.0 { 1.0 } else { start_w }
+    FlyAnim {
+        active: !reduced,
+        start_ms: 0,
+        elapsed_ms: 0,
+        dur_ms: if reduced { 0 } else { FLY_DUR_MS },
+        from_x: fx,
+        from_y: fy,
+        to_x: tx,
+        to_y: ty,
+        start_w: sw,
+    }
+}
+
+// Same as fly_start but stamps start_ms = now_ms so fly_pos(f, mono_ms) uses the host clock.
+pub fn fly_start_at(fx: f32, fy: f32, tx: f32, ty: f32, start_w: f32, reduced: bool, now_ms: i64) -> FlyAnim {
+    let mut_f = fly_start(fx, fy, tx, ty, start_w, reduced)
+    let mut_f2 = FlyAnim {
+        active: mut_f.active,
+        start_ms: now_ms,
+        elapsed_ms: 0,
+        dur_ms: mut_f.dur_ms,
+        from_x: mut_f.from_x,
+        from_y: mut_f.from_y,
+        to_x: mut_f.to_x,
+        to_y: mut_f.to_y,
+        start_w: mut_f.start_w,
+    }
+    mut_f2
+}
+
+// Pure sampling: returns (cur_x, cur_y, cur_scale, done).
+//   t = clamp((now_ms - start_ms) / dur_ms, 0, 1); dur_ms <= 0 -> t = 1;
+//   position = from + (to - from) * ease_out_cubic(t);
+//   scale = 1.0 + (fly_target_scale(start_w) - 1.0) * ease;
+//   done = 1 when t >= 1. Safe for now_ms before start_ms (t = 0) and far past the end.
+pub fn fly_pos(f: FlyAnim, now_ms: i64) -> (f32, f32, f32, i32) {
+    let t: f32 = if f.dur_ms <= 0 {
+        1.0
+    } else {
+        let raw = (now_ms - f.start_ms).to_f32() / f.dur_ms.to_f32()
+        if raw <= 0.0 { 0.0 } else if raw >= 1.0 { 1.0 } else { raw }
+    }
+    let e = ease_out_cubic(t)
+    let x = f.from_x + (f.to_x - f.from_x) * e
+    let y = f.from_y + (f.to_y - f.from_y) * e
+    let s1 = fly_target_scale(f.start_w)
+    let sc = 1.0 + (s1 - 1.0) * e
+    let done: i32 = if t >= 1.0 { 1 } else { 0 }
+    (x, y, sc, done)
+}
+
+// Host helper: advances the stored elapsed clock and flips active off at the landing frame.
+// Returns 1 once t >= 1 (and on every later call), 0 while still flying.
+pub fn fly_tick(mut f: FlyAnim, now_ms: i64) -> i32 {
+    if f.dur_ms <= 0 {
+        f.elapsed_ms = 0
+        f.active = false
+        return 1
+    }
+    let el = now_ms - f.start_ms
+    if el >= f.dur_ms {
+        f.elapsed_ms = f.dur_ms
+        f.active = false
+        return 1
+    }
+    f.elapsed_ms = if el < 0 { 0 } else { el }
+    0
+}
+
+// ---- auto-hide countdown for the screenshot card ----
+
+// open_ms = how long the card stays shown (ms); started_ms = countdown start timestamp.
+@derive(Copy) pub struct AutoHide {
+    open_ms: i64
+    started_ms: i64
+    active: bool
+}
+
+// Starts (or restarts) the countdown at now_ms for duration_ms. duration_ms <= 0 is an
+// immediate tuck-away: the first auto_tick() reports due.
+pub fn auto_start(now_ms: i64, duration_ms: i64) -> AutoHide {
+    let d: i64 = if duration_ms < 0 { 0 } else { duration_ms }
+    AutoHide { open_ms: d, started_ms: now_ms, active: true }
+}
+
+// Returns true exactly once when the card's time is up (active flips to false); before the
+// deadline, after a cancel, or on repeated calls it returns false.
+pub fn auto_tick(mut a: AutoHide, now_ms: i64) -> bool {
+    if !a.active { return false }
+    if now_ms - a.started_ms >= a.open_ms {
+        a.active = false
+        return true
+    }
+    false
+}
+
+// Manual dismiss (user closed/hovered the card): never fires auto_tick afterwards.
+pub fn auto_cancel(mut a: AutoHide) {
+    a.active = false
+}
+
+// Milliseconds left until the countdown fires (0 when inactive or already due).
+pub fn auto_remaining_ms(a: AutoHide, now_ms: i64) -> i64 {
+    if !a.active { return 0 }
+    let left = a.open_ms - (now_ms - a.started_ms)
+    if left < 0 { 0 } else { left }
+}
+
+// ---------- tests ----------
+
+priv fn entry_paths(h: tidebar.shot_history.Hist) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < h.items.len() {
+        out.push(h.items[i].path.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad < 0.01
+}
+
+test "hist_new defaults to 60 and clamps max_keep to 1..500" {
+    let a = hist_new(0)
+    assert a.max_keep == 60 && count(a) == 0 && a.next_id == 1
+    assert hist_new(-5).max_keep == 60
+    assert hist_new(30).max_keep == 30
+    assert hist_new(1).max_keep == 1
+    assert hist_new(500).max_keep == 500
+    assert hist_new(9999).max_keep == 500
+    assert clamp_keep(-1) == 60 && clamp_keep(0) == 60
+    assert clamp_keep(1) == 1 && clamp_keep(500) == 500 && clamp_keep(501) == 500
+}
+
+test "push allocates ids from 1 newest first and stores fields" {
+    let h = hist_new(60)
+    let a = push(mut h, "C:\\Users\\张三\\Pictures\\Tidebar\\a.png", 1280, 720, 100, "region")
+    let b = push(mut h, "C:\\Users\\张三\\Pictures\\Tidebar\\b.png", 1920, 1080, 101, "window")
+    assert a == 1 && b == 2 && h.next_id == 3
+    assert count(h) == 2
+    assert h.items[0].id == 2 && h.items[0].path == "C:\\Users\\张三\\Pictures\\Tidebar\\b.png"
+    assert h.items[0].w == 1920 && h.items[0].h == 1080 && h.items[0].saved_min == 101 && h.items[0].tag == "window"
+    assert h.items[1].id == 1 && h.items[1].w == 1280 && h.items[1].h == 720 && h.items[1].tag == "region"
+}
+
+test "push rejects blank paths and non-positive sizes without consuming ids" {
+    let h = hist_new(60)
+    assert push(mut h, "", 100, 100, 1, "region") == 0
+    assert push(mut h, "   \t ", 100, 100, 2, "region") == 0
+    assert push(mut h, "C:\\x.png", 0, 100, 3, "region") == 0
+    assert push(mut h, "C:\\x.png", -5, 100, 4, "region") == 0
+    assert push(mut h, "C:\\x.png", 100, 0, 5, "region") == 0
+    assert push(mut h, "C:\\x.png", 100, -1, 6, "region") == 0
+    assert count(h) == 0 && h.next_id == 1
+    // the next valid push still gets id 1
+    assert push(mut h, "  C:\\ok.png  ", 10, 20, 7, "window") == 1
+    assert count(h) == 1 && h.items[0].path == "C:\\ok.png"
+}
+
+test "push with the same path updates fields and moves the row to the front without duplicating" {
+    let h = hist_new(60)
+    let a = push(mut h, "C:\\p\\a.png", 100, 100, 10, "region")
+    let b = push(mut h, "C:\\p\\b.png", 200, 200, 11, "region")
+    let c = push(mut h, "C:\\p\\c.png", 300, 300, 12, "region")
+    assert a == 1 && b == 2 && c == 3 && count(h) == 3
+    // re-push the oldest path with a new size/time/tag -> same id, front, no duplicate
+    let again = push(mut h, " C:\\p\\a.png ", 640, 480, 99, "fullscreen")
+    assert again == 1 && count(h) == 3 && h.next_id == 4
+    assert h.items[0].id == 1 && h.items[0].path == "C:\\p\\a.png"
+    assert h.items[0].w == 640 && h.items[0].h == 480 && h.items[0].saved_min == 99 && h.items[0].tag == "fullscreen"
+    assert h.items[1].id == 3 && h.items[2].id == 2
+    // re-pushing the already-front path just refreshes it
+    let again2 = push(mut h, "C:\\p\\a.png", 800, 600, 100, "window")
+    assert again2 == 1 && count(h) == 3
+    assert h.items[0].w == 800 && h.items[0].saved_min == 100 && h.items[0].tag == "window"
+    assert find_path(h, "C:\\p\\a.png") == 0
+    assert find_path(h, "C:\\missing.png") < 0
+}
+
+test "push evicts the oldest tail rows beyond max_keep" {
+    let h = hist_new(3)
+    let a = push(mut h, "C:\\p\\1.png", 10, 10, 1, "region")
+    let b = push(mut h, "C:\\p\\2.png", 10, 10, 2, "region")
+    let c = push(mut h, "C:\\p\\3.png", 10, 10, 3, "region")
+    assert a == 1 && b == 2 && c == 3 && count(h) == 3
+    let d = push(mut h, "C:\\p\\4.png", 10, 10, 4, "window")
+    assert d == 4 && count(h) == 3
+    let p = entry_paths(h)
+    assert p[0] == "C:\\p\\4.png" && p[1] == "C:\\p\\3.png" && p[2] == "C:\\p\\2.png"
+    // id 1 was evicted; a new push continues ids monotonically
+    let e = push(mut h, "C:\\p\\5.png", 10, 10, 5, "fullscreen")
+    assert e == 5 && count(h) == 3 && h.next_id == 6
+    assert entry_paths(h)[2] == "C:\\p\\3.png"
+}
+
+test "max_keep one keeps only the newest capture" {
+    let h = hist_new(1)
+    assert push(mut h, "C:\\a.png", 10, 10, 1, "region") == 1
+    assert push(mut h, "C:\\b.png", 10, 10, 2, "region") == 2
+    assert count(h) == 1 && h.items[0].path == "C:\\b.png" && h.items[0].id == 2
+    // re-pushing the surviving path updates it in place
+    assert push(mut h, "C:\\b.png", 20, 20, 3, "window") == 2
+    assert count(h) == 1 && h.items[0].w == 20 && h.items[0].tag == "window"
+}
+
+test "remove deletes only the index row and keeps everything else intact" {
+    let h = hist_new(60)
+    let a = push(mut h, "C:\\p\\a.png", 100, 100, 1, "region")
+    let b = push(mut h, "C:\\p\\b.png", 200, 200, 2, "window")
+    let c = push(mut h, "C:\\p\\c.png", 300, 300, 3, "fullscreen")
+    assert remove(mut h, b) == true
+    assert count(h) == 2
+    assert h.items[0].id == c && h.items[1].id == a
+    // removing again or an unknown id is false and changes nothing
+    assert remove(mut h, b) == false
+    assert remove(mut h, 999) == false
+    assert remove(mut h, -1) == false
+    assert count(h) == 2
+    // next push keeps counting from the unchanged next_id (no id reuse after remove)
+    assert push(mut h, "C:\\p\\d.png", 400, 400, 4, "region") == 4
+    assert count(h) == 3 && h.next_id == 5
+}
+
+test "recent_paths returns newest first and clamps n" {
+    let h = hist_new(60)
+    push(mut h, "C:\\p\\1.png", 10, 10, 1, "region")
+    push(mut h, "C:\\p\\2.png", 10, 10, 2, "region")
+    push(mut h, "C:\\p\\3.png", 10, 10, 3, "region")
+    let all = recent_paths(h, 10)
+    assert all.len() == 3
+    assert all[0] == "C:\\p\\3.png" && all[1] == "C:\\p\\2.png" && all[2] == "C:\\p\\1.png"
+    let two = recent_paths(h, 2)
+    assert two.len() == 2 && two[0] == "C:\\p\\3.png" && two[1] == "C:\\p\\2.png"
+    assert recent_paths(h, 0).len() == 0
+    assert recent_paths(h, -3).len() == 0
+    assert recent_paths(hist_new(60), 5).len() == 0
+}
+
+test "clamp_tag normalizes known tags and defaults unknown ones to region" {
+    assert clamp_tag("region") == "region"
+    assert clamp_tag("window") == "window"
+    assert clamp_tag("fullscreen") == "fullscreen"
+    assert clamp_tag("  window ") == "window"
+    assert clamp_tag("") == "region"
+    assert clamp_tag("unknown") == "region"
+    assert clamp_tag("WINDOW") == "region"
+    let h = hist_new(60)
+    push(mut h, "C:\\t.png", 10, 10, 1, "weird")
+    assert h.items[0].tag == "region"
+    assert TAG_REGION == "region" && TAG_WINDOW == "window" && TAG_FULLSCREEN == "fullscreen"
+}
+
+test "history round-trips through json including unicode backslashes spaces and quotes" {
+    let h = hist_new(30)
+    let p1 = "C:\\Users\\张三\\Pictures\\Tidebar\\我的 截图 \"1\".png"
+    let p2 = "D:\\图库\\Tidebar\\a b\\c.png"
+    let id1 = push(mut h, p1, 2560, 1600, 500, "fullscreen")
+    let id2 = push(mut h, p2, 800, 600, 501, "window")
+    let json = to_json(h)
+    assert std.text.starts_with(json, "{")
+    let back = from_json(json)
+    assert back.max_keep == 30 && back.next_id == 3
+    assert count(back) == 2
+    assert back.items[0].id == id2 && back.items[0].path == p2 && back.items[0].w == 800 && back.items[0].h == 600
+    assert back.items[0].saved_min == 501 && back.items[0].tag == "window"
+    assert back.items[1].id == id1 && back.items[1].path == p1 && back.items[1].w == 2560 && back.items[1].tag == "fullscreen"
+    // encoding the decoded copy again is stable
+    assert to_json(back) == json
+}
+
+test "from_json returns an empty default history for junk or wrong shapes" {
+    assert count(from_json("")) == 0
+    assert count(from_json("not json")) == 0
+    assert count(from_json("[1,2,3]")) == 0
+    assert count(from_json("{\"bogus\":1}")) == 0
+    assert count(from_json("{\"items\":\"nope\",\"next_id\":1,\"max_keep\":60}")) == 0
+    let empty = from_json("broken")
+    assert empty.max_keep == 60 && empty.next_id == 1
+    assert count(from_json("{}")) == 0
+}
+
+test "from_json sanitizes invalid rows duplicates ids and trims to max_keep" {
+    let raw = "{\"items\":["
+    std.text.push(mut raw, "{\"id\":0,\"path\":\"C:\\\\bad-id.png\",\"w\":10,\"h\":10,\"saved_min\":1,\"tag\":\"region\"},")
+    std.text.push(mut raw, "{\"id\":5,\"path\":\"  \",\"w\":10,\"h\":10,\"saved_min\":1,\"tag\":\"region\"},")
+    std.text.push(mut raw, "{\"id\":6,\"path\":\"C:\\\\zero.png\",\"w\":0,\"h\":10,\"saved_min\":1,\"tag\":\"region\"},")
+    std.text.push(mut raw, "{\"id\":7,\"path\":\"C:\\\\good.png\",\"w\":100,\"h\":50,\"saved_min\":2,\"tag\":\"weird\"},")
+    std.text.push(mut raw, "{\"id\":8,\"path\":\"C:\\\\good.png\",\"w\":200,\"h\":60,\"saved_min\":3,\"tag\":\"window\"},")
+    std.text.push(mut raw, "{\"id\":9,\"path\":\"C:\\\\other.png\",\"w\":10,\"h\":20,\"saved_min\":4,\"tag\":\"fullscreen\"},")
+    std.text.push(mut raw, "{\"id\":10,\"path\":\"C:\\\\third.png\",\"w\":30,\"h\":40,\"saved_min\":5,\"tag\":\"region\"}]")
+    std.text.push(mut raw, ",\"next_id\":2,\"max_keep\":2}")
+    let h = from_json(raw)
+    assert h.max_keep == 2
+    assert count(h) == 2
+    assert h.items[0].id == 7 && h.items[0].path == "C:\\good.png" && h.items[0].tag == "region" && h.items[0].w == 100
+    assert h.items[1].id == 9 && h.items[1].path == "C:\\other.png" && h.items[1].tag == "fullscreen"
+    // next_id is repaired above the highest surviving id
+    assert h.next_id == 10
+    // truncated row 10 could never come back and new pushes continue past 9
+    assert push(mut h, "C:\\new.png", 10, 10, 6, "region") == 10
+    assert count(h) == 2 && entry_paths(h)[0] == "C:\\new.png"
+}
+
+test "from_json clamps max_keep and lifts next_id from zero" {
+    let h = from_json("{\"items\":[],\"next_id\":0,\"max_keep\":99999}")
+    assert h.max_keep == 500 && h.next_id == 1 && count(h) == 0
+    let k = from_json("{\"items\":[],\"next_id\":-4,\"max_keep\":0}")
+    assert k.max_keep == 60 && k.next_id == 1
+    // a decoded next_id larger than max_id + 1 is preserved
+    let raw = "{\"items\":[{\"id\":3,\"path\":\"C:\\\\a.png\",\"w\":1,\"h\":1,\"saved_min\":1,\"tag\":\"region\"}],\"next_id\":42,\"max_keep\":10}"
+    let p = from_json(raw)
+    assert p.next_id == 42 && count(p) == 1 && p.items[0].id == 3
+}
+
+test "push tag normalization applies to stored rows" {
+    let h = hist_new(60)
+    push(mut h, "C:\\shot\\a.png", 100, 50, 1, "window")
+    push(mut h, "C:\\shot\\b.png", 100, 50, 2, "fullscreen")
+    push(mut h, "C:\\shot\\c.png", 100, 50, 3, "region")
+    push(mut h, "C:\\shot\\d.png", 100, 50, 4, "  ")
+    assert h.items[0].tag == "region"   // blank -> region
+    assert h.items[1].tag == "region"
+    assert h.items[2].tag == "fullscreen"
+    assert h.items[3].tag == "window"
+}
+
+test "json round-trip preserves eviction cap and keeps newest rows" {
+    let h = hist_new(2)
+    push(mut h, "C:\\p\\1.png", 10, 10, 1, "region")
+    push(mut h, "C:\\p\\2.png", 10, 10, 2, "window")
+    let json = to_json(h)
+    let back = from_json(json)
+    assert back.max_keep == 2 && count(back) == 2
+    push(mut back, "C:\\p\\3.png", 10, 10, 3, "fullscreen")
+    assert count(back) == 2 && entry_paths(back)[0] == "C:\\p\\3.png" && entry_paths(back)[1] == "C:\\p\\2.png"
+}
+
+test "ease_out_cubic is exact at ends monotone and front loaded" {
+    assert ease_out_cubic(0.0) == 0.0
+    assert ease_out_cubic(1.0) == 1.0
+    assert ease_out_cubic(-2.0) == 0.0
+    assert ease_out_cubic(3.0) == 1.0
+    assert near(ease_out_cubic(0.5), 0.875)
+    assert ease_out_cubic(0.25) < ease_out_cubic(0.5)
+    assert ease_out_cubic(0.5) < ease_out_cubic(0.75)
+    assert ease_out_cubic(0.1) > 0.1
+}
+
+test "fly_target_scale shrinks to 48 DIP and clamps to 0.1..1.0" {
+    assert near(fly_target_scale(480.0), 0.1)
+    assert near(fly_target_scale(96.0), 0.5)
+    assert near(fly_target_scale(100.0), 0.48)
+    assert near(fly_target_scale(240.0), 0.2)
+    // huge start width never shrinks below 10%
+    assert near(fly_target_scale(2000.0), 0.1)
+    // tiny width never grows past 1.0
+    assert near(fly_target_scale(24.0), 1.0)
+    assert near(fly_target_scale(0.0), 1.0)
+    assert near(fly_target_scale(-50.0), 1.0)
+}
+
+test "fly_start arms a flight and fly_pos is exact at start and landing" {
+    let f = fly_start(100.0, 200.0, 1280.0, 40.0, 96.0, false)
+    assert f.active && f.dur_ms == FLY_DUR_MS && f.start_ms == 0 && f.elapsed_ms == 0
+    assert f.from_x == 100.0 && f.from_y == 200.0 && f.to_x == 1280.0 && f.to_y == 40.0 && f.start_w == 96.0
+    let (x0, y0, s0, d0) = fly_pos(f, 0)
+    assert near(x0, 100.0) && near(y0, 200.0) && near(s0, 1.0) && d0 == 0
+    let (x1, y1, s1, d1) = fly_pos(f, FLY_DUR_MS)
+    assert near(x1, 1280.0) && near(y1, 40.0) && near(s1, 0.5) && d1 == 1
+    // far past the end stays pinned at the target and reports done
+    let (x2, y2, s2, d2) = fly_pos(f, FLY_DUR_MS * 10)
+    assert near(x2, 1280.0) && near(y2, 40.0) && near(s2, 0.5) && d2 == 1
+    // before the start timestamp clamps to frame 0
+    let g = fly_start_at(10.0, 20.0, 500.0, 600.0, 96.0, false, 5000)
+    assert g.start_ms == 5000
+    let (bx, by, bs, bd) = fly_pos(g, 4999)
+    assert near(bx, 10.0) && near(by, 20.0) && near(bs, 1.0) && bd == 0
+}
+
+test "fly_pos advances monotonically toward the target and shrinks smoothly" {
+    let f = fly_start(0.0, 1000.0, 1000.0, 0.0, 96.0, false)
+    let (x1, y1, s1, d1) = fly_pos(f, FLY_DUR_MS / 4)
+    let (x2, y2, s2, d2) = fly_pos(f, FLY_DUR_MS / 2)
+    let (x3, y3, s3, d3) = fly_pos(f, FLY_DUR_MS * 3 / 4)
+    assert d1 == 0 && d2 == 0 && d3 == 0
+    assert x1 > 0.0 && x1 < x2 && x2 < x3 && x3 < 1000.0
+    assert y1 < 1000.0 && y1 > y2 && y2 > y3 && y3 > 0.0
+    assert s1 < 1.0 && s1 > s2 && s2 > s3 && s3 > 0.5
+    // halfway in time is already past halfway in space (ease-out front loaded)
+    assert x2 > 500.0
+    // each sample is closer to the target than the previous one
+    let d_1 = (1000.0 - x1) + y1
+    let d_2 = (1000.0 - x2) + y2
+    let d_3 = (1000.0 - x3) + y3
+    assert d_2 < d_1 && d_3 < d_2
+}
+
+test "reduced motion snaps to the target immediately" {
+    let f = fly_start(100.0, 100.0, 900.0, 50.0, 96.0, true)
+    assert !f.active && f.dur_ms == 0 && f.elapsed_ms == 0
+    let (x, y, s, d) = fly_pos(f, 0)
+    assert near(x, 900.0) && near(y, 50.0) && near(s, 0.5) && d == 1
+    let (x2, y2, s2, d2) = fly_pos(f, 999999)
+    assert near(x2, 900.0) && near(y2, 50.0) && near(s2, 0.5) && d2 == 1
+    // negative start_w is sanitized to 1.0 so the scale stays finite
+    let g = fly_start(0.0, 0.0, 10.0, 10.0, -4.0, true)
+    assert g.start_w == 1.0
+    let (gx, gy, gs, gd) = fly_pos(g, 0)
+    assert near(gx, 10.0) && near(gy, 10.0) && near(gs, 1.0) && gd == 1
+}
+
+test "fly_start_at records the clock and fly_pos uses it" {
+    let f = fly_start_at(10.0, 10.0, 110.0, 110.0, 240.0, false, 12345)
+    assert f.start_ms == 12345 && f.dur_ms == FLY_DUR_MS && f.active
+    let (x0, y0, s0, d0) = fly_pos(f, 12345)
+    assert near(x0, 10.0) && near(y0, 10.0) && near(s0, 1.0) && d0 == 0
+    let (xm, ym, sm, dm) = fly_pos(f, 12345 + FLY_DUR_MS / 2)
+    assert xm > 10.0 && xm < 110.0 && ym > 10.0 && ym < 110.0 && dm == 0
+    let (x1, y1, s1, d1) = fly_pos(f, 12345 + FLY_DUR_MS)
+    assert near(x1, 110.0) && near(y1, 110.0) && near(s1, 0.2) && d1 == 1
+}
+
+test "fly_tick advances elapsed and switches active off at the landing frame" {
+    let f = fly_start_at(0.0, 0.0, 500.0, 500.0, 96.0, false, 1000)
+    assert fly_tick(mut f, 1000) == 0 && f.elapsed_ms == 0 && f.active
+    assert fly_tick(mut f, 1100) == 0 && f.elapsed_ms == 100 && f.active
+    assert fly_tick(mut f, 1000 + FLY_DUR_MS) == 1 && f.elapsed_ms == FLY_DUR_MS && !f.active
+    // later ticks keep reporting landed and keep the elapsed clamped
+    assert fly_tick(mut f, 999999) == 1 && f.elapsed_ms == FLY_DUR_MS && !f.active
+    // a reduced fly_tick lands on its first call
+    let g = fly_start(0.0, 0.0, 10.0, 10.0, 96.0, true)
+    assert fly_tick(mut g, 0) == 1 && !g.active && g.elapsed_ms == 0
+}
+
+test "fly_pos handles zero duration and before-start safely" {
+    let zero = FlyAnim {
+        active: false, start_ms: 100, elapsed_ms: 0, dur_ms: 0,
+        from_x: 5.0, from_y: 6.0, to_x: 70.0, to_y: 80.0, start_w: 48.0,
+    }
+    let (x, y, s, d) = fly_pos(zero, 0)
+    assert near(x, 70.0) && near(y, 80.0) && near(s, 1.0) && d == 1
+    let f = fly_start_at(0.0, 0.0, 100.0, 100.0, 96.0, false, 500)
+    let (bx, by, bs, bd) = fly_pos(f, 400)
+    assert near(bx, 0.0) && near(by, 0.0) && near(bs, 1.0) && bd == 0
+}
+
+test "auto_start begins a countdown and auto_tick fires exactly once at the deadline" {
+    let a = auto_start(1000, 6000)
+    assert a.active && a.open_ms == 6000 && a.started_ms == 1000
+    assert AUTO_HIDE_MS == 6000
+    assert auto_tick(mut a, 1000) == false && a.active
+    assert auto_tick(mut a, 6999) == false && a.active
+    assert auto_tick(mut a, 7000) == true && !a.active   // exactly at 1000 + 6000
+    // repeated ticks at/after the deadline never fire again
+    assert auto_tick(mut a, 7000) == false
+    assert auto_tick(mut a, 99999) == false
+}
+
+test "auto_cancel suppresses the timeout even past the deadline" {
+    let a = auto_start(200, 500)
+    assert auto_remaining_ms(a, 200) == 500
+    auto_cancel(mut a)
+    assert !a.active
+    assert auto_tick(mut a, 200) == false
+    assert auto_tick(mut a, 100000) == false
+    assert auto_remaining_ms(a, 200) == 0
+    // restarting after cancel works as a fresh countdown
+    a = auto_start(300, 100)
+    assert a.active && auto_tick(mut a, 399) == false && auto_tick(mut a, 400) == true
+}
+
+test "auto_tick with zero or negative duration fires on the first tick" {
+    let a = auto_start(50, 0)
+    assert a.active && a.open_ms == 0 && a.started_ms == 50
+    assert auto_tick(mut a, 49) == false && a.active   // clock before the start never fires
+    assert auto_tick(mut a, 50) == true && !a.active
+    let b = auto_start(50, 0)
+    assert auto_tick(mut b, 50) == true
+    let c = auto_start(50, -100)
+    assert c.open_ms == 0
+    assert auto_tick(mut c, 50) == true
+}
+
+test "auto_remaining_ms reports the countdown safely" {
+    let a = auto_start(1000, 3000)
+    assert auto_remaining_ms(a, 1000) == 3000
+    assert auto_remaining_ms(a, 2500) == 1500
+    assert auto_remaining_ms(a, 4000) == 0
+    assert auto_remaining_ms(a, 9000) == 0
+    // before the start timestamp the full duration remains
+    assert auto_remaining_ms(a, 0) == 4000
+    let off = AutoHide { open_ms: 100, started_ms: 0, active: false }
+    assert auto_remaining_ms(off, 0) == 0
+}
+
+test "history fields are readable across modules and recent_paths tracks eviction" {
+    let h = hist_new(2)
+    push(mut h, "C:\\p\\1.png", 100, 100, 1, "region")
+    push(mut h, "C:\\p\\2.png", 100, 100, 2, "window")
+    push(mut h, "C:\\p\\3.png", 100, 100, 3, "fullscreen")
+    assert count(h) == 2 && h.items[0].path == "C:\\p\\3.png" && h.items[1].path == "C:\\p\\2.png"
+    let rec = recent_paths(h, 5)
+    assert rec.len() == 2 && rec[0] == "C:\\p\\3.png" && rec[1] == "C:\\p\\2.png"
+    // removing the newest row leaves the older one
+    assert remove(mut h, h.items[0].id) == true
+    assert count(h) == 1 && recent_paths(h, 5)[0] == "C:\\p\\2.png"
+}
