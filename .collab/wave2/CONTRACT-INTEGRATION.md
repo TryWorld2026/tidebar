@@ -64,3 +64,25 @@
 
 ## 3. 若遇到阻塞
 - 先自查（`blood check`/`blood test -k`/verify 日志/截图）；无法解决：写进 `status/integrator.md` 并 `orca orchestration ask --question '...'` 给协调者，同时继续能做的项。
+
+---
+
+## 集成结果（Wave 2.5，integrator @ `wave2-integrate`，基线 `0ccf88a`）
+
+### 接线点（file:line 以提交为准）
+- `src/main.blood`：provide/needs 增 `tidebar.bridge_tray.Native` / `tidebar.bridge_notify.Native`；`home_state` + `home_timer_label` / `clamp_len` / `notify_fetch` / `notify_display` / `notify_reload`；cmd 290（托盘）/291（通知）；`panel_id == 8` 点击（`home_hit/home_click` → 300..302 media、400 计时器面板、401/402 `click_preset`、403 `pomo_start`、450 设置、600..603 剪贴板写入）；`panel_id == 10`（方向键/Enter/Esc、`hit`→210 关闭或先关面板再 `invoke`、hover）；`panel_id == 11`（↑↓/Delete/Esc、`hit/click`、200/100..105 清除后重 poll、300 三态请求、310、210）；事件循环 ≥250 ms `nt_req_pending` 轮询；`ev.kind == 3` hover；G3 `pan_vis` 分发 10/11 用 `pf_vis.rect`；`pan_press_*` mouse-up 竞态修复；面板 rim 改 Smooth 克制高光。
+- `src/panel_tray.blood`（新）：`W=288 H=344`、`grid_layout()`、`visible_slots/overflow_count/panel_state/empty_* / hit(total,x,y)/close_hit/draw(...)`、`ID_CLOSE=210`、6 条单测。
+- `win/comp_host.cpp`：`mpn` 子菜单追加 `290 系统托盘`、`291 通知中心`。
+- `win/sys_ext.cpp`：读缓存（Wi-Fi / 蓝牙 / 音频音量+静音 / 电源计划 / 亮度，TTL 1000 ms；写后更新/失效）。
+- 工具：`tools/verify-panels.py`（43/43）、`tools/verify-panel-motion.py`（51/51）、`tools/verify-wave2-panels.py`（新 23/23）、`tools/verify-startmenu.py`（15/15）、`tools/check-license.py`（wlanapi/dxva2/imm32 白名单）。
+
+### 门禁
+- blood check ok；blood test 430/430；blood build ok（无 VCRUNTIME/MSVCP）。
+- verify-panels 43/43；verify-panel-motion 51/51（quick open 380–418 ms / close 235–256 ms / frame median ~13 ms）；verify-wave2-panels 23/23；verify-taskbar 14/14（一次 idle CPU 抖动重跑通过）；verify-switcher 18/18；verify-a06 22/22；verify-x02 36/36；verify-sysinfo 15/15；verify-startmenu 15/15；verify-tray 20/20；verify-notify 15/15；m0_gate 19/19（最小化最大化覆盖整屏的 Orca 窗口后；基线 14/19；跑完已恢复）；check-license PASS；check-prd-coverage PASS。
+
+### 截图（docs/verify/m2/）
+`home-todos.png`、`home-clips.png`、`tray-panel.png`、`notify-panel.png`、`panel-spring-*.png`（G3 组图按新 Home/quick 刷新）；`docs/verify/m0/liquid-rest.png` 等 M0 门禁图最新版。
+
+### 未完成 / 风险
+- motion/pill 内核未 UI 接线；托盘无位图/右键、pinned 未实机、冷刷新 0.8–1.0 s；通知 clear/授权弹窗未实机（避免删用户真实通知）、行点击 no-op、无实时订阅；quick 读缓存 TTL ~1 s 外部变更延迟。
+- 环境：最大化应用窗口被激活置顶会遮挡屏幕采样类测试（m0_gate 需安静桌面）；测试残留 Alt 按下态会影响键盘验证。
