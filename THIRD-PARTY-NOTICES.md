@@ -2,13 +2,16 @@
 
 Tidebar is licensed under the MIT License (see `LICENSE`). Tidebar links against Windows operating-system components at runtime and compiles in C++/WinRT header declarations. It does **not** vendor, statically link, or redistribute GPL-3.0 Smooth shell/platform code, blood-bar source code, or the Blood compiler/runtime sources.
 
-## 1. Smooth — `compose` design reference (MIT OR Apache-2.0, only the `compose` crate license applies)
+## 1. Smooth — `compose` / `motion` design references (MIT OR Apache-2.0)
 
-Tidebar's per-island visual tree decomposition (property-set expression bindings for rounded-rectangle geometry offset/size/corner radius, nine-grid soft shadow, tint and specular rim layers) was written independently in C++ informed by the architecture described for Smooth's `compose` crate. Smooth's `shell`, `platform`, and `core` crates are **GPL-3.0** and are **not** used in Tidebar.
+Tidebar's per-island visual tree decomposition (property-set expression bindings for rounded-rectangle geometry offset/size/corner radius, nine-grid soft shadow, tint and specular rim layers) was written independently in C++ informed by the architecture described for Smooth's `compose` crate. Tidebar's `src/motion.blood` (analytic interruptible springs, carrier stagger, two-layer icon motion, press glow, five-parameter glass growth) is an independent Blood-language reimplementation of the behaviour described in Smooth's `motion` crate and `compose` (`play.rs`). No Rust code is vendored or translated line-by-line.
 
-- Project: Smooth (`compose` crate)
+Smooth's workspace is GPL-3.0-only, with `crates/motion`, `crates/shapes` and `crates/compose` dual-licensed **MIT OR Apache-2.0**; Smooth's `shell`, `platform`, and `core` crates are **GPL-3.0-only** and are **not** used in Tidebar (read as behaviour specifications only).
+
+- Project: Smooth (`motion`, `shapes`, `compose` crates)
 - Copyright (c) 2026 Smooth contributors
 - License: MIT OR Apache-2.0
+- Repository: `https://github.com/fursonek/smooth`
 
 MIT License text:
 
@@ -34,9 +37,9 @@ SOFTWARE.
 
 Apache License 2.0 (dual-license alternative for Smooth `compose`): full text at `https://www.apache.org/licenses/LICENSE-2.0`.
 
-## 2. blood-bar (MIT — feature and UX benchmark only, no source code vendored)
+## 2. blood-bar (GPL-3.0-only — behaviour and UX benchmark only, no source code vendored)
 
-blood-bar (`https://github.com/tuancookiez-hub/blood-bar`) is an MIT-licensed Blood-language dock/launcher project. It is referenced in `docs/PRD.md` as a functional/UX benchmark; Tidebar's implementation is written for its own `Windows.UI.Composition` multi-island architecture.
+blood-bar (`https://github.com/tuancookiez-hub/blood-bar`) is a GPL-3.0-only Blood-language dock/launcher project. It is referenced in `docs/PRD.md` and `docs/SMOOTH-PARITY.md` as a functional/UX benchmark only; Tidebar does not vendor, copy, or derive source code from it. Tidebar's implementation is written for its own `Windows.UI.Composition` multi-island architecture.
 
 ## 3. Blood programming language toolchain (MIT — build tool only)
 
