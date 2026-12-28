@@ -132,3 +132,31 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
   - `vis-home`（`bd84367`）：连续胶囊标签轨道 + 内嵌滑块、周历 `< >` 按钮座与周头/日期严格列居中、统一行图标座与间距、音乐卡矢量播放键，W/H 与公共签名不变。
 - 其他：`motion.blood` 追加 `2bb03c4`（Smooth tokens `tok_*`、`step_period_for` `2π/ω` 桥接、`bloom_*` 与 `hop_*` 曲线，13 测试）；`main.blood` bar 两侧翻页箭头与分隔线仅在悬停应用岛时绘制（宽度几何不变）；面板 surface 11 外框 rim 改为 1.0px / 0.5 内缩 / 暗色 alpha 22（`06d558a`）。
 - 验证（Orca 主窗口最小化安静环境）：`blood test` 482/482；`verify-panels` 43/43；`verify-wave2-panels` 23/23；`verify-panel-motion` 51/51；`verify-startmenu` 15/15；`verify-taskbar` 14/14；`verify-switcher` 18/18；`verify-a06` 22/22；`verify-x02` 36/36；`m0_gate` 19/19；`check-license` / `check-prd-coverage` PASS。`tools/capture-showcase.py` 10/10 场景通过（含 15 帧弹簧中间态的 `panel-spring.gif` 与 `tidebar-showcase.gif`），展示产物在 `docs/verify/showcase/`。
+
+## 8. PRD Pass 1 集成记录（2026-12-29，integrator / Claude Code，子工作树 `prd-pass1-int`）
+
+**基线**：`75be9fc`（docs(collab): lock Integration Pass 1 scope and save follow-up specs，已含 Hub X-07/生存 CLI、S2/S3/S5/S7/B5 模块文件与契约），分支 `TryWorld2026/prd-pass1-int`。
+
+**接线模块（严格 6 项）**
+- S5 音频混音器（`CONTRACT-S5-AUDIO.md`，S5 commit `098850c`）：`package.blood` 加 `win/net_audio.cpp`；`main()` provide / `run_app` needs 加 `tidebar.bridge_na.Native`；新增 `audio_fetch_sessions/outputs` 快照 helper；Dock「面板与工具」末尾加 `310 音频混音器`；`Panel id 12 / 440×500 / cmd 310`（打开快照 + `hit/decode_action/click` + ↑↓/M 键 + 1 s 刷新）；`win/comp_host.cpp`、`tools/verify-panels.py`（12 项、音频尺寸/阈值）、`tools/verify-startmenu.py` 同步。S5b（麦克风/`quick_ext`）未接。
+- S2 剪贴板富会话（`CONTRACT-S2-CLIP.md`，S2 commit `74fdea6`）：`package.blood` 加 `win/clip_paste.cpp`；`bridge_clip_paste.Native` provide/needs；400 ms watcher 换 `clip_session.poll_and_capture`（文本/图片/文件仅内存）；Win+V 打开前后比较 `foreground()` 记录 `cl_prev_hwnd`，菜单 cmd 282 / Quick 900 置 0；`panel_id == 3` 键盘改走 `resolve_key`（Ctrl+P 固定保持打开、Ctrl+Enter 仅复制并关面板、Enter 复制+`PasteSession` 回粘贴、Ctrl+Tab 过滤、Del 删除）；主循环 tick 推进 `PasteSession`（聚焦→等松键→Ctrl+V→2 s 超时降级仅复制）与 `idle_ms` 16 ms；绘制切 `panel_clipboard.draw2`。
+- S7 设置就地编辑（`CONTRACT-S7-SETTINGS.md`，S7 commit `9fca6e3`）：`set_hover`；`panel_id == 5` 整段换 `SetState` 快照 + `hit_ex/click_ex` + 逐项 live 变量/副作用 + `persist`（预设/动效重算 `cur_period/cur_zeta`、圆角/间距/尺寸重算 `sp`、强调色 3/4 取色/输入框、自启写注册表、中键 `set_middle_mode`）；绘制切 `draw_ex`；cmd 284 / qid 903 / Home 450 打开时清 `set_hover`。`src/settings.blood` 未改（无 `lang` 字段）。
+- S3 词义快捷 / 电源（`CONTRACT-S3-SHORTCUTS.md` 含 S3b 更新，S3 commits `a481bb1` / `c1eb82d`）：`sm_activate` 改返回 `bool` 并接 `KIND_WEB/TIMER/FOCUS/POWER`（电源需 `confirm_text` 确认后才 `power_do`）；4 处 `panel_start.build` 后 `shortcuts.append_to_results`（WinTap / cmd 280 / 面板字符输入 / 退格）；`cmd 350–354` 顶级「电源」子菜单（`win/comp_host.cpp` 在 160 前插入）经 `bridge_power.confirm_text/power_do`；`win/power.cpp` 加入 `package.blood`，`bridge_power.Native` provide/needs；`panel_start` 补 S3 kind 标签/图标（可选视觉补丁）。B6 注册表卸载枚举 / Steam 匹配未接（留给下一批）。
+- B5 托盘真实图标（`CONTRACT-B5-TRAY.md`，B5 status `b5-tray-plus`）：`pan_vis == 10` 切 `panel_tray.draw2`（`tb_tray_hicon` 屏幕像素 30 DIP 真实图标，无 HICON 回退字母圆标）；`panel_id == 10` 增 `ev.kind == 7` 右键分支 → `right_icon_index/invoke_right`（先关面板再转发，光标短暂移动后恢复）。`win/tray_host.cpp`/`win/content.cpp`/bridge 使用基线已合并版本。
+- 明确未接（留给后续批次）：`panel_sys`/cmd 314、`panel_calendar` 311、`panel_stash` 312、`panel_pill` 313、`start_draw2`/B6、S5b 麦克风/`quick_ext`、UWP、onboarding、卸载/Steam 接线。
+
+**门禁数字（本工作树 `blood build -o dist/tidebar.exe`，Orca 主窗口最小化安静环境）**
+- `blood check` ok；全量 `blood test --timeout 15` **715/715**（failed=0 skipped=0 refused=0）；`dist/tidebar.exe` 1.4 MB，PE 无 VCRUNTIME/MSVCP。
+- `tools/verify-panels.py` **46/46**（12 项菜单含音频混音器 520×628）；`tools/verify-wave2-panels.py` **23/23**；`tools/verify-panel-motion.py` **51/51**（仅把 lift 段「先回静置再断言」改为 `wait_region`，等待窗口 1.8 s；未删断言，Home 弹簧中间态/时长断言未改）；`tools/verify-startmenu.py` **15/15**（12 项菜单）；`tools/verify-taskbar.py` **14/14**（首次 13/14 为 `idle_cpu_near_zero` 0.078 s 并发抖动，重跑 0.047 s 通过）；`tools/verify-switcher.py` **18/18**；`tools/verify-x07-parity.py` **13/13**。
+- 新增 `tools/verify-prd-p1.py` **29/29**（音频面板开合；设置强度 48%/圆角 14 落盘 settings.json 并过热重载；开始菜单 `timer 5` 特殊行渲染；剪贴板 Ctrl+P 保持打开且列表更新、Ctrl+Enter 复制选中行并关闭不粘贴；托盘真实图标多色桶断言与 Esc；电源子菜单 5 项 + 点「关机」弹原生确认框并 IDCANCEL 取消、Tidebar 存活）。
+- `tools/tests/m0_gate.py`：**18/19**（首次安静环境运行；唯一失败 `verify_taskbar_regression` 为 `idle_cpu_near_zero` 0.094 s 并发负载抖动；随后单独安静重跑 `tools/verify-taskbar.py` **14/14**、idle CPU 0.031 s，并单独重跑 `tools/verify-x01.py` **52/52** 补齐 `docs/verify/m0/verify-x01.log`，均按 M0 记录；其余 18 项全过：x01/a06/a05/x02/a04/motion/accent/palette/strength/sysinfo、license、PE 无 VC 运行时、单实例、200 周期零 GDI/USER 泄漏、3 预设像素）。`tools/check-license.py` PASS（101 文件 / 24 系统库）；`tools/check-prd-coverage.py` PASS（50 ID，已完成=2，进行中=36，未开始=12）。
+
+**截图（`docs/verify/m2/`）**：`p1-audio.png`（3 个真实会话 + Realtek 输出 + 主音量）、`p1-settings-strength.png`、`p1-start-timer.png`（计时特殊行 + 计时标签/图标）、`p1-clip-open.png`/`p1-clip-pinned.png`（固定 1 组 + pin 圆点 + `draw2` 键帽页脚）、`p1-tray.png`（12 个真实托盘图标：Orca / OpenCode / Clash / Windows 安全中心等）；`docs/verify/m1/panel-audio.png`（verify-panels 新面板产物）。
+
+**已知遗留 / 诚实边界**
+- 音频：面板只做会话/输出/主音量读取与展示验证（未在自动化中改真实用户音量/静音/默认输出）；`audio_set_volume`/输出切换/1 s 刷新按契约接线；S5b 麦克风与 `quick_ext` 留待下一批；Wi-Fi 仅只读 API，无连接/密码。
+- 剪贴板：图片/文件仅入历史可查看/固定/删除，写回剪贴板仍仅文本；Win+V 回粘贴目标靠打开前后前台窗口比较（菜单/Quick 打开诚实降级仅复制）；自动化验证走菜单打开，Ctrl+Enter 仅复制并关面板（与 S2 契约一致），未实机触发真实跨窗 Ctrl+V；watcher 在粘贴会话期间暂停。
+- 设置：语言 `set_lang` 仍不落盘、自启初值仍 false（无注册表回读）、语言未应用到全部菜单/面板文案；其余 19 项就地编辑均已接线并 `persist`。
+- 电源：确认框使用原生 `MessageBoxW`（默认取消）；自动化只验证菜单与「关机」确认框 + IDCANCEL，不点击锁定/睡眠/重启/注销确认；快捷搜索的 KIND_POWER 行未实机 Enter。
+- 托盘：真实图标是屏幕像素裁剪（含 Explorer 溢出底色环）而非应用资源原图；隐藏任务栏/遮挡/DPI 异常时回退字母圆标；右键转发入口已接线但未在自动化中点真实右键菜单。
+- 测试环境：并发 worker 编译/全量测试会拉低帧率与 idle CPU/时序门禁（已知 `verify-taskbar` idle CPU 抖动、`verify-panel-motion` lift 段等待）；以上数字为安静环境下的真实运行结果。另：`m0_gate.py` 用 `text=True` 默认 GBK 解码子 Python 的 UTF-8 中文输出会让部分 verify 日志落成 0 字节，需在环境里设 `PYTHONUTF8=1`；本批已对受影响且被 coverage 引用的 `verify-x01.log` 单独 UTF-8 重跑补齐。
