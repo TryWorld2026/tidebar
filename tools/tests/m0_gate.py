@@ -234,6 +234,19 @@ def main() -> int:
     record_run("tools/verify-a05-overflow.py", a05_rc, "M0", "docs/verify/m0/verify-a05-overflow.log")
     record("verify_a05_overflow_regression", a05_rc == 0, f"exit={a05_rc}")
 
+    # 1e. verify-x02.py
+    x02_rc, x02_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-x02.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        x02_rc = p.returncode
+        x02_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        x02_log = repr(exc)
+    (VERIFY_DIR / "verify-x02.log").write_text(x02_log, encoding="utf-8")
+    record_run("tools/verify-x02.py", x02_rc, "M0", "docs/verify/m0/verify-x02.log")
+    record("verify_x02_regression", x02_rc == 0, f"exit={x02_rc}")
+
     # 2. License check
     try:
         lp = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "check-license.py")],

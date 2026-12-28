@@ -1833,9 +1833,13 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 1 ? MF_CHECKED : MF_UNCHECKED), 141, L"顶部");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpos), L"位置");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
-        AppendMenuW(m, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
-        AppendMenuW(m, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
+        // X-02: the four bar-content switches live in one submenu instead of four top-level rows.
+        HMENU mbar = CreatePopupMenu();
+        AppendMenuW(mbar, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
+        AppendMenuW(mbar, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
+        AppendMenuW(mbar, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
+        AppendMenuW(mbar, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mbar), L"Bar 上显示的内容");
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
         AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
@@ -1843,7 +1847,6 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
         AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
         HMENU mr = CreatePopupMenu();
         AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 0 ? MF_CHECKED : MF_UNCHECKED), 170, L"自动（整颗胶囊）");
         AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 8 ? MF_CHECKED : MF_UNCHECKED), 171, L"小圆角 8");
