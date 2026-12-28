@@ -41,6 +41,32 @@ pub const HINT_SIZE: f32 = 11.0
 pub const HINT_GAP: f32 = 16.0
 pub const FOOT_Y: f32 = H - PAD - KEYCAP_H
 
+// ---- B-01 Smooth home sections (draw2 / hit2; legacy draw/hit/row_at stay unchanged) ----
+// Element ids returned by start_hit2() (disjoint ranges, see CONTRACT-B6-START.md):
+//   0            nothing / outside the panel / decoration
+//   100..109     Pinned tile slot 0..9 (position in pinned_indices, not the app index)
+//   200..205     Recent cell slot 0..5 (row-major: 2 columns x 3 rows)
+//   300..307     visible search result row 0..7 (absolute row = scroll + (id - 300))
+//   900          footer 电源 chip (power menu hook)
+//   901          footer 卸载 chip (uninstall hook for the selected app)
+pub const ID_NONE: i32 = 0
+pub const ID_PIN_BASE: i32 = 100
+pub const ID_RECENT_BASE: i32 = 200
+pub const ID_SEARCH_BASE: i32 = 300
+pub const ID_POWER: i32 = 900
+pub const ID_UNINSTALL: i32 = 901
+
+// Footer action chips on the right of the home footer (keycaps stay on the left).
+pub const CHIP_W: f32 = 44.0
+pub const CHIP_H: f32 = 20.0
+pub const CHIP_GAP: f32 = 6.0
+pub const CHIP_Y: f32 = FOOT_Y
+pub const UNINSTALL_CHIP_X: f32 = W - PAD - CHIP_W // 582
+pub const POWER_CHIP_X: f32 = UNINSTALL_CHIP_X - CHIP_GAP - CHIP_W // 532
+
+pub const HOME_PIN_LABEL: str = "Pinned"
+pub const HOME_RECENT_LABEL: str = "Recent"
+
 // ---- text helpers ----
 
 // Approximate width of one scalar at `size` DIP: CJK full width, Latin/narrow glyphs
@@ -541,6 +567,200 @@ pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, query: str,
                        HINT_SIZE, p.dim, 2, 0)
 }
 
+// ---- Smooth home sections (draw2 / hit2) ----
+
+pub fn is_pin_id(id: i32) -> bool {
+    id >= ID_PIN_BASE && id < ID_PIN_BASE + tidebar.start_sections.PIN_MAX
+}
+
+pub fn is_recent_id(id: i32) -> bool {
+    id >= ID_RECENT_BASE && id < ID_RECENT_BASE + tidebar.start_sections.RECENT_MAX
+}
+
+pub fn is_search_id(id: i32) -> bool {
+    id >= ID_SEARCH_BASE && id < ID_SEARCH_BASE + ROWS
+}
+
+// Slot 0..9 of a Pinned id, or -1 for any other id.
+pub fn pin_slot_of(id: i32) -> i32 {
+    if is_pin_id(id) { id - ID_PIN_BASE } else { -1 }
+}
+
+// Slot 0..5 of a Recent id, or -1 for any other id.
+pub fn recent_slot_of(id: i32) -> i32 {
+    if is_recent_id(id) { id - ID_RECENT_BASE } else { -1 }
+}
+
+// Absolute result row for a search-row id at the current scroll, or -1 for other ids.
+pub fn search_row_of(id: i32, scroll: i32) -> i32 {
+    if is_search_id(id) { scroll + (id - ID_SEARCH_BASE) } else { -1 }
+}
+
+pub fn power_chip_rect() -> tidebar.start_sections.Rect {
+    tidebar.start_sections.Rect { x: POWER_CHIP_X, y: CHIP_Y, w: CHIP_W, h: CHIP_H }
+}
+
+pub fn uninstall_chip_rect() -> tidebar.start_sections.Rect {
+    tidebar.start_sections.Rect { x: UNINSTALL_CHIP_X, y: CHIP_Y, w: CHIP_W, h: CHIP_H }
+}
+
+// Hit-test for the draw2 layout in window DIPs. Pure (no drawing / FFI): empty query maps
+// Pinned tiles, Recent cells and the two footer chips; a non-empty query falls back to the
+// legacy 8-row result list and returns 300 + visible row (absolute row = scroll + slot).
+pub fn start_hit2(px: f32, py: f32, query: str,
+                  res: Vec<tidebar.search.SearchResult>, rank: Vec<i32>, apps: Vec<str>,
+                  pinned: Vec<str>, mru_keys: Vec<str>, scroll: i32, x: f32, y: f32) -> i32 {
+    let lx = x - px
+    let ly = y - py
+    if lx < 0.0 || lx >= W || ly < 0.0 || ly >= H { return ID_NONE }
+    if std.text.len(std.text.trim(query)) > 0 {
+        let nspec = special_count(res)
+        let total = total_rows(nspec, rank.len().to_i32())
+        let ri = row_at(py, y, total, scroll)
+        if ri < 0 { return ID_NONE }
+        let sc = clamp_scroll(scroll, total)
+        let slot = ri - sc
+        if slot < 0 || slot >= ROWS { return ID_NONE }
+        return ID_SEARCH_BASE + slot
+    }
+    let home = tidebar.start_sections.build_home(apps, pinned, mru_keys)
+    let pn = home.pinned_indices.len().to_i32()
+    let ps = tidebar.start_sections.pin_cell_at(lx, ly)
+    if ps >= 0 && ps < pn { return ID_PIN_BASE + ps }
+    let rn = home.recent_indices.len().to_i32()
+    let rs = tidebar.start_sections.recent_row_at(lx, ly)
+    if rs >= 0 && rs < rn { return ID_RECENT_BASE + rs }
+    if tidebar.start_sections.rect_contains(power_chip_rect(), lx, ly) { return ID_POWER }
+    if tidebar.start_sections.rect_contains(uninstall_chip_rect(), lx, ly) { return ID_UNINSTALL }
+    ID_NONE
+}
+
+priv fn draw_chip(r: tidebar.start_sections.Rect, px: f32, py: f32, label: str,
+                  p: tidebar.palette.Palette) needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.rr(px + r.x, py + r.y, r.w, r.h, KEYCAP_R, track_bg(p))
+    tidebar.draw.rrs(px + r.x + 0.5, py + r.y + 0.5, r.w - 1.0, r.h - 1.0, KEYCAP_R - 0.5, 1.0, line_bg(p))
+    tidebar.draw.label(label, px + r.x, py + r.y, r.w, r.h, KEYCAP_SIZE, p.text, 1, 1)
+}
+
+// Smooth Start menu (B-01): when the query is empty this draws the Pinned 5-column tile grid,
+// the Recent 2-column list and the search-box/footer chrome; when the query is non-empty it
+// delegates to the legacy result list (real icons, special rows, selection, scroll) unchanged.
+// `sel`: -1 none; on the home screen 0..pinned-1 = Pinned tiles, then pinned..pinned+recent-1 =
+// Recent cells; on the search screen it is the absolute result row (legacy semantics).
+pub fn start_draw2(px: f32, py: f32, p: tidebar.palette.Palette, query: str,
+                   res: Vec<tidebar.search.SearchResult>, rank: Vec<i32>, apps: Vec<str>,
+                   pinned: Vec<str>, mru_keys: Vec<str>, sel: i32, scroll: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena, tidebar.bridge_launcher.Native } {
+    if std.text.len(std.text.trim(query)) > 0 {
+        draw(px, py, p, query, res, rank, apps, sel, scroll)
+        return
+    }
+    let home = tidebar.start_sections.build_home(apps, pinned, mru_keys)
+    let pn = home.pinned_indices.len().to_i32()
+    let rn = home.recent_indices.len().to_i32()
+    let inner_w = W - PAD * 2.0
+    let sx = px + PAD
+
+    // ---- search box (empty query -> placeholder) ----
+    let sy = py + SEARCH_Y
+    tidebar.draw.rr(sx, sy, inner_w, SEARCH_H, SEARCH_R, track_bg(p))
+    tidebar.draw.rrs(sx + 0.75, sy + 0.75, inner_w - 1.5, SEARCH_H - 1.5, SEARCH_R - 0.75, 1.0, line_bg(p))
+    draw_magnifier(sx + SEARCH_ICON_X, sy + SEARCH_H * 0.5, p)
+    let text_x = sx + SEARCH_TEXT_X
+    let text_w = inner_w - SEARCH_TEXT_X - 16.0
+    tidebar.draw.label("搜索应用 · 计算 · 换算 · 网址 · 文件", text_x, sy, text_w, SEARCH_H,
+                       14.5, p.dim, 0, 0)
+
+    // ---- Pinned section ----
+    let pin_head_y = py + tidebar.start_sections.PIN_HEAD_Y
+    tidebar.draw.label(HOME_PIN_LABEL, sx + 6.0, pin_head_y, 240.0,
+                       tidebar.start_sections.SECTION_HEAD_H, 11.0, p.dim, 0, 1)
+    if pn > 0 {
+        tidebar.draw.label("${pn} 项", sx + inner_w - 124.0, pin_head_y, 120.0,
+                           tidebar.start_sections.SECTION_HEAD_H, HINT_SIZE, p.dim, 2, 1)
+    }
+    let isz = tidebar.start_sections.PIN_ICON_S
+    let i: i32 = 0
+    while i < pn {
+        let cell = tidebar.start_sections.pin_cell_rect(i)
+        if i == sel {
+            tidebar.draw.rr(px + cell.x + 10.0, py + cell.y + 2.0, cell.w - 20.0, cell.h - 4.0,
+                            12.0, row_sel_bg(p))
+            tidebar.draw.rrs(px + cell.x + 10.5, py + cell.y + 2.5, cell.w - 21.0, cell.h - 5.0,
+                             11.5, 1.0, line_bg(p))
+        }
+        let ai = home.pinned_indices[i.to_u64()]
+        let nm = if ai >= 0 && ai.to_u64() < apps.len() { apps[ai.to_u64()] } else { "" }
+        let cx = px + cell.x + cell.w * 0.5
+        let cy = py + cell.y + tidebar.start_sections.PIN_ICON_CY
+        let drawn = tidebar.bridge_launcher.Native.icon(ai, cx, cy, isz)
+        if drawn == 0 {
+            tidebar.draw.rr(cx - isz * 0.5, cy - isz * 0.5, isz, isz, 10.0, with_alpha(p.accent, 44))
+            tidebar.draw.label(letter_of(nm), cx - isz * 0.5, cy - isz * 0.5, isz, isz, 15.0,
+                               p.accent, 1, 1)
+        }
+        let label = fit_text(nm, cell.w - 16.0, 10.5)
+        tidebar.draw.label(label, px + cell.x + 8.0, py + cell.y + tidebar.start_sections.PIN_LABEL_Y,
+                           cell.w - 16.0, tidebar.start_sections.PIN_LABEL_H, 10.5, p.text, 1, 1)
+        i += 1
+    }
+
+    // ---- Recent section ----
+    let rec_head_y = py + tidebar.start_sections.RECENT_HEAD_Y
+    tidebar.draw.label(HOME_RECENT_LABEL, sx + 6.0, rec_head_y, 240.0,
+                       tidebar.start_sections.SECTION_HEAD_H, 11.0, p.dim, 0, 1)
+    if rn > 0 {
+        tidebar.draw.label("${rn} 项", sx + inner_w - 124.0, rec_head_y, 120.0,
+                           tidebar.start_sections.SECTION_HEAD_H, HINT_SIZE, p.dim, 2, 1)
+    }
+    let r: i32 = 0
+    while r < rn {
+        let cell = tidebar.start_sections.recent_row_rect(r)
+        if pn + r == sel {
+            tidebar.draw.rr(px + cell.x, py + cell.y + 3.0, cell.w, cell.h - 6.0, 10.0, row_sel_bg(p))
+            tidebar.draw.rrs(px + cell.x + 0.5, py + cell.y + 3.5, cell.w - 1.0, cell.h - 7.0,
+                             9.5, 1.0, line_bg(p))
+        }
+        let ai = home.recent_indices[r.to_u64()]
+        let nm = if ai >= 0 && ai.to_u64() < apps.len() { apps[ai.to_u64()] } else { "" }
+        let cx = px + cell.x + 24.0
+        let cy = py + cell.y + cell.h * 0.5
+        let drawn = tidebar.bridge_launcher.Native.icon(ai, cx, cy, ICON_S)
+        if drawn == 0 {
+            tidebar.draw.rr(cx - ICON_S * 0.5, cy - ICON_S * 0.5, ICON_S, ICON_S, ICON_R,
+                            with_alpha(p.accent, 44))
+            tidebar.draw.label(letter_of(nm), cx - ICON_S * 0.5, cy - ICON_S * 0.5, ICON_S, ICON_S,
+                               11.5, p.accent, 1, 1)
+        }
+        let label = fit_text(nm, cell.w - 56.0, 12.5)
+        tidebar.draw.label(label, px + cell.x + 44.0, py + cell.y, cell.w - 56.0, cell.h,
+                           12.5, p.text, 0, 1)
+        r += 1
+    }
+
+    // ---- empty home state ----
+    if pn == 0 && rn == 0 {
+        let ecx = px + W * 0.5
+        let ecy = py + 196.0
+        tidebar.draw.circle(ecx, ecy, 24.0, card_bg(p))
+        draw_magnifier(ecx, ecy, p)
+        tidebar.draw.label("还没有固定的应用", px, py + 232.0, W, 24.0, 14.5, p.dim, 1, 1)
+        tidebar.draw.label("输入应用名、算式、网址或 file 关键词搜索", px, py + 258.0, W, 18.0,
+                           11.5, p.faint, 1, 0)
+    }
+
+    // ---- footer: keycap hints + power / uninstall chips ----
+    let fy = py + FOOT_Y
+    let kx = sx + 4.0
+    draw_hint_group(kx, fy, "↑↓", "选择", p)
+    kx = kx + hint_group_w("↑↓", "选择") + HINT_GAP
+    draw_hint_group(kx, fy, "Enter", "打开", p)
+    kx = kx + hint_group_w("Enter", "打开") + HINT_GAP
+    draw_hint_group(kx, fy, "Esc", "关闭", p)
+    draw_chip(power_chip_rect(), px, py, "电源", p)
+    draw_chip(uninstall_chip_rect(), px, py, "卸载", p)
+}
+
 // ---- tests ----
 
 test "panel_start app query strips the apps-only marker and trims plain text" {
@@ -759,4 +979,361 @@ test "panel_start pinned suggestions stay within the app list" {
     assert p9.len() == 3 && p9[2] == 2
     let neg = pinned_suggestions(apps, -4)
     assert neg.len() == 0
+}
+
+test "panel_start hit2 ids keep pinned recent search and footer ranges disjoint" {
+    assert ID_NONE == 0
+    let s: i32 = 0
+    while s < tidebar.start_sections.PIN_MAX {
+        let id = ID_PIN_BASE + s
+        assert is_pin_id(id) && pin_slot_of(id) == s
+        assert !is_recent_id(id) && !is_search_id(id)
+        assert id != ID_POWER && id != ID_UNINSTALL
+        assert search_row_of(id, 4) == -1 && recent_slot_of(id) == -1
+        s += 1
+    }
+    assert !is_pin_id(ID_PIN_BASE + tidebar.start_sections.PIN_MAX)
+    s = 0
+    while s < tidebar.start_sections.RECENT_MAX {
+        let id = ID_RECENT_BASE + s
+        assert is_recent_id(id) && recent_slot_of(id) == s
+        assert !is_pin_id(id) && !is_search_id(id) && pin_slot_of(id) == -1
+        s += 1
+    }
+    assert !is_recent_id(ID_RECENT_BASE + tidebar.start_sections.RECENT_MAX)
+    s = 0
+    while s < ROWS {
+        let id = ID_SEARCH_BASE + s
+        assert is_search_id(id) && search_row_of(id, 6) == 6 + s
+        assert !is_pin_id(id) && !is_recent_id(id) && pin_slot_of(id) == -1
+        s += 1
+    }
+    assert !is_search_id(ID_SEARCH_BASE + ROWS)
+    assert ID_PIN_BASE + tidebar.start_sections.PIN_MAX <= ID_RECENT_BASE
+    assert ID_RECENT_BASE + tidebar.start_sections.RECENT_MAX <= ID_SEARCH_BASE
+    assert ID_SEARCH_BASE + ROWS <= ID_POWER && ID_POWER < ID_UNINSTALL
+    assert !is_pin_id(ID_POWER) && !is_recent_id(ID_POWER) && !is_search_id(ID_POWER)
+    assert !is_pin_id(ID_UNINSTALL) && !is_recent_id(ID_UNINSTALL) && !is_search_id(ID_UNINSTALL)
+}
+
+test "panel_start hit2 maps empty query to pinned tile slots" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    apps.push("Notes".clone())
+    apps.push("Paint".clone())
+    apps.push("Zoom".clone())
+    apps.push("微信".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Notes".clone())
+    pinned.push("Calculator".clone())
+    pinned.push("Missing".clone())
+    pinned.push("EDGE".clone())
+    let mru: Vec<str> = Vec.new()
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 100.0
+    let py: f32 = 50.0
+    // pinned_indices = [Notes(2), Calculator(0), Edge(1)] -> slots 0, 1, 2.
+    let i: i32 = 0
+    while i < 3 {
+        let c = tidebar.start_sections.pin_cell_rect(i)
+        let cx = px + c.x + c.w * 0.5
+        let cy = py + c.y + tidebar.start_sections.PIN_ICON_CY
+        assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, cx, cy) == ID_PIN_BASE + i
+        i += 1
+    }
+    // Cell 3 has no pinned app -> miss.
+    let c3 = tidebar.start_sections.pin_cell_rect(3)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + c3.x + c3.w * 0.5, py + c3.y + 20.0) == ID_NONE
+    // Half-open cell bounds: left/top edge hits cell 1, bottom-right edge is still cell 1.
+    let c1 = tidebar.start_sections.pin_cell_rect(1)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, px + c1.x, py + c1.y) == ID_PIN_BASE + 1
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + c1.x + c1.w - 0.01, py + c1.y + c1.h - 0.01) == ID_PIN_BASE + 1
+    // Pinned section header is not a tile.
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + W * 0.5, py + tidebar.start_sections.PIN_HEAD_Y + 4.0) == ID_NONE
+}
+
+test "panel_start hit2 maps recent cells skipping pinned and duplicate keys" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    apps.push("Notes".clone())
+    apps.push("Paint".clone())
+    apps.push("Zoom".clone())
+    apps.push("微信".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Calculator".clone())
+    pinned.push("Edge".clone())
+    let mru: Vec<str> = Vec.new()
+    mru.push("Zoom".clone())
+    mru.push("Edge".clone())
+    mru.push("Zoom".clone())
+    mru.push("Calculator".clone())
+    mru.push("Paint".clone())
+    mru.push("Notes".clone())
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 70.0
+    let py: f32 = 40.0
+    // recent_indices = [Zoom(4), Paint(3), Notes(2)] in slots 0, 1, 2.
+    let r: i32 = 0
+    while r < 3 {
+        let c = tidebar.start_sections.recent_row_rect(r)
+        let cx = px + c.x + c.w * 0.5
+        let cy = py + c.y + c.h * 0.5
+        assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, cx, cy) == ID_RECENT_BASE + r
+        r += 1
+    }
+    let c3 = tidebar.start_sections.recent_row_rect(3)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + c3.x + 10.0, py + c3.y + 10.0) == ID_NONE
+    // Recent header is not a row; the pinned tile above is still a pin id.
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + PAD + 20.0, py + tidebar.start_sections.RECENT_HEAD_Y + 4.0) == ID_NONE
+    let p0 = tidebar.start_sections.pin_cell_rect(0)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + p0.x + p0.w * 0.5, py + p0.y + 20.0) == ID_PIN_BASE
+}
+
+test "panel_start hit2 treats a whitespace query as the home screen" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Edge".clone())
+    let mru: Vec<str> = Vec.new()
+    mru.push("Calculator".clone())
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 20.0
+    let py: f32 = 20.0
+    let p0 = tidebar.start_sections.pin_cell_rect(0)
+    let cx = px + p0.x + p0.w * 0.5
+    let cy = py + p0.y + tidebar.start_sections.PIN_ICON_CY
+    assert start_hit2(px, py, "   ", res, rank, apps, pinned, mru, 0, cx, cy) == ID_PIN_BASE
+    let r0 = tidebar.start_sections.recent_row_rect(0)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + r0.x + 20.0, py + r0.y + 20.0) == ID_RECENT_BASE
+}
+
+test "panel_start hit2 falls back to the result list when a query is non-empty" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Calculator".clone())
+    let mru: Vec<str> = Vec.new()
+    mru.push("Edge".clone())
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    res.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_CALC, title: "4", subtitle: "", value: "4", score: 9 })
+    res.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_QUERY, title: "q", subtitle: "", value: "q", score: 1 })
+    let rank: Vec<i32> = Vec.new()
+    rank.push(1)
+    rank.push(0)
+    // 1 special row + 2 ranked apps = 3 rows.
+    let px: f32 = 90.0
+    let py: f32 = 30.0
+    let y0 = py + row_top(0) + 1.0
+    let y2 = py + row_top(2) + ROW_H * 0.5
+    assert start_hit2(px, py, "calc", res, rank, apps, pinned, mru, 0, px + 100.0, y0) == ID_SEARCH_BASE
+    assert start_hit2(px, py, "calc", res, rank, apps, pinned, mru, 0, px + 100.0, y2) == ID_SEARCH_BASE + 2
+    // Pinned tile coordinates are not hit-mapped while searching; the list row there wins.
+    let p0 = tidebar.start_sections.pin_cell_rect(0)
+    let pin_x = px + p0.x + p0.w * 0.5
+    let pin_y = py + p0.y + 10.0
+    assert start_hit2(px, py, "calc", res, rank, apps, pinned, mru, 0, pin_x, pin_y) == ID_SEARCH_BASE
+    // Header band above LIST_Y and below the last row are misses.
+    assert start_hit2(px, py, "calc", res, rank, apps, pinned, mru, 0,
+                      px + 100.0, py + LIST_Y - 2.0) == ID_NONE
+    assert start_hit2(px, py, "calc", res, rank, apps, pinned, mru, 0,
+                      px + 100.0, py + row_top(4)) == ID_NONE
+}
+
+test "panel_start hit2 search rows respect scroll and skip footer chips" {
+    let apps: Vec<str> = Vec.new()
+    let pinned: Vec<str> = Vec.new()
+    let mru: Vec<str> = Vec.new()
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < 10 {
+        rank.push(i)
+        i += 1
+    }
+    let px: f32 = 10.0
+    let py: f32 = 10.0
+    let y_first = py + row_top(0) + 1.0
+    let y_last = py + row_top(7) + 1.0
+    // scroll = 2 -> visible row 0 is absolute row 2; visible row 7 is absolute row 9.
+    assert start_hit2(px, py, "e", res, rank, apps, pinned, mru, 2, px + 150.0, y_first) == ID_SEARCH_BASE
+    assert start_hit2(px, py, "e", res, rank, apps, pinned, mru, 2, px + 150.0, y_last) == ID_SEARCH_BASE + 7
+    assert search_row_of(ID_SEARCH_BASE, 2) == 2
+    assert search_row_of(ID_SEARCH_BASE + 7, 2) == 9
+    // Oversized scroll clamps to total - ROWS = 2.
+    assert start_hit2(px, py, "e", res, rank, apps, pinned, mru, 99, px + 150.0, y_first) == ID_SEARCH_BASE
+    // Row 8 is outside the 8-row window.
+    assert start_hit2(px, py, "e", res, rank, apps, pinned, mru, 0,
+                      px + 150.0, py + row_top(8) + 1.0) == ID_NONE
+    // Footer chips are not active in search mode.
+    let u = uninstall_chip_rect()
+    assert start_hit2(px, py, "e", res, rank, apps, pinned, mru, 0,
+                      px + u.x + u.w * 0.5, py + u.y + u.h * 0.5) == ID_NONE
+}
+
+test "panel_start hit2 home footer chips map to power and uninstall ids" {
+    let apps: Vec<str> = Vec.new()
+    let pinned: Vec<str> = Vec.new()
+    let mru: Vec<str> = Vec.new()
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 200.0
+    let py: f32 = 100.0
+    let pr = power_chip_rect()
+    let ur = uninstall_chip_rect()
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + pr.x + pr.w * 0.5, py + pr.y + pr.h * 0.5) == ID_POWER
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + ur.x + ur.w * 0.5, py + ur.y + ur.h * 0.5) == ID_UNINSTALL
+    // Left edge of power hits, right edge belongs to the gap; left edge of uninstall hits,
+    // right edge of uninstall (W - PAD) is excluded.
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + pr.x, py + pr.y) == ID_POWER
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + pr.x + pr.w, py + pr.y) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + ur.x, py + ur.y) == ID_UNINSTALL
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + ur.x + ur.w, py + ur.y) == ID_NONE
+    // Left footer keycaps and the lower panel edge are not action chips.
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + PAD + 40.0, py + CHIP_Y + 10.0) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + ur.x + 10.0, py + H) == ID_NONE
+}
+
+test "panel_start hit2 ignores clicks outside the panel and on chrome" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Calculator".clone())
+    let mru: Vec<str> = Vec.new()
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 50.0
+    let py: f32 = 40.0
+    let c0 = tidebar.start_sections.pin_cell_rect(0)
+    let cx = px + c0.x + c0.w * 0.5
+    let cy = py + c0.y + 20.0
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, px - 1.0, cy) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, cx, py - 1.0) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, px + W, cy) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0, cx, py + H) == ID_NONE
+    // Search box, Pinned header, Recent header and footer keycaps are decoration.
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + W * 0.5, py + SEARCH_Y + SEARCH_H * 0.5) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + PAD + 30.0, py + tidebar.start_sections.PIN_HEAD_Y + 5.0) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + PAD + 30.0, py + tidebar.start_sections.RECENT_HEAD_Y + 5.0) == ID_NONE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      px + PAD + 25.0, py + CHIP_Y + CHIP_H * 0.5) == ID_NONE
+}
+
+test "panel_start footer chip geometry stays inside the panel and clears the hints" {
+    let pr = power_chip_rect()
+    let ur = uninstall_chip_rect()
+    assert tidebar.start_sections.rect_inside(pr, W, H)
+    assert tidebar.start_sections.rect_inside(ur, W, H)
+    assert !tidebar.start_sections.rects_overlap(pr, ur)
+    assert pr.x + pr.w + CHIP_GAP == ur.x
+    assert ur.x + ur.w == W - PAD
+    assert pr.y == FOOT_Y && ur.y == FOOT_Y
+    assert FOOT_Y + CHIP_H == H - PAD
+    assert CHIP_W == 44.0 && CHIP_H == 20.0
+    let hints_w = hint_group_w("↑↓", "选择") + HINT_GAP + hint_group_w("Enter", "打开") + HINT_GAP + hint_group_w("Esc", "关闭")
+    let hints_end = PAD + 4.0 + hints_w
+    assert hints_end < pr.x
+}
+
+test "panel_start home layout fits between the search box and the footer" {
+    assert SEARCH_Y + SEARCH_H < tidebar.start_sections.PIN_HEAD_Y
+    assert tidebar.start_sections.PIN_HEAD_Y + tidebar.start_sections.SECTION_HEAD_H <= tidebar.start_sections.PIN_Y
+    let pin_bottom = tidebar.start_sections.PIN_Y + tidebar.start_sections.PIN_CELL_H * 2.0
+    assert pin_bottom < tidebar.start_sections.RECENT_HEAD_Y
+    assert tidebar.start_sections.RECENT_HEAD_Y + tidebar.start_sections.SECTION_HEAD_H <= tidebar.start_sections.RECENT_Y
+    let recent_bottom = tidebar.start_sections.RECENT_Y + tidebar.start_sections.RECENT_ROW_H * 3.0
+    assert recent_bottom < FOOT_Y
+    assert tidebar.start_sections.FOOT_Y == FOOT_Y
+    let i: i32 = 0
+    while i < tidebar.start_sections.PIN_MAX {
+        assert tidebar.start_sections.rect_inside(tidebar.start_sections.pin_cell_rect(i), W, H)
+        i += 1
+    }
+    let r: i32 = 0
+    while r < tidebar.start_sections.RECENT_MAX {
+        let rr = tidebar.start_sections.recent_row_rect(r)
+        assert tidebar.start_sections.rect_inside(rr, W, H)
+        assert rr.y + rr.h <= FOOT_Y
+        r += 1
+    }
+}
+
+test "panel_start hit2 ignores unmatched keys and caps the visible tile slots" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    let pinned: Vec<str> = Vec.new()
+    pinned.push("Ghost".clone())
+    pinned.push("Calculator".clone())
+    let mru: Vec<str> = Vec.new()
+    mru.push("Phantom".clone())
+    mru.push("Calculator".clone())
+    mru.push("Edge".clone())
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    let rank: Vec<i32> = Vec.new()
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    // pinned_indices = [Calculator(0)] -> slot 0 only; slot 1 is empty.
+    let p0 = tidebar.start_sections.pin_cell_rect(0)
+    let p1 = tidebar.start_sections.pin_cell_rect(1)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      p0.x + p0.w * 0.5, p0.y + tidebar.start_sections.PIN_ICON_CY) == ID_PIN_BASE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      p1.x + p1.w * 0.5, p1.y + 20.0) == ID_NONE
+    // recent_indices = [Edge(1)] -> slot 0; slot 1 is empty.
+    let r0 = tidebar.start_sections.recent_row_rect(0)
+    let r1 = tidebar.start_sections.recent_row_rect(1)
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      r0.x + 20.0, r0.y + 20.0) == ID_RECENT_BASE
+    assert start_hit2(px, py, "", res, rank, apps, pinned, mru, 0,
+                      r1.x + 20.0, r1.y + 20.0) == ID_NONE
+}
+
+test "panel_start hit2 maps special and app rows across the visible window" {
+    let apps: Vec<str> = Vec.new()
+    apps.push("Calculator".clone())
+    apps.push("Edge".clone())
+    apps.push("Notes".clone())
+    let pinned: Vec<str> = Vec.new()
+    let mru: Vec<str> = Vec.new()
+    let res: Vec<tidebar.search.SearchResult> = Vec.new()
+    res.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_CALC, title: "2+2", subtitle: "", value: "4", score: 9 })
+    res.push(tidebar.search.SearchResult { kind: tidebar.search.KIND_URL, title: "edge", subtitle: "", value: "https://example.com", score: 8 })
+    let rank: Vec<i32> = Vec.new()
+    rank.push(0)
+    rank.push(1)
+    rank.push(2)
+    // 2 special rows + 3 app rows = 5 rows.
+    let px: f32 = 33.0
+    let py: f32 = 77.0
+    assert start_hit2(px, py, "edge", res, rank, apps, pinned, mru, 0,
+                      px + 120.0, py + row_top(1) + 3.0) == ID_SEARCH_BASE + 1
+    assert start_hit2(px, py, "edge", res, rank, apps, pinned, mru, 0,
+                      px + 120.0, py + row_top(4) + 3.0) == ID_SEARCH_BASE + 4
+    assert start_hit2(px, py, "edge", res, rank, apps, pinned, mru, 0,
+                      px + 120.0, py + row_top(5) + 3.0) == ID_NONE
 }
