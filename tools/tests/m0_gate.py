@@ -7,6 +7,9 @@
    end-task confirm, properties sheet, launch bounce, HSHELL_FLASH amber highlight).
 1c. Runs tools/verify-a06.py (A-06 preview quick-arrange toolbar: cascade/side/grid/quadrant on
    five windows, drag-out follows and drops, Esc restores the pre-drag rectangle).
+1d. Runs tools/verify-a05-overflow.py (A-05 overflow island: 16 groups fold into 14 visible slots
+   plus the "»" island, popup activates folded windows, hosts the full app menu and collapses
+   when the last folded app is hidden).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -218,6 +221,19 @@ def main() -> int:
     record_run("tools/verify-a06.py", a06_rc, "M0", "docs/verify/m0/verify-a06.log")
     record("verify_a06_regression", a06_rc == 0, f"exit={a06_rc}")
 
+    # 1d. verify-a05-overflow.py
+    a05_rc, a05_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-a05-overflow.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        a05_rc = p.returncode
+        a05_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        a05_log = repr(exc)
+    (VERIFY_DIR / "verify-a05-overflow.log").write_text(a05_log, encoding="utf-8")
+    record_run("tools/verify-a05-overflow.py", a05_rc, "M0", "docs/verify/m0/verify-a05-overflow.log")
+    record("verify_a05_overflow_regression", a05_rc == 0, f"exit={a05_rc}")
+
     # 2. License check
     try:
         lp = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "check-license.py")],
@@ -245,7 +261,9 @@ def main() -> int:
         time.sleep(0.2)
         p1 = subprocess.Popen([exe], cwd=ROOT_STR)
         hwnd1 = 0
-        for _ in range(100):
+        for _ in range(400):
+            if p1.poll() is not None:
+                break
             hwnd1 = u32.FindWindowW("TidebarGlassWnd", "Tidebar")
             if hwnd1 and u32.IsWindow(hwnd1):
                 break

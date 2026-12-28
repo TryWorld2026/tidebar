@@ -17,8 +17,8 @@
 #include <cstdint>
 #include <string>
 
-constexpr int TB_MAX_GROUPS = 14;
-constexpr int TB_MAX_SURFACES = 8;
+constexpr int TB_MAX_GROUPS = 32;
+constexpr int TB_MAX_SURFACES = 10;
 constexpr int TB_WP_W = 48;
 constexpr int TB_WP_H = 27;
 
@@ -74,6 +74,8 @@ int window_count(int index);
 HWND window_hwnd(int index, int wi);
 int window_action(int index, int wi, int act);
 std::wstring window_title(int index, int wi);
+// A-05 overflow island: human-readable label for any group (exe basename, AUMID or window title).
+std::wstring group_label(int index);
 // A-06 quick window arrangements: mode 0 cascade, 1 side-by-side, 2 grid, 3 quadrants.
 int arrange(int index, int mode);
 // A-06 drag-out: move one group window with the cursor; cancel restores the original rect.

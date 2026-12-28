@@ -224,7 +224,7 @@ CompositionColorBrush g_transparentBrush{nullptr};
 CompositionColorBrush g_solidBrush{nullptr};
 CompositionSurfaceBrush g_wpBrush{nullptr};
 SpriteVisual g_shadowVis[TB_MAX_SURFACES]{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 ID3D11Device* g_d3d = nullptr;
 IDXGIDevice* g_dxgi = nullptr;
@@ -1562,6 +1562,18 @@ __declspec(dllexport) int32_t tb_group_move(int32_t from, int32_t to) {
 
 // ---- hover preview (A-06) ----
 __declspec(dllexport) int32_t tb_prev_count(int32_t group) { return tbenum::window_count(group); }
+
+// A-05 overflow island: label of any enumerated group (index into the full group list).
+__declspec(dllexport) void tb_group_label(int32_t group, float x, float y, float w, float h,
+                                          float size, uint32_t argb, int32_t align, int32_t weight) {
+    std::wstring t = tbenum::group_label(group);
+    if (t.empty()) return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), nullptr, 0, nullptr, nullptr);
+    if (need <= 0 || need > 1024) return;
+    char buf[1025]{};
+    WideCharToMultiByte(CP_UTF8, 0, t.c_str(), static_cast<int>(t.size()), buf, need, nullptr, nullptr);
+    tbcontent::draw_text_utf8(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(need), x, y, w, h, size, argb, align, weight);
+}
 
 __declspec(dllexport) int32_t tb_prev_action(int32_t group, int32_t wi, int32_t act) {
     int r = tbenum::window_action(group, wi, act);

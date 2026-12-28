@@ -1319,6 +1319,48 @@ std::wstring window_title(int index, int wi) {
     return g.key;
 }
 
+// A-05 overflow island: short readable label per group (exe basename, else AUMID tail,
+// else the first window title / key fallback).
+static size_t gl_find_last_of_pair(const std::wstring& s, wchar_t a, wchar_t b) {
+    for (size_t i = s.size(); i > 0; --i) {
+        wchar_t c = s[i - 1];
+        if (c == a || c == b) return i - 1;
+    }
+    return std::wstring::npos;
+}
+
+static size_t gl_find_char(const std::wstring& s, wchar_t ch) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == ch) return i;
+    }
+    return std::wstring::npos;
+}
+
+std::wstring group_label(int index) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return L"";
+    const Group& g = g_groups[index];
+    if (!g.exe.empty()) {
+        size_t slash = gl_find_last_of_pair(g.exe, L'\\', L'/');
+        std::wstring base = slash == std::wstring::npos ? g.exe : g.exe.substr(slash + 1);
+        size_t dot = gl_find_last_of_pair(base, L'.', L'.');
+        if (dot != std::wstring::npos && dot > 0) base = base.substr(0, dot);
+        if (!base.empty()) return base;
+    }
+    if (!g.aumid.empty()) {
+        std::wstring a = g.aumid;
+        size_t bang = gl_find_char(a, L'!');
+        if (bang != std::wstring::npos && bang > 0) return a.substr(0, bang);
+        size_t us = gl_find_char(a, L'_');
+        if (us != std::wstring::npos && us > 0) return a.substr(0, us);
+        size_t dot = gl_find_last_of_pair(a, L'.', L'.');
+        if (dot != std::wstring::npos && dot + 1 < a.size()) return a.substr(dot + 1);
+        return a;
+    }
+    std::wstring t = window_title(index, 0);
+    if (!t.empty()) return t;
+    return g.key;
+}
+
 } // namespace tbenum
 
 int tb_enum_middle_click(int index) {
