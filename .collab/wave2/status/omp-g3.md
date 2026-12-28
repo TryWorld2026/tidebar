@@ -1,29 +1,21 @@
-# G3 — 面板开/合弹簧 + Bar 岛 hover 抬升 (omp)
+# G3 面板弹簧 + 岛悬停抬升 — omp（子工作树 g3-panel-spring）
 
-工作树：`C:/Users/18225/orca/workspaces/Tidebar/g3-panel-spring`，分支 `TryWorld2026/g3-panel-spring`，基线 `37268a0`。
+状态：实现完成，正在跑第 2 轮稳定性复测与收尾提交。
 
-## 计划
-1. layout.blood：新增纯函数 `panel_grow_frame`（动画中面板几何，最终与 `panel_frame` 完全一致）+ `island_lift` / `lift_target`（岛 hover 抬升几何与目标）+ 单测。
-2. comp_host.cpp：`tb_set_surface_bounds`（动画期间面板内容仍按最终矩形映射到 surface 11，由圆角几何裁剪逐帧露出）；surface 11 atlas 按最终内容范围分配；`surface_at` 对 surface 11 优先使用 bounds。
-3. main.blood：
-   - 面板：`pan_vis/pan_pw/pan_ph/pan_aw/pan_ah`；打开/切换/关闭由 `step_zeta` + motion feel 驱动；reduced/--no-anim 直达；关闭时先收回再隐藏；`panel_id` 输入语义不变，绘制使用 `pan_vis`。
-   - 岛抬升：apps/clock/desk/sys 四个 `lift_*` 弹簧（step_zeta + cur_period/cur_zeta；reduced 直达），surface 几何 `island_lift`，draw_frame 内容按中心位移同步抬升。
-4. bridge.blood：声明 `set_surface_bounds`。
-5. tools/verify-panel-motion.py：实机采样窗口 rect + 截图证明打开中间态/收敛/关闭收回/--no-anim 直达/岛抬升。
-6. 回归：blood check/test/build、verify-panels、verify-taskbar、verify-motion、verify-a06 等。
+## 计划与关键决定（摘要）
+- 面板：在 Blood 侧用 `pan_aw/pan_ah` 两个尺寸弹簧驱动 `layout.panel_grow_frame`（最终几何精确等于 `panel_frame`）；内容始终按最终 `pf_vis.rect` 画，借助新 host API `tb_set_surface_bounds` 把最终矩形内的绘制命令映射到 surface 11，由圆角 body clip 逐帧露出；`pan_vis` 控制绘制、`panel_id` 控制输入（收回期间不响应面板操作）。
+- 面板参数：打开 period=cur_period、zeta=max(cur_zeta,0.76)（Springy 轻过冲 ~2%，Calm/reduced 不过冲）；关闭 period*0.78、zeta≥0.92，aw/ah≤0.6 DIP 隐藏；收敛 snap 精确目标；`--no-anim`/reduced 直接到位。
+- 岛 lift：apps/clock/desk/sys 四个弹簧（`cur_period*0.9`、`cur_zeta`），`lift_target` 按指针距离 56 DIP 衰减；胶囊抬 2.5 DIP、高 +3.5、宽 +2，内容同步整体上移。为避免每帧 SetWindowRgn 合成鼠标消息导致 desk 点击被误判为拖拽（曾复现掉点击、拖动 bar），lift 动画帧使用 `set_surface_lift`（不改 region、不触发 D2D 重绘，atlas 随玻璃整体移动），settle/snap 时一次 `request_region()`。
 
-## 设计要点 / 假设
-- 窗口 rect 跟面板弹簧同步变化（锚点=bar 内边缘：底部停靠面板上边缘固定于 window y=pady、窗口向上长；顶部停靠 bar 固定、窗口向下长），最终几何逐位等于 `panel_frame`（`pan_aw=pan_pw, pan_ah=pan_ph` 时同一公式）。
-- 命中/输入（`panel_frame`/`panel_hit`）始终用最终矩形；动画中间帧的绘制内容也始终画在最终坐标，靠 surface 11 的圆角裁剪 + 窗口 region 逐步露出。
-- 与 Smooth 相同：尚未长出来的区域不属于窗口（点击穿透到后方可见内容），已露出部分点击坐标与最终几何一致；关闭收回期间 `panel_id=0` 不响应面板操作。
-- 岛抬升：抬起 2.5 DIP、总高 +3.5 DIP、宽 +2.0 DIP，内容上移 0.75 DIP（保持居中对齐），悬停时 springy 有阻尼回弹；reduced 直达。区域仍在 pady=30 DIP 窗口预算内。
+## 遇到的坑
+1. quick 面板每次 draw 做硬件查询 ~60-90ms → quick 动画 ~11fps；同管线 home 16ms 帧正常。非 G3 代码可修（所有权限制），已在契约与报告写明，verify 脚本对 quick 按几何断言、时长断言放在 home。
+2. `tb_set_window` 原每帧 `rebuild_all_surfaces()` 多余（place_windows 已更新尺寸），已去掉。
+3. lift 每帧改 region 的合成鼠标消息导致 body drag 误判 → 改为 `set_surface_lift` + settle 一次性 region。
+4. verify 脚本的 ImageGrab 单次约 400-500ms，30/90/180/450ms 截图改为每个时刻独立一次打开采集，文件以名义时刻命名、日志记录实际采集时刻。
 
-## 里程碑
-- [x] 读取协作板/契约/文档/代码
-- [ ] layout.blood + 单测
-- [ ] comp_host.cpp + bridge.blood
-- [ ] main.blood 接线
-- [ ] blood check / test / build
-- [ ] verify-panel-motion.py + 截图
-- [ ] 回归 verify-panels / verify-taskbar / ...
-- [ ] 契约「实现契约」+ commit + worker_done
+## 测试数字
+- `blood check`: ok；`blood test`: 348/348 passed（基线 345 + 3 个新 layout test）；`blood build`: ok。
+- 第 1 轮：`verify-taskbar.py` 14/14（idle CPU 通过），`verify-panels.py` 37/37，`verify-panel-motion.py` 49/49。
+- 第 2 轮：进行中（稍后更新）。
+- `verify-motion.py` 31/31、`verify-a06.py` 22/22；`verify-x02.py` 在 region 修复前偶发 desk 点击丢失误拖（详见契约 §4/§2），修复后第 2 轮补测中。
+- `verify-taskbar` 空闲 CPU：曾有一次 0.062s/3s（阈值 0.05），独立 A/B 稳态 ours/base 均 ~0.0156s/s（sum 0.047），第 1 轮实跑通过（协调者确认属环境抖动）。
