@@ -1,0 +1,945 @@
+namespace tidebar.ics_local
+
+// PRD-ID: C-07 (literal acceptance gap)
+// Local writable calendar serialization + multi-source merge:
+//   * RFC 5545 TEXT escaping (\, \; \\ and newline -> \n);
+//   * RFC 5545 line folding: every physical line <= 75 UTF-8 octets, split only on code
+//     point boundaries, continuation = CRLF + single space (calendar.unfold restores it);
+//   * VEVENT/VCALENDAR generation for quick-add events (timed floating local DATE-TIME
+//     without Z, or all-day VALUE=DATE; DTEND rolls into the next civil day past midnight);
+//   * append into the writable local file `Tidebar-local.ics` (never touches external
+//     subscription texts); existing VEVENTs / properties are preserved verbatim;
+//   * multi-source merge: local text first, then each read-only external text, parsed with
+//     tidebar.calendar.parse_ics and expanded with tidebar.calendar.expand.
+//
+// Everything here is pure Blood (no FFI, no filesystem): main.blood reads/writes
+// %APPDATA%\Tidebar\Tidebar-local.ics with std.sys.Fs + Win.write_atomic, and passes the
+// texts into these helpers. Every serializer output is round-trip tested against the real
+// tidebar.calendar.parse_ics / expand.
+
+pub const LOCAL_FILE_NAME: str = "Tidebar-local.ics"
+pub const PRODID: str = "-//Tidebar//Local//CN"
+pub const MAX_LINE_BYTES: u64 = 75
+pub const CRLF: str = "\r\n"
+
+// ---------- small string helpers ----------
+
+priv fn slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || b > s.len() { return "" }
+    let out = std.text.Builder.with_capacity(b - a)
+    out.push_str_range(s, a, b - a)
+    out.finish()
+}
+
+priv fn num_str(v: i32) -> str {
+    let s = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+priv fn pad2(v: i32) -> str {
+    if v < 0 { return "00" }
+    if v < 10 { return "0${num_str(v)}" }
+    num_str(v)
+}
+
+priv fn pad4(v: i32) -> str {
+    if v <= 0 { return "0000" }
+    if v < 10 { return "000${num_str(v)}" }
+    if v < 100 { return "00${num_str(v)}" }
+    if v < 1000 { return "0${num_str(v)}" }
+    num_str(v)
+}
+
+priv fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn last_index_ci(hay: str, needle_upper: str) -> i64 {
+    let n = hay.len()
+    let m = needle_upper.len()
+    if m == 0 || n < m { return -1 }
+    let upper = std.text.ascii_upper_str(hay)
+    let i: i64 = (n - m).to_i64()
+    while i >= 0 {
+        let iu = i.to_u64()
+        let ok = true
+        let j: u64 = 0
+        while j < m {
+            if std.text.byte(upper, iu + j) != std.text.byte(needle_upper, j) { ok = false }
+            j += 1
+        }
+        if ok { return i }
+        i -= 1
+    }
+    -1
+}
+
+priv fn count_sub(s: str, needle: str) -> i32 {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || n < m { return 0 }
+    let c: i32 = 0
+    let i: u64 = 0
+    while i + m <= n {
+        let ok = true
+        let j: u64 = 0
+        while j < m {
+            if std.text.byte(s, i + j) != std.text.byte(needle, j) { ok = false }
+            j += 1
+        }
+        if ok {
+            c += 1
+            i += m
+        } else {
+            i += 1
+        }
+    }
+    c
+}
+
+// ---------- RFC 5545 text escaping ----------
+
+// Escape a TEXT value for SUMMARY/LOCATION/DESCRIPTION/UID: backslash -> \\, ';' -> \;,
+// ',' -> \,, newline (LF, CR or CRLF) -> \n. Unescaped by calendar.unescape().
+pub fn escape_text(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let b = std.text.Builder.with_capacity(s.len() + 8)
+    let prev_cr = false
+    for ch in std.text.chars(s) {
+        let c = ch.to_i32()
+        if c == 13 {
+            b.push_scalar(92u32)
+            b.push_scalar(110u32) // \n
+            prev_cr = true
+        } else if c == 10 {
+            if !prev_cr {
+                b.push_scalar(92u32)
+                b.push_scalar(110u32) // \n
+            }
+            prev_cr = false
+        } else {
+            prev_cr = false
+            if c == 92 {
+                b.push_scalar(92u32)
+                b.push_scalar(92u32)
+            } else if c == 59 {
+                b.push_scalar(92u32)
+                b.push_scalar(59u32)
+            } else if c == 44 {
+                b.push_scalar(92u32)
+                b.push_scalar(44u32)
+            } else {
+                b.push_scalar(ch)
+            }
+        }
+    }
+    b.finish()
+}
+
+// ---------- RFC 5545 line folding ----------
+
+// Fold one content line so every physical line is <= 75 UTF-8 octets. Cuts only on UTF-8
+// code point boundaries (never inside a multi-byte character); continuations are CRLF + a
+// single space, which calendar.unfold() strips back to the exact original line.
+pub fn fold_line(line: str) -> str {
+    let n = line.len()
+    if n <= MAX_LINE_BYTES { return line.clone() }
+    let out = ""
+    let pos: u64 = 0
+    let first = true
+    while pos < n {
+        // continuation lines carry a leading fold space, so their payload is 74 bytes
+        let cap: u64 = if first { MAX_LINE_BYTES } else { MAX_LINE_BYTES - 1 }
+        let cut: u64 = pos + cap
+        if cut < n {
+            // back up while the cut lands on a UTF-8 continuation byte (10xxxxxx)
+            while cut > pos && (std.text.byte(line, cut).to_i32() & 192) == 128 {
+                cut -= 1
+            }
+            if cut <= pos { cut = pos + cap }
+        } else {
+            cut = n
+        }
+        if !first { out.push("\r\n ") }
+        out.push(slice(line, pos, cut))
+        first = false
+        pos = cut
+    }
+    out
+}
+
+// ---------- civil / date-time formatting ----------
+
+// Basic DATE value yyyyMMdd for a day number (days since 1970-01-01).
+pub fn basic_date(day: i32) -> str {
+    let c = tidebar.calendar.civil_from_days(day)
+    "${pad4(c.year)}${pad2(c.month)}${pad2(c.day)}"
+}
+
+// Basic local DATE-TIME value yyyyMMddTHHmmss (floating local time, no trailing Z; the
+// parser ignores seconds and any zone suffix and treats it as local wall-clock time).
+pub fn basic_datetime(day: i32, minute: i32) -> str {
+    let m = clamp_i(minute, 0, 1439)
+    "${basic_date(day)}T${pad2(m / 60)}${pad2(m % 60)}00"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+// Basic UTC DATE-TIME value yyyyMMddTHHmmssZ for DTSTAMP from Unix seconds.
+pub fn utc_stamp(unix_sec: i64) -> str {
+    let days = floor_div(unix_sec, 86400)
+    let rem = unix_sec - days * 86400
+    let d = days.to_i32()
+    let hh = (rem / 3600).to_i32()
+    let mm = ((rem % 3600) / 60).to_i32()
+    let ss = (rem % 60).to_i32()
+    "${basic_date(d)}T${pad2(hh)}${pad2(mm)}${pad2(ss)}Z"
+}
+
+// ---------- VEVENT / VCALENDAR ----------
+
+fn line(name: str, value: str) -> str {
+    return fold_line("${name}:${value}")
+}
+
+// Generate a complete VEVENT block ending with CRLF.
+//   all_day  -> DTSTART;VALUE=DATE / DTEND;VALUE=DATE (span max(1 day, dur_min rounded up))
+//   timed    -> floating local DTSTART/DTEND; start_min clamped 0..1439; end rolls into the
+//               next civil day when start_min + dur_min >= 1440 (DTEND time = end % 1440);
+//               dur_min < 0 behaves as 0.
+pub fn make_vevent(uid: str, summary: str, day: i32, start_min: i32, dur_min: i32,
+                   all_day: bool, now_unix: i64) -> str {
+    let out = "BEGIN:VEVENT\r\n"
+    out.push(line("UID", escape_text(uid)))
+    out.push("\r\n")
+    out.push(line("DTSTAMP", utc_stamp(now_unix)))
+    out.push("\r\n")
+    if all_day {
+        let d = if dur_min <= 0 { 1 } else { (dur_min + 1439) / 1440 }
+        let span = if d < 1 { 1 } else { d }
+        out.push("DTSTART;VALUE=DATE:")
+        out.push(basic_date(day))
+        out.push("\r\nDTEND;VALUE=DATE:")
+        out.push(basic_date(day + span))
+        out.push("\r\n")
+    } else {
+        let sm = clamp_i(start_min, 0, 1439)
+        let dur = if dur_min < 0 { 0 } else { dur_min }
+        let end_abs = sm + dur
+        let end_day = day + end_abs / 1440
+        let end_min = end_abs % 1440
+        out.push(line("DTSTART", basic_datetime(day, sm)))
+        out.push("\r\n")
+        out.push(line("DTEND", basic_datetime(end_day, end_min)))
+        out.push("\r\n")
+    }
+    out.push(line("SUMMARY", escape_text(summary)))
+    out.push("\r\nEND:VEVENT\r\n")
+    out
+}
+
+// Wrap a VEVENT body (or several) into a complete VCALENDAR document with CRLF endings.
+pub fn wrap_calendar(body: str) -> str {
+    let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:${PRODID}\r\nCALSCALE:GREGORIAN\r\n"
+    out.push(body)
+    out.push("END:VCALENDAR\r\n")
+    out
+}
+
+// Append `vevent` to the writable local calendar text:
+//   * no BEGIN:VCALENDAR (empty or plain text) -> wrap into a fresh calendar;
+//   * otherwise insert just before the LAST END:VCALENDAR (case-insensitive), leaving every
+//     existing event and property byte-for-byte intact;
+//   * calendar with BEGIN but no END:VCALENDAR -> append the new event and close it.
+pub fn append_vevent(existing_ics: str, vevent: str) -> str {
+    if existing_ics.len() == 0 { return wrap_calendar(vevent) }
+    let upper = std.text.ascii_upper_str(existing_ics)
+    if !std.text.contains(upper, "BEGIN:VCALENDAR") {
+        return wrap_calendar(vevent)
+    }
+    let at = last_index_ci(existing_ics, "END:VCALENDAR")
+    let out = ""
+    if at < 0 {
+        // Malformed calendar missing its closing line: append the event and close it.
+        out.push(existing_ics)
+        if existing_ics.len() > 0 {
+            let lastb = std.text.byte(existing_ics, existing_ics.len() - 1)
+            if lastb != 10 && lastb != 13 { out.push("\r\n") }
+        }
+        out.push(vevent)
+        if vevent.len() == 0 || std.text.byte(vevent, vevent.len() - 1) != 10 { out.push("\r\n") }
+        out.push("END:VCALENDAR\r\n")
+        return out
+    }
+    let atu = at.to_u64()
+    out.push(slice(existing_ics, 0, atu))
+    if atu > 0 {
+        let prevb = std.text.byte(existing_ics, atu - 1)
+        if prevb != 10 && prevb != 13 { out.push("\r\n") }
+    }
+    out.push(vevent)
+    if vevent.len() == 0 || std.text.byte(vevent, vevent.len() - 1) != 10 { out.push("\r\n") }
+    out.push(slice(existing_ics, atu, existing_ics.len()))
+    out
+}
+
+// Generate a unique-enough UID for the event being appended: contains now_unix, day,
+// start_min and the number of events already in the local calendar.
+pub fn new_uid(day: i32, start_min: i32, now_unix: i64, existing_count: i32) -> str {
+    "tidebar-local-${num_str(now_unix.to_i32())}-${num_str(day)}-${num_str(start_min)}-${num_str(existing_count)}@tidebar.local"
+}
+
+// Build the complete new text for `Tidebar-local.ics` after adding one quick-add event.
+pub fn build_local_with_new(existing_ics: str, summary: str, day: i32, start_min: i32,
+                            dur_min: i32, all_day: bool, now_unix: i64) -> str {
+    let prev = tidebar.calendar.parse_ics(existing_ics).len().to_i32()
+    let uid = new_uid(day, start_min, now_unix, prev)
+    let ev = make_vevent(uid, summary, day, start_min, dur_min, all_day, now_unix)
+    append_vevent(existing_ics, ev)
+}
+
+// ---------- multi-source merge + expansion ----------
+
+// Parse the writable local text first, then each read-only external text, and merge the
+// events into one Vec (order: local events, then external sources in order).
+pub fn events_from_sources(local_text: str, external_texts: Vec<str>) -> Vec<tidebar.calendar.Event> {
+    let out: Vec<tidebar.calendar.Event> = Vec.new()
+    let local = tidebar.calendar.parse_ics(local_text)
+    let i: u64 = 0
+    while i < local.len() {
+        out.push(tidebar.calendar.Event {
+            uid: local[i].uid.clone(),
+            summary: local[i].summary.clone(),
+            location: local[i].location.clone(),
+            description: local[i].description.clone(),
+            start_day: local[i].start_day,
+            start_min: local[i].start_min,
+            dur_min: local[i].dur_min,
+            all_day: local[i].all_day,
+            has_rrule: local[i].has_rrule,
+            rrule: local[i].rrule,
+        })
+        i += 1
+    }
+    let k: u64 = 0
+    while k < external_texts.len() {
+        let evs = tidebar.calendar.parse_ics(external_texts[k])
+        let j: u64 = 0
+        while j < evs.len() {
+            out.push(tidebar.calendar.Event {
+                uid: evs[j].uid.clone(),
+                summary: evs[j].summary.clone(),
+                location: evs[j].location.clone(),
+                description: evs[j].description.clone(),
+                start_day: evs[j].start_day,
+                start_min: evs[j].start_min,
+                dur_min: evs[j].dur_min,
+                all_day: evs[j].all_day,
+                has_rrule: evs[j].has_rrule,
+                rrule: evs[j].rrule,
+            })
+            j += 1
+        }
+        k += 1
+    }
+    out
+}
+
+// Merge local + external calendar texts and expand occurrences overlapping [start_day,
+// start_day + days).
+pub fn expand_sources(local_text: str, external_texts: Vec<str>, start_day: i32,
+                      days: i32) -> Vec<tidebar.calendar.Occ> {
+    let evs = events_from_sources(local_text, external_texts)
+    tidebar.calendar.expand(evs, start_day, days)
+}
+
+// ---------- tests ----------
+
+fn copy_event(e: tidebar.calendar.Event) -> tidebar.calendar.Event {
+    tidebar.calendar.Event {
+        uid: e.uid.clone(),
+        summary: e.summary.clone(),
+        location: e.location.clone(),
+        description: e.description.clone(),
+        start_day: e.start_day,
+        start_min: e.start_min,
+        dur_min: e.dur_min,
+        all_day: e.all_day,
+        has_rrule: e.has_rrule,
+        rrule: e.rrule,
+    }
+}
+
+fn expect_one(text: str) -> tidebar.calendar.Event {
+    let evs = tidebar.calendar.parse_ics(text)
+    assert evs.len() == 1
+    return copy_event(evs[0])
+}
+
+test "ics_local escape_text escapes backslash semicolon comma and newlines" {
+    assert escape_text("") == ""
+    assert escape_text("plain") == "plain"
+    assert escape_text("a,b") == "a\\,b"
+    assert escape_text("a;b") == "a\\;b"
+    assert escape_text("a\\b") == "a\\\\b"
+    assert escape_text("line1\nline2") == "line1\\nline2"
+    assert escape_text("line1\r\nline2") == "line1\\nline2"
+    assert escape_text("line1\rline2") == "line1\\nline2"
+    assert escape_text("a\\,b;c\nd") == "a\\\\\\,b\\;c\\nd"
+    assert escape_text("看牙医, 明天; 下午3点\n备注") == "看牙医\\, 明天\\; 下午3点\\n备注"
+}
+
+test "ics_local escape_text round-trips through calendar.unescape" {
+    let samples: Vec<str> = Vec.new()
+    samples.push("")
+    samples.push("plain ascii")
+    samples.push("comma, semicolon; backslash\\ end")
+    samples.push("第一行\n第二行\n第三行")
+    samples.push("看牙医，明天下午 3 点；带伞")
+    samples.push("mixed\\n literal backslash n")
+    samples.push("emoji 😀 and ñ and 中文")
+    let i: u64 = 0
+    while i < samples.len() {
+        let s = samples[i]
+        let esc = escape_text(s)
+        assert tidebar.calendar.unescape(esc) == s
+        i += 1
+    }
+}
+
+test "ics_local fold_line leaves short lines untouched" {
+    assert fold_line("") == ""
+    assert fold_line("SUMMARY:short") == "SUMMARY:short"
+    assert fold_line("x") == "x"
+    // exactly 75 bytes stays on one line (no fold marker)
+    let exact = ""
+    let i: i32 = 0
+    while i < 75 {
+        exact.push("a")
+        i += 1
+    }
+    assert exact.len() == 75
+    assert fold_line(exact) == exact
+    assert fold_line("中中中") == "中中中"
+}
+
+test "ics_local fold_line keeps every physical line within 75 UTF-8 bytes" {
+    let long = ""
+    let i: i32 = 0
+    while i < 120 {
+        long.push("a")
+        i += 1
+    }
+    let folded = fold_line(long)
+    let parts = std.text.split(folded, "\r\n")
+    assert parts.len() >= 2
+    let j: u64 = 0
+    while j < parts.len() {
+        assert parts[j].len() <= 75
+        if j > 0 { assert std.text.starts_with(parts[j], " ") }
+        else { assert !std.text.starts_with(parts[j], " ") }
+        j += 1
+    }
+    // ASCII roundtrip
+    assert tidebar.calendar.unfold(folded) == long
+}
+
+test "ics_local fold_line splits Chinese only on code point boundaries" {
+    // 40 CJK chars = 120 UTF-8 bytes -> must split into 3 physical lines without corrupting
+    let cjk = ""
+    let i: i32 = 0
+    while i < 40 {
+        cjk.push("看")
+        i += 1
+    }
+    assert cjk.len() == 120
+    let folded = fold_line(cjk)
+    assert std.text.contains(folded, "\r\n ")
+    let parts = std.text.split(folded, "\r\n")
+    let j: u64 = 0
+    while j < parts.len() {
+        assert parts[j].len() <= 75
+        // every chunk is a whole number of 3-byte scalars (continuation includes the 1-byte space)
+        let plen = if j == 0 { parts[j].len() } else { parts[j].len() - 1 }
+        assert plen % 3 == 0
+        j += 1
+    }
+    // exact roundtrip
+    assert tidebar.calendar.unfold(folded) == cjk
+}
+
+test "ics_local fold_line unfolds back to the identical line for mixed text" {
+    let samples: Vec<str> = Vec.new()
+    samples.push("第一行中文很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长")
+    samples.push("a, b; c\\d 中文 mixed long text that keeps going beyond seventy five bytes for sure")
+    samples.push("  leading and trailing spaces stay except parse trim  ")
+    let i: u64 = 0
+    while i < samples.len() {
+        let s = samples[i]
+        let f = fold_line(s)
+        assert tidebar.calendar.unfold(f) == s
+        let parts = std.text.split(f, "\r\n")
+        let j: u64 = 0
+        while j < parts.len() {
+            assert parts[j].len() <= 75
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "ics_local wrap_calendar writes the RFC 5545 skeleton" {
+    let ev = make_vevent("u1", "看牙医", 20700, 900, 60, false, 1798500000)
+    let cal = wrap_calendar(ev)
+    assert std.text.starts_with(cal, "BEGIN:VCALENDAR\r\n")
+    assert std.text.contains(cal, "VERSION:2.0\r\n")
+    assert std.text.contains(cal, "PRODID:-//Tidebar//Local//CN\r\n")
+    assert std.text.contains(cal, "CALSCALE:GREGORIAN\r\n")
+    assert std.text.ends_with(cal, "END:VCALENDAR\r\n")
+    assert std.text.contains(cal, "BEGIN:VEVENT\r\n")
+    assert std.text.contains(cal, "END:VEVENT\r\n")
+    // only CRLF line endings, no bare LF inside
+    let lf = count_sub(cal, "\n")
+    let crlf = count_sub(cal, "\r\n")
+    assert lf == crlf
+}
+
+test "ics_local basic_date and basic_datetime format yyyyMMdd values" {
+    assert basic_date(0) == "19700101"
+    assert basic_date(tidebar.calendar.days_from_civil(2026, 12, 30)) == "20261230"
+    assert basic_date(tidebar.calendar.days_from_civil(2026, 3, 5)) == "20260305"
+    let d = tidebar.calendar.days_from_civil(2026, 12, 30)
+    assert basic_datetime(d, 0) == "20261230T000000"
+    assert basic_datetime(d, 9 * 60 + 5) == "20261230T090500"
+    assert basic_datetime(d, 23 * 60 + 59) == "20261230T235900"
+    assert basic_datetime(d, -10) == "20261230T000000"
+    assert basic_datetime(d, 5000) == "20261230T235900"
+}
+
+test "ics_local utc_stamp converts unix seconds to basic UTC" {
+    assert utc_stamp(0) == "19700101T000000Z"
+    assert utc_stamp(1798500000) == "20261228T232000Z"
+    assert utc_stamp(86400 + 3600 + 61) == "19700102T010101Z"
+    assert utc_stamp(-1) == "19691231T235959Z"
+}
+
+test "ics_local make_vevent timed event parses back losslessly" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev_text = make_vevent("uid-timed-1", "看牙医", day, 15 * 60, 60, false, 1798500000)
+    assert std.text.starts_with(ev_text, "BEGIN:VEVENT\r\n")
+    assert std.text.ends_with(ev_text, "END:VEVENT\r\n")
+    assert !std.text.contains(ev_text, "VALUE=DATE")
+    let ev = expect_one(wrap_calendar(ev_text))
+    assert ev.uid == "uid-timed-1"
+    assert ev.summary == "看牙医"
+    assert ev.start_day == day
+    assert ev.start_min == 900
+    assert ev.dur_min == 60
+    assert ev.all_day == false
+    assert !ev.has_rrule
+    assert ev.location == "" && ev.description == ""
+}
+
+test "ics_local make_vevent all-day event uses VALUE=DATE and round-trips" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev_text = make_vevent("uid-ad-1", "元旦假期", day, 0, 1440, true, 1798500000)
+    assert std.text.contains(ev_text, "DTSTART;VALUE=DATE:20261230\r\n")
+    assert std.text.contains(ev_text, "DTEND;VALUE=DATE:20261231\r\n")
+    let ev = expect_one(wrap_calendar(ev_text))
+    assert ev.uid == "uid-ad-1"
+    assert ev.summary == "元旦假期"
+    assert ev.start_day == day
+    assert ev.start_min == 0
+    assert ev.all_day == true
+    assert ev.dur_min == 1440
+    // all-day with dur 0 still spans one whole day
+    let ev2 = expect_one(wrap_calendar(make_vevent("uid-ad-2", "休息", day, 0, 0, true, 1798500000)))
+    assert ev2.all_day && ev2.dur_min == 1440
+    // multi-day all-day hint (dur 2880 -> 2 days)
+    let ev3 = expect_one(wrap_calendar(make_vevent("uid-ad-3", "出差", day, 0, 2880, true, 1798500000)))
+    assert ev3.all_day && ev3.dur_min == 2880
+}
+
+test "ics_local make_vevent rolls DTEND into the next day past midnight" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    // 23:30 + 60 min -> next day 00:30
+    let ev_text = make_vevent("uid-cross", "跨午夜", day, 23 * 60 + 30, 60, false, 1798500000)
+    assert std.text.contains(ev_text, "DTSTART:20261230T233000\r\n")
+    assert std.text.contains(ev_text, "DTEND:20261231T003000\r\n")
+    let ev = expect_one(wrap_calendar(ev_text))
+    assert ev.start_day == day
+    assert ev.start_min == 1410
+    assert ev.dur_min == 60
+    assert ev.all_day == false
+    // 23:00 + 150 min -> next day 01:30 (crosses midnight by more than an hour)
+    let ev2 = expect_one(wrap_calendar(make_vevent("uid-cross2", "夜班", day, 23 * 60, 150, false, 1798500000)))
+    assert ev2.start_day == day && ev2.start_min == 1380 && ev2.dur_min == 150
+    // month/year boundary rollover 2026-12-31 23:50 + 20 min -> 2027-01-01 00:10
+    let ny = tidebar.calendar.days_from_civil(2026, 12, 31)
+    let ev3_text = make_vevent("uid-ny", "跨年", ny, 23 * 60 + 50, 20, false, 1798500000)
+    assert std.text.contains(ev3_text, "DTSTART:20261231T235000\r\n")
+    assert std.text.contains(ev3_text, "DTEND:20270101T001000\r\n")
+    let ev3 = expect_one(wrap_calendar(ev3_text))
+    assert ev3.start_day == ny && ev3.start_min == 1430 && ev3.dur_min == 20
+}
+
+test "ics_local make_vevent same-day events keep exact duration" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev = expect_one(wrap_calendar(make_vevent("u", "晨会", day, 9 * 60 + 15, 45, false, 100)))
+    assert ev.start_min == 555 && ev.dur_min == 45
+    // zero duration is preserved (DTEND == DTSTART)
+    let ev0 = expect_one(wrap_calendar(make_vevent("u0", "打卡", day, 600, 0, false, 100)))
+    assert ev0.start_min == 600 && ev0.dur_min == 0
+    // negative duration behaves as 0 and never produces a negative DTEND delta
+    let evn = expect_one(wrap_calendar(make_vevent("un", "负时长", day, 600, -30, false, 100)))
+    assert evn.dur_min == 0
+}
+
+test "ics_local make_vevent DTSTAMP comes from now_unix as basic UTC" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev_text = make_vevent("u", "x", day, 60, 30, false, 1798500000)
+    assert std.text.contains(ev_text, "DTSTAMP:20261228T232000Z\r\n")
+    let ev_text2 = make_vevent("u", "x", day, 60, 30, false, 0)
+    assert std.text.contains(ev_text2, "DTSTAMP:19700101T000000Z\r\n")
+}
+
+test "ics_local make_vevent escapes and folds long summaries losslessly" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let summary = "这是一个非常非常长的中文日程标题, 包含逗号; 分号和反斜杠\\ 以及换行\n第二行内容继续很长很长很长很长很长很长很长很长很长很长很长很长很长"
+    let ev_text = make_vevent("uid-long", summary, day, 600, 90, false, 1798500000)
+    // every physical line must respect the 75-octet limit
+    let lines = std.text.split(ev_text, "\r\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        assert lines[i].len() <= 75
+        i += 1
+    }
+    let ev = expect_one(wrap_calendar(ev_text))
+    assert ev.summary == summary
+    assert ev.uid == "uid-long"
+    assert ev.start_min == 600 && ev.dur_min == 90
+}
+
+test "ics_local make_vevent preserves commas semicolons and CJK in summary" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let s = "看牙医, 带医保卡; 3 楼\\门诊"
+    let ev = expect_one(wrap_calendar(make_vevent("u-special", s, day, 900, 30, false, 1798500000)))
+    assert ev.summary == s
+    assert ev.summary == "看牙医, 带医保卡; 3 楼\\门诊"
+}
+
+test "ics_local build_local_with_new creates a calendar from empty input" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let cal = build_local_with_new("", "明天下午3点 看牙医", day, 900, 60, false, 1798500000)
+    assert std.text.starts_with(cal, "BEGIN:VCALENDAR\r\n")
+    assert std.text.ends_with(cal, "END:VCALENDAR\r\n")
+    assert std.text.contains(cal, "SUMMARY:明天下午3点 看牙医\r\n")
+    let evs = tidebar.calendar.parse_ics(cal)
+    assert evs.len() == 1
+    assert evs[0].summary == "明天下午3点 看牙医"
+    assert evs[0].start_day == day && evs[0].start_min == 900 && evs[0].dur_min == 60
+    assert evs[0].all_day == false
+    // whitespace-only existing text also wraps cleanly
+    let cal2 = build_local_with_new("  \r\n", "复盘", day, 600, 30, false, 1798500000)
+    assert tidebar.calendar.parse_ics(cal2).len() == 1
+}
+
+test "ics_local build_local_with_new UID embeds now day and start minute" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let cal = build_local_with_new("", "牙医", day, 900, 60, false, 1798500000)
+    let ev = expect_one(cal)
+    assert std.text.contains(ev.uid, "1798500000")
+    assert std.text.contains(ev.uid, num_str(day))
+    assert std.text.contains(ev.uid, "900")
+    assert std.text.ends_with(ev.uid, "@tidebar.local")
+    // deterministic for identical inputs
+    let cal_same = build_local_with_new("", "牙医", day, 900, 60, false, 1798500000)
+    assert expect_one(cal_same).uid == ev.uid
+}
+
+test "ics_local build_local_with_new UIDs differ across time and existing count" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let a = expect_one(build_local_with_new("", "A", day, 900, 30, false, 1000))
+    let b = expect_one(build_local_with_new("", "A", day, 900, 30, false, 1001))
+    assert a.uid != b.uid
+    let c = expect_one(build_local_with_new("", "A", day, 901, 30, false, 1000))
+    assert a.uid != c.uid
+    // appending to a calendar that already has an event gets a distinct UID even at the
+    // same now/day/minute (existing_count suffix)
+    let first = build_local_with_new("", "A", day, 900, 30, false, 1000)
+    let second = build_local_with_new(first, "A", day, 900, 30, false, 1000)
+    let evs = tidebar.calendar.parse_ics(second)
+    assert evs.len() == 2
+    assert evs[0].uid != evs[1].uid
+    assert evs[0].summary == "A" && evs[1].summary == "A"
+}
+
+test "ics_local append_vevent adds a third event without disturbing the first two" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev1 = make_vevent("u1", "晨会", day, 540, 30, false, 1000)
+    let ev2 = make_vevent("u2", "午餐, 带同事", day, 720, 60, false, 1000)
+    let base = wrap_calendar(ev1)
+    let with2 = append_vevent(base, ev2)
+    let before = tidebar.calendar.parse_ics(with2)
+    assert before.len() == 2
+    assert before[0].summary == "晨会" && before[1].summary == "午餐, 带同事"
+    let ev3 = make_vevent("u3", "看牙医", day, 900, 45, false, 2000)
+    let with3 = append_vevent(with2, ev3)
+    let after = tidebar.calendar.parse_ics(with3)
+    assert after.len() == 3
+    assert after[0].summary == "晨会" && after[0].uid == "u1" && after[0].start_min == 540
+    assert after[1].summary == "午餐, 带同事" && after[1].uid == "u2"
+    assert after[2].summary == "看牙医" && after[2].uid == "u3" && after[2].dur_min == 45
+    // exactly one closing END:VCALENDAR remains at the very end
+    assert std.text.ends_with(with3, "END:VCALENDAR\r\n")
+    assert count_sub(with3, "END:VCALENDAR") == 1
+    assert count_sub(with3, "BEGIN:VEVENT") == 3
+}
+
+test "ics_local append_vevent keeps unrelated properties and comments intact" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let old = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//ReadOnly//EN\r\nX-WR-CALNAME:Work\r\nBEGIN:VEVENT\r\nUID:ext-1\r\nDTSTART:20261230T100000\r\nDTEND:20261230T110000\r\nSUMMARY:外部会议\r\nLOCATION:Room 3\r\nDESCRIPTION:Keep me\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let add = make_vevent("local-1", "本地新增", day, 900, 60, false, 1798500000)
+    let merged = append_vevent(old, add)
+    assert std.text.contains(merged, "X-WR-CALNAME:Work\r\n")
+    assert std.text.contains(merged, "LOCATION:Room 3\r\n")
+    assert std.text.contains(merged, "DESCRIPTION:Keep me\r\n")
+    assert std.text.contains(merged, "TRIGGER:-PT15M\r\n")
+    let evs = tidebar.calendar.parse_ics(merged)
+    assert evs.len() == 2
+    assert evs[0].summary == "外部会议" && evs[0].location == "Room 3" && evs[0].description == "Keep me"
+    assert evs[1].summary == "本地新增" && evs[1].uid == "local-1"
+    // everything before the closing END:VCALENDAR is preserved verbatim
+    let head = slice(old, 0, old.len() - "END:VCALENDAR\r\n".len())
+    assert std.text.starts_with(merged, head)
+}
+
+test "ics_local append_vevent wraps input without BEGIN:VCALENDAR" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let ev = make_vevent("u1", "新日程", day, 600, 30, false, 1000)
+    let wrapped = append_vevent("just some plain text notes", ev)
+    assert std.text.starts_with(wrapped, "BEGIN:VCALENDAR\r\n")
+    assert std.text.ends_with(wrapped, "END:VCALENDAR\r\n")
+    let evs = tidebar.calendar.parse_ics(wrapped)
+    assert evs.len() == 1 && evs[0].summary == "新日程" && evs[0].uid == "u1"
+}
+
+test "ics_local append_vevent closes a calendar missing END:VCALENDAR" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let broken = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:old\r\nSUMMARY:旧\r\nDTSTART:20261230T080000\r\nDTEND:20261230T083000\r\nEND:VEVENT\r\n"
+    let ev = make_vevent("new", "新", day, 600, 30, false, 1000)
+    let out = append_vevent(broken, ev)
+    assert std.text.ends_with(out, "END:VCALENDAR\r\n")
+    let evs = tidebar.calendar.parse_ics(out)
+    assert evs.len() == 2
+    assert evs[0].summary == "旧" && evs[1].summary == "新"
+}
+
+test "ics_local append_vevent matches lowercase calendar markers" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let lower = "begin:vcalendar\r\nversion:2.0\r\nend:vcalendar\r\n"
+    let ev = make_vevent("u-lc", "小写", day, 600, 30, false, 1000)
+    let out = append_vevent(lower, ev)
+    assert count_sub(std.text.ascii_upper_str(out), "END:VCALENDAR") == 1
+    let evs = tidebar.calendar.parse_ics(out)
+    assert evs.len() == 1 && evs[0].summary == "小写"
+}
+
+test "ics_local events_from_sources merges local then external sources in order" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let local = build_local_with_new("", "本地牙医", day, 900, 60, false, 1798500000)
+    let ext1 = wrap_calendar(make_vevent("e1", "外部评审", day, 600, 30, false, 1000))
+    let ext2_body = make_vevent("e2", "外部午餐", day, 720, 45, false, 1000)
+    ext2_body.push(make_vevent("e3", "外部复盘", day + 1, 840, 60, false, 1000))
+    let ext2 = wrap_calendar(ext2_body)
+    let exts: Vec<str> = Vec.new()
+    exts.push(ext1)
+    exts.push(ext2)
+    let evs = events_from_sources(local, exts)
+    assert evs.len() == 4
+    assert evs[0].summary == "本地牙医" && std.text.starts_with(evs[0].uid, "tidebar-local-")
+    assert evs[1].summary == "外部评审" && evs[1].uid == "e1"
+    assert evs[2].summary == "外部午餐" && evs[2].uid == "e2"
+    assert evs[3].summary == "外部复盘" && evs[3].uid == "e3"
+    // with no external sources the local events still come through unchanged
+    let none: Vec<str> = Vec.new()
+    let only_local = events_from_sources(local, none)
+    assert only_local.len() == 1 && only_local[0].summary == "本地牙医"
+}
+
+test "ics_local events_from_sources tolerates empty and malformed sources" {
+    let none: Vec<str> = Vec.new()
+    assert events_from_sources("", none).len() == 0
+    let bad: Vec<str> = Vec.new()
+    bad.push("")
+    bad.push("not a calendar at all")
+    bad.push("BEGIN:VEVENT\r\nSUMMARY:missing start\r\nEND:VEVENT\r\n")
+    bad.push("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n")
+    // malformed pieces parse to 0 events and must not crash or leak garbage
+    assert events_from_sources("garbage", bad).len() == 0
+    // one good external source still merges alongside malformed ones
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let good: Vec<str> = Vec.new()
+    good.push("junk")
+    good.push(wrap_calendar(make_vevent("ok", "有效", day, 600, 30, false, 1000)))
+    let evs = events_from_sources("", good)
+    assert evs.len() == 1 && evs[0].summary == "有效"
+}
+
+test "ics_local expand_sources shows local and external events on the same day" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let local = build_local_with_new("", "看牙医", day, 900, 60, false, 1798500000)
+    let ext = wrap_calendar(make_vevent("e1", "站会", day, 570, 30, false, 1000))
+    let exts: Vec<str> = Vec.new()
+    exts.push(ext)
+    let occs = expand_sources(local, exts, day, 1)
+    assert occs.len() == 2
+    // sorted by day then start_min: 09:30 external first, 15:00 local second
+    assert occs[0].start_min == 570 && occs[0].summary == "站会" && occs[0].dur_min == 30
+    assert occs[1].start_min == 900 && occs[1].summary == "看牙医" && occs[1].dur_min == 60
+    assert occs[0].day == day && occs[1].day == day
+}
+
+test "ics_local expand_sources immediately reflects a newly appended local event" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let before = build_local_with_new("", "旧日程", day, 600, 30, false, 1000)
+    let exts: Vec<str> = Vec.new()
+    assert expand_sources(before, exts, day, 1).len() == 1
+    let created = build_local_with_new(before, "新日程", day, 900, 60, false, 2000)
+    let exts2: Vec<str> = Vec.new()
+    let occs = expand_sources(created, exts2, day, 1)
+    assert occs.len() == 2
+    assert occs[0].summary == "旧日程" && occs[1].summary == "新日程"
+    // outside the day window nothing shows up
+    let exts3: Vec<str> = Vec.new()
+    assert expand_sources(created, exts3, day + 1, 1).len() == 0
+}
+
+test "ics_local expand_sources handles all-day and cross-midnight events together" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let local = build_local_with_new("", "全天活动", day, 0, 1440, true, 1000)
+    let cross = wrap_calendar(make_vevent("cx", "跨午夜", day, 23 * 60 + 30, 60, false, 1000))
+    let exts: Vec<str> = Vec.new()
+    exts.push(cross.clone())
+    let occs = expand_sources(local, exts, day, 1)
+    assert occs.len() >= 2
+    // all-day event appears (sorts first at 00:00) and carries all_day
+    let found_all = false
+    let found_cross = false
+    let i: u64 = 0
+    while i < occs.len() {
+        if occs[i].summary == "全天活动" {
+            assert occs[i].all_day == true
+            found_all = true
+        }
+        if occs[i].summary == "跨午夜" {
+            assert occs[i].all_day == false
+            found_cross = true
+        }
+        i += 1
+    }
+    assert found_all && found_cross
+    // the cross-midnight event also overlaps the following day window
+    let exts2: Vec<str> = Vec.new()
+    exts2.push(cross)
+    let next = expand_sources("", exts2, day + 1, 1)
+    let found_next = false
+    let j: u64 = 0
+    while j < next.len() {
+        if next[j].summary == "跨午夜" { found_next = true }
+        j += 1
+    }
+    assert found_next
+}
+
+test "ics_local expand_sources handles zero days and empty sources safely" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let local = build_local_with_new("", "事件", day, 600, 30, false, 1000)
+    let none: Vec<str> = Vec.new()
+    assert expand_sources(local, none, day, 0).len() == 0
+    assert expand_sources(local, none, day, -3).len() == 0
+    assert expand_sources("", none, day, 7).len() == 0
+    let exts: Vec<str> = Vec.new()
+    exts.push("")
+    exts.push("broken")
+    assert expand_sources("", exts, day, 7).len() == 0
+}
+
+test "ics_local build_local_with_new tolerates malformed existing input" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let broken = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:缺开始时间\r\nEND:VEVENT\r\n"
+    let out = build_local_with_new(broken, "新日程", day, 600, 30, false, 1798500000)
+    // malformed existing event had no DTSTART so parse skips it; the new event is intact
+    let evs = tidebar.calendar.parse_ics(out)
+    assert evs.len() == 1
+    assert evs[0].summary == "新日程" && evs[0].start_day == day && evs[0].start_min == 600
+    assert std.text.ends_with(out, "END:VCALENDAR\r\n")
+    // garbage text without a calendar header gets wrapped into a fresh calendar
+    let out2 = build_local_with_new("### not ics ###", "复盘", day, 700, 20, false, 1798500000)
+    let evs2 = tidebar.calendar.parse_ics(out2)
+    assert evs2.len() == 1 && evs2[0].summary == "复盘"
+}
+
+test "ics_local folded summary with newline and escapes survives full round-trip" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let summary = "会议主题：项目评审, 参与人: A; B; C\\D\n第二行：带伞\n第三行：1024 楼"
+    let ev_text = make_vevent("uid-multi", summary, day, 840, 120, false, 1700000000)
+    let cal = wrap_calendar(ev_text)
+    let evs = tidebar.calendar.parse_ics(cal)
+    assert evs.len() == 1
+    assert evs[0].summary == summary
+    assert evs[0].uid == "uid-multi"
+    assert evs[0].start_day == day && evs[0].start_min == 840 && evs[0].dur_min == 120
+    // unfolding the calendar reproduces the same summary line content
+    let unfolded = tidebar.calendar.unfold(cal)
+    assert std.text.contains(unfolded, "SUMMARY:会议主题：项目评审\\, 参与人: A\\; B\\; C\\\\D\\n第二行：带伞\\n第三行：1024 楼")
+}
+
+test "ics_local very long summary (over 200 bytes) folds and parses identically" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let chunk = "很长的日程说明文字, 包括标点; 与符号\\ 以及 English words"
+    let summary = ""
+    let i: i32 = 0
+    while i < 5 {
+        summary.push(chunk)
+        i += 1
+    }
+    assert summary.len() > 200
+    let ev_text = make_vevent("uid-very-long", summary, day, 300, 15, false, 1798500000)
+    let cal = wrap_calendar(ev_text)
+    let phys = std.text.split(cal, "\r\n")
+    let j: u64 = 0
+    while j < phys.len() {
+        assert phys[j].len() <= 75
+        j += 1
+    }
+    let ev = expect_one(cal)
+    assert ev.summary == summary
+    assert ev.uid == "uid-very-long"
+}
+
+test "ics_local append then expand keeps an appended all-day event visible" {
+    let day = tidebar.calendar.days_from_civil(2026, 12, 30)
+    let cal = build_local_with_new("", "普通日程", day, 600, 30, false, 1000)
+    let cal2 = build_local_with_new(cal, "全天团建", day, 0, 1440, true, 2000)
+    let exts: Vec<str> = Vec.new()
+    let occs = expand_sources(cal2, exts, day, 1)
+    assert occs.len() == 2
+    assert occs[0].summary == "全天团建" && occs[0].all_day == true
+    assert occs[1].summary == "普通日程" && occs[1].all_day == false && occs[1].start_min == 600
+    // and the stored calendar still parses to two events with distinct UIDs
+    let evs = tidebar.calendar.parse_ics(cal2)
+    assert evs.len() == 2 && evs[0].uid != evs[1].uid
+}
+
+test "ics_local local file name constant matches PRD literal" {
+    assert LOCAL_FILE_NAME == "Tidebar-local.ics"
+    assert PRODID == "-//Tidebar//Local//CN"
+    assert MAX_LINE_BYTES == 75
+    assert CRLF == "\r\n"
+}
