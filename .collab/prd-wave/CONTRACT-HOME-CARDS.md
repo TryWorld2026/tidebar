@@ -1,5 +1,151 @@
 # CONTRACT — Home 卡片模块显示开关 / 顺序 / 密度纯配置模型（PRD C-06 剩余）
 
+## ⚠️ S6e 更新（2026-12-29，覆盖本文件下方旧版「画面过滤待 wrapper」表述）
+
+**`panel_home.blood` 已交付掩码绘制/命中层：`home_draw_cfg` + `home_hit_cfg` 已落地，掩码关闭的区块不绘制、不可点。**
+下方 §1（`home_cards_cfg` 模型/掩码/JSON）、§2.1–2.3（持久化 helper、菜单号）、§4（23 条模型测试）仍然有效；§2.4 的「待下一 Pass 加 wrapper」已被本节取代，请以本节为准接线。
+
+### S6e.1 `src/panel_home.blood` 新增内容（原有全部 pub 函数签名不变）
+```blood
+// 位布局与 tidebar.home_cards_cfg.MASK_* 完全一致
+pub const HMASK_MUSIC: i32 = 1    // bit0 媒体大卡片      ← CARD_MUSIC(4)
+pub const HMASK_TIMER: i32 = 2    // bit1 计时芯片行      ← CARD_TIMER(5)
+pub const HMASK_LIST: i32 = 4     // bit2 标签轨+列表区   ← CARD_TODO(3)
+pub const HMASK_WEEK: i32 = 8     // bit3 周历条          ← CARD_CALENDAR(1)
+pub const HMASK_AGENDA: i32 = 16  // bit4 今日议程行      ← CARD_AGENDA(2)
+pub const HMASK_ALL_DRAWN: i32 = 31
+pub const HMASK_DEFAULT: i32 = 191 // == home_cards_cfg.mask_for(cfg_default())（仅天气位为 0）
+
+pub fn region_on(mask: i32, bit: i32) -> bool
+
+pub fn home_draw_cfg(px: f32, py: f32, p, state: HomeState, board: tidebar.notes.Board,
+                     today: i32, mins: i32, timer_label: str, clips: Vec<HomeClip>,
+                     events: Vec<HomeEvent>, mask: i32, lang: i32)
+pub fn home_hit_cfg(mask: i32, state: HomeState, x: f32, y: f32) -> i32
+```
+- **绘制门控**（`home_draw_cfg`，固定坐标、不重排）：`HMASK_MUSIC`→媒体卡；`HMASK_TIMER`→计时芯片行；`HMASK_LIST`→`draw_tabs` + `draw_list`（标签轨与列表区整块）；`HMASK_WEEK`→`draw_calendar`（周历标题+翻页+7 天）；`HMASK_AGENDA`→`draw_agenda`（今日议程行）。**顶部问候/时钟/齿轮 与 底部「添加到今天」行始终绘制**（面板骨架，全部卡片关闭仍可用）。位 5..7（笔记/天气/系统）本面板不画，忽略。
+- **像素一致性**：`home_draw` 未改签名 → `home_draw_lang(..., lang)` → 现在委托 `home_draw_cfg(..., HMASK_DEFAULT, lang)`；`HMASK_DEFAULT == home_cards_cfg.mask_for(cfg_default()) == 191`，五位全开 → 调用顺序/坐标/子函数与原版逐像素一致（测试锁定掩码常量与位映射；`home_hit` 现在就是 `home_hit_cfg(HMASK_DEFAULT, ...)`，逐点等价）。
+- **命中保护**：`home_hit_cfg(mask, state, x, y)` 对关闭位对应的控件直接返回 `ID_NONE`（音乐 300..302、计时 400..403、标签 200..202、列表行 100..103/600..603/700..703、周历 500/501/510..516、议程 700..701）；齿轮 450 与添加行 710 始终可点；越界恒 `ID_NONE`；位 5..7 不启用任何区域。`home_hit(state, x, y)` 保留并委托 `home_hit_cfg(HMASK_DEFAULT, ...)`。
+- **关闭即不渲染**：mask 位为 0 的区块完全不调用对应 draw 子函数（无占位框、无文字）；其余区块保留原固定坐标（**本期不做空洞回填/重排**，固定槽位重排留后续；PRD 验收「禁用某卡片后断言不再渲染」满足）。
+- 映射口径（诚实）：`CARD_TODO` 控制整个标签+列表区（bit2，含 剪贴板/待办/日程 三个 tab）；若后续要按 tab 细分可再扩展，本 pass 按契约旧表 bit2=列表区。
+
+### S6e.2 接线片段（三段均已在当前 main 基线 `9326e6d` 的仓库外临时副本贴入并跑 `blood check` → `ok: check`；**合并进现有文件，勿整文件覆盖**）
+
+**① `src/main.blood`**（4 处）：
+```blood
+// (a) helper —— 插在 `priv fn run_app()` 之前（cards_dir/path/load/save 与下方 §2.2 完全相同）
+priv fn cards_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("APPDATA") {
+        .Some(base) => "$base\\Tidebar",
+        .None => "",
+    }
+}
+priv fn cards_path() -> str needs { std.sys.Env } {
+    let d = cards_dir()
+    if d == "" { return "" }
+    "$d\\home_cards.json"
+}
+priv fn cards_load() -> tidebar.home_cards_cfg.Cfg needs { std.sys.Env, std.sys.Fs } {
+    let p = cards_path()
+    if p == "" { return tidebar.home_cards_cfg.cfg_default() }
+    if !(std.sys.Fs.exists(p) ?? false) { return tidebar.home_cards_cfg.cfg_default() }
+    tidebar.home_cards_cfg.from_json(std.sys.Fs.read_text(p) ?? "")
+}
+priv fn cards_save(c: tidebar.home_cards_cfg.Cfg) needs { std.sys.Env, std.sys.Fs, std.mem.Arena, tidebar.bridge.Win } {
+    let d = cards_dir()
+    let p = cards_path()
+    if p == "" { return }
+    let _ = std.sys.Fs.make_dir_all(d) ?? ()
+    let text = tidebar.home_cards_cfg.to_json(c)
+    let cp = std.ffi.CStr.from_str(p) catch { std.Malformed {} => c"" }
+    let ct = std.ffi.CStr.from_str(text) catch { std.Malformed {} => c"" }
+    let _ = tidebar.bridge.Win.write_atomic(cp.as_ptr(), cp.len(), ct.as_ptr(), ct.len())
+}
+```
+```blood
+// (b) 状态（`let home_state = tidebar.panel_home.state_new()` 之后）：
+    let home_cards_st = cards_load()
+    tidebar.bridge.Win.set_home_cards_mask(tidebar.home_cards_cfg.mask_for(home_cards_st))
+```
+```blood
+// (c) 点击分支（panel_id == 8，原 home_hit 调用处替换）：
+                        // C-06: mask-aware hit — hidden cards cannot be clicked.
+                        let hid = tidebar.panel_home.home_hit_cfg(tidebar.home_cards_cfg.mask_for(home_cards_st), home_state, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+```
+```blood
+// (d) 绘制分支（pan_vis == 8，原 home_draw 调用处替换）：
+                    // C-06: draw only enabled card regions (mask_for(home_cards_st)); lang -1
+                    // keeps the original Chinese copy = the old home_draw output.
+                    tidebar.panel_home.home_draw_cfg(pf_vis.rect.x, pf_vis.rect.y, p, home_state, home_board, today_day,
+                        mins, home_timer_label(tm, pm, mono_ms), hc, he,
+                        tidebar.home_cards_cfg.mask_for(home_cards_st), -1)
+```
+```blood
+// (e) 菜单命令（接在 `cmd == 291` 分支之后、`cmd == 160` 之前）：
+                    } else if cmd >= 326 && cmd <= 333 {
+                        // C-06: toggle one Home card (cmd = 325 + card_id, 326..333 = cards 1..8).
+                        // set_enabled mutates home_cards_st in place and returns a copy.
+                        let cid: i32 = cmd - 325
+                        let cur = tidebar.home_cards_cfg.is_enabled(home_cards_st, cid)
+                        let _ = tidebar.home_cards_cfg.set_enabled(mut home_cards_st, cid, !cur)
+                        cards_save(home_cards_st)
+                        tidebar.bridge.Win.set_home_cards_mask(tidebar.home_cards_cfg.mask_for(home_cards_st))
+                        repaint = true
+                    } else if cmd == 160 {
+```
+> `lang` 传 `-1` = 原中文文案（当前 main 调 `home_draw` 即中文，像素/文案不变）。若以后把 Home 接入 B7b 的 i18n，把 `-1` 换成解析后的语言索引（0..15）即可。若 S1 之后 Home 绘制调用有改动，按同一签名替换（前 10 参 + `mask, lang`）。
+
+**② `src/bridge.blood`**（`Win` service，`fn write_atomic ...` 之后加一行）：
+```blood
+    // C-06: checkmark mask for the "Home 卡片显示开关" dock submenu (mask_for(home_cards)).
+    fn set_home_cards_mask(mask: i32) = "tb_set_home_cards_mask";
+```
+
+**③ `win/comp_host.cpp`**（3 处；C++ 片段在静默窗口未编译，仅 blood check 验证了 Blood 侧调用签名）：
+```cpp
+// (a) 全局（`int g_task_mode = 0;` 之后）：
+int g_home_cards_mask = 191; // default: all cards on except weather (bit6)
+
+// (b) 导出（`tb_set_taskbar_mode` 之后）：
+__declspec(dllexport) void tb_set_home_cards_mask(int32_t mask) {
+    g_home_cards_mask = mask;
+}
+
+// (c) tb_menu() dock 分支：`... L"安全与任务栏");` 之后加顶级子菜单（不进「面板与工具」，
+//     不影响 verify-panels / verify-startmenu 的 12 项断言）：
+        {
+            struct { int id; int bit; const wchar_t* name; } hc[] = {
+                {326, 8,   L"日历月视图"},
+                {327, 16,  L"日程列表"},
+                {328, 4,   L"待办事项"},
+                {329, 1,   L"媒体大卡片"},
+                {330, 2,   L"番茄钟与专注"},
+                {331, 32,  L"快捷笔记"},
+                {332, 64,  L"天气"},
+                {333, 128, L"系统状态"},
+            };
+            HMENU mhc = CreatePopupMenu();
+            for (const auto& h : hc) {
+                AppendMenuW(mhc, MF_STRING | ((g_home_cards_mask & h.bit) ? MF_CHECKED : MF_UNCHECKED), h.id, h.name);
+            }
+            AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mhc), L"Home 卡片显示开关");
+        }
+```
+> 编号：父菜单无 cmd，子项 `326..333 = 325 + card_id`（326 日历…333 系统状态），与当前 `MENU-IDS.md` 已登记 100–324、350–459 不冲突；**请 lead 在 `MENU-IDS.md` 登记 `325–333 Home 卡片显示开关（S6d/S6e）`**。若该表被更新后占用，按表末预留段 `491 + card_id`（492..499）平移：`comp_host` 的 8 个 id 与 main 的 `cmd >= 326 && cmd <= 333` / `cmd - 325` 同步改即可。
+
+### S6e.3 S6e 验证
+```
+blood check                       -> ok: check
+blood test -k panel_home          -> 46/46（原 36 + 新增 10：掩码常量与 home_cards_cfg 默认一致、region_on/区块不相交、home_hit_cfg 与 home_hit 控制点/20 点网格×3 tab 一致、音乐/计时/列表+标签/周历/议程 各位关闭后命中 -1、全关仅齿轮+添加行、cfg 切换经 mask_for 驱动 home_hit_cfg）
+blood test -k home_cards_cfg      -> 23/23（未改 home_cards_cfg.blood）
+临时副本 D:/18225/Temp/s6e-check（当前 main 9326e6d + §S6e.2 ①main②bridge③comp_host 片段）:
+  blood check                     -> ok: check
+```
+未跑全量 `blood test` / `blood build` / 任何 GUI verify（遵守 CPU 静默窗口与 GUI 独占）。
+
+---
+
+
 基线：`main` @ `6524af5`（本工作树先 `git merge main` 快进对齐）。新增唯一文件：
 - `src/home_cards_cfg.blood`（namespace `tidebar.home_cards_cfg`，纯函数、零 bridge 依赖，**23 条测试**）
 
@@ -184,7 +330,7 @@ extern "C" __declspec(dllexport) void tb_home_cards_menu(int32_t mask) {
 ```
 （若不想给 `bridge.blood`/`comp_host` 加状态导出，可退化为静态标签子菜单：8 个 `AppendMenuW(mhc, MF_STRING, 326..333, …)` 不带勾选，main 的菜单分支照旧，仅去掉 `home_cards_menu(...)` 一行。）
 
-### 2.4 渲染过滤（本 worker 不改 `panel_home.blood`，给下一 Pass 的最小方案）
+### 2.4 渲染过滤（⚠️ 已被顶部 S6e 更新取代：`home_draw_cfg` / `home_hit_cfg` 已交付；以下保留为历史设计说明）
 当前 `panel_home.home_draw` 是固定坐标分区（header → 媒体卡 → 计时芯片行 → 分段标签+列表 → 周历条 → 今日议程 + add 行；尚无 天气/便签/系统状态 区域）。本契约交付 `mask_for(cfg)` 与 `only_enabled_order(cfg)` 作为唯一数据源；**在 integrator 给 `panel_home` 加掩码前，开关只会正确持久化/勾选，Home 画面不会变化**（诚实：本 pass 不假装 UI 已生效）。
 
 下一 Pass 在 `panel_home.blood` 新增（约 10 行包装思路，不改现有 `home_draw` 签名）：
