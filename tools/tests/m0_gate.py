@@ -14,6 +14,8 @@
    toggles persist, resize the bar and survive restart).
 1f. Runs tools/verify-a04-badge.py (A-04 multi-window count badge: two-window group shows the
    indigo badge, closing one window removes it, a new second instance restores it).
+1g. Runs tools/verify-motion.py (F-04 motion feel: 动效手感 / 速度 submenus persist Springy/Calm
+   and fast/normal/slow, survive restart, hot-reload, CLI overrides, and --no-anim stays interactive).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -263,6 +265,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-a04-badge.log").write_text(a04_log, encoding="utf-8")
     record_run("tools/verify-a04-badge.py", a04_rc, "M0", "docs/verify/m0/verify-a04-badge.log")
     record("verify_a04_badge_regression", a04_rc == 0, f"exit={a04_rc}")
+
+    # 1g. verify-motion.py
+    mot_rc, mot_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-motion.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        mot_rc = p.returncode
+        mot_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        mot_log = repr(exc)
+    (VERIFY_DIR / "verify-motion.log").write_text(mot_log, encoding="utf-8")
+    record_run("tools/verify-motion.py", mot_rc, "M0", "docs/verify/m0/verify-motion.log")
+    record("verify_motion_regression", mot_rc == 0, f"exit={mot_rc}")
 
     # 2. License check
     try:

@@ -178,8 +178,9 @@ float g_shadow = 1.0f;
 // Auto-hide / menu state (E-02, A-07, A-09).
 bool g_bar_visible = true;
 // 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
-// 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05).
-int g_menu_state[12] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0};
+// 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05),
+// 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow).
+int g_menu_state[14] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1545,6 +1546,13 @@ __declspec(dllexport) void tb_set_middle_mode(int32_t mode) {
 __declspec(dllexport) int32_t tb_refresh_windows() { return tbenum::refresh(); }
 
 __declspec(dllexport) int32_t tb_group_flashing(int32_t index) { return tbenum::flashing(index); }
+
+// F-04: follows the Windows "Show animations" accessibility setting (reduced motion when off).
+__declspec(dllexport) int32_t tb_animations_enabled() {
+    BOOL on = TRUE;
+    if (!SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &on, 0)) return 1;
+    return on ? 1 : 0;
+}
 __declspec(dllexport) int32_t tb_group_epoch() { return tbenum::epoch(); }
 __declspec(dllexport) int32_t tb_group_flags(int32_t index) { return tbenum::flags(index); }
 
@@ -1745,7 +1753,8 @@ __declspec(dllexport) void tb_set_bar_visible(int32_t visible) {
 
 __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
                                              int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
-                                             int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap) {
+                                             int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap,
+                                             int32_t motion, int32_t speed) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1758,6 +1767,8 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[9] = show_desk;
     g_menu_state[10] = radius;
     g_menu_state[11] = gap;
+    g_menu_state[12] = motion;
+    g_menu_state[13] = speed;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1858,6 +1869,16 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 4 ? MF_CHECKED : MF_UNCHECKED), 176, L"标准 4");
         AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 8 ? MF_CHECKED : MF_UNCHECKED), 177, L"宽松 8");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mg), L"图标间距");
+        // F-04: motion feel (Springy / Calm) and speed tier (fast / normal / slow).
+        HMENU mmo = CreatePopupMenu();
+        AppendMenuW(mmo, MF_STRING | (g_menu_state[12] == 0 ? MF_CHECKED : MF_UNCHECKED), 190, L"弹跳 Springy");
+        AppendMenuW(mmo, MF_STRING | (g_menu_state[12] == 1 ? MF_CHECKED : MF_UNCHECKED), 191, L"平静 Calm");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mmo), L"动效手感");
+        HMENU msp = CreatePopupMenu();
+        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 0 ? MF_CHECKED : MF_UNCHECKED), 195, L"快");
+        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 1 ? MF_CHECKED : MF_UNCHECKED), 196, L"标准");
+        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 2 ? MF_CHECKED : MF_UNCHECKED), 197, L"慢");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msp), L"速度");
     }
     HWND owner = g_hwnd;
     if (owner) {
