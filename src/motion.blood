@@ -1,0 +1,933 @@
+namespace tidebar.motion
+
+// Motion ideas ported from Smooth (MIT/Apache-2.0, fursonek/smooth)
+// PRD-ID: C-01, C-02, F-04 — Smooth-parity motion kernel.
+//
+// Pure value logic, no FFI, deterministic: every function takes explicit ages or deltas
+// in seconds and never reads a clock. Covers:
+//   * analytically solved, interruptible 1-D springs (omega = 1 / Period, as measured by Smooth)
+//   * the five Glass growth parameters (x, y, w, h, r)
+//   * carrier stagger for islands emerging from the pointer
+//   * two-layer icon motion (outer hover grow, inner press squeeze, open hop)
+//   * click press glow lifecycle
+//   * reduced-motion mapping (same semantics as tidebar.physics feel_zeta / feel_period)
+
+// Smallest supported period passed to omega_for_period (caps omega at 50 rad/s).
+pub const MIN_PERIOD_S: f32 = 0.02
+
+// Default tolerances used by spring_settled (position in DIP/unit, velocity per second).
+pub const SETTLE_EPS_POS: f32 = 0.001
+pub const SETTLE_EPS_VEL: f32 = 0.01
+
+// Conservative "never settles" answer for an undamped spring (zeta <= 0).
+const SETTLE_NEVER_S: f32 = 1000000000.0
+// Envelope roots aim slightly inside eps so the reported time is always settled.
+const SETTLE_MARGIN: f32 = 0.998
+// |zeta - 1| below this uses the critically damped formula; 1e-4 keeps the seam error
+// under ~2e-5 of the travelled distance while staying numerically stable in f32.
+const ZETA_EPS: f32 = 0.0001
+const PI: f32 = 3.14159265
+
+priv fn absf(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic, interruptible spring
+// ---------------------------------------------------------------------------
+
+// A spring snapshot at age 0: position `x`, velocity `v`, destination `target`,
+// undamped angular frequency `omega` (rad/s) and damping ratio `zeta`.
+@derive(Copy) pub struct Spring {
+    x: f32
+    v: f32
+    target: f32
+    omega: f32
+    zeta: f32
+}
+
+// Smooth measured that what Windows calls a spring animation's Period is 1 / omega,
+// not the time of one oscillation. Degenerate periods clamp to MIN_PERIOD_S.
+pub fn omega_for_period(period_s: f32) -> f32 {
+    let p = if period_s < MIN_PERIOD_S { MIN_PERIOD_S } else { period_s }
+    1.0 / p
+}
+
+// Spring released from rest at `x` toward `target`.
+pub fn spring_new(x: f32, target: f32, period_s: f32, zeta: f32) -> Spring {
+    spring_at(x, 0.0, target, period_s, zeta)
+}
+
+// Spring with an explicit initial velocity (also what spring_retarget produces).
+pub fn spring_at(x: f32, v: f32, target: f32, period_s: f32, zeta: f32) -> Spring {
+    let z = if zeta < 0.0 { 0.0 } else { zeta }
+    Spring { x: x, v: v, target: target, omega: omega_for_period(period_s), zeta: z }
+}
+
+pub fn spring_target(s: Spring) -> f32 { s.target }
+
+// Closed-form position `age_s` seconds after launch. Handles under-damped,
+// critically damped (|zeta - 1| < 1e-3) and over-damped springs; age <= 0 is x.
+pub fn spring_sample(s: Spring, age_s: f32) -> f32 {
+    if age_s <= 0.0 { return s.x }
+    let t = age_s
+    let w = s.omega
+    let z = s.zeta
+    let d = s.x - s.target
+    let v0 = s.v
+    if absf(z - 1.0) < ZETA_EPS {
+        let c = v0 + w * d
+        let e = (-w * t).exp()
+        return s.target + (d + c * t) * e
+    }
+    if z < 1.0 {
+        let wd = w * (1.0 - z * z).sqrt()
+        let e = (-z * w * t).exp()
+        let b = (v0 + z * w * d) / wd
+        let c = (wd * t).cos()
+        let sn = (wd * t).sin()
+        return s.target + e * (d * c + b * sn)
+    }
+    let q = w * (z * z - 1.0).sqrt()
+    let r1 = -z * w + q
+    let r2 = -z * w - q
+    let c2 = (v0 - r1 * d) / (r2 - r1)
+    let c1 = d - c2
+    s.target + c1 * (r1 * t).exp() + c2 * (r2 * t).exp()
+}
+
+// Closed-form velocity (derivative of spring_sample) at `age_s`; age <= 0 is v.
+pub fn spring_velocity(s: Spring, age_s: f32) -> f32 {
+    if age_s <= 0.0 { return s.v }
+    let t = age_s
+    let w = s.omega
+    let z = s.zeta
+    let d = s.x - s.target
+    let v0 = s.v
+    if absf(z - 1.0) < ZETA_EPS {
+        let c = v0 + w * d
+        let e = (-w * t).exp()
+        return (c - w * (d + c * t)) * e
+    }
+    if z < 1.0 {
+        let wd = w * (1.0 - z * z).sqrt()
+        let e = (-z * w * t).exp()
+        let b = (v0 + z * w * d) / wd
+        let c = (wd * t).cos()
+        let sn = (wd * t).sin()
+        let x = e * (d * c + b * sn)
+        return -z * w * x + e * wd * (b * c - d * sn)
+    }
+    let q = w * (z * z - 1.0).sqrt()
+    let r1 = -z * w + q
+    let r2 = -z * w - q
+    let c2 = (v0 - r1 * d) / (r2 - r1)
+    let c1 = d - c2
+    c1 * r1 * (r1 * t).exp() + c2 * r2 * (r2 * t).exp()
+}
+
+// Retarget without a jump. The returned spring is rebased at age 0 with the position
+// and velocity the old spring has at `age_s`, so the caller resets its age clock to 0.
+// Aiming at the target it already has is a no-op: `s` is returned unchanged and the
+// caller keeps running the existing age (Smooth's "same target is never restarted").
+pub fn spring_retarget(s: Spring, age_s: f32, target: f32) -> Spring {
+    if target == s.target { return s }
+    let x = spring_sample(s, age_s)
+    let v = spring_velocity(s, age_s)
+    Spring { x: x, v: v, target: target, omega: s.omega, zeta: s.zeta }
+}
+
+// Analytic peak overshoot ratio beyond the target for a spring released at rest:
+// exp(-pi * zeta / sqrt(1 - zeta^2)) for zeta < 1, exactly 0 for zeta >= 1.
+pub fn spring_overshoot(s: Spring) -> f32 {
+    if s.zeta >= 1.0 { return 0.0 }
+    let z = s.zeta
+    let root = (1.0 - z * z).sqrt()
+    (-PI * z / root).exp()
+}
+
+// Smallest t from which (a + b t) * e^(-w t) stays <= eps (envelope of a critically damped term).
+priv fn crit_env_time(a: f32, b: f32, w: f32, eps: f32) -> f32 {
+    let aa = absf(a)
+    let bb = absf(b)
+    let tp: f32 = if bb > 0.0 {
+        let cand = (bb - w * aa) / (w * bb)
+        if cand > 0.0 { cand } else { 0.0 }
+    } else {
+        0.0
+    }
+    let fp = (aa + bb * tp) * (-w * tp).exp()
+    if fp <= eps { return 0.0 }
+    let hi = tp + 1.0 / w
+    let k: i32 = 0
+    while (aa + bb * hi) * (-w * hi).exp() > eps && k < 80 {
+        hi = hi * 2.0 + 1.0
+        k += 1
+    }
+    let lo = tp
+    let it: i32 = 0
+    while it < 48 {
+        let mid = (lo + hi) * 0.5
+        if (aa + bb * mid) * (-w * mid).exp() > eps { lo = mid } else { hi = mid }
+        it += 1
+    }
+    hi
+}
+
+// Seconds from `age_s` until both |x - target| <= eps_pos and |v| <= eps_vel hold for
+// every later time. Conservative analytic envelope: 0 when the spring is already
+// guaranteed inside from `age_s` (and always 0 for a spring inside from launch);
+// SETTLE_NEVER_S (1e9) for an undamped spring (zeta <= 0). Negative/zero eps clamp to 1e-6.
+pub fn spring_settle(s: Spring, age_s: f32, eps_pos: f32, eps_vel: f32) -> f32 {
+    let ep = if eps_pos < 0.000001 { 0.000001 } else { eps_pos }
+    let ev = if eps_vel < 0.000001 { 0.000001 } else { eps_vel }
+    let ep_m = ep * SETTLE_MARGIN
+    let ev_m = ev * SETTLE_MARGIN
+    let w = s.omega
+    let z = s.zeta
+    let d = s.x - s.target
+    let v0 = s.v
+    // `plain`: envelope time with the requested tolerance (decides "already settled").
+    // `margin`: same with the safety margin (time actually reported, always settled).
+    let plain: f32 = 0.0
+    let margin: f32 = 0.0
+    if absf(z - 1.0) < ZETA_EPS {
+        let c = v0 + w * d
+        plain = maxf(crit_env_time(d, c, w, ep), crit_env_time(v0, w * c, w, ev))
+        if plain > 0.0 {
+            margin = maxf(crit_env_time(d, c, w, ep_m), crit_env_time(v0, w * c, w, ev_m))
+        }
+    } else if z < 1.0 {
+        let decay = z * w
+        if decay <= 0.0000001 { return SETTLE_NEVER_S }
+        let wd = w * (1.0 - z * z).sqrt()
+        let b = (v0 + z * w * d) / wd
+        let apos = (d * d + b * b).sqrt()
+        let vcomp = w * (w * d + z * v0) / wd
+        let avel = (v0 * v0 + vcomp * vcomp).sqrt()
+        let tpos0 = if apos > ep { (apos / ep).ln() / decay } else { 0.0 }
+        let tvel0 = if avel > ev { (avel / ev).ln() / decay } else { 0.0 }
+        plain = maxf(tpos0, tvel0)
+        if plain > 0.0 {
+            let tposm = if apos > ep { (apos / ep_m).ln() / decay } else { 0.0 }
+            let tvelm = if avel > ev { (avel / ev_m).ln() / decay } else { 0.0 }
+            margin = maxf(tposm, tvelm)
+        }
+    } else {
+        let q = w * (z * z - 1.0).sqrt()
+        let r1 = -z * w + q
+        let r2 = -z * w - q
+        let c2 = (v0 - r1 * d) / (r2 - r1)
+        let c1 = d - c2
+        let decay = w / (z + (z * z - 1.0).sqrt())
+        let apos = absf(c1) + absf(c2)
+        let avel = absf(c1 * r1) + absf(c2 * r2)
+        let tpos0 = if apos > ep { (apos / ep).ln() / decay } else { 0.0 }
+        let tvel0 = if avel > ev { (avel / ev).ln() / decay } else { 0.0 }
+        plain = maxf(tpos0, tvel0)
+        if plain > 0.0 {
+            let tposm = if apos > ep { (apos / ep_m).ln() / decay } else { 0.0 }
+            let tvelm = if avel > ev { (avel / ev_m).ln() / decay } else { 0.0 }
+            margin = maxf(tposm, tvelm)
+        }
+    }
+    if age_s >= plain { return 0.0 }
+    let a = if age_s > 0.0 { age_s } else { 0.0 }
+    let rem = margin - a
+    if rem > 0.0 { rem } else { 0.0 }
+}
+
+pub fn spring_settled_eps(s: Spring, age_s: f32, eps_pos: f32, eps_vel: f32) -> bool {
+    absf(spring_sample(s, age_s) - s.target) <= eps_pos && absf(spring_velocity(s, age_s)) <= eps_vel
+}
+
+// Settled within the default tolerances (SETTLE_EPS_POS / SETTLE_EPS_VEL).
+pub fn spring_settled(s: Spring, age_s: f32) -> bool {
+    spring_settled_eps(s, age_s, SETTLE_EPS_POS, SETTLE_EPS_VEL)
+}
+
+// ---------------------------------------------------------------------------
+// Reduced motion
+// ---------------------------------------------------------------------------
+
+pub const REDUCED_PERIOD_SCALE: f32 = 0.6
+
+// Reduced motion ("Show animations" off / --no-anim) forces critical damping (zeta = 1)
+// so nothing bounces, matching tidebar.physics.feel_zeta(reduced = true).
+pub fn reduced(zeta: f32) -> f32 {
+    1.0
+}
+
+// Shortened period for reduced motion, matching tidebar.physics.feel_period(reduced = true).
+pub fn reduced_period(period_s: f32) -> f32 {
+    let p = if period_s < MIN_PERIOD_S { MIN_PERIOD_S } else { period_s }
+    let r = p * REDUCED_PERIOD_SCALE
+    if r < MIN_PERIOD_S { MIN_PERIOD_S } else { r }
+}
+
+// Spring honouring reduced motion: zeta = 1 and period * 0.6 when reduced.
+pub fn spring_feel(x: f32, target: f32, period_s: f32, zeta: f32, reduced_motion: bool) -> Spring {
+    if reduced_motion {
+        return spring_new(x, target, reduced_period(period_s), reduced(zeta))
+    }
+    spring_new(x, target, period_s, zeta)
+}
+
+// ---------------------------------------------------------------------------
+// Five-parameter Glass growth (x, y, w, h, r all follow one progress value)
+// ---------------------------------------------------------------------------
+
+@derive(Copy) pub struct Growth {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    r: f32
+}
+
+pub fn growth_new(x: f32, y: f32, w: f32, h: f32, r: f32) -> Growth {
+    Growth { x: x, y: y, w: w, h: h, r: r }
+}
+
+priv fn nonneg(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+// Interpolate all five parameters with the same t. t == 0 / 1 returns the endpoints
+// exactly (no 1-ULP rounding); other values extrapolate so a spring can overshoot, and
+// w, h and r are clamped at 0 so a shape never inverts.
+pub fn growth_lerp(a: Growth, b: Growth, t: f32) -> Growth {
+    if t == 0.0 {
+        return Growth { x: a.x, y: a.y, w: nonneg(a.w), h: nonneg(a.h), r: nonneg(a.r) }
+    }
+    if t == 1.0 {
+        return Growth { x: b.x, y: b.y, w: nonneg(b.w), h: nonneg(b.h), r: nonneg(b.r) }
+    }
+    let x = a.x + (b.x - a.x) * t
+    let y = a.y + (b.y - a.y) * t
+    let w = a.w + (b.w - a.w) * t
+    let h = a.h + (b.h - a.h) * t
+    let r = a.r + (b.r - a.r) * t
+    Growth { x: x, y: y, w: nonneg(w), h: nonneg(h), r: nonneg(r) }
+}
+
+// Put: jump straight to `b` (Smooth's 1 ms put animation collapses to this).
+pub fn growth_put(a: Growth, b: Growth) -> Growth {
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Carrier stagger (islands leaving / returning over the screen edge together)
+// ---------------------------------------------------------------------------
+
+// Damping multiplier at the pointer (dist = 0) and how far it moves toward 1.0 with distance.
+pub const CARRIER_ZETA_NEAR: f32 = 0.75
+// Start scale at the pointer; approaches 1.0 far from it.
+pub const CARRIER_START_NEAR: f32 = 0.86
+
+@derive(Copy) pub struct Carrier {
+    delay_s: f32
+    zeta_scale: f32
+    start_scale: f32
+}
+
+// Islands farther from the pointer start later (delay rises from 0 at the pointer to
+// base_delay_s at max_dist). Islands near the pointer start smaller and with less damping,
+// so the bar looks fullest where the pointer is. dist <= 0 behaves like the pointer;
+// dist >= max_dist behaves like the far end (max_dist <= 0 with dist > 0 also counts as far).
+pub fn carrier_for(dist: f32, max_dist: f32, base_delay_s: f32) -> Carrier {
+    let u: f32 = if dist <= 0.0 {
+        0.0
+    } else if max_dist <= 0.0 {
+        1.0
+    } else if dist >= max_dist {
+        1.0
+    } else {
+        dist / max_dist
+    }
+    let base = if base_delay_s < 0.0 { 0.0 } else { base_delay_s }
+    Carrier {
+        delay_s: base * u,
+        zeta_scale: CARRIER_ZETA_NEAR + (1.0 - CARRIER_ZETA_NEAR) * u,
+        start_scale: CARRIER_START_NEAR + (1.0 - CARRIER_START_NEAR) * u,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-layer icon motion
+// ---------------------------------------------------------------------------
+
+// Outer layer under the pointer: grows by up to max_grow as influence goes 0..1 (clamped).
+pub fn icon_outer_scale(influence: f32, max_grow: f32) -> f32 {
+    1.0 + max_grow * clampf(influence, 0.0, 1.0)
+}
+
+pub const ICON_PRESS_SQUASH: f32 = 0.12
+
+// Inner layer while pressed: down 0..1 (clamped) squeezes to 1 - 0.12, ease-out.
+pub fn icon_inner_press(down: f32) -> f32 {
+    let d = clampf(down, 0.0, 1.0)
+    let rest = 1.0 - d
+    let eased = 1.0 - rest * rest
+    1.0 - ICON_PRESS_SQUASH * eased
+}
+
+pub const HOP_DURATION_S: f32 = 0.52
+pub const HOP_HEIGHT: f32 = 9.0
+const HOP_MAIN_END: f32 = 0.62
+const HOP_REBOUND: f32 = 0.22
+
+// Upward hop (DIP, >= 0) an icon makes when its app opens: one main parabola and a small
+// decaying rebound; 0 at age <= 0 and at/after HOP_DURATION_S.
+pub fn icon_open_hop(age_s: f32) -> f32 {
+    if age_s <= 0.0 || age_s >= HOP_DURATION_S { return 0.0 }
+    let u = age_s / HOP_DURATION_S
+    if u < HOP_MAIN_END {
+        let v = u / HOP_MAIN_END
+        return HOP_HEIGHT * 4.0 * v * (1.0 - v)
+    }
+    let v = (u - HOP_MAIN_END) / (1.0 - HOP_MAIN_END)
+    HOP_HEIGHT * HOP_REBOUND * 4.0 * v * (1.0 - v)
+}
+
+// ---------------------------------------------------------------------------
+// Press glow (round light spreading from the click point)
+// ---------------------------------------------------------------------------
+
+pub const PRESS_GLOW_LIFE_S: f32 = 0.42
+const PRESS_GLOW_RISE: f32 = 0.15
+
+// Age-driven click glow anchored at the hit point (DIP relative to the button).
+// Create with press_glow_new, advance every frame with press_glow_advance(g, dt_s).
+@derive(Copy) pub struct PressGlow {
+    age_s: f32
+    life_s: f32
+    x: f32
+    y: f32
+}
+
+pub fn press_glow_new(hit_x: f32, hit_y: f32) -> PressGlow {
+    press_glow_new_life(hit_x, hit_y, PRESS_GLOW_LIFE_S)
+}
+
+pub fn press_glow_new_life(hit_x: f32, hit_y: f32, life_s: f32) -> PressGlow {
+    PressGlow {
+        age_s: 0.0,
+        life_s: if life_s < 0.0 { 0.0 } else { life_s },
+        x: hit_x,
+        y: hit_y,
+    }
+}
+
+// Advance by dt_s (negative dt is ignored); age saturates at life_s.
+pub fn press_glow_advance(g: PressGlow, dt_s: f32) -> PressGlow {
+    if dt_s <= 0.0 { return g }
+    let a = g.age_s + dt_s
+    let age = if a > g.life_s { g.life_s } else { a }
+    PressGlow { age_s: age, life_s: g.life_s, x: g.x, y: g.y }
+}
+
+// 0..1 radius expansion progress.
+pub fn press_glow_progress(g: PressGlow) -> f32 {
+    if g.life_s <= 0.0 { return 1.0 }
+    clampf(g.age_s / g.life_s, 0.0, 1.0)
+}
+
+// Brightness: rises to 1 over the first 15% of life, then fades linearly to 0.
+pub fn press_glow_alpha(g: PressGlow) -> f32 {
+    if g.life_s <= 0.0 { return 0.0 }
+    let u = clampf(g.age_s / g.life_s, 0.0, 1.0)
+    if u <= 0.0 || u >= 1.0 { return 0.0 }
+    if u < PRESS_GLOW_RISE { return u / PRESS_GLOW_RISE }
+    (1.0 - u) / (1.0 - PRESS_GLOW_RISE)
+}
+
+pub fn press_glow_done(g: PressGlow) -> bool {
+    g.life_s <= 0.0 || g.age_s >= g.life_s
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn spring_accel(s: Spring, x: f32, v: f32) -> f32 {
+    -s.omega * s.omega * (x - s.target) - 2.0 * s.zeta * s.omega * v
+}
+
+// Worst |x - sample| and |v - velocity| over 0..duration, integrating with classic RK4
+// at step h (h = 1/240 s, the same substep ceiling as the tidebar.physics stepper).
+priv fn rk4_error(s: Spring, duration_s: f32, h: f32) -> (f32, f32) {
+    let steps = (duration_s / h).to_i32()
+    let x = s.x
+    let v = s.v
+    let worst: f32 = 0.0
+    let worst_v: f32 = 0.0
+    let i: i32 = 0
+    while i <= steps {
+        let t = i.to_f32() * h
+        let dx = absf(x - spring_sample(s, t))
+        let dv = absf(v - spring_velocity(s, t))
+        if dx > worst { worst = dx }
+        if dv > worst_v { worst_v = dv }
+        let k1x = v
+        let k1v = spring_accel(s, x, v)
+        let k2x = v + 0.5 * h * k1v
+        let k2v = spring_accel(s, x + 0.5 * h * k1x, v + 0.5 * h * k1v)
+        let k3x = v + 0.5 * h * k2v
+        let k3v = spring_accel(s, x + 0.5 * h * k2x, v + 0.5 * h * k2v)
+        let k4x = v + h * k3v
+        let k4v = spring_accel(s, x + h * k3x, v + h * k3v)
+        x = x + h / 6.0 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+        v = v + h / 6.0 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+        i += 1
+    }
+    (worst, worst_v)
+}
+
+// Worst |x - sample| over 0..duration using the semi-implicit Euler stepper style from
+// tidebar.physics (fixed substep h, h <= 1/240 allowed).
+priv fn euler_error(s: Spring, duration_s: f32, h: f32) -> f32 {
+    let steps = (duration_s / h).to_i32()
+    let x = s.x
+    let v = s.v
+    let worst: f32 = 0.0
+    let i: i32 = 0
+    while i <= steps {
+        let t = i.to_f32() * h
+        let dx = absf(x - spring_sample(s, t))
+        if dx > worst { worst = dx }
+        v += spring_accel(s, x, v) * h
+        x += v * h
+        i += 1
+    }
+    worst
+}
+
+priv fn vel_error(z: f32, period_s: f32) -> f32 {
+    let s = spring_at(3.0, -4.0, 8.0, period_s, z)
+    let h: f32 = 0.0005
+    let t: f32 = 0.21
+    let num = (spring_sample(s, t + h) - spring_sample(s, t - h)) / (2.0 * h)
+    absf(num - spring_velocity(s, t))
+}
+
+priv fn peak_sample(s: Spring, duration_s: f32, step_s: f32) -> f32 {
+    let t: f32 = 0.0
+    let peak = s.x
+    while t <= duration_s {
+        let x = spring_sample(s, t)
+        if x > peak { peak = x }
+        t += step_s
+    }
+    peak
+}
+
+priv fn trough_sample(s: Spring, duration_s: f32, step_s: f32) -> f32 {
+    let t: f32 = 0.0
+    let low = s.x
+    while t <= duration_s {
+        let x = spring_sample(s, t)
+        if x < low { low = x }
+        t += step_s
+    }
+    low
+}
+
+priv fn check_settle(z: f32) {
+    let ep: f32 = 0.25
+    let ev: f32 = 1.0
+    let s = spring_new(0.0, 300.0, 1.0 / 15.0, z)
+    let total = spring_settle(s, 0.0, ep, ev)
+    assert total > 0.3 && total < 3.0
+    assert !spring_settled_eps(s, 0.1, ep, ev)
+    assert spring_settled_eps(s, total, ep, ev)
+    assert spring_settled_eps(s, total + 0.02, ep, ev)
+    assert spring_settled_eps(s, total + 0.25, ep, ev)
+    assert spring_settled_eps(s, total + 1.0, ep, ev)
+    // no earlier time from total on may fall outside eps again
+    let t = total
+    while t < total + 1.0 {
+        assert spring_settled_eps(s, t, ep, ev)
+        t += 0.01
+    }
+    let half = total * 0.5
+    let rem = spring_settle(s, half, ep, ev)
+    assert absf(rem - half) < 0.01
+    assert spring_settle(s, total + 0.5, ep, ev) == 0.0
+}
+
+priv fn check_settle_case(s: Spring, ep: f32, ev: f32) {
+    let total = spring_settle(s, 0.0, ep, ev)
+    assert total >= 0.0 && total < 20.0
+    assert spring_settled_eps(s, total, ep, ev)
+    let t = total
+    while t < total + 0.5 {
+        assert spring_settled_eps(s, t, ep, ev)
+        t += 0.01
+    }
+}
+
+test "motion omega_for_period uses 1/Period and clamps degenerate periods" {
+    assert absf(omega_for_period(0.5) - 2.0) < 0.00001
+    assert absf(omega_for_period(0.25) - 4.0) < 0.00001
+    assert absf(omega_for_period(1.0 / 15.0) - 15.0) < 0.0001
+    assert omega_for_period(0.0) == 50.0
+    assert omega_for_period(-1.0) == 50.0
+    assert omega_for_period(0.001) == 50.0
+    assert omega_for_period(0.5) < omega_for_period(0.1)
+}
+
+test "motion closed-form spring matches 240 Hz RK4 integration" {
+    // Contract case: zeta = 0.62, T = 0.5 s (omega = 2 rad/s), 0..2 s, h = 1/240 s.
+    let s = spring_new(0.0, 1.0, 0.5, 0.62)
+    let slow = rk4_error(s, 2.0, 1.0 / 240.0)
+    assert slow.0 < 0.001
+    assert slow.1 < 0.01
+    // Smooth-scale spring too (omega = 15 rad/s).
+    let f = spring_new(0.0, 1.0, 1.0 / 15.0, 0.78)
+    let fast = rk4_error(f, 1.5, 1.0 / 240.0)
+    assert fast.0 < 0.001
+    assert fast.1 < 0.01
+    // Semi-implicit Euler (tidebar.physics stepper) with substep <= 1/240 s: 1/1920 s
+    // brings the 0..2 s error to ~4e-4 for the slow spring.
+    assert euler_error(s, 2.0, 1.0 / 1920.0) < 0.001
+    // Critical and over-damped branches match numerical integration too.
+    let c = spring_new(0.0, 1.0, 0.3, 1.0)
+    let ec = rk4_error(c, 2.0, 1.0 / 240.0)
+    assert ec.0 < 0.001 && ec.1 < 0.01
+    let o = spring_at(0.0, -4.0, 1.0, 0.3, 1.6)
+    let eo = rk4_error(o, 2.0, 1.0 / 240.0)
+    assert eo.0 < 0.001 && eo.1 < 0.01
+}
+
+test "motion closed-form stays accurate across the near-critical seam" {
+    // Outside the critical band (|zeta - 1| >= 1e-4) the matching closed-form branch runs.
+    let a = spring_at(0.0, -0.667, 1.0, 0.3, 0.999)
+    let ea = rk4_error(a, 2.0, 1.0 / 240.0)
+    assert ea.0 < 0.001 && ea.1 < 0.01
+    let b = spring_at(0.0, -0.667, 1.0, 0.3, 1.001)
+    let eb = rk4_error(b, 2.0, 1.0 / 240.0)
+    assert eb.0 < 0.001 && eb.1 < 0.01
+    // Just inside the critical band the critical formula is still within 1e-3.
+    let c = spring_at(0.0, -0.667, 1.0, 0.3, 1.00005)
+    let ec = rk4_error(c, 2.0, 1.0 / 240.0)
+    assert ec.0 < 0.001 && ec.1 < 0.01
+    let d = spring_at(0.0, -0.667, 1.0, 0.3, 0.99995)
+    let ed = rk4_error(d, 2.0, 1.0 / 240.0)
+    assert ed.0 < 0.001 && ed.1 < 0.01
+}
+
+test "motion sample and velocity agree and handle initial velocity and age <= 0" {
+    assert vel_error(0.5, 0.3) < 0.02
+    assert vel_error(0.78, 0.3) < 0.02
+    assert vel_error(1.0, 0.3) < 0.02
+    assert vel_error(1.6, 0.3) < 0.02
+    let s = spring_at(2.0, -3.0, 9.0, 0.2, 0.7)
+    assert spring_sample(s, 0.0) == 2.0
+    assert spring_sample(s, -0.5) == 2.0
+    assert spring_velocity(s, 0.0) == -3.0
+    assert spring_velocity(s, -1.0) == -3.0
+    // negative initial velocity moves the spring the right way immediately
+    let early = spring_sample(s, 0.005)
+    assert early < 2.0
+    // zero-distance spring with zero velocity is at rest
+    let rest = spring_new(5.0, 5.0, 0.3, 0.7)
+    assert spring_sample(rest, 0.5) == 5.0
+    assert spring_velocity(rest, 0.5) == 0.0
+    assert spring_settle(rest, 0.0, 0.001, 0.01) == 0.0
+}
+
+test "motion critical and overdamped springs never overshoot" {
+    let c = spring_new(0.0, 1.0, 0.3, 1.0)
+    assert peak_sample(c, 3.0, 0.001) <= 1.0005
+    assert absf(spring_sample(c, 3.0) - 1.0) < 0.001
+    let cdown = spring_new(2.0, 1.0, 0.3, 1.0)
+    assert trough_sample(cdown, 3.0, 0.001) >= 0.9995
+    let o = spring_new(0.0, 1.0, 0.3, 1.6)
+    assert peak_sample(o, 8.0, 0.001) <= 1.0005
+    assert absf(spring_sample(o, 8.0) - 1.0) < 0.001
+    let odown = spring_new(2.0, 1.0, 0.3, 1.6)
+    assert trough_sample(odown, 8.0, 0.001) >= 0.9995
+    assert spring_overshoot(c) == 0.0
+    assert spring_overshoot(o) == 0.0
+}
+
+test "motion overshoot matches the analytic peak" {
+    let z: f32 = 0.62
+    let s = spring_new(0.0, 1.0, 0.3, z)
+    let over = (-PI * z / (1.0 - z * z).sqrt()).exp()
+    assert over > 0.05 && over < 0.2
+    assert absf(spring_overshoot(s) - over) < 0.0001
+    // peak occurs at pi / wd where wd = omega * sqrt(1 - zeta^2)
+    let wd = s.omega * (1.0 - z * z).sqrt()
+    let x_peak = spring_sample(s, PI / wd)
+    assert absf(x_peak - (1.0 + over)) < 0.001
+    // velocity is zero at the peak
+    assert absf(spring_velocity(s, PI / wd)) < 0.01
+    assert spring_overshoot(spring_new(0.0, 1.0, 0.3, 0.4)) > spring_overshoot(s)
+    assert spring_overshoot(spring_new(0.0, 1.0, 0.3, 0.9)) < spring_overshoot(s)
+    assert spring_overshoot(spring_new(0.0, 1.0, 0.3, 1.0)) == 0.0
+}
+
+test "motion retarget preserves position and velocity without a jump" {
+    let s = spring_new(0.0, 100.0, 0.3, 0.75)
+    let age: f32 = 0.09
+    let x0 = spring_sample(s, age)
+    let v0 = spring_velocity(s, age)
+    assert x0 > 0.0 && v0 > 0.0
+    let r = spring_retarget(s, age, 140.0)
+    assert spring_target(r) == 140.0
+    assert absf(r.x - x0) < 0.00001
+    assert absf(r.v - v0) < 0.00001
+    assert absf(spring_sample(r, 0.0) - x0) < 0.00001
+    assert absf(spring_velocity(r, 0.0) - v0) < 0.00001
+    // continuous across the interruption: short step after retarget starts from x0, v0
+    let ahead = spring_sample(r, 0.001)
+    assert absf(ahead - (x0 + v0 * 0.001)) < 0.01
+    // and it converges to the new target
+    assert absf(spring_sample(r, 3.0) - 140.0) < 0.2
+    // retargeting at age 0 keeps the initial velocity
+    let r0 = spring_retarget(s, 0.0, 50.0)
+    assert r0.x == 0.0 && r0.v == 0.0 && r0.target == 50.0
+    // spring_at round-trips the rebased state
+    let back = spring_at(r.x, r.v, r.target, 0.3, 0.75)
+    assert absf(spring_sample(back, 0.2) - spring_sample(r, 0.2)) < 0.0001
+}
+
+test "motion retarget to the same target does not restart or shift phase" {
+    let s = spring_new(0.0, 100.0, 0.3, 0.75)
+    let age: f32 = 0.09
+    let same = spring_retarget(s, age, 100.0)
+    assert spring_target(same) == 100.0
+    assert same.x == s.x && same.v == s.v && same.omega == s.omega && same.zeta == s.zeta
+    // phase is untouched: sampling at the same age gives the same value
+    assert spring_sample(same, 0.1) == spring_sample(s, 0.1)
+    assert spring_sample(same, 0.3) == spring_sample(s, 0.3)
+    assert spring_velocity(same, 0.3) == spring_velocity(s, 0.3)
+    assert same.x == 0.0
+}
+
+test "motion settle estimate agrees with sampled motion across damping regimes" {
+    check_settle(0.5)
+    check_settle(0.62)
+    check_settle(0.78)
+    check_settle(1.0)
+    check_settle(1.6)
+    // default tolerance variant
+    let s = spring_new(0.0, 1.0, 1.0 / 15.0, 0.78)
+    let ts = spring_settle(s, 0.0, SETTLE_EPS_POS, SETTLE_EPS_VEL)
+    assert ts > 0.3 && ts < 1.5
+    assert !spring_settled(s, 0.05)
+    assert spring_settled(s, ts)
+    assert spring_settled(s, ts + 0.1)
+    // undamped springs never settle
+    let und = spring_new(0.0, 1.0, 0.3, 0.0)
+    assert spring_settle(und, 0.0, 0.001, 0.01) > 1000.0
+    // degenerate eps is clamped, not divided by zero
+    assert spring_settle(s, 0.0, 0.0, 0.0) > 0.0
+    // negative travel, non-zero initial velocity and near-critical damping
+    check_settle_case(spring_at(300.0, -200.0, 0.0, 0.5, 0.999), 0.25, 1.0)
+    check_settle_case(spring_at(0.0, -200.0, 300.0, 0.5, 1.001), 0.25, 1.0)
+    check_settle_case(spring_at(0.0, 300.0, 0.0, 1.0 / 15.0, 0.78), 0.25, 1.0)
+    // already at rest / already inside tolerance from launch -> 0, not a positive delay
+    check_settle_case(spring_at(100.0, 0.0, 100.0, 0.3, 0.7), 0.001, 0.01)
+    let just = spring_new(1.000999, 1.0, 1.0 / 15.0, 1.0)
+    assert spring_settled(just, 0.0)
+    assert spring_settle(just, 0.0, 0.001, 0.01) == 0.0
+    assert spring_settle(just, 0.1, 0.001, 0.01) == 0.0
+    let just_ud = spring_new(1.0005, 1.0, 1.0 / 15.0, 0.78)
+    assert spring_settled_eps(just_ud, 0.0, 0.001, 0.1)
+    assert spring_settle(just_ud, 0.0, 0.001, 0.1) == 0.0
+}
+
+test "motion reduced mapping is critically damped and shorter" {
+    assert reduced(0.3) == 1.0
+    assert reduced(0.62) == 1.0
+    assert reduced(1.6) == 1.0
+    assert absf(reduced_period(0.3) - 0.18) < 0.00001
+    assert reduced_period(0.001) == MIN_PERIOD_S
+    let normal = spring_new(0.0, 1.0, 0.3, 0.62)
+    let calm = spring_feel(0.0, 1.0, 0.3, 0.62, true)
+    assert calm.zeta == 1.0
+    assert absf(calm.omega - omega_for_period(0.18)) < 0.0001
+    assert spring_overshoot(calm) == 0.0
+    assert spring_overshoot(normal) > 0.05
+    assert peak_sample(calm, 2.0, 0.002) <= 1.0005
+    // reduced settles faster than the springy version
+    let tn = spring_settle(normal, 0.0, 0.001, 0.01)
+    let tr = spring_settle(calm, 0.0, 0.001, 0.01)
+    assert tr < tn
+    let plain = spring_feel(0.0, 1.0, 0.3, 0.62, false)
+    assert plain.zeta == 0.62
+    assert absf(plain.omega - normal.omega) < 0.00001
+}
+
+test "motion growth lerp is exact at both ends and clamps overshoot" {
+    let a = growth_new(10.0, 20.0, 40.0, 30.0, 8.0)
+    let b = growth_new(100.0, 120.0, 200.0, 80.0, 16.0)
+    let g0 = growth_lerp(a, b, 0.0)
+    assert g0.x == 10.0 && g0.y == 20.0 && g0.w == 40.0 && g0.h == 30.0 && g0.r == 8.0
+    let g1 = growth_lerp(a, b, 1.0)
+    assert g1.x == 100.0 && g1.y == 120.0 && g1.w == 200.0 && g1.h == 80.0 && g1.r == 16.0
+    let mid = growth_lerp(a, b, 0.5)
+    assert mid.x == 55.0 && mid.y == 70.0 && mid.w == 120.0 && mid.h == 55.0 && mid.r == 12.0
+    let over = growth_lerp(a, b, 1.06)
+    assert absf(over.x - (100.0 + 0.06 * 90.0)) < 0.01
+    assert absf(over.y - (120.0 + 0.06 * 100.0)) < 0.01
+    assert absf(over.w - (200.0 + 0.06 * 160.0)) < 0.01
+    assert absf(over.h - (80.0 + 0.06 * 50.0)) < 0.01
+    assert absf(over.r - (16.0 + 0.06 * 8.0)) < 0.01
+    assert over.w > 0.0 && over.h > 0.0 && over.r > 0.0
+    // shrinking overshoot is clamped at zero, never negative
+    let small = growth_new(0.0, 0.0, 20.0, 20.0, 6.0)
+    let big = growth_new(0.0, 0.0, 100.0, 100.0, 30.0)
+    let back = growth_lerp(big, small, 2.0)
+    assert back.w == 0.0 && back.h == 0.0 && back.r == 0.0
+    assert back.x == 0.0 && back.y == 0.0
+    let put = growth_put(a, b)
+    assert put.x == 100.0 && put.y == 120.0 && put.w == 200.0 && put.h == 80.0 && put.r == 16.0
+    // endpoints are exact even when a + (b - a) would round by 1 ULP in f32
+    let fa = growth_new(1.3, 2.7, 30.3, 20.1, 5.7)
+    let fb = growth_new(7.6, 9.9, 94.6, 140.3, 14.2)
+    let e0 = growth_lerp(fa, fb, 0.0)
+    assert e0.x == fa.x && e0.y == fa.y && e0.w == fa.w && e0.h == fa.h && e0.r == fa.r
+    let e1 = growth_lerp(fa, fb, 1.0)
+    assert e1.x == fb.x && e1.y == fb.y && e1.w == fb.w && e1.h == fb.h && e1.r == fb.r
+}
+
+test "motion carrier staggers delay and strengthens bounce near the pointer" {
+    let near = carrier_for(0.0, 600.0, 0.12)
+    assert near.delay_s == 0.0
+    assert near.zeta_scale < 1.0 && near.zeta_scale >= CARRIER_ZETA_NEAR
+    assert near.start_scale < 1.0 && near.start_scale >= CARRIER_START_NEAR
+    let mid = carrier_for(300.0, 600.0, 0.12)
+    let far = carrier_for(600.0, 600.0, 0.12)
+    assert far.delay_s == 0.12
+    assert far.zeta_scale == 1.0 && far.start_scale == 1.0
+    assert near.delay_s < mid.delay_s && mid.delay_s < far.delay_s
+    assert near.zeta_scale < mid.zeta_scale && mid.zeta_scale < far.zeta_scale
+    assert near.start_scale < mid.start_scale && mid.start_scale < far.start_scale
+    // clamping outside 0..max_dist and degenerate inputs
+    let neg = carrier_for(-50.0, 600.0, 0.12)
+    assert neg.delay_s == 0.0 && neg.zeta_scale == near.zeta_scale && neg.start_scale == near.start_scale
+    let beyond = carrier_for(5000.0, 600.0, 0.12)
+    assert beyond.delay_s == 0.12 && beyond.zeta_scale == 1.0 && beyond.start_scale == 1.0
+    assert carrier_for(300.0, 600.0, 0.0).delay_s == 0.0
+    assert carrier_for(300.0, 600.0, -1.0).delay_s == 0.0
+    let zero_max = carrier_for(100.0, 0.0, 0.12)
+    assert zero_max.delay_s == 0.12 && zero_max.zeta_scale == 1.0 && zero_max.start_scale == 1.0
+    let zero_both = carrier_for(0.0, 0.0, 0.12)
+    assert zero_both.delay_s == 0.0 && zero_both.zeta_scale == CARRIER_ZETA_NEAR
+    // monotonic sweep across the whole range
+    let prev: f32 = -1.0
+    let d: f32 = 0.0
+    while d <= 600.0 {
+        let c = carrier_for(d, 600.0, 0.15)
+        assert c.delay_s >= prev && c.delay_s <= 0.15
+        assert c.zeta_scale >= CARRIER_ZETA_NEAR && c.zeta_scale <= 1.0
+        assert c.start_scale >= CARRIER_START_NEAR && c.start_scale <= 1.0
+        prev = c.delay_s
+        d += 50.0
+    }
+}
+
+test "motion icon layers grow, squeeze and hop within bounds" {
+    assert icon_outer_scale(0.0, 0.28) == 1.0
+    assert absf(icon_outer_scale(1.0, 0.28) - 1.28) < 0.00001
+    assert absf(icon_outer_scale(2.0, 0.28) - 1.28) < 0.00001
+    assert absf(icon_outer_scale(-1.0, 0.28) - 1.0) < 0.00001
+    assert icon_outer_scale(0.5, 0.0) == 1.0
+    assert absf(icon_outer_scale(0.5, 0.2) - 1.1) < 0.00001
+    // press squeeze
+    assert icon_inner_press(0.0) == 1.0
+    assert absf(icon_inner_press(1.0) - (1.0 - ICON_PRESS_SQUASH)) < 0.00001
+    assert icon_inner_press(2.0) == icon_inner_press(1.0)
+    assert icon_inner_press(-1.0) == 1.0
+    let prev: f32 = 1.0
+    let d: f32 = 0.0
+    while d <= 1.0 {
+        let sc = icon_inner_press(d)
+        assert sc <= prev + 0.000001
+        assert sc >= 1.0 - ICON_PRESS_SQUASH - 0.000001 && sc <= 1.0
+        prev = sc
+        d += 0.1
+    }
+    // hop: zero at both ends, non-negative, main arc then smaller decaying rebound
+    assert icon_open_hop(0.0) == 0.0
+    assert icon_open_hop(-0.1) == 0.0
+    assert icon_open_hop(HOP_DURATION_S) == 0.0
+    assert icon_open_hop(HOP_DURATION_S + 0.5) == 0.0
+    let peak: f32 = 0.0
+    let second: f32 = 0.0
+    let t: f32 = 0.0
+    while t <= HOP_DURATION_S {
+        let h = icon_open_hop(t)
+        assert h >= 0.0 && h <= HOP_HEIGHT + 0.0001
+        if t < HOP_DURATION_S * 0.6 && h > peak { peak = h }
+        if t > HOP_DURATION_S * 0.65 && h > second { second = h }
+        t += 0.005
+    }
+    assert peak > HOP_HEIGHT * 0.9 && peak <= HOP_HEIGHT + 0.0001
+    assert second > 0.0 && second < peak * 0.3
+    assert icon_open_hop(HOP_DURATION_S - 0.01) < 1.5
+}
+
+test "motion press glow expands, fades and finishes on schedule" {
+    let g0 = press_glow_new(12.5, 8.0)
+    assert g0.x == 12.5 && g0.y == 8.0
+    assert g0.age_s == 0.0 && g0.life_s == PRESS_GLOW_LIFE_S
+    assert press_glow_progress(g0) == 0.0
+    assert press_glow_alpha(g0) == 0.0
+    assert !press_glow_done(g0)
+    // negative dt is ignored
+    assert press_glow_advance(g0, -0.1).age_s == 0.0
+    // 15% of life is the brightness peak
+    let lit = press_glow_advance(g0, PRESS_GLOW_LIFE_S * PRESS_GLOW_RISE)
+    assert absf(press_glow_alpha(lit) - 1.0) < 0.001
+    assert absf(press_glow_progress(lit) - PRESS_GLOW_RISE) < 0.001
+    // fade after the peak
+    let a30 = press_glow_alpha(press_glow_advance(g0, PRESS_GLOW_LIFE_S * 0.3))
+    let a50 = press_glow_alpha(press_glow_advance(g0, PRESS_GLOW_LIFE_S * 0.5))
+    let a80 = press_glow_alpha(press_glow_advance(g0, PRESS_GLOW_LIFE_S * 0.8))
+    assert a30 > a50 && a50 > a80 && a80 > 0.0 && a30 < 1.0
+    // progress rises monotonically in 16 ms frames and finishes at 1
+    let g = g0
+    let prev_p: f32 = 0.0
+    let i: i32 = 0
+    while i < 40 {
+        g = press_glow_advance(g, 0.016)
+        let p = press_glow_progress(g)
+        let a = press_glow_alpha(g)
+        assert p >= prev_p - 0.000001 && p <= 1.0
+        assert a >= 0.0 && a <= 1.0
+        prev_p = p
+        i += 1
+    }
+    assert press_glow_progress(g) == 1.0
+    assert press_glow_alpha(g) == 0.0
+    assert press_glow_done(g)
+    assert g.x == 12.5 && g.y == 8.0
+    // done boundary: still alive just before life, done exactly at life
+    let almost = press_glow_advance(g0, PRESS_GLOW_LIFE_S - 0.001)
+    assert !press_glow_done(almost)
+    let end = press_glow_advance(g0, PRESS_GLOW_LIFE_S)
+    assert press_glow_done(end)
+    assert press_glow_alpha(end) == 0.0
+    assert press_glow_progress(end) == 1.0
+    // advancing far past life saturates
+    let saturated = press_glow_advance(g0, 10.0)
+    assert saturated.age_s == PRESS_GLOW_LIFE_S && press_glow_done(saturated)
+    // zero or negative life is immediately done
+    let z = press_glow_new_life(1.0, 2.0, 0.0)
+    assert press_glow_done(z) && press_glow_progress(z) == 1.0 && press_glow_alpha(z) == 0.0
+    let nz = press_glow_new_life(1.0, 2.0, -0.5)
+    assert z.life_s == 0.0 && nz.life_s == 0.0 && press_glow_done(nz)
+}
