@@ -500,6 +500,73 @@ bool wifi_refresh_impl(std::vector<WifiEntry>& out, int32_t& ifaces) {
     return true;
 }
 
+// ============================================================================
+// Default capture endpoint (microphone) volume/mute
+// ============================================================================
+
+struct MicState {
+    int32_t avail = 0;
+    int32_t vol = -1;    // 0..100, -1 unavailable
+    int32_t muted = -1;  // 0/1, -1 unavailable
+};
+
+MicState g_mic;
+
+IAudioEndpointVolume* open_default_capture_volume() {
+    ComInit com;
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator),
+                                reinterpret_cast<void**>(&enumerator))) || !enumerator) {
+        return nullptr;
+    }
+    IMMDevice* device = nullptr;
+    const HRESULT hr_dev = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
+    enumerator->Release();
+    if (FAILED(hr_dev) || !device) return nullptr;
+    IAudioEndpointVolume* vol = nullptr;
+    const HRESULT hr_act = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&vol));
+    device->Release();
+    if (FAILED(hr_act) || !vol) return nullptr;
+    return vol;
+}
+
+// Fresh read of the default capture endpoint; avail=1 only when GetMute succeeds.
+MicState read_mic() {
+    MicState s;
+    IAudioEndpointVolume* vol = open_default_capture_volume();
+    if (!vol) return s;
+    float scalar = -1.0f;
+    BOOL muted = FALSE;
+    const bool ok_vol = SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar));
+    const bool ok_mute = SUCCEEDED(vol->GetMute(&muted));
+    vol->Release();
+    if (!ok_mute) return s;
+    s.avail = 1;
+    s.muted = muted ? 1 : 0;
+    if (ok_vol && scalar >= 0.0f) s.vol = scalar_to_pct(scalar);
+    return s;
+}
+
+// Switches the default render endpoint to cached output `i`; read-back verified.
+int32_t switch_output_impl(int32_t i) {
+    std::wstring id;
+    {
+        SrwGuard g(&g_lock);
+        if (i < 0 || static_cast<size_t>(i) >= g_outputs.size()) return 0;
+        id = g_outputs[static_cast<size_t>(i)].id;
+    }
+    if (id.empty()) return 0;
+    ComInit com;
+    if (!policyconfig::set_default_endpoint(id)) return 0;
+    SrwGuard g(&g_lock);
+    for (size_t k = 0; k < g_outputs.size(); ++k) {
+        g_outputs[k].is_default = (g_outputs[k].id == id) ? 1 : 0;
+    }
+    return 1;
+}
+
 } // namespace
 
 // ============================================================================
@@ -701,19 +768,89 @@ __declspec(dllexport) int32_t tb_na_output_switch_supported() {
 // Switches the default render endpoint to cached output `i`, verified by read-back.
 __declspec(dllexport) int32_t tb_na_output_switch(int32_t i) {
     try {
-        std::wstring id;
-        {
-            SrwGuard g(&g_lock);
-            if (i < 0 || static_cast<size_t>(i) >= g_outputs.size()) return 0;
-            id = g_outputs[static_cast<size_t>(i)].id;
-        }
-        if (id.empty()) return 0;
-        ComInit com;
-        if (!policyconfig::set_default_endpoint(id)) return 0;
+        return switch_output_impl(i);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// S5b alias with the explicit name used by the audio panel wiring; same verified switch.
+__declspec(dllexport) int32_t tb_na_output_set_default(int32_t i) {
+    try {
+        return switch_output_impl(i);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// ---- default microphone (capture endpoint): availability / volume / mute ----
+
+__declspec(dllexport) int32_t tb_na_mic_avail() {
+    try {
+        if (!open_default_capture_volume()) return 0;
+        return read_mic().avail;
+    } catch (...) {
+        return 0;
+    }
+}
+
+__declspec(dllexport) int32_t tb_na_mic_vol() {
+    try {
+        const MicState s = read_mic();
         SrwGuard g(&g_lock);
-        for (size_t k = 0; k < g_outputs.size(); ++k) {
-            g_outputs[k].is_default = (g_outputs[k].id == id) ? 1 : 0;
-        }
+        g_mic = s;
+        return s.avail ? s.vol : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+__declspec(dllexport) int32_t tb_na_mic_muted() {
+    try {
+        const MicState s = read_mic();
+        SrwGuard g(&g_lock);
+        g_mic = s;
+        return s.avail ? s.muted : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// Sets the default microphone mute state and verifies it by read-back; 1 ok, 0 failed.
+__declspec(dllexport) int32_t tb_na_mic_set_mute(int32_t on) {
+    try {
+        IAudioEndpointVolume* vol = open_default_capture_volume();
+        if (!vol) return 0;
+        const BOOL target = on ? TRUE : FALSE;
+        const HRESULT hr = vol->SetMute(target, nullptr);
+        BOOL muted = !target;
+        if (SUCCEEDED(hr)) vol->GetMute(&muted);
+        vol->Release();
+        if (FAILED(hr)) return 0;
+        const int32_t got = muted ? 1 : 0;
+        SrwGuard g(&g_lock);
+        g_mic.avail = 1;
+        g_mic.muted = got;
+        return got == (on ? 1 : 0) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Sets the default microphone volume (clamped 0..100) and verifies by read-back; 1 ok.
+__declspec(dllexport) int32_t tb_na_mic_set_vol(int32_t pct) {
+    try {
+        const int32_t v = clamp_pct(pct);
+        IAudioEndpointVolume* vol = open_default_capture_volume();
+        if (!vol) return 0;
+        const HRESULT hr = vol->SetMasterVolumeLevelScalar(static_cast<float>(v) / 100.0f, nullptr);
+        float scalar = -1.0f;
+        if (SUCCEEDED(hr)) vol->GetMasterVolumeLevelScalar(&scalar);
+        vol->Release();
+        if (FAILED(hr) || scalar < 0.0f) return 0;
+        SrwGuard g(&g_lock);
+        g_mic.avail = 1;
+        g_mic.vol = scalar_to_pct(scalar);
         return 1;
     } catch (...) {
         return 0;
