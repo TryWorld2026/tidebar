@@ -405,3 +405,75 @@ Active --hover on------> countdown paused (expand stays 1)
 - lint：两个新模块未接线，`blood lint` 的 `unwired_export` 警告与仓库既有未接线模块一致，非门禁；其余 lint 0 警告（测试/内部 helper 已用 `priv fn`，消除 `silent_catch`）。
 - 未做：2D 向量弹簧（宿主用两个 `Spring` 即可）、pill 队列容量上限/清理策略、`pill_click_intent` 的按 kind 扩展（Copied/OpenMedia）、motion→main.blood 实际接线与实机验证（属集成阶段）。
 
+---
+
+### D. Smooth motion tokens + bloom / hop 精确曲线（追加，2026-12-29）
+
+> 追加入 `src/motion.blood`（只追加新 pub 结构/常量/函数与 13 条测试；**未改**既有函数签名/语义；`src/pill.blood` 未动）。
+> 精确签名表、数值表与接入示例见 `E:/CodingXM/Tidebar/.collab/wave2/status/motion-tokens.md`；来源：`docs/QUALITY-TOKENS.md` §2/§3、Smooth `motion/src/lib.rs` + `compose/src/play.rs` + `compose/src/glass.rs`（MIT/Apache-2.0）。
+
+#### D.1 速度/手感映射 + token `(ω, ζ)`
+
+```blood
+@derive(Copy) pub struct OmegaZeta { omega: f32, zeta: f32 }
+
+pub fn motion_k(speed: i32) -> f32                       // speed 0=快 1.4; 1=标准 1.0; 2=慢 0.72; 其它 1.0
+pub fn tok_apply(omega: f32, zeta: f32, speed: i32, calm: bool, reduced: bool) -> OmegaZeta
+pub fn is_instant(tok: OmegaZeta) -> bool                // tok.omega <= 0
+pub fn tok_scaled(base: OmegaZeta, speed: i32, calm: bool, reduced: bool) -> OmegaZeta
+
+pub fn tok_panel() -> OmegaZeta          // (15.0, 0.78)
+pub fn tok_retreat() -> OmegaZeta        // (19.0, 1.0)
+pub fn tok_follow() -> OmegaZeta         // (22.0, 0.82)
+pub fn tok_emerge(near: f32) -> OmegaZeta // n=clamp(near,0,1) -> (23.0+4.0*n, 0.78-0.24*n)
+pub fn tok_sink() -> OmegaZeta           // (24.0, 1.0)
+pub fn tok_bounce() -> OmegaZeta         // (25.0, 0.42)
+pub fn tok_swing() -> OmegaZeta          // (13.0, 0.5)
+pub fn tok_feedback() -> OmegaZeta       // (32.0, 1.0)
+
+pub fn step_period_for(omega: f32) -> f32 // 6.2831853 / max(omega, 1.0) = 2*pi / omega
+```
+
+- `tok_apply`：`reduced` → `{omega: 0.0, zeta: 1.0}`（立即到位，`is_instant` true）；否则 `omega' = omega * motion_k(speed)`，`calm` 强制 `zeta = 1.0`，其余保留原 ζ。
+- 与 `physics.speed_scale` 区别：physics 的 fast/normal/slow 缩**周期**（0.80/1.0/1.25）；token 的 k 直接乘 **ω**（1.4/1.0/0.72）。同一属性只选一套驱动，不叠加。
+- **给本模块 `spring_new`**：`period_s = 1.0 / tok.omega`（本模块约定 ω = 1/period）。
+- **给 `physics.step_zeta`**：`period_s = step_period_for(tok.omega)`（physics 约定 ω = 2π/period_s；`step_period_for(15) = 0.418879`）。instant 时直接贴目标，不调 physics。
+
+#### D.2 时长与 `wave_delay_ms`
+
+```blood
+pub fn dur_content_in_ms(speed: i32, reduced: bool) -> i32            // round(150/k); reduced->0
+pub fn dur_content_out_ms(speed: i32, reduced: bool) -> i32           // round(80/k); reduced->0
+pub fn dur_popover_ms(speed: i32, reduced: bool) -> i32               // round(140/k); reduced->0
+pub fn dur_bloom_ms(speed: i32, reduced: bool) -> i32                 // round(420/k); reduced->0
+pub fn dur_hop_ms(speed: i32, calm: bool, reduced: bool) -> i32       // round(520/k); calm || reduced ->0
+pub fn dur_flight_ms(speed: i32, calm: bool, reduced: bool) -> i32    // round(560/k); calm || reduced ->0
+pub fn wave_delay_ms(far_dip: f32, speed: i32, reduced: bool) -> i32  // round(clamp(far_dip/8,0,120)/k); reduced->0; far<0->0
+```
+
+数值（ms）：快(0)/标准(1)/慢(2) 分别为 content_in 107/150/208、content_out 57/80/111、popover 100/140/194、bloom 300/420/583、hop 371/520/722、flight 400/560/778；hop/flight 在 Calm 或 reduced 下为 0；`wave_delay_ms` 在 far≥960 时为 86/120/167（先按 120 ms 封顶再 /k），全为四舍五入取整。
+
+#### D.3 `bloom` / `hop` 精确曲线
+
+```blood
+pub fn bloom_reach(w: f32, h: f32, x: f32, y: f32) -> f32   // hypot(max(x,w-x), max(y,h-y)) * 1.35
+pub fn bloom_opacity(t: f32) -> f32                         // 线性关键帧 (0,0.7)(0.15,1.0)(0.4,0.75)(1.0,0.0)
+pub fn bloom_scale(t: f32) -> f32                           // 0.12 -> 1.0（bezier(0.16,1.0,0.3,1.0)，端点精确）
+
+pub fn hop_y(t: f32, up: f32) -> f32                        // 向上为正高度；段 [0,0.08] 0；[0.08,0.36] rise 0->up；
+                                                            // [0.36,0.64] fall up->0；[0.64,0.80] rise 0->0.16up；
+                                                            // [0.80,1] fall 0.16up->0
+pub fn hop_sx(t: f32) -> f32                                // 关键帧 t=[0,0.08,0.24,0.60,0.70,1] -> [1,1.08,0.95,0.98,1.10,1]
+pub fn hop_sy(t: f32) -> f32                                // 关键帧同上 -> [1,0.88,1.07,1.02,0.88,1]
+```
+
+- 内部 `priv fn bezier_y(p1x,p1y,p2x,p2y,t)`：CSS cubic-bezier，24 步二分解 `x(u)=t` 再取 `y(u)`；`bezier_y(1/3,1/3,2/3,2/3,t) ≈ t`。
+- rise = `(0.2, 0.75, 0.45, 1.0)`；fall = `(0.55, 0.0, 0.8, 0.25)`；hop 段缓动：`[0,0.08]`（恒 0）、`[0.08,0.36]` rise、`[0.36,0.64]` fall、`[0.64,0.80]` rise、`[0.80,1]` fall；scale 段缓动：fall, rise, fall, rise, rise。
+- `bloom` 与既有 `PressGlow` 配合：`life = dur_bloom_ms/k / 1000`，`u = press_glow_progress(g)`，半径 = `bloom_reach(...) * bloom_scale(u)`，透明度 = `bloom_opacity(u)`（reduced 时跳过或 life=0）。
+- `hop`：`u = age_ms / dur_hop_ms(...)`，屏幕 y 偏移 `-hop_y(u, up)`，图标缩放 `hop_sx(u)` / `hop_sy(u)`；`dur_hop_ms == 0` 跳过。
+
+#### D.4 验证
+
+- `blood check` ok；`blood test -k motion` **29/29**（14 旧 + 13 新 + 2 既有 physics）；`blood test` 全量 **389/389**（基线 345 + 31 + 13 新增）。
+- `blood lint`：新增代码除 `unwired_export`（未接线）外仅有 `bool_param_flag` advice（`tok_apply` / `tok_scaled` / `dur_hop_ms` / `dur_flight_ms` 的 `calm`/`reduced` 布尔参数为契约指定签名），无 warning。
+

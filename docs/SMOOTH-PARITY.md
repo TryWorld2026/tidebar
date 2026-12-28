@@ -120,3 +120,15 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 - 通知：`clear_one`/`clear_all` 为避免删除用户真实通知未实机点击；`Unspecified` 首次授权弹窗未实机（三态机已单测/实现）；行点击打开应用为 no-op；无 `NotificationChanged` 实时订阅（仅打开/清除后 `poll()`）；打开面板同步 `poll()` ~0.18–0.4 s。
 - `win/sys_ext.cpp` 读缓存 TTL ~1 s：外部（非面板）改音量/亮度等最多有 ~1 s 滞后；面板内点击立即可见。
 - 外部环境：若最大化应用窗口在验证期间被激活置顶，屏幕采样类验证会受影响（m0_gate 需安静桌面/最小化其它窗口）；测试残留的 Alt 按下态会影响后续键盘类验证，重跑前应释放修饰键。
+
+
+## 7. Wave 3 视觉质感精修（2026-12-29 子工作树并行，Claude Code workers）
+
+- 质感 token 代码级提取：直读 Smooth MIT 源码 `shapes/color.rs`、`motion/lib.rs`、`compose/glass.rs`、`play.rs`，整理 `docs/QUALITY-TOKENS.md`（card=6.5% vs track=12% vs raised=17%、rim=16%→4.8% 渐变而非 faint 42% 白框、浅色 card=white 46%/track=black 8% 反向规则；`panel ω15 ζ0.78` / `retreat ω19 ζ1.0` / `follow ω22 ζ0.82` / `emerge(near)` / `bloom` / 三段 `hop` 关键帧）。
+- 4 个并行子工作树（全部保留旧 API 兼容并 commit 后合入 main）：
+  - `vis-start`（`f220749`）：`win/launcher.cpp` 惰性 HICON 缓存 + `win/content.cpp` `tb_l_icon` 把真实 exe/lnk 图标画进面板（`launcher_bridge` `Native.icon`）；`panel_start.blood` 换真实图标 + 矢量放大镜搜索框 + raised 选中 pill + 键帽页脚；`main.blood` 仅 `draw_frame` `needs` 加 `bridge_launcher.Native`。
+  - `vis-quick`（`63eea53`）：`panel_quick.blood` 重做为 2×2 圆盘矢量图标磁贴（Wi-Fi/蓝牙/电源/剪贴板）+ 点击轨道任意位置直设百分比的胶囊音量/亮度滑条（步进 5%，亮度无 DDC/CI 自动隐藏）+ 4 宫格快捷（截图/计时/静音/设置）+ 矢量电池页脚；`main.blood` 补 `qid==903` 打开设置面板。
+  - `vis-clipboard`（`5cb7945`）：`panel_clipboard.blood` 重做 720×500 双栏（搜索+四段过滤轨道 / 左栏色块色值、链接链环、相框、文件夹、`Aa` 图标座 + pin 与 × / 右栏详情预览卡 + accent 复制主按钮 + 键帽提示），`main.blood` 接 `hit_sel`、过滤 `50+k` 直选、`ret==1` 才关面板（pin/删除返回 2 保持打开）+ `Delete` 键删除，同步 `verify-panels.py` 尺寸。
+  - `vis-home`（`bd84367`）：连续胶囊标签轨道 + 内嵌滑块、周历 `< >` 按钮座与周头/日期严格列居中、统一行图标座与间距、音乐卡矢量播放键，W/H 与公共签名不变。
+- 其他：`motion.blood` 追加 `2bb03c4`（Smooth tokens `tok_*`、`step_period_for` `2π/ω` 桥接、`bloom_*` 与 `hop_*` 曲线，13 测试）；`main.blood` bar 两侧翻页箭头与分隔线仅在悬停应用岛时绘制（宽度几何不变）；面板 surface 11 外框 rim 改为 1.0px / 0.5 内缩 / 暗色 alpha 22（`06d558a`）。
+- 验证（Orca 主窗口最小化安静环境）：`blood test` 482/482；`verify-panels` 43/43；`verify-wave2-panels` 23/23；`verify-panel-motion` 51/51；`verify-startmenu` 15/15；`verify-taskbar` 14/14；`verify-switcher` 18/18；`verify-a06` 22/22；`verify-x02` 36/36；`m0_gate` 19/19；`check-license` / `check-prd-coverage` PASS。`tools/capture-showcase.py` 10/10 场景通过（含 15 帧弹簧中间态的 `panel-spring.gif` 与 `tidebar-showcase.gif`），展示产物在 `docs/verify/showcase/`。

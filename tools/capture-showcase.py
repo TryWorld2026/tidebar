@@ -196,9 +196,10 @@ def grab_box(box):
     return ImageGrab.grab(bbox=clamp_box(box), all_screens=True).convert("RGB")
 
 
-def grab_window(pad=28, rect=None):
+def grab_window(pad=22, rect=None):
     l, t, r, b = rect if rect else wrect(g_hwnd)
-    return grab_box((l - pad, t - pad, r + pad, b + pad))
+    t = max(0, t)
+    return grab_box((l - pad, max(0, t - pad), r + pad, b + pad))
 
 
 def key_tap(vk, hold=0.04, gap=0.12):
@@ -382,7 +383,9 @@ class Backdrop:
 
     def raise_(self):
         if self.hwnd and u.IsWindow(self.hwnd):
-            u.SetWindowPos(self.hwnd, None, self.x, self.y, self.w, self.h,
+            # Sit directly below Tidebar's HWND in Z-order (above every other topmost/normal window).
+            anchor = g_hwnd if (g_hwnd and u.IsWindow(g_hwnd)) else None
+            u.SetWindowPos(self.hwnd, anchor, self.x, self.y, self.w, self.h,
                            SWP_NOACTIVATE | SWP_SHOWWINDOW)
 
     def destroy(self):
@@ -530,16 +533,21 @@ def open_panel_for_capture(ctx, needles):
 
 
 def close_panel(ctx):
-    key_tap(0x1B)  # Esc
-    if wait_until_bar(1.2):
+    """Esc, then click a neutral spot in the bar's left padding (mirrors verify-panels)."""
+    key_tap(0x1B)
+    time.sleep(0.5)
+    if wait_until_bar(0.8):
         return True
     w, h = win_dip(g_hwnd)[:2]
     if h > 180.0:
-        V.click_dock(g_hwnd, 48.0, h - PAD_Y - PILL_H * 0.5)
+        bar_y = h - PAD_Y - PILL_H * 0.5
+        ox = max(12.0, (w - 376.0) * 0.5)
+        V.click_dock(g_hwnd, ox + 8.0, bar_y)
+        time.sleep(0.6)
         if wait_until_bar(1.2):
             return True
     key_tap(0x1B)
-    return wait_until_bar(1.0)
+    return wait_until_bar(1.2)
 
 
 def ensure_bar_idle(ctx):
@@ -772,124 +780,134 @@ def scene_alt_tab(ctx):
     return "PASS", f"alt-tab.png {im.size[0]}x{im.size[1]} cards={len(ours)} overlay={ow:.0f}x{oh:.0f} DIP"
 
 
-def capture_spring_sequence(ctx):
-    """Record panel spring open + hold + close + rest with timestamped frames.
+_PM_MOD = None
 
-    Uses a tight crop box and per-grab monotonic timestamps so GIF frames are resampled onto
-    a uniform timeline rather than spreading grabs over seconds.
+
+def load_panel_motion_module():
+    global _PM_MOD
+    if _PM_MOD is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "verify_panel_motion_pm", os.path.join(ROOT, "tools", "verify-panel-motion.py")
+        )
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _PM_MOD = m
+    return _PM_MOD
+
+
+def capture_spring_sequence(ctx):
+    """Capture a real panel spring GIF by reopening the panel fresh per timestamp.
+
+    ImageGrab takes 40-80 ms per frame, so sampling one run cannot hit 30/60/90 ms phases.
+    Instead, for each target time offset we open (or close) a fresh panel, poll GetWindowRect
+    until the target timestamp, then grab exactly that frame. Deterministic and accurate.
     """
+    pm = load_panel_motion_module()
     ok_bar, dims = ensure_bar_idle(ctx)
     if not ok_bar:
         return "FAIL", f"bar not idle before spring capture: {dims[0]:.1f}x{dims[1]:.1f} DIP"
-    l0, t0, r0, b0 = wrect(g_hwnd)
-    s = X.scale_of(g_hwnd) or 1.0
-    bar_w_dip = (r0 - l0) / s
-    bar_h_dip = (b0 - t0) / s
-    cx = (l0 + r0) * 0.5
-    crop_w_dip = max(bar_w_dip, 640.0) + 36.0
-    crop_h_px = (bar_h_dip + 620.0) * s
-    box0 = clamp_box((
-        cx - crop_w_dip * s * 0.5,
-        b0 - crop_h_px,
-        cx + crop_w_dip * s * 0.5,
-        b0 + 16.0 * s,
-    ))
-    rest_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
-    rest_rc = (l0, t0, r0, b0)
-    prep = None
-    for needles in (["主页"], ["快捷设置"]):
-        p = prepare_panel_click(ctx, needles)
-        if p["ok"]:
-            prep = p
-            break
-        if not p.get("skip"):
-            return "FAIL", "could not open the dock menu / 面板与工具 submenu"
-    if prep is None:
-        return "SKIP", "neither 主页 nor 快捷设置 is listed under 面板与工具"
 
-    # ---- open phase ----
-    t0p = time.perf_counter()
-    open_samples = []
-    while (time.perf_counter() - t0p) < 0.68:
-        img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
-        open_samples.append((time.perf_counter() - t0p, img, wrect(g_hwnd)))
-    wait_panel_open(ctx)
-    opened_rc = wrect(g_hwnd)
-    opened_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
-    t_hold = time.perf_counter() - t0p
-    final_w_dip = (opened_rc[2] - opened_rc[0]) / s
-    final_h_dip = (opened_rc[3] - opened_rc[1]) / s
+    bar_w_dip = dims[0]
+    bar_h_dip = dims[1]
+    bar_only_w = max(200.0, bar_w_dip - 2.0 * PAD_X)
+    apps_w, clock_x, _ = V.layout_for(4)
 
-    # ---- close phase ----
-    t1p = time.perf_counter()
-    u.keybd_event(0x1B, u.MapVirtualKeyW(0x1B, 0) & 0xFF, 0, 0)
-    time.sleep(0.025)
-    u.keybd_event(0x1B, u.MapVirtualKeyW(0x1B, 0) & 0xFF, 2, 0)
-    close_samples = []
-    while (time.perf_counter() - t1p) < 0.58:
-        img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
-        close_samples.append((t_hold + 0.16 + (time.perf_counter() - t1p), img, wrect(g_hwnd)))
-    closed = wait_until_bar(1.2)
-    if not closed:
+    def close_clean():
+        for _ in range(3):
+            w, h = win_dip(g_hwnd)[:2]
+            if h <= bar_h_dip + 8.0:
+                if wait_until_bar(0.8):
+                    return True
+            ox = max(12.0, (w - 376.0) * 0.5)
+            bar_y = h - PAD_Y - PILL_H * 0.5
+            V.click_dock(g_hwnd, ox + 8.0, bar_y)
+            time.sleep(0.5)
+            if wait_until_bar(1.0):
+                return True
+        return False
+
+    def grab_frame():
+        l, t, r, b = wrect(g_hwnd)
+        w, h = win_dip(g_hwnd)[:2]
+        s = X.scale_of(g_hwnd) or 1.0
+        # Fixed-size crop centred on dock so geometry change is visible in the GIF.
+        cx = (l + r) * 0.5
+        cw = (max(bar_w_dip, 640.0) + 44.0) * s
+        ch = (bar_h_dip + 640.0) * s
+        box = clamp_box((cx - cw * 0.5, b - ch, cx + cw * 0.5, b + 18 * s))
+        im = ImageGrab.grab(bbox=box, all_screens=True).convert("RGB")
+        return im, w / s, h / s
+
+    open_ms = [0, 25, 50, 80, 110, 140, 175, 215, 260, 320, 400, 520] if not ctx.fast else [0, 40, 80, 130, 200, 320, 500]
+    close_ms = [0, 25, 50, 80, 110, 140, 175, 215, 260, 320, 400, 520] if not ctx.fast else [0, 40, 80, 130, 200, 320, 500]
+
+    close_clean()
+    rest_frame, _, _ = grab_frame()
+    open_frames = []
+    close_frames = []
+    inter_h = 0
+
+    for t_ms in open_ms:
+        if not close_clean():
+            recover_to_bar(ctx)
+            time.sleep(0.5)
+        t0 = pm.trigger_open(g_hwnd, 4, "主页")
+        if t0 is None:
+            close_clean()
+            return "FAIL", "trigger_open(主页) failed during multi-pass spring capture"
+        target = t0 + t_ms / 1000.0
+        while time.perf_counter() < target:
+            time.sleep(0.001)
+        im, w, h = grab_frame()
+        if bar_h_dip + 8.0 < h < 650.0:
+            inter_h += 1
+        open_frames.append(im)
+
+    # Let bar settle open after loop's last frame; ensure closed before close passes.
+    if not close_clean():
         recover_to_bar(ctx)
-        if not wait_until_bar(1.2):
-            return "FAIL", "saved spring frames but the panel did not close"
-    end_rc = wrect(g_hwnd)
-    end_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
 
-    # Timeline: open samples, hold (0.16s), close samples, rest (0.22s).
-    all_pts = [(t, img, rc) for (t, img, rc) in open_samples]
-    for i in range(3):
-        all_pts.append((t_hold + 0.02 * i, opened_img, opened_rc))
-    base_c = t_hold + 0.16
-    for (dt, img, rc) in close_samples:
-        all_pts.append((base_c + dt - (t_hold + 0.16), img, rc))
-    t_end = max(p[0] for p in all_pts) + 0.06
-    for i in range(5):
-        all_pts.append((t_end + 0.05 * i, end_img, end_rc))
-    all_pts.sort(key=lambda p: p[0])
-    t_end = all_pts[-1][0]
+    for t_ms in close_ms:
+        t0 = pm.trigger_open(g_hwnd, 4, "主页")
+        if t0 is None:
+            return "FAIL", "trigger_open(主页) failed during close capture"
+        ok, _ = wait_panel_open(ctx)
+        if not ok:
+            close_clean()
+            continue
+        tc = time.perf_counter()
+        # Trigger close via neutral bar press (swallowed by panel close handler, never cycles preset).
+        # Use verify-panel-motion's proven clock-pill press to dismiss (swallowed, does not cycle preset).
+        pm.bar_click_clock(g_hwnd, bar_only_w, clock_x)
+        tc = time.perf_counter()
+        target = tc + t_ms / 1000.0
+        while time.perf_counter() < target:
+            time.sleep(0.001)
+        im, w, h = grab_frame()
+        if bar_h_dip + 8.0 < h < 650.0:
+            inter_h += 1
+        close_frames.append(im)
 
-    # Resample onto uniform 50 ms timeline (16..22 frames) for smooth GIF playback.
-    target_frames = 16 if ctx.fast else 22
-    use_dur = 55
-    span_s = max(0.5, t_end - 0.0)
-    if span_s > target_frames * 0.065:
-        use_dur = int(round(min(85.0, span_s / target_frames * 1000.0)))
-    timeline = [i * (use_dur / 1000.0) for i in range(target_frames)]
-    picked = []
-    j = 0
-    for ts in timeline:
-        while j + 1 < len(all_pts) and abs(all_pts[j + 1][0] - ts) <= abs(all_pts[j][0] - ts):
-            j += 1
-        picked.append(all_pts[j][1])
+    close_clean()
+    end_frame, _, _ = grab_frame()
 
-    mids = 0
-    for (_, _, rc) in open_samples + close_samples:
-        fw = (rc[2] - rc[0]) / s
-        fh = (rc[3] - rc[1]) / s
-        h_mid = bar_h_dip + 8.0 < fh < final_h_dip - 8.0
-        w_mid = final_w_dip > bar_w_dip + 8.0 and bar_w_dip + 8.0 < fw < final_w_dip - 8.0
-        if h_mid or w_mid:
-            mids += 1
-
+    # Build a seamless loop: rest -> open -> brief hold -> close -> brief hold.
+    frames = [rest_frame] + open_frames + [open_frames[-1]] * 3 + close_frames + [end_frame] * 3
     target = os.path.join(ctx.out_dir, "panel-spring.gif")
-    if mids >= 2:
-        size, gdims = save_gif(picked, target, duration=use_dur, max_width=1000, max_frames=24)
+    if inter_h >= 3:
+        size, gdims = save_gif(frames, target, duration=60, max_width=1000, max_frames=36)
         mb = size / 1048576.0
         return "PASS", (
-            f"panel-spring.gif {gdims[0]}x{gdims[1]} {len(picked)}f {mb:.2f}MB "
-            f"panel={prep['label']} mid_frames={mids} final={final_w_dip:.0f}x{final_h_dip:.0f} DIP"
+            f"panel-spring.gif {gdims[0]}x{gdims[1]} {len(frames)}f {mb:.2f}MB "
+            f"panel=主页 mid_inter_frames={inter_h} bar_h={bar_h_dip:.0f} DIP"
         )
     if os.path.isfile(target):
         try:
             os.remove(target)
         except OSError:
             pass
-    return "SKIP", (
-        f"no intermediate panel frames (instant open); skipped panel-spring.gif "
-        f"[mid_frames={mids}, bar_h={bar_h_dip:.0f} final_h={final_h_dip:.0f} DIP]"
-    )
+    return "SKIP", f"no intermediate panel frames captured (inter_h={inter_h}); skipped panel-spring.gif"
 
 
 def capture_hover_sequence(ctx):
@@ -1015,6 +1033,9 @@ class Context:
         self.exes = []
         self.backdrop = None
         self.overlappers = []
+        self.saved_clip = None
+        self.prev_wallpaper = ""
+        self.icon_hwnds = []
         self.step = 0.05 if fast else 0.06
         self.need = 2 if fast else 3
 
@@ -1086,6 +1107,73 @@ def wait_bar_loaded(ctx, timeout=7.0):
                     return True, (w2, h2)
         time.sleep(0.06)
     return False, win_dip(g_hwnd)[:2]
+
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0042
+u.OpenClipboard.argtypes = [wintypes.HWND]
+u.CloseClipboard.argtypes = []
+u.EmptyClipboard.argtypes = []
+u.GetClipboardData.argtypes = [wintypes.UINT]
+u.GetClipboardData.restype = wintypes.HANDLE
+u.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+u.SetClipboardData.restype = wintypes.HANDLE
+k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+k32.GlobalAlloc.restype = wintypes.HANDLE
+k32.GlobalLock.argtypes = [wintypes.HANDLE]
+k32.GlobalLock.restype = ctypes.c_void_p
+k32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+
+
+def read_clip_text():
+    try:
+        if not u.OpenClipboard(None):
+            return None
+        try:
+            h = u.GetClipboardData(CF_UNICODETEXT)
+            if not h:
+                return ""
+            ptr = k32.GlobalLock(h)
+            if not ptr:
+                return ""
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                k32.GlobalUnlock(h)
+        finally:
+            u.CloseClipboard()
+    except Exception:
+        return None
+
+
+def write_clip_text(text):
+    raw = text.encode("utf-16-le") + b"\x00\x00"
+    for _ in range(5):
+        if u.OpenClipboard(None):
+            try:
+                u.EmptyClipboard()
+                hg = k32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+                if hg:
+                    ptr = k32.GlobalLock(hg)
+                    ctypes.memmove(ptr, raw, len(raw))
+                    k32.GlobalUnlock(hg)
+                    if u.SetClipboardData(CF_UNICODETEXT, hg):
+                        return True
+            finally:
+                u.CloseClipboard()
+        time.sleep(0.1)
+    return False
+
+
+def seed_clipboard_demo(ctx):
+    items = [
+        "下午 3 点在北门见，带上蓝色文件夹和报价单",
+        "https://github.com/fursonek/smooth",
+        "#2F7CF6",
+    ]
+    for it in items:
+        write_clip_text(it)
+        time.sleep(0.55)
 
 
 def minimize_overlappers():
@@ -1174,11 +1262,43 @@ def setup(ctx):
         raise RuntimeError(f"dummy windows did not appear (visible={len(count_dummy_windows())})")
     time.sleep(0.25)
 
-    # Wallpaper backdrop covers the dummy windows (created after them; Tidebar itself is topmost).
-    sw_px, sh_px = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-    ctx.backdrop = Backdrop(0, 0, sw_px, sh_px)
-    ctx.backdrop.create()
-    time.sleep(0.15)
+    # Real desktop wallpaper stage (no STATIC overlay window): shows through Acrylic blur authentically.
+    ctx.backdrop = None
+    try:
+        sw_px, sh_px = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        wp = os.path.join(ctx.tmp, "wallpaper.bmp")
+        build_wallpaper(sw_px, sh_px).save(wp, "BMP")
+        buf = ctypes.create_unicode_buffer(260)
+        u.SystemParametersInfoW(0x0073, 260, buf, 0)  # SPI_GETDESKWALLPAPER
+        ctx.prev_wallpaper = buf.value or ""
+        u.SystemParametersInfoW(0x0014, 0, wp, 0x03)  # SPI_SETDESKWALLPAPER
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).MinimizeAll()"],
+            capture_output=True, timeout=15,
+        )
+        time.sleep(0.6)
+        # Temporarily hide desktop icons so the wallpaper stays clean like a product shot.
+        try:
+            EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            icons = []
+            def _cb(h, _lp):
+                t = ctypes.create_unicode_buffer(64)
+                c = ctypes.create_unicode_buffer(64)
+                u.GetWindowTextW(h, t, 64)
+                u.GetClassNameW(h, c, 64)
+                if t.value in ("", "Program Manager") and c.value in ("Progman", "WorkerW"):
+                    sub = u.FindWindowExW(h, None, "SHELLDLL_DefView", None)
+                    if sub and u.IsWindowVisible(sub):
+                        u.ShowWindow(sub, 0)
+                        icons.append(int(sub))
+                return True
+            u.EnumWindows(EnumProc(_cb), 0)
+            ctx.icon_hwnds = icons
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"INFO desktop stage setup note: {exc!r}")
+    time.sleep(0.2)
 
     ctx.tb, g_hwnd = start_tidebar(ctx)
     S.g_hwnd = g_hwnd
@@ -1186,6 +1306,7 @@ def setup(ctx):
     ok, dims = wait_bar_loaded(ctx)
     if not ok:
         raise RuntimeError(f"Tidebar bar did not settle with app slots (window {dims[0]:.0f}x{dims[1]:.0f} DIP)")
+    seed_clipboard_demo(ctx)
     print(f"INFO bar ready: {dims[0]:.0f}x{dims[1]:.0f} DIP, apps={len(APPS)}")
 
 
@@ -1245,6 +1366,11 @@ def cleanup(ctx):
             pass
     g_hwnd = 0
     time.sleep(0.2)
+    if getattr(ctx, "saved_clip", None) is not None:
+        try:
+            write_clip_text(ctx.saved_clip)
+        except Exception:
+            pass
     # Restore the user's %APPDATA%\Tidebar and %LOCALAPPDATA%\Tidebar snapshots.
     try:
         for d in (CFG_DIR, LOCAL_DATA_DIR):
@@ -1330,10 +1456,13 @@ def main(argv=None):
     ctx = Context(out_dir, args.fast, tmp)
     failed = 0
     try:
+        ctx.saved_clip = read_clip_text()
         ctx.overlappers = minimize_overlappers()
         setup(ctx)
-        print(f"INFO capturing scenes: {', '.join(scenes)} -> {out_dir}")
-        for key in scenes:
+        order_first = {"bar-rest": 0, "bar-hover": 1, "gif": 2}
+        ordered = sorted(scenes, key=lambda k: (0, order_first[k]) if k in order_first else ((2, 0) if k == "alt-tab" else (1, 0)))
+        print(f"INFO capturing scenes: {', '.join(ordered)} -> {out_dir}")
+        for key in ordered:
             try:
                 if ctx.backdrop is not None:
                     ctx.backdrop.raise_()
@@ -1354,6 +1483,18 @@ def main(argv=None):
         failed += 1
     finally:
         cleanup(ctx)
+        try:
+            if getattr(ctx, "prev_wallpaper", ""):
+                u.SystemParametersInfoW(0x0014, 0, ctx.prev_wallpaper, 0x03)
+            for ih in getattr(ctx, "icon_hwnds", []) or []:
+                if u.IsWindow(ih):
+                    u.ShowWindow(ih, 5)  # SW_SHOW
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).UndoMinimizeAll()"],
+                capture_output=True, timeout=15,
+            )
+        except Exception as exc:
+            print(f"WARN desktop restore note: {exc!r}")
         restore_overlappers(ctx.overlappers)
 
     passed = sum(1 for _, st, _ in RESULTS if st == "PASS")
