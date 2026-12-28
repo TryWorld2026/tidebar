@@ -107,3 +107,13 @@
 - **岛 lift 期间的 region**：抬升动画进行中 `SetWindowRgn` 仍是旧的（静止态）矩形，胶囊向外多出 ≤2.5 DIP 的部分在这 ~0.5s 内不拦截点击（点击其它位置按旧 region 判定），settle 后一次性对齐；hover 岛中心区域始终有效，Island 间隙点击穿透保持通过。
 - **hover lift 与邻近岛**：`lift_target` 的 56 DIP 衰减半径会让相邻岛在悬停某岛时也部分抬升（岛间距 16 DIP），属“离指针越近抬得越高”的有意设计；不想要可把衰减常量改小或只取 `hover` 的岛。
 - `tools/verify-panels.py` 与本波其它 verify 会重写 `design/verify-backdrop-*.png` 与 `docs/verify/m1/panel-*.png`，这些已跟踪文件的改动已 `git checkout` 还原、未提交。
+
+### 5. 实机验证结果（提交 commit `52da197`，分支 `TryWorld2026/g3-panel-spring`）
+
+- `blood check`: ok；`blood test`: **348/348 passed**（基线 345 + 3 个新增 layout 测试）；`blood build -o dist/tidebar.exe`: ok。
+- `tools/verify-panel-motion.py`: **49/49 passed**（两轮均 49/49；日志 `docs/verify/m2/verify-panel-motion.log` 在工作树磁盘上、按协调者要求未提交 `.log`；15 张 PNG 已提交于 `docs/verify/m2/panel-spring-*.png`）。覆盖：quick/home 打开有中间几何与轻过冲、最终等于静态 `panel_frame`、收回回到 bar、收回点击不误触预设、~60% 高度未收敛时点击剪贴板磁贴切换成功且 A→B 不闪回、`--no-anim` 开/合均直达无中间态、clock/sys 岛 hover region 抬升/回落与间隙点击穿透、reduced 下岛 lift 直达。
+- `tools/verify-panels.py`: **37/37**（两轮均 37/37）。
+- `tools/verify-taskbar.py`: **14/14**（两轮均 14/14；idle CPU 分别为 0.031s/3s 与 <0.05s 通过）。
+- `tools/verify-motion.py`: **31/31**；`tools/verify-a06.py`: **22/22**（悬停预览无回归）。
+- `tools/verify-x02.py`: 修复前（lift 每帧改 region 阶段）出现 desk 点击偶发被误拖；改用 `set_surface_lift` + settle 时一次 `request_region()` 后，单独 24 次连续 desk 点击测试 0 失败/bar 不动，最终一轮整跑 **36/36 passed**（修复后该套件仅完整跑过这 1 次，此前基数不足时另有一次 verify-a06 前的版本为 35/36 与 34/36）。
+- 验证用 dummy 窗口、tidebar 进程与临时 `ovnfs` 基线目录均已清理；`design/` 与 `docs/verify/m1/` 已 `git checkout` 还原，工作树干净。
