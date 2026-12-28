@@ -104,6 +104,7 @@ REGISTRY_SIM_NAME = "registry-sim.json"
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
 RESTORE_TIMEOUT_S = 8.0
+RESTORE_VISIBILITY_WAIT_S = 2.5
 CLOSE_TIMEOUT_S = 4.0
 
 EXIT_OK = 0
@@ -677,8 +678,14 @@ class Backend:
             tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-200:]
             return RestoreResult(False, f"installed exe --restore exited {proc.returncode}: {tail}")
         # Belt-and-braces (PRD A-10 "确认恢复原生任务栏"): a zero exit code is not enough if the
-        # native taskbar window is still hidden (e.g. --restore not actually wired yet).
+        # native taskbar window is still hidden (e.g. --restore not actually wired yet). Poll
+        # briefly in case --restore delegated to a running instance and exited before it finished.
         visible = native_taskbar_visible()
+        if visible is False:
+            deadline = time.monotonic() + RESTORE_VISIBILITY_WAIT_S
+            while time.monotonic() < deadline and visible is False:
+                time.sleep(0.25)
+                visible = native_taskbar_visible()
         if visible is False:
             return RestoreResult(False, "installed exe --restore exited 0 but Shell_TrayWnd is still hidden")
         suffix = "" if visible is True else " (Shell_TrayWnd not found; visibility not verified)"
