@@ -1,0 +1,843 @@
+namespace tidebar.snap_layout
+
+// PRD-ID: X-07, A-06
+// Screen-edge / corner / layout-zone recognition and "fill the rest of the screen" planning
+// for dragging a window out of the dock / switcher (blood-bar behaviour: drop a window on an
+// edge, a corner or a layout at the top of the screen; the other windows fill what is left).
+//
+// Pure geometry: zero bridge services, zero globals. Inputs are screen work-area DIPs; the
+// host draws preview_outline(zone, ...) while dragging and applies rect_for_zone(zone, ...) on
+// drop, then places sibling windows into fill_rects(..., occupied = main_rect, count).
+//
+// Zones (priority order in zone_at):
+//   0  Z_NONE        outside the work area / no snap region
+//   1  Z_LEFT_HALF   left edge band (<= 18 DIP from the left edge, vertical mid-section)
+//   2  Z_RIGHT_HALF  right edge band (<= 18 DIP from the right edge)
+//   3  Z_TOP_HALF    top edge band (<= 18 DIP) outside the central maximize strip
+//   4  Z_MAX         top edge band central strip (maximize / full work area)
+//   5  Z_TL          4 corners: square of side min(ww, wh) * 0.28
+//   6  Z_TR
+//   7  Z_BL
+//   8  Z_BR
+//   9  Z_TOP_L       top layout strip (y in [40, 100) DIP from the top), left third
+//   10 Z_TOP_M       top layout strip, middle third
+//   11 Z_TOP_R       top layout strip, right third
+// Priority: corners -> edge bands (left, right, top incl. Z_MAX) -> top layout strip -> none.
+
+pub const Z_NONE: i32 = 0
+pub const Z_LEFT_HALF: i32 = 1
+pub const Z_RIGHT_HALF: i32 = 2
+pub const Z_TOP_HALF: i32 = 3
+pub const Z_MAX: i32 = 4
+pub const Z_TL: i32 = 5
+pub const Z_TR: i32 = 6
+pub const Z_BL: i32 = 7
+pub const Z_BR: i32 = 8
+pub const Z_TOP_L: i32 = 9
+pub const Z_TOP_M: i32 = 10
+pub const Z_TOP_R: i32 = 11
+
+pub const EDGE: f32 = 18.0          // edge hot-zone thickness (DIP)
+pub const CORNER_FRAC: f32 = 0.28   // corner square side = min(ww, wh) * CORNER_FRAC
+pub const TOPBAR_MIN: f32 = 40.0    // top layout strip: dy in [40, 100) DIP
+pub const TOPBAR_MAX: f32 = 100.0
+pub const MAX_STRIP_L: f32 = 0.40   // Z_MAX: central 20% of the top edge band
+pub const MAX_STRIP_R: f32 = 0.60
+
+pub const GRID_X: i32 = 4
+pub const GRID_Y: i32 = 4
+const EPS: f32 = 0.01
+
+@derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+// ---------- scalar helpers ----------
+
+pub fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn absf(a: f32) -> f32 { if a < 0.0 { 0.0 - a } else { a } }
+
+pub fn corner_size(ww: f32, wh: f32) -> f32 {
+    minf(ww, wh) * CORNER_FRAC
+}
+
+// ---------- zone recognition ----------
+
+// Zone under the pointer (x, y) inside work area (wx, wy, ww, wh). See header for priority.
+pub fn zone_at(wx: f32, wy: f32, ww: f32, wh: f32, x: f32, y: f32) -> i32 {
+    if ww <= 0.0 || wh <= 0.0 { return Z_NONE }
+    if x < wx || y < wy || x >= wx + ww || y >= wy + wh { return Z_NONE }
+    let dx = x - wx
+    let dy = y - wy
+    let dxr = (wx + ww) - x
+    let dyr = (wy + wh) - y
+    let corner = corner_size(ww, wh)
+
+    // 1. corners (square of side `corner`)
+    if dx < corner && dy < corner { return Z_TL }
+    if dxr <= corner && dy < corner { return Z_TR }
+    if dx < corner && dyr <= corner { return Z_BL }
+    if dxr <= corner && dyr <= corner { return Z_BR }
+
+    // 2. edge bands (left / right, then top incl. the central maximize strip)
+    if dx < EDGE { return Z_LEFT_HALF }
+    if dxr <= EDGE { return Z_RIGHT_HALF }
+    if dy < EDGE {
+        if dx >= ww * MAX_STRIP_L && dx <= ww * MAX_STRIP_R { return Z_MAX }
+        return Z_TOP_HALF
+    }
+
+    // 3. top layout strip: dy in [TOPBAR_MIN, TOPBAR_MAX), thirds by horizontal position
+    if dy >= TOPBAR_MIN && dy < TOPBAR_MAX {
+        let w3 = ww / 3.0
+        if dx < w3 { return Z_TOP_L }
+        if dx < w3 * 2.0 { return Z_TOP_M }
+        return Z_TOP_R
+    }
+    Z_NONE
+}
+
+// ---------- target rectangles ----------
+
+// Zero rect (also returned for Z_NONE / unknown zones).
+pub fn zero_rect() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// Target rectangle for the snapped window inside work area (wx, wy, ww, wh).
+// Z_NONE / unknown -> zero rect (host must not move the window).
+pub fn rect_for_zone(zone: i32, wx: f32, wy: f32, ww: f32, wh: f32) -> Rect {
+    if ww <= 0.0 || wh <= 0.0 { return zero_rect() }
+    let hw = ww * 0.5
+    let hh = wh * 0.5
+    if zone == Z_LEFT_HALF { return Rect { x: wx, y: wy, w: hw, h: wh } }
+    if zone == Z_RIGHT_HALF { return Rect { x: wx + hw, y: wy, w: ww - hw, h: wh } }
+    if zone == Z_TOP_HALF { return Rect { x: wx, y: wy, w: ww, h: hh } }
+    if zone == Z_MAX { return Rect { x: wx, y: wy, w: ww, h: wh } }
+    if zone == Z_TL { return Rect { x: wx, y: wy, w: hw, h: hh } }
+    if zone == Z_TR { return Rect { x: wx + hw, y: wy, w: ww - hw, h: hh } }
+    if zone == Z_BL { return Rect { x: wx, y: wy + hh, w: hw, h: wh - hh } }
+    if zone == Z_BR { return Rect { x: wx + hw, y: wy + hh, w: ww - hw, h: wh - hh } }
+    if zone == Z_TOP_L || zone == Z_TOP_M || zone == Z_TOP_R {
+        let w3 = ww / 3.0
+        if zone == Z_TOP_L { return Rect { x: wx, y: wy, w: w3, h: wh } }
+        if zone == Z_TOP_M { return Rect { x: wx + w3, y: wy, w: w3, h: wh } }
+        return Rect { x: wx + w3 * 2.0, y: wy, w: ww - w3 * 2.0, h: wh }
+    }
+    zero_rect()
+}
+
+// Highlight outline the host paints while dragging over `zone`. Same rectangle as the snap
+// target (the host may inset/stroke with its own glow); zero for Z_NONE.
+pub fn preview_outline(zone: i32, wx: f32, wy: f32, ww: f32, wh: f32) -> Rect {
+    rect_for_zone(zone, wx, wy, ww, wh)
+}
+
+pub fn zone_name(zone: i32) -> str {
+    if zone == Z_LEFT_HALF { return "左半屏" }
+    if zone == Z_RIGHT_HALF { return "右半屏" }
+    if zone == Z_TOP_HALF { return "上半屏" }
+    if zone == Z_MAX { return "最大化" }
+    if zone == Z_TL { return "左上角" }
+    if zone == Z_TR { return "右上角" }
+    if zone == Z_BL { return "左下角" }
+    if zone == Z_BR { return "右下角" }
+    if zone == Z_TOP_L { return "上左 1/3" }
+    if zone == Z_TOP_M { return "上中 1/3" }
+    if zone == Z_TOP_R { return "上右 1/3" }
+    "无".clone()
+}
+
+// ---------- rect predicates ----------
+
+pub fn overlap_area(a: Rect, b: Rect) -> f32 {
+    let ox = minf(a.x + a.w, b.x + b.w) - maxf(a.x, b.x)
+    let oy = minf(a.y + a.h, b.y + b.h) - maxf(a.y, b.y)
+    if ox <= 0.0 || oy <= 0.0 { 0.0 } else { ox * oy }
+}
+
+pub fn rect_inside_work(r: Rect, wx: f32, wy: f32, ww: f32, wh: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && r.x >= wx - EPS && r.y >= wy - EPS
+        && r.x + r.w <= wx + ww + EPS && r.y + r.h <= wy + wh + EPS
+}
+
+pub fn rects_disjoint(a: Rect, b: Rect) -> bool {
+    overlap_area(a, b) <= EPS
+}
+
+// ---------- "fill the rest of the screen" planner ----------
+
+// Cell rect of the 4x4 grid at (gx, gy).
+fn cell_rect(wx: f32, wy: f32, cw: f32, ch: f32, gx: i32, gy: i32) -> Rect {
+    Rect { x: wx + gx.to_f32() * cw, y: wy + gy.to_f32() * ch, w: cw, h: ch }
+}
+
+fn cell_blocked(c: Rect, occupied: Rect) -> bool {
+    overlap_area(c, occupied) > EPS
+}
+
+// Deterministic two-stage planner that fills the work area left free by `occupied` with
+// `count` non-overlapping rectangles (length == max(0, count) when any space remains; empty
+// when count <= 0, the work area is degenerate, or `occupied` covers the whole work area):
+//
+//   Stage 1  Split the work area into a 4x4 grid, drop every cell that overlaps `occupied`,
+//            and merge each row's consecutive free cells into one slot rect (row-runs).
+//            Slots are pairwise disjoint and disjoint from `occupied`.
+//   Stage 2a count <= slots: chunk the slots in order into `count` consecutive groups (even
+//            sizes); a group merges vertically into one rect when all its slots share x/w and
+//            are stacked contiguously, otherwise its first slot is used. Groups stay disjoint.
+//   Stage 2b count >  slots: give slot j `q_j = 1 + e_j` equal columns, with
+//            e_j = max(0, (count - slots - 1 - j) / slots + 1)  (sum q_j == count exactly).
+//            Columns inside a slot are disjoint; slots are disjoint.
+pub fn fill_rects(wx: f32, wy: f32, ww: f32, wh: f32, occupied: Rect, count: i32) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new()
+    if count <= 0 || ww <= 0.0 || wh <= 0.0 { return out }
+    let cw = ww / GRID_X.to_f32()
+    let ch = wh / GRID_Y.to_f32()
+
+    // Stage 1: free row-runs.
+    let slots: Vec<Rect> = Vec.new()
+    let gy: i32 = 0
+    while gy < GRID_Y {
+        let gx: i32 = 0
+        while gx < GRID_X {
+            let c = cell_rect(wx, wy, cw, ch, gx, gy)
+            if cell_blocked(c, occupied) {
+                gx += 1
+            } else {
+                let start = gx
+                gx += 1
+                let running = true
+                while gx < GRID_X && running {
+                    let c2 = cell_rect(wx, wy, cw, ch, gx, gy)
+                    if cell_blocked(c2, occupied) { running = false } else { gx += 1 }
+                }
+                let n = gx - start
+                slots.push(Rect { x: wx + start.to_f32() * cw, y: wy + gy.to_f32() * ch,
+                                  w: n.to_f32() * cw, h: ch })
+            }
+        }
+        gy += 1
+    }
+    let m = slots.len().to_i32()
+    if m <= 0 { return out }
+
+    if count <= m {
+        // Stage 2a: chunk slots into `count` groups and merge vertically where possible.
+        let base = m / count
+        let rem = m % count
+        let idx: i32 = 0
+        let g: i32 = 0
+        while g < count {
+            let size = base + (if g < rem { 1 } else { 0 })
+            if idx < m {
+                let first = slots[idx.to_u64()]
+                let hh: f32 = first.h
+                let k: i32 = 1
+                let growing = true
+                while k < size && idx + k < m && growing {
+                    let s = slots[(idx + k).to_u64()]
+                    if s.x == first.x && s.w == first.w && absf(s.y - (first.y + hh)) < EPS {
+                        hh += s.h
+                        k += 1
+                    } else {
+                        growing = false
+                    }
+                }
+                out.push(Rect { x: first.x, y: first.y, w: first.w, h: hh })
+            }
+            idx += size
+            g += 1
+        }
+        return out
+    }
+
+    // Stage 2b: more windows than slots -> split each slot into q_j equal columns.
+    let extras = count - m
+    let j: i32 = 0
+    while j < m {
+        let e = if j < extras { (extras - 1 - j) / m + 1 } else { 0 }
+        let q = 1 + e
+        let s = slots[j.to_u64()]
+        let qf = q.to_f32()
+        let part: i32 = 0
+        while part < q {
+            // Right edge of a column is the exact left edge of the next one (same expression),
+            // so adjacent columns never overlap by f32 rounding.
+            let px = s.x + s.w * part.to_f32() / qf
+            let nx = if part == q - 1 { s.x + s.w } else { s.x + s.w * (part + 1).to_f32() / qf }
+            out.push(Rect { x: px, y: s.y, w: nx - px, h: s.h })
+            part += 1
+        }
+        j += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+test "snap_layout zone constants are distinct and ordered" {
+    assert Z_NONE == 0
+    assert Z_LEFT_HALF == 1 && Z_RIGHT_HALF == 2
+    assert Z_TOP_HALF == 3 && Z_MAX == 4
+    assert Z_TL == 5 && Z_TR == 6 && Z_BL == 7 && Z_BR == 8
+    assert Z_TOP_L == 9 && Z_TOP_M == 10 && Z_TOP_R == 11
+    assert EDGE == 18.0
+    assert CORNER_FRAC == 0.28
+    assert TOPBAR_MIN == 40.0 && TOPBAR_MAX == 100.0
+    assert corner_size(1600.0, 900.0) == 252.0
+    assert corner_size(500.0, 1000.0) == 140.0
+    // zone_name covers every zone with a non-empty label
+    let z: i32 = 0
+    while z <= 11 {
+        assert std.text.len(zone_name(z)) > 0
+        z += 1
+    }
+    assert zone_name(Z_LEFT_HALF) == "左半屏"
+    assert zone_name(Z_TL) == "左上角"
+    assert zone_name(Z_BR) == "右下角"
+    assert zone_name(Z_TOP_M) == "上中 1/3"
+    assert zone_name(Z_NONE) == "无"
+    assert zone_name(99) == "无"
+    assert zone_name(-5) == "无"
+}
+
+test "snap_layout zone_at is inert outside the work area and on degenerate work areas" {
+    // work area 0,0 1600x900
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, -1.0, 10.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, -1.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0, 10.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 900.0) == Z_NONE
+    // shifted work area (secondary monitor at x=1920, y=40)
+    assert zone_at(1920.0, 40.0, 1280.0, 800.0, 10.0, 10.0) == Z_NONE
+    assert zone_at(1920.0, 40.0, 1280.0, 800.0, 1925.0, 440.0) == Z_LEFT_HALF
+    // degenerate work areas never snap
+    assert zone_at(0.0, 0.0, 0.0, 900.0, 0.0, 0.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 0.0, 0.0, 0.0) == Z_NONE
+    assert zone_at(0.0, 0.0, -10.0, 900.0, 0.0, 0.0) == Z_NONE
+}
+
+test "snap_layout four corners are recognized before edges and the top strip" {
+    // corner square = 252 DIP on 1600x900
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 2.0, 2.0) == Z_TL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 251.9, 251.9) == Z_TL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1598.0, 2.0) == Z_TR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 252.0, 251.9) == Z_TR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 2.0, 898.0) == Z_BL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 251.9, 900.0 - 252.0) == Z_BL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1598.0, 898.0) == Z_BR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 252.0, 900.0 - 252.0) == Z_BR
+    // a corner beats the top layout strip inside the corner square
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 100.0, 60.0) == Z_TL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1500.0, 60.0) == Z_TR
+    // just outside the corner square falls through to the edge bands / top strip
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 300.0, 10.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1300.0, 10.0) == Z_TOP_HALF
+    // centre of the screen is never a zone
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 450.0) == Z_NONE
+}
+
+test "snap_layout left and right edge bands cover only the 18 DIP border" {
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 0.0, 450.0) == Z_LEFT_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 17.9, 450.0) == Z_LEFT_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 18.0, 450.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1599.0, 450.0) == Z_RIGHT_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 18.0, 450.0) == Z_RIGHT_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 18.1, 450.0) == Z_NONE
+    // vertical mid-section only: top/bottom of the same column is a corner, not a half
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 5.0, 100.0) == Z_TL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 5.0, 800.0) == Z_BL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1595.0, 100.0) == Z_TR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1595.0, 800.0) == Z_BR
+    // bottom edge band is not a snap zone
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 899.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 882.0) == Z_NONE
+}
+
+test "snap_layout top edge band and central maximize strip" {
+    // outside the corner square and outside the central 20% strip -> Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 300.0, 1.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 300.0, 17.9) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1200.0, 10.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 639.9, 10.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 960.1, 10.0) == Z_TOP_HALF
+    // central strip [0.40*ww, 0.60*ww] = [640, 960] -> Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 640.0, 10.0) == Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 1.0) == Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 960.0, 17.9) == Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 960.1, 10.0) == Z_TOP_HALF
+    // just below the top edge band: 18 <= dy < 40 is inert
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 18.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 39.9) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 300.0, 25.0) == Z_NONE
+}
+
+test "snap_layout top layout strip returns thirds in [40, 100) DIP" {
+    // w3 = 533.333.. on 1600 wide
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 300.0, 40.0) == Z_TOP_L
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 400.0, 60.0) == Z_TOP_L
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 533.2, 99.9) == Z_TOP_L
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 533.3333, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1066.6, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1066.6666, 60.0) == Z_TOP_R
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1300.0, 60.0) == Z_TOP_R
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1300.0, 99.9) == Z_TOP_R
+    // below the strip (dy >= 100) is inert in the middle
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 800.0, 100.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 400.0, 100.0) == Z_NONE
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 400.0, 39.9) == Z_NONE
+}
+
+test "snap_layout priority: corners > edge bands > top strip" {
+    // Small work area 40x40: corner size = 11.2 < EDGE (18).
+    // (5, 15) is left of the corner square but inside the left band and top band -> left wins.
+    assert zone_at(0.0, 0.0, 40.0, 40.0, 5.0, 15.0) == Z_LEFT_HALF
+    assert zone_at(0.0, 0.0, 40.0, 40.0, 35.0, 15.0) == Z_RIGHT_HALF
+    // (5, 5) is inside the corner square -> corner wins over both edge bands.
+    assert zone_at(0.0, 0.0, 40.0, 40.0, 5.0, 5.0) == Z_TL
+    // 120x120: corner = 33.6; (10, 60) is left band + top strip -> left band wins.
+    assert zone_at(0.0, 0.0, 120.0, 120.0, 10.0, 60.0) == Z_LEFT_HALF
+    assert zone_at(0.0, 0.0, 120.0, 120.0, 110.0, 60.0) == Z_RIGHT_HALF
+    // (60, 60): no corner, not edge, dy=60 in strip -> middle third (w3 = 40, 2*w3 = 80).
+    assert zone_at(0.0, 0.0, 120.0, 120.0, 60.0, 60.0) == Z_TOP_M
+    // (40, 60) starts the middle third exactly; (40, 10) is top edge band, not strip.
+    assert zone_at(0.0, 0.0, 120.0, 120.0, 40.0, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 120.0, 120.0, 40.0, 10.0) == Z_TOP_HALF
+}
+
+test "snap_layout zone boundaries do not bleed into neighbours" {
+    // 1600x900, corner = 252
+    // corner right edge belongs to the top band (not TL)
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 252.0, 10.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 251.9, 10.0) == Z_TL
+    // corner bottom edge on the left border belongs to the left half
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 252.0) == Z_LEFT_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 251.9) == Z_TL
+    // right corner mirror: dxr <= corner is inclusive, left is exclusive
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 252.0, 10.0) == Z_TR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 251.9, 10.0) == Z_TR
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1600.0 - 252.1, 10.0) == Z_TOP_HALF
+    // bottom corner mirror
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 900.0 - 252.0) == Z_BL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 900.0 - 251.9) == Z_BL
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 10.0, 900.0 - 252.1) == Z_LEFT_HALF
+    // top edge -> maximize -> top edge transitions are exact
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 640.0, 5.0) == Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 639.9, 5.0) == Z_TOP_HALF
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 960.0, 5.0) == Z_MAX
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 960.1, 5.0) == Z_TOP_HALF
+    // strip thirds transitions
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 533.2, 60.0) == Z_TOP_L
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 533.4, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1066.6, 60.0) == Z_TOP_M
+    assert zone_at(0.0, 0.0, 1600.0, 900.0, 1066.7, 60.0) == Z_TOP_R
+}
+
+test "snap_layout rect_for_zone covers halves, corners, max and thirds exactly" {
+    // 1600x900 at (0, 0)
+    let l = rect_for_zone(Z_LEFT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    assert l.x == 0.0 && l.y == 0.0 && l.w == 800.0 && l.h == 900.0
+    let r = rect_for_zone(Z_RIGHT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    assert r.x == 800.0 && r.y == 0.0 && r.w == 800.0 && r.h == 900.0
+    let t = rect_for_zone(Z_TOP_HALF, 0.0, 0.0, 1600.0, 900.0)
+    assert t.x == 0.0 && t.y == 0.0 && t.w == 1600.0 && t.h == 450.0
+    let mx = rect_for_zone(Z_MAX, 0.0, 0.0, 1600.0, 900.0)
+    assert mx.x == 0.0 && mx.y == 0.0 && mx.w == 1600.0 && mx.h == 900.0
+    let tl = rect_for_zone(Z_TL, 0.0, 0.0, 1600.0, 900.0)
+    assert tl.x == 0.0 && tl.y == 0.0 && tl.w == 800.0 && tl.h == 450.0
+    let tr = rect_for_zone(Z_TR, 0.0, 0.0, 1600.0, 900.0)
+    assert tr.x == 800.0 && tr.y == 0.0 && tr.w == 800.0 && tr.h == 450.0
+    let bl = rect_for_zone(Z_BL, 0.0, 0.0, 1600.0, 900.0)
+    assert bl.x == 0.0 && bl.y == 450.0 && bl.w == 800.0 && bl.h == 450.0
+    let br = rect_for_zone(Z_BR, 0.0, 0.0, 1600.0, 900.0)
+    assert br.x == 800.0 && br.y == 450.0 && br.w == 800.0 && br.h == 450.0
+    // thirds: w3 = 533.333.., last column absorbs the remainder
+    let l3 = rect_for_zone(Z_TOP_L, 0.0, 0.0, 1600.0, 900.0)
+    let m3 = rect_for_zone(Z_TOP_M, 0.0, 0.0, 1600.0, 900.0)
+    let r3 = rect_for_zone(Z_TOP_R, 0.0, 0.0, 1600.0, 900.0)
+    assert absf(l3.x - 0.0) < 0.01 && absf(l3.w - 533.3333) < 0.01 && l3.h == 900.0
+    assert absf(m3.x - 533.3333) < 0.01 && absf(m3.w - 533.3333) < 0.01
+    assert absf(r3.x - 1066.6666) < 0.01 && absf(r3.x + r3.w - 1600.0) < 0.01
+    assert absf((l3.w + m3.w + r3.w) - 1600.0) < 0.01
+}
+
+test "snap_layout rect_for_zone works on a shifted secondary monitor" {
+    let wx = 1920.0
+    let wy = 40.0
+    let ww = 1280.0
+    let wh = 800.0
+    let l = rect_for_zone(Z_LEFT_HALF, wx, wy, ww, wh)
+    assert l.x == 1920.0 && l.y == 40.0 && l.w == 640.0 && l.h == 800.0
+    let br = rect_for_zone(Z_BR, wx, wy, ww, wh)
+    assert br.x == 2560.0 && br.y == 440.0 && br.w == 640.0 && br.h == 400.0
+    let tr = rect_for_zone(Z_TOP_R, wx, wy, ww, wh)
+    assert absf(tr.x - (1920.0 + 1280.0 * 2.0 / 3.0)) < 0.01
+    assert absf(tr.x + tr.w - 3200.0) < 0.01
+    assert rect_inside_work(l, wx, wy, ww, wh)
+    assert rect_inside_work(br, wx, wy, ww, wh)
+    assert rect_inside_work(tr, wx, wy, ww, wh)
+}
+
+test "snap_layout all zone rects stay inside the work area with positive size" {
+    let zones: Vec<i32> = Vec.new()
+    zones.push(Z_LEFT_HALF)
+    zones.push(Z_RIGHT_HALF)
+    zones.push(Z_TOP_HALF)
+    zones.push(Z_MAX)
+    zones.push(Z_TL)
+    zones.push(Z_TR)
+    zones.push(Z_BL)
+    zones.push(Z_BR)
+    zones.push(Z_TOP_L)
+    zones.push(Z_TOP_M)
+    zones.push(Z_TOP_R)
+    let wx = 100.0
+    let wy = 50.0
+    let ww = 1360.0
+    let wh = 760.0
+    let i: u64 = 0
+    while i < zones.len() {
+        let r = rect_for_zone(zones[i], wx, wy, ww, wh)
+        assert rect_inside_work(r, wx, wy, ww, wh)
+        assert r.w > 0.0 && r.h > 0.0
+        // preview outline mirrors the target rectangle
+        let o = preview_outline(zones[i], wx, wy, ww, wh)
+        assert o.x == r.x && o.y == r.y && o.w == r.w && o.h == r.h
+        i += 1
+    }
+    // Z_NONE / unknown / degenerate -> zero rect
+    let z = rect_for_zone(Z_NONE, wx, wy, ww, wh)
+    assert z.w == 0.0 && z.h == 0.0
+    let u = rect_for_zone(99, wx, wy, ww, wh)
+    assert u.w == 0.0 && u.h == 0.0
+    assert preview_outline(Z_NONE, wx, wy, ww, wh).w == 0.0
+    assert rect_for_zone(Z_MAX, 0.0, 0.0, 0.0, 900.0).w == 0.0
+    assert zero_rect().w == 0.0 && zero_rect().h == 0.0
+}
+
+test "snap_layout halves, quadrants and thirds tile the work area without overlap" {
+    let wx = 10.0
+    let wy = 20.0
+    let ww = 1600.0
+    let wh = 900.0
+    // two halves
+    let l = rect_for_zone(Z_LEFT_HALF, wx, wy, ww, wh)
+    let r = rect_for_zone(Z_RIGHT_HALF, wx, wy, ww, wh)
+    assert overlap_area(l, r) <= 0.01
+    assert absf(l.w + r.w - ww) < 0.01
+    assert absf(l.x - wx) < 0.01
+    assert absf(r.x + r.w - (wx + ww)) < 0.01
+    assert absf(l.h - wh) < 0.01 && absf(r.h - wh) < 0.01
+    // four quadrants
+    let a = rect_for_zone(Z_TL, wx, wy, ww, wh)
+    let b = rect_for_zone(Z_TR, wx, wy, ww, wh)
+    let c = rect_for_zone(Z_BL, wx, wy, ww, wh)
+    let d = rect_for_zone(Z_BR, wx, wy, ww, wh)
+    let quad: Vec<Rect> = Vec.new()
+    quad.push(a)
+    quad.push(b)
+    quad.push(c)
+    quad.push(d)
+    let i: u64 = 0
+    while i < 4 {
+        assert rect_inside_work(quad[i], wx, wy, ww, wh)
+        let j: u64 = i + 1
+        while j < 4 {
+            assert overlap_area(quad[i], quad[j]) <= 0.01
+            j += 1
+        }
+        i += 1
+    }
+    assert absf((a.w * a.h + b.w * b.h + c.w * c.h + d.w * d.h) - ww * wh) < 1.0
+    // three columns
+    let c1 = rect_for_zone(Z_TOP_L, wx, wy, ww, wh)
+    let c2 = rect_for_zone(Z_TOP_M, wx, wy, ww, wh)
+    let c3 = rect_for_zone(Z_TOP_R, wx, wy, ww, wh)
+    assert overlap_area(c1, c2) <= 0.01 && overlap_area(c2, c3) <= 0.01 && overlap_area(c1, c3) <= 0.01
+    assert absf((c1.w + c2.w + c3.w) - ww) < 0.01
+    assert absf(c1.x - wx) < 0.01 && absf(c3.x + c3.w - (wx + ww)) < 0.01
+    assert absf(c2.h - wh) < 0.01
+    // top half + bottom half of the work area equal the full work area
+    let t = rect_for_zone(Z_TOP_HALF, wx, wy, ww, wh)
+    let bottom = Rect { x: wx, y: t.y + t.h, w: ww, h: wh - t.h }
+    assert overlap_area(t, bottom) <= 0.01
+    assert absf(t.h + bottom.h - wh) < 0.01
+}
+
+test "snap_layout overlap_area and rect predicates" {
+    let a = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    let b = Rect { x: 50.0, y: 50.0, w: 100.0, h: 100.0 }
+    let c = Rect { x: 100.0, y: 0.0, w: 100.0, h: 100.0 }
+    let d = Rect { x: 200.0, y: 200.0, w: 10.0, h: 10.0 }
+    assert overlap_area(a, b) == 2500.0
+    assert overlap_area(a, a) == 10000.0
+    assert overlap_area(a, c) == 0.0
+    assert overlap_area(a, d) == 0.0
+    assert rects_disjoint(a, b) == false
+    assert rects_disjoint(a, c) == true
+    assert rects_disjoint(a, d) == true
+    assert rect_inside_work(a, 0.0, 0.0, 100.0, 100.0) == true
+    assert rect_inside_work(b, 0.0, 0.0, 100.0, 100.0) == false
+    assert rect_inside_work(Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 }, 0.0, 0.0, 100.0, 100.0) == false
+    assert minf(3.0, 5.0) == 3.0 && maxf(3.0, 5.0) == 5.0 && absf(-2.5) == 2.5 && absf(2.5) == 2.5
+}
+
+test "snap_layout fill_rects returns nothing for degenerate inputs" {
+    let occ = rect_for_zone(Z_LEFT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    assert fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 0).len() == 0u64
+    assert fill_rects(0.0, 0.0, 1600.0, 900.0, occ, -3).len() == 0u64
+    assert fill_rects(0.0, 0.0, 0.0, 900.0, occ, 3).len() == 0u64
+    assert fill_rects(0.0, 0.0, 1600.0, 0.0, occ, 3).len() == 0u64
+    // occupied covering the whole work area leaves no space
+    let full = Rect { x: 0.0, y: 0.0, w: 1600.0, h: 900.0 }
+    assert fill_rects(0.0, 0.0, 1600.0, 900.0, full, 3).len() == 0u64
+}
+
+test "snap_layout fill_rects left half occupied yields the right half for one sibling" {
+    let occ = rect_for_zone(Z_LEFT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    let v = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 1)
+    assert v.len() == 1u64
+    let r = v[0u64]
+    let target = rect_for_zone(Z_RIGHT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    assert absf(r.x - target.x) < 0.01 && absf(r.y - target.y) < 0.01
+    assert absf(r.w - target.w) < 0.01 && absf(r.h - target.h) < 0.01
+    assert overlap_area(r, occ) <= 0.01
+    assert rect_inside_work(r, 0.0, 0.0, 1600.0, 900.0)
+}
+
+test "snap_layout left half occupied splits the right half for two and three siblings" {
+    let occ = rect_for_zone(Z_LEFT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    let v2 = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 2)
+    assert v2.len() == 2u64
+    assert overlap_area(v2[0u64], v2[1u64]) <= 0.01
+    let i: u64 = 0
+    while i < 2 {
+        assert rect_inside_work(v2[i], 0.0, 0.0, 1600.0, 900.0)
+        assert overlap_area(v2[i], occ) <= 0.01
+        assert absf(v2[i].x - 800.0) < 0.01 && absf(v2[i].w - 800.0) < 0.01
+        assert absf(v2[i].h - 450.0) < 0.01
+        i += 1
+    }
+    assert absf(v2[0u64].y - 0.0) < 0.01 && absf(v2[1u64].y - 450.0) < 0.01
+    // two siblings tile the right half exactly
+    assert absf(v2[0u64].h * v2[0u64].w + v2[1u64].h * v2[1u64].w - 800.0 * 900.0) < 1.0
+
+    let v3 = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 3)
+    assert v3.len() == 3u64
+    let j: u64 = 0
+    while j < 3 {
+        assert rect_inside_work(v3[j], 0.0, 0.0, 1600.0, 900.0)
+        assert overlap_area(v3[j], occ) <= 0.01
+        let k: u64 = j + 1
+        while k < 3 {
+            assert overlap_area(v3[j], v3[k]) <= 0.01
+            k += 1
+        }
+        j += 1
+    }
+    // 3 siblings together cover the whole right half (no gap, no overlap)
+    let area: f32 = 0.0
+    j = 0
+    while j < 3 {
+        area += v3[j].w * v3[j].h
+        j += 1
+    }
+    assert absf(area - 800.0 * 900.0) < 1.0
+}
+
+test "snap_layout quadrant occupied fills the L-shaped remainder for 1..4 siblings" {
+    let occ = rect_for_zone(Z_TL, 0.0, 0.0, 1600.0, 900.0)
+    let n: i32 = 1
+    while n <= 4 {
+        let v = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, n)
+        assert v.len() == n.to_u64()
+        let i: u64 = 0
+        while i < v.len() {
+            assert rect_inside_work(v[i], 0.0, 0.0, 1600.0, 900.0)
+            assert overlap_area(v[i], occ) <= 0.01
+            let j: u64 = i + 1
+            while j < v.len() {
+                assert overlap_area(v[i], v[j]) <= 0.01
+                j += 1
+            }
+            i += 1
+        }
+        n += 1
+    }
+    // one sibling gets the right half of the top (right-top quarter)
+    let v1 = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 1)
+    assert absf(v1[0u64].x - 800.0) < 0.01 && absf(v1[0u64].y - 0.0) < 0.01
+    assert absf(v1[0u64].w - 800.0) < 0.01 && absf(v1[0u64].h - 450.0) < 0.01
+    // two siblings cover the whole remaining L: top-right quarter + bottom half
+    let v2 = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 2)
+    let area2 = v2[0u64].w * v2[0u64].h + v2[1u64].w * v2[1u64].h
+    assert absf(area2 - (1600.0 * 900.0 - 800.0 * 450.0)) < 1.0
+}
+
+test "snap_layout fill_rects invariants hold for 1,2,3,5,8,13,25 siblings" {
+    let counts: Vec<i32> = Vec.new()
+    counts.push(1)
+    counts.push(2)
+    counts.push(3)
+    counts.push(5)
+    counts.push(8)
+    counts.push(13)
+    counts.push(25)
+    let zones: Vec<i32> = Vec.new()
+    zones.push(Z_LEFT_HALF)
+    zones.push(Z_RIGHT_HALF)
+    zones.push(Z_TOP_HALF)
+    zones.push(Z_TL)
+    zones.push(Z_TR)
+    zones.push(Z_BL)
+    zones.push(Z_BR)
+    let zi: u64 = 0
+    while zi < zones.len() {
+        let occ = rect_for_zone(zones[zi], 0.0, 0.0, 1600.0, 900.0)
+        let ci: u64 = 0
+        while ci < counts.len() {
+            let n = counts[ci]
+            let v = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, n)
+            assert v.len() == n.to_u64()
+            let i: u64 = 0
+            while i < v.len() {
+                let r = v[i]
+                assert rect_inside_work(r, 0.0, 0.0, 1600.0, 900.0)
+                assert r.w > 0.0 && r.h > 0.0
+                assert overlap_area(r, occ) <= 0.01
+                let j: u64 = i + 1
+                while j < v.len() {
+                    assert overlap_area(r, v[j]) <= 0.01
+                    j += 1
+                }
+                i += 1
+            }
+            ci += 1
+        }
+        zi += 1
+    }
+}
+
+test "snap_layout fill_rects respects shifted work areas and weird occupied rects" {
+    // secondary monitor work area at (1920, 40), 1280x800; occupied = right half
+    let wx = 1920.0
+    let wy = 40.0
+    let ww = 1280.0
+    let wh = 800.0
+    let occ = rect_for_zone(Z_RIGHT_HALF, wx, wy, ww, wh)
+    let v = fill_rects(wx, wy, ww, wh, occ, 3)
+    assert v.len() == 3u64
+    let i: u64 = 0
+    while i < v.len() {
+        assert rect_inside_work(v[i], wx, wy, ww, wh)
+        assert overlap_area(v[i], occ) <= 0.01
+        let j: u64 = i + 1
+        while j < v.len() {
+            assert overlap_area(v[i], v[j]) <= 0.01
+            j += 1
+        }
+        i += 1
+    }
+    // occupied entirely outside the work area -> all 16 cells free -> still non-overlapping
+    let outside = Rect { x: 5000.0, y: 5000.0, w: 100.0, h: 100.0 }
+    let v5 = fill_rects(0.0, 0.0, 1600.0, 900.0, outside, 5)
+    assert v5.len() == 5u64
+    let k: u64 = 0
+    while k < v5.len() {
+        assert rect_inside_work(v5[k], 0.0, 0.0, 1600.0, 900.0)
+        let m: u64 = k + 1
+        while m < v5.len() {
+            assert overlap_area(v5[k], v5[m]) <= 0.01
+            m += 1
+        }
+        k += 1
+    }
+    // unaligned occupied rect (one third column) never overlaps the slots
+    let third = rect_for_zone(Z_TOP_L, 0.0, 0.0, 1600.0, 900.0)
+    let v4 = fill_rects(0.0, 0.0, 1600.0, 900.0, third, 4)
+    assert v4.len() == 4u64
+    k = 0
+    while k < v4.len() {
+        assert rect_inside_work(v4[k], 0.0, 0.0, 1600.0, 900.0)
+        assert overlap_area(v4[k], third) <= 0.01
+        k += 1
+    }
+}
+
+test "snap_layout fill_rects is deterministic" {
+    let occ = rect_for_zone(Z_TL, 0.0, 0.0, 1600.0, 900.0)
+    let a = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 9)
+    let b = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 9)
+    assert a.len() == 9u64 && b.len() == 9u64
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i].x == b[i].x && a[i].y == b[i].y && a[i].w == b[i].w && a[i].h == b[i].h
+        i += 1
+    }
+    // order is stable across counts: count 2 starts with the same first rect as count 2 again
+    let c = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 2)
+    let d = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 2)
+    assert c[0u64].x == d[0u64].x && c[1u64].y == d[1u64].y
+}
+
+test "snap_layout fill_rects count 5+ splits slots into equal columns" {
+    let occ = rect_for_zone(Z_LEFT_HALF, 0.0, 0.0, 1600.0, 900.0)
+    let v = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 5)
+    assert v.len() == 5u64
+    // first slot (top right quarter row) is split into two 400-wide columns
+    assert absf(v[0u64].x - 800.0) < 0.01 && absf(v[0u64].w - 400.0) < 0.01
+    assert absf(v[1u64].x - 1200.0) < 0.01 && absf(v[1u64].w - 400.0) < 0.01
+    assert absf(v[0u64].y - 0.0) < 0.01 && absf(v[0u64].h - 225.0) < 0.01
+    // remaining three slots are the full-width strips below
+    assert absf(v[2u64].w - 800.0) < 0.01 && absf(v[2u64].y - 225.0) < 0.01
+    assert absf(v[3u64].y - 450.0) < 0.01 && absf(v[4u64].y - 675.0) < 0.01
+    // 13 siblings: every rect keeps a positive width
+    let v13 = fill_rects(0.0, 0.0, 1600.0, 900.0, occ, 13)
+    assert v13.len() == 13u64
+    let i: u64 = 0
+    while i < v13.len() {
+        assert v13[i].w > 10.0 && v13[i].h > 10.0
+        i += 1
+    }
+}
+
+test "snap_layout fill_rects never overlaps occupied for every zone in zone_at" {
+    // The occupied rect on drop is always rect_for_zone(zone, ...); verify the pairing across
+    // all zones for a typical sibling count.
+    let zones: Vec<i32> = Vec.new()
+    zones.push(Z_LEFT_HALF)
+    zones.push(Z_RIGHT_HALF)
+    zones.push(Z_TOP_HALF)
+    zones.push(Z_TL)
+    zones.push(Z_TR)
+    zones.push(Z_BL)
+    zones.push(Z_BR)
+    zones.push(Z_TOP_L)
+    zones.push(Z_TOP_M)
+    zones.push(Z_TOP_R)
+    let zi: u64 = 0
+    while zi < zones.len() {
+        let wx = 30.0
+        let wy = 60.0
+        let ww = 1500.0
+        let wh = 840.0
+        let occ = rect_for_zone(zones[zi], wx, wy, ww, wh)
+        let v = fill_rects(wx, wy, ww, wh, occ, 4)
+        assert v.len() == 4u64
+        let i: u64 = 0
+        while i < v.len() {
+            assert rect_inside_work(v[i], wx, wy, ww, wh)
+            assert overlap_area(v[i], occ) <= 0.01
+            let j: u64 = i + 1
+            while j < v.len() {
+                assert overlap_area(v[i], v[j]) <= 0.01
+                j += 1
+            }
+            i += 1
+        }
+        zi += 1
+    }
+    // Z_MAX (full work area) leaves nothing for siblings
+    let full = rect_for_zone(Z_MAX, 0.0, 0.0, 1600.0, 900.0)
+    assert fill_rects(0.0, 0.0, 1600.0, 900.0, full, 4).len() == 0u64
+}
