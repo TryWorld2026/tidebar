@@ -28,6 +28,7 @@
 #undef _HAS_CXX20
 #define _HAS_CXX20 0
 #include <chrono>
+#include <cwchar>
 #pragma pop_macro("_HAS_CXX20")
 
 #include "native.h"
@@ -180,7 +181,7 @@ bool g_bar_visible = true;
 // 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
 // 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05),
 // 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow).
-int g_menu_state[14] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1};
+int g_menu_state[16] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1751,10 +1752,14 @@ __declspec(dllexport) void tb_set_bar_visible(int32_t visible) {
     g_dirty_flag = true;
 }
 
+__declspec(dllexport) int32_t tb_win_accent_color() { return tbenum::win_accent_color(); }
+__declspec(dllexport) int32_t tb_pick_screen_color() { return tbenum::pick_screen_color(); }
+__declspec(dllexport) int32_t tb_prompt_hex_color(int32_t initial) { return tbenum::prompt_hex_color(initial); }
+
 __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32_t material, int32_t tier,
                                              int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
                                              int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap,
-                                             int32_t motion, int32_t speed) {
+                                             int32_t motion, int32_t speed, int32_t accent, int32_t accent_hex) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1769,6 +1774,8 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[11] = gap;
     g_menu_state[12] = motion;
     g_menu_state[13] = speed;
+    g_menu_state[14] = accent;
+    g_menu_state[15] = accent_hex;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1879,6 +1886,31 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 1 ? MF_CHECKED : MF_UNCHECKED), 196, L"标准");
         AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 2 ? MF_CHECKED : MF_UNCHECKED), 197, L"慢");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msp), L"速度");
+        // F-04: accent colour sources (wallpaper / Windows / screen picker / custom hex / palette).
+        HMENU mac = CreatePopupMenu();
+        int amode = g_menu_state[14];
+        int ahex = g_menu_state[15] & 0xFFFFFF;
+        AppendMenuW(mac, MF_STRING | (amode == 0 ? MF_CHECKED : MF_UNCHECKED), 230, L"壁纸取色（自动）");
+        AppendMenuW(mac, MF_STRING | (amode == 2 ? MF_CHECKED : MF_UNCHECKED), 231, L"跟随 Windows");
+        AppendMenuW(mac, MF_STRING | (amode == 3 ? MF_CHECKED : MF_UNCHECKED), 232, L"从屏幕取色…");
+        wchar_t hexbuf[24]{};
+        swprintf(hexbuf, 24, L"#%06X", static_cast<unsigned>(ahex));
+        std::wstring custom_label = std::wstring(L"自定义色值…（") + hexbuf + L"）";
+        AppendMenuW(mac, MF_STRING | (amode == 4 ? MF_CHECKED : MF_UNCHECKED), 233, custom_label.c_str());
+        AppendMenuW(mac, MF_SEPARATOR, 0, nullptr);
+        struct { int id; unsigned rgb; const wchar_t* name; } pals[] = {
+            {240, 0x6366F1, L"靛蓝 Indigo"},
+            {241, 0x14B8A6, L"青绿 Teal"},
+            {242, 0xF59E0B, L"琥珀 Amber"},
+            {243, 0xF43F5E, L"玫红 Rose"},
+            {244, 0x8B5CF6, L"紫罗兰 Violet"},
+            {245, 0x10B981, L"翡翠 Emerald"},
+        };
+        for (const auto& pl : pals) {
+            bool on = pl.id == 240 ? (amode == 1 || (amode == 4 && ahex == 0x6366F1)) : (amode == 4 && ahex == static_cast<int>(pl.rgb));
+            AppendMenuW(mac, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), pl.id, pl.name);
+        }
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mac), L"强调色");
     }
     HWND owner = g_hwnd;
     if (owner) {

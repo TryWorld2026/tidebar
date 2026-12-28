@@ -1362,6 +1362,270 @@ std::wstring group_label(int index) {
     return g.key;
 }
 
+// ---- F-04 accent sources: DWM accent, screen eyedropper, hex input dialog ----
+int win_accent_color() {
+    DWORD col = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(DwmGetColorizationColor(&col, &opaque))) return static_cast<int>(col & 0xFFFFFFu);
+    return -1;
+}
+
+bool g_pick_clicked = false;
+POINT g_pick_pt{};
+
+LRESULT CALLBACK pick_wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_LBUTTONDOWN) {
+        g_pick_clicked = true;
+        g_pick_pt.x = static_cast<int>(static_cast<short>(LOWORD(lp)));
+        g_pick_pt.y = static_cast<int>(static_cast<short>(HIWORD(lp)));
+        DestroyWindow(hw);
+        return 0;
+    }
+    if (msg == WM_RBUTTONDOWN) {
+        g_pick_clicked = false;
+        DestroyWindow(hw);
+        return 0;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hw, &ps);
+        HBRUSH b = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &ps.rcPaint, b);
+        DeleteObject(b);
+        EndPaint(hw, &ps);
+        return 0;
+    }
+    if (msg == WM_SETCURSOR) {
+        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32515)));
+        return TRUE;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+// F-04: full-screen eyedropper. The desktop is captured once up front (so the dimming
+// overlay never shows up in the sample), then a click returns the pixel under the cursor.
+int pick_screen_color() {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return -1;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return -1;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = vw;
+    bi.bmiHeader.biHeight = -vh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        ReleaseDC(nullptr, screen);
+        if (bmp) DeleteObject(bmp);
+        return -1;
+    }
+    HDC mem = CreateCompatibleDC(screen);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
+    GdiFlush();
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = pick_wnd_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32515));
+        wc.lpszClassName = L"TidebarPickWnd";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    g_pick_clicked = false;
+    g_pick_pt.x = 0;
+    g_pick_pt.y = 0;
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"TidebarPickWnd", L"Tidebar 屏幕取色",
+                              WS_POPUP, vx, vy, vw, vh, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hw) {
+        DeleteObject(bmp);
+        return -1;
+    }
+    SetLayeredWindowAttributes(hw, 0, 70, LWA_ALPHA);
+    ShowWindow(hw, SW_SHOW);
+    SetForegroundWindow(hw);
+    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32515)));
+    // Swallow the mouse press that selected the menu item before watching for a new click.
+    GetAsyncKeyState(VK_LBUTTON);
+    int result = -1;
+    while (IsWindow(hw)) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (!IsWindow(hw)) break;
+        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+            g_pick_clicked = false;
+            DestroyWindow(hw);
+            break;
+        }
+        if (GetAsyncKeyState(VK_LBUTTON) & 1) {
+            POINT cp{};
+            GetCursorPos(&cp);
+            g_pick_pt.x = cp.x - vx;
+            g_pick_pt.y = cp.y - vy;
+            g_pick_clicked = true;
+            DestroyWindow(hw);
+            break;
+        }
+        Sleep(5);
+    }
+    if (IsWindow(hw)) DestroyWindow(hw);
+    if (g_pick_clicked && g_pick_pt.x >= 0 && g_pick_pt.y >= 0 && g_pick_pt.x < vw && g_pick_pt.y < vh) {
+        const unsigned char* px = static_cast<const unsigned char*>(bits) + (static_cast<size_t>(g_pick_pt.y) * vw + g_pick_pt.x) * 4;
+        result = (static_cast<int>(px[2]) << 16) | (static_cast<int>(px[1]) << 8) | static_cast<int>(px[0]);
+    }
+    DeleteObject(bmp);
+    return result;
+}
+
+int g_hex_result = -1;
+HWND g_hex_wnd = nullptr;
+HWND g_hex_edit = nullptr;
+
+int parse_hex_w(const wchar_t* s) {
+    while (*s == L' ' || *s == L'\t') ++s;
+    if (*s == L'#') ++s;
+    wchar_t buf[8]{};
+    int n = 0;
+    while (s[n] && n < 7) {
+        buf[n] = s[n];
+        ++n;
+    }
+    while (n > 0 && (buf[n - 1] == L' ' || buf[n - 1] == L'\t' || buf[n - 1] == L'\r' || buf[n - 1] == L'\n')) --n;
+    auto digit = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    if (n == 3) {
+        int a = digit(buf[0]), b = digit(buf[1]), c = digit(buf[2]);
+        if (a < 0 || b < 0 || c < 0) return -1;
+        return a * 0x110000 + b * 0x1100 + c * 0x11;
+    }
+    if (n != 6) return -1;
+    int v = 0;
+    for (int i = 0; i < 6; ++i) {
+        int d = digit(buf[i]);
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+LRESULT CALLBACK hex_wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (id == IDOK) {
+            wchar_t buf[64]{};
+            if (g_hex_edit) GetWindowTextW(g_hex_edit, buf, 63);
+            int v = parse_hex_w(buf);
+            if (v >= 0) {
+                g_hex_result = v;
+                DestroyWindow(hw);
+            } else {
+                MessageBoxW(hw, L"请输入 6 位十六进制颜色值，例如 #FF00AA。", L"Tidebar", MB_OK | MB_ICONINFORMATION);
+                if (g_hex_edit) {
+                    SetFocus(g_hex_edit);
+                    SendMessageW(g_hex_edit, EM_SETSEL, 0, -1);
+                }
+            }
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            g_hex_result = -1;
+            DestroyWindow(hw);
+            return 0;
+        }
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        g_hex_result = -1;
+        DestroyWindow(hw);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        g_hex_wnd = nullptr;
+        g_hex_edit = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+// F-04: small modal hex input dialog for a custom accent colour.
+int prompt_hex_color(int initial) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = hex_wnd_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"TidebarHexWnd";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    const int W = 356, H = 168;
+    const int x = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
+    const int y = (GetSystemMetrics(SM_CYSCREEN) - H) / 3;
+    g_hex_result = -1;
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"TidebarHexWnd", L"Tidebar · 自定义强调色",
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hw) return -1;
+    g_hex_wnd = hw;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    HWND lbl = CreateWindowExW(0, L"STATIC", L"输入颜色值（#RRGGBB，例如 #FF00AA）", WS_CHILD | WS_VISIBLE, 16, 12, W - 32, 20, hw, nullptr, inst, nullptr);
+    wchar_t init[32]{};
+    swprintf(init, 32, L"#%06X", static_cast<unsigned>(initial & 0xFFFFFF));
+    g_hex_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", init, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL,
+                                 16, 40, W - 32, 24, hw, reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)), inst, nullptr);
+    HWND okb = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                               W - 32 - 140, 84, 66, 26, hw, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
+    HWND cab = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                               W - 32 - 66, 84, 66, 26, hw, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst, nullptr);
+    HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    for (HWND c : {lbl, g_hex_edit, okb, cab}) {
+        if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    if (g_hex_edit) {
+        SendMessageW(g_hex_edit, EM_LIMITTEXT, 15, 0);
+        SendMessageW(g_hex_edit, EM_SETSEL, 0, -1);
+    }
+    ShowWindow(hw, SW_SHOW);
+    SetForegroundWindow(hw);
+    if (g_hex_edit) SetFocus(g_hex_edit);
+    // Poll instead of blocking GetMessageW: the dialog lives on the main UI thread, and a
+    // PostQuitMessage-based exit would leave WM_QUIT in the queue and make the app's own main
+    // loop terminate right after a custom colour is applied.
+    MSG m;
+    while (IsWindow(hw)) {
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) continue;
+            if (!IsDialogMessageW(hw, &m)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        Sleep(4);
+    }
+    if (IsWindow(hw)) DestroyWindow(hw);
+    return g_hex_result;
+}
+
 } // namespace tbenum
 
 int tb_enum_middle_click(int index) {

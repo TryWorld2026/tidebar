@@ -95,6 +95,10 @@ int reset_icon(int index);
 int flashing(int index);
 void flash_note(HWND h);
 void flash_clear(HWND h);
+// F-04 accent sources: DWM colorization colour, screen eyedropper, hex input dialog.
+int win_accent_color();
+int pick_screen_color();
+int prompt_hex_color(int initial);
 
 } // namespace tbenum
 
