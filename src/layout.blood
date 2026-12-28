@@ -243,6 +243,51 @@ pub fn hover_scale(dx: f32, boosted: bool) -> f32 {
     1.0 + amp * s * s * (3.0 - 2.0 * s)
 }
 
+// ---- G3: bar glass island hover lift (Smooth-style "the bar is fullest near the pointer") ----
+// Restrained geometry: the capsule rises LIFT_UP DIP, grows LIFT_GROW DIP taller (mostly upward)
+// and LIFT_WIDE DIP wider, all inside the pady=30 DIP window budget so SetWindowRgn never clips.
+pub const LIFT_UP: f32 = 2.5
+pub const LIFT_GROW: f32 = 3.5
+pub const LIFT_WIDE: f32 = 2.0
+// Content rides up with the lifted capsule by the full lift. The content's position relative to
+// the capsule origin then stays constant, so a lift-only frame needs no D2D redraw: moving the
+// surface carries its atlas (glass + content) up as one piece.
+pub const LIFT_SHIFT: f32 = LIFT_UP
+
+@derive(Copy) pub struct IslandLift {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    r: f32
+    content_dy: f32
+}
+
+// Lift factor is clamped so a springy overshoot stays inside the window/region budget.
+pub fn island_lift(x: f32, y: f32, w: f32, h: f32, r: f32, lift: f32) -> IslandLift {
+    let l = if lift < 0.0 { 0.0 } else if lift > 1.25 { 1.25 } else { lift }
+    IslandLift {
+        x: x - LIFT_WIDE * 0.5 * l,
+        y: y - LIFT_UP * l,
+        w: w + LIFT_WIDE * l,
+        h: h + LIFT_GROW * l,
+        r: r + LIFT_GROW * 0.5 * l,
+        content_dy: 0.0 - LIFT_SHIFT * l,
+    }
+}
+
+// Hover lift target for an island occupying [ix, ix + iw] in bar-local DIPs: full lift over the
+// island, fading linearly to zero 56 DIP away. hover_x/hover_y are bar-local pointer coords.
+pub fn lift_target(ix: f32, iw: f32, hover_x: f32, hover_y: f32, pill_h: f32) -> f32 {
+    if iw <= 0.0 { return 0.0 }
+    if hover_y < -8.0 || hover_y > pill_h + 8.0 { return 0.0 }
+    let d: f32 = if hover_x < ix { ix - hover_x } else if hover_x > ix + iw { hover_x - (ix + iw) } else { 0.0 }
+    let t = 1.0 - d / 56.0
+    if t <= 0.0 { return 0.0 }
+    if t > 1.0 { return 1.0 }
+    t
+}
+
 // ---- Hover preview cards (A-06): geometry in window DIPs ----
 
 pub const PREV_MAX: i32 = 4
@@ -510,6 +555,38 @@ pub fn panel_frame(sp: SizeSpec, arr: Arrangement, padx: f32, pady: f32, pos: i3
 pub fn panel_hit(f: PanelFrame, x: f32, y: f32) -> bool {
     if !f.active { return false }
     x >= f.rect.x && x <= f.rect.x + f.rect.w && y >= f.rect.y && y <= f.rect.y + f.rect.h
+}
+
+// G3: spring-animated panel frame. `aw`/`ah` are the animated panel width/height in DIPs (the
+// caller springs them between 0 = collapsed into the bar and pw/ph = the static final size).
+// The glass grows out of the bar's inner edge (bottom dock: the panel's top stays at pady while
+// the window grows upward; top dock: the bar stays at pady and the panel hangs below), stays
+// horizontally centred on anchor_x and opens the PREV_GAP clearance proportionally. At
+// aw == pw && ah == ph this returns exactly the static `panel_frame` geometry.
+pub fn panel_grow_frame(sp: SizeSpec, arr: Arrangement, padx: f32, pady: f32, pos: i32,
+                        active: bool, pw: f32, ph: f32, anchor_x: f32, aw: f32, ah: f32) -> PanelFrame {
+    let bar_w_eff = if arr.bar_w > 1.0 { arr.bar_w } else { 120.0 }
+    let fw = if aw < 0.0 { 0.0 } else { aw }
+    let fh = if ah < 0.0 { 0.0 } else { ah }
+    if !active || pw <= 0.0 || ph <= 0.0 || fw <= 0.0001 || fh <= 0.0001 {
+        return PanelFrame {
+            active: false, extra_h: 0.0, win_w: bar_w_eff + padx * 2.0, ox: padx, pill_y: pady,
+            rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        }
+    }
+    let ratio = clampf(fh / ph, 0.0, 1.0)
+    let gap = PREV_GAP * ratio
+    let extra = fh + gap
+    let wide = if bar_w_eff > fw { bar_w_eff } else { fw }
+    let win_w = wide + padx * 2.0
+    let ox = (win_w - bar_w_eff) * 0.5
+    let pill_y = if pos == 1 { pady } else { pady + extra }
+    let px = clampf(ox + anchor_x - fw * 0.5, padx, win_w - padx - fw)
+    let py = if pos == 1 { pady + sp.pill_h + gap } else { pady }
+    PanelFrame {
+        active: true, extra_h: extra, win_w: win_w, ox: ox, pill_y: pill_y,
+        rect: Rect { x: px, y: py, w: fw, h: fh },
+    }
 }
 
 pub fn ov_popup_rect(f: OvFrame) -> Rect {
@@ -820,6 +897,89 @@ test "panel frame grows the window and clamps inside the window edges" {
     assert !off.active && off.extra_h == 0.0 && absf(off.win_w - (arr.bar_w + 80.0)) < 0.001
 }
 
+test "animated panel grow matches the static panel frame at full size and collapses into the bar" {
+    let sp = spec(1)
+    let arr = arrange_full(sp, 2, true, true, false, true)
+    let anchor = arr.bar_w * 0.5
+    let fin = panel_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor)
+    let full = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, 640.0, 420.0)
+    assert full.active
+    assert absf(full.rect.x - fin.rect.x) < 0.0001 && absf(full.rect.y - fin.rect.y) < 0.0001
+    assert absf(full.rect.w - fin.rect.w) < 0.0001 && absf(full.rect.h - fin.rect.h) < 0.0001
+    assert absf(full.extra_h - fin.extra_h) < 0.0001 && absf(full.win_w - fin.win_w) < 0.0001
+    assert absf(full.ox - fin.ox) < 0.0001 && absf(full.pill_y - fin.pill_y) < 0.0001
+    let ftop = panel_grow_frame(sp, arr, 40.0, 30.0, 1, true, 640.0, 420.0, anchor, 640.0, 420.0)
+    let fin_t = panel_frame(sp, arr, 40.0, 30.0, 1, true, 640.0, 420.0, anchor)
+    assert absf(ftop.rect.y - fin_t.rect.y) < 0.0001 && absf(ftop.pill_y - fin_t.pill_y) < 0.0001
+    assert absf(ftop.extra_h - fin_t.extra_h) < 0.0001
+    // Half-grown bottom-dock panel: top pinned at pady, horizontally centred on the bar anchor,
+    // window only as tall/wide as the grown glass (never larger than the final frame).
+    let half = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, 320.0, 210.0)
+    assert half.active && absf(half.rect.w - 320.0) < 0.0001 && absf(half.rect.h - 210.0) < 0.0001
+    assert absf(half.rect.y - 30.0) < 0.0001
+    // Centred on the bar anchor (window coords shift with the narrower window, screen centre is shared).
+    assert absf((half.ox + anchor) - (half.rect.x + half.rect.w * 0.5)) < 0.0001
+    assert absf((fin.ox + anchor) - (fin.rect.x + fin.rect.w * 0.5)) < 0.0001
+    assert half.extra_h < fin.extra_h && half.win_w <= fin.win_w
+    assert absf((half.rect.y + half.rect.h + 6.0) - half.pill_y) < 0.0001
+    // Narrower than the bar keeps the bar width; anchored bar stays centred in the window.
+    let narrow = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, 100.0, 60.0)
+    assert absf(narrow.win_w - (arr.bar_w + 80.0)) < 0.0001
+    assert absf(narrow.ox - 40.0) < 0.0001
+    // Top dock: bar pinned at pady, panel hangs below and its clearance opens with the height.
+    let top = panel_grow_frame(sp, arr, 40.0, 30.0, 1, true, 640.0, 420.0, anchor, 640.0, 210.0)
+    assert absf(top.pill_y - 30.0) < 0.0001
+    assert top.rect.y > 30.0 + sp.pill_h && top.rect.y < 30.0 + sp.pill_h + PREV_GAP
+    // Springy overshoot: slightly larger than final, still consistent (clamped inside the window).
+    let over = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, 655.0, 430.0)
+    assert over.extra_h > fin.extra_h && absf(over.rect.h - 430.0) < 0.0001
+    assert absf(over.win_w - (655.0 + 80.0)) < 0.0001
+    assert absf(over.pill_y - (30.0 + 430.0 + PREV_GAP)) < 0.0001
+    // Collapsed to zero (or negative spring undershoot) is the inactive bar frame.
+    let zero = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, 0.0, 0.0)
+    assert !zero.active && zero.extra_h == 0.0 && absf(zero.win_w - (arr.bar_w + 80.0)) < 0.0001
+    let neg = panel_grow_frame(sp, arr, 40.0, 30.0, 0, true, 640.0, 420.0, anchor, -3.0, -2.0)
+    assert !neg.active && neg.extra_h == 0.0
+}
+
+test "island lift rises inside the window budget and keeps content centred" {
+    let sp = spec(1)
+    let base = island_lift(56.0, 30.0, 132.0, sp.pill_h, 28.0, 0.0)
+    assert absf(base.x - 56.0) < 0.0001 && absf(base.y - 30.0) < 0.0001
+    assert absf(base.w - 132.0) < 0.0001 && absf(base.h - sp.pill_h) < 0.0001 && base.content_dy == 0.0
+    let up = island_lift(56.0, 30.0, 132.0, sp.pill_h, 28.0, 1.0)
+    assert absf(up.y - (30.0 - LIFT_UP)) < 0.0001
+    assert up.w > 132.0 && up.h > sp.pill_h
+    // Content rises with the capsule top (same offset relative to the surface origin at any lift).
+    assert absf(up.content_dy - (0.0 - LIFT_UP)) < 0.0001
+    let half = island_lift(56.0, 30.0, 132.0, sp.pill_h, 28.0, 0.5)
+    assert absf((half.y - 30.0) - half.content_dy) < 0.0001
+    assert absf(((up.y + up.h * 0.5) - (30.0 + sp.pill_h * 0.5)) + (LIFT_UP - LIFT_GROW * 0.5)) < 0.0001
+    // Top of window is y = 0 and the bar sits at pill_y >= pady: lift stays inside the window.
+    assert up.y > 0.0 && (up.y - 30.0) >= -3.2
+    assert up.r > 28.0 && up.r <= up.h * 0.5
+    // Springy overshoot is clamped so the capsule never grows unbounded.
+    let clamp = island_lift(0.0, 30.0, 100.0, 56.0, 28.0, 4.0)
+    let maxl = island_lift(0.0, 30.0, 100.0, 56.0, 28.0, 1.25)
+    assert absf(clamp.y - maxl.y) < 0.0001 && absf(clamp.h - maxl.h) < 0.0001
+    // Negative undershoot clamps to the resting rect.
+    let down = island_lift(56.0, 30.0, 132.0, 56.0, 28.0, -0.4)
+    assert absf(down.y - 30.0) < 0.0001 && absf(down.h - 56.0) < 0.0001
+}
+
+test "hover lift target is full on the island and fades with pointer distance" {
+    assert lift_target(100.0, 200.0, 150.0, 28.0, 56.0) == 1.0
+    assert lift_target(100.0, 200.0, 100.0, 28.0, 56.0) == 1.0
+    assert lift_target(100.0, 200.0, 300.0, 28.0, 56.0) == 1.0
+    let near = lift_target(100.0, 200.0, 320.0, 28.0, 56.0)
+    let far = lift_target(100.0, 200.0, 350.0, 28.0, 56.0)
+    assert near > 0.0 && far < near && far < 1.0
+    assert lift_target(100.0, 200.0, 360.0, 28.0, 56.0) == 0.0
+    // Pointer far above/below the bar (e.g. over a panel) never lifts the bar islands.
+    assert lift_target(100.0, 200.0, 150.0, -20.0, 56.0) == 0.0
+    assert lift_target(100.0, 200.0, 150.0, 80.0, 56.0) == 0.0
+    assert lift_target(56.0, 0.0, 56.0, 28.0, 56.0) == 0.0
+}
 test "system info capsule closes the bar and never steals existing hit targets" {
     let sp = spec(1)
     assert sp.sys_w == 156.0

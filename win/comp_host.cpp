@@ -217,6 +217,13 @@ float g_ov_h_dip = 720.0f;
 TbSurfSpec g_spec[TB_MAX_SURFACES];
 bool g_region_dirty = true;
 bool g_dirty_flag = true;
+// G3: optional content-mapping bounds per surface (window DIPs). While the panel glass
+// (surface 11) grows out of / retracts into the bar, Blood keeps drawing the panel body at its
+// final rect; those commands map to this surface through the bounds while the rounded body
+// clip (and the window region) follow the animated spec rect. Draw mapping only: region,
+// clipping and hit-testing keep using g_spec.
+bool g_surf_bounds_on[TB_MAX_SURFACES]{};
+float g_surf_bounds[TB_MAX_SURFACES][4]{};
 
 // Style state pushed by Blood.
 int g_preset = 0;
@@ -769,7 +776,20 @@ void apply_surface(int i) {
     L.tint.Size(float2{w, h});
     L.content.Offset(float3{x, y, 0.0f});
 
-    if (vis) resize_surface_atlas(L, w, h);
+    if (vis) {
+        // Panel reveal (G3): the atlas is pre-sized for the final content bounds plus overshoot
+        // headroom and stays constant during the animation (resizing a CompositionDrawingSurface
+        // every frame throttled the spring to ~11 fps).
+        float atW = w;
+        float atH = h;
+        if (g_surf_bounds_on[i]) {
+            float needW = (g_surf_bounds[i][2] + 64.0f) * S;
+            float needH = (g_surf_bounds[i][3] + 64.0f) * S;
+            if (needW > atW) atW = needW;
+            if (needH > atH) atH = needH;
+        }
+        resize_surface_atlas(L, atW, atH);
+    }
 
     SpriteVisual& sv = g_shadowVis[i];
     if (sv) {
@@ -973,6 +993,12 @@ bool is_open_flag() { return g_open; }
 void set_open_flag(bool v) { g_open = v; }
 
 int surface_at(float x, float y) {
+    // G3: panel reveal mapping — commands drawn at the final panel rect belong to surface 11
+    // even while its glass rect is still growing/retracting (clipped by the body clip).
+    if (g_surf_bounds_on[11]) {
+        const float* b = g_surf_bounds[11];
+        if (x >= b[0] - 0.25f && x <= b[0] + b[2] + 0.25f && y >= b[1] - 0.25f && y <= b[1] + b[3] + 0.25f) return 11;
+    }
     // Pick the visible surface containing the point (rounded-rect test, small tolerance).
     int best = -1;
     float bestArea = 0.0f;
@@ -1435,6 +1461,8 @@ __declspec(dllexport) int32_t tb_init(float logical_w, float logical_h) {
         }
         for (int i = 0; i < TB_MAX_SURFACES; ++i) {
             g_spec[i] = TbSurfSpec{};
+            g_surf_bounds_on[i] = false;
+            g_surf_bounds[i][0] = g_surf_bounds[i][1] = g_surf_bounds[i][2] = g_surf_bounds[i][3] = 0.0f;
             build_surface(g_surfaces[i], i);
         }
 
@@ -1491,8 +1519,11 @@ __declspec(dllexport) void tb_set_window(float w, float h, int32_t pos, float ma
     g_win_pos = np;
     g_win_margin_dip = nm;
     if (!g_inited || g_overlay) return;
+    // G3: animated panel open/close resizes the window every frame (~16 ms). place_windows()
+    // already updates the root/body/rim sizes of every surface (and rebuilds the wallpaper
+    // surface for material 1); re-applying all 16 surface specs here was redundant work on
+    // every animated frame. Surface geometry itself only changes through set_surface.
     place_windows(true);
-    tbhost::rebuild_all_surfaces();
     g_region_dirty = true;
     g_dirty_flag = true;
 }
@@ -1637,7 +1668,26 @@ __declspec(dllexport) int32_t tb_write_atomic(const uint8_t* path, size_t path_l
     return 1;
 }
 
-__declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
+// G3: content-mapping bounds for a surface (window DIPs). When on, drawing commands whose
+// reference point lies inside these bounds map to `index` (panel modules draw at the final
+// panel rect while surface 11's glass rect springs between collapsed and final). Pass on = 0
+// to clear. Region / clipping / WM_NCHITTEST keep using tb_set_surface's spec rect.
+__declspec(dllexport) void tb_set_surface_bounds(int32_t index, float x, float y, float w, float h, int32_t on) {
+    if (index < 0 || index >= TB_MAX_SURFACES) return;
+    bool n_on = on != 0 && w > 0.0f && h > 0.0f;
+    float* b = g_surf_bounds[index];
+    if (g_surf_bounds_on[index] == n_on &&
+        (!n_on || (b[0] == x && b[1] == y && b[2] == w && b[3] == h))) return;
+    g_surf_bounds_on[index] = n_on;
+    if (n_on) {
+        b[0] = x; b[1] = y; b[2] = w; b[3] = h;
+    }
+}
+
+// Shared implementation for tb_set_surface / tb_set_surface_quiet. `mark_dirty = false` skips the
+// global D2D-redraw flag: used by the hover lift, where the surface move itself carries the
+// glass + its atlas content and no redraw is needed (keeps the event loop idle during lift).
+void set_surface_impl(int32_t index, float x, float y, float w, float h, float r, int32_t visible, bool mark_dirty) {
     if (index < 0 || index >= TB_MAX_SURFACES) return;
     TbSurfSpec old = g_spec[index];
     TbSurfSpec ns{};
@@ -1651,7 +1701,31 @@ __declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float
     if (old.visible != ns.visible || old.x != ns.x || old.y != ns.y || old.w != ns.w || old.h != ns.h || old.r != ns.r) {
         g_region_dirty = true;
     }
-    g_dirty_flag = true;
+    if (mark_dirty) g_dirty_flag = true;
+}
+
+__declspec(dllexport) void tb_set_surface(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
+    set_surface_impl(index, x, y, w, h, r, visible, true);
+}
+
+// G3: lift-mode surface move: applies the spec immediately but touches neither the D2D redraw
+// flag nor the window region. Rebuilding SetWindowRgn on every lift frame under a stationary
+// pointer made Windows synthesise WM_MOUSEMOVE messages, which cancelled clicks (the press was
+// mistaken for a bar-body drag). The caller requests one region rebuild when the lift settles.
+__declspec(dllexport) void tb_set_surface_lift(int32_t index, float x, float y, float w, float h, float r, int32_t visible) {
+    if (index < 0 || index >= TB_MAX_SURFACES) return;
+    TbSurfSpec old = g_spec[index];
+    TbSurfSpec ns{};
+    ns.x = x; ns.y = y; ns.w = w; ns.h = h; ns.r = r; ns.visible = visible != 0;
+    g_spec[index] = ns;
+    if (!g_inited) return;
+    if (old.x == ns.x && old.y == ns.y && old.w == ns.w && old.h == ns.h && old.r == ns.r && old.visible == ns.visible) return;
+    apply_surface(index);
+}
+
+// Adopt the current spec table (including lift-mode moves) into the window region.
+__declspec(dllexport) void tb_request_region_rebuild() {
+    g_region_dirty = true;
 }
 
 __declspec(dllexport) void tb_set_style(int32_t preset, int32_t dark, int32_t material,
@@ -2155,6 +2229,7 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
     DestroyMenu(m);
     return cmd;
 }
+
 
 __declspec(dllexport) void tb_draw_begin() {
     end_open_surface();
