@@ -1,0 +1,611 @@
+namespace tidebar.monitor_policy
+
+// PRD-ID: A-11, X-02, A-09
+// Pure multi-monitor placement and per-screen policy model. No Windows calls and no bridge
+// dependency: the host reads monitor rectangles/scale from tidebar.bridge_mon.Native, feeds
+// physical pixels + DIP sizes here, and persists the override list as JSON.
+//
+//   * Display policy: MON_ONLY_PRIMARY (0) shows the Dock on the primary monitor only;
+//     MON_ALL_SCREENS (1) lists every monitor (full per-screen multi-HWND support is a
+//     future architecture step; this model computes each screen's target rect).
+//   * dock_rect_for_monitor: scales DIP bar/window sizes by the monitor's DPI scale and
+//     centers horizontally / docks bottom or top inside that monitor's rcWork, clamping so
+//     the target never leaves the work area even on tiny monitors.
+//   * Per-monitor config overrides: PerMonOverride { mon_key, xoff_dip, tier, has_override }
+//     with xoff_for_override / tier_for_override / apply_xoff_override (unique upsert) and
+//     JSON persistence via to_json / from_json (bad JSON -> empty list, sanitize repairs).
+//   * Open-apps visibility: WindowMonitor stores a window's center and the monitor that
+//     center falls on; visible_for_screen implements "all windows" (0) vs "only windows
+//     centred on this screen" (1).
+
+// ---- display policy ----
+
+pub const MON_ONLY_PRIMARY: i32 = 0
+pub const MON_ALL_SCREENS: i32 = 1
+
+// ---- Open apps per-screen visibility policies ----
+
+pub const POLICY_ALL_WINDOWS: i32 = 0
+pub const POLICY_SCREEN_ONLY: i32 = 1
+
+// Horizontal offset clamp shared with comp_host tb_set_xoff (+-2000 DIP).
+pub const XOFF_LIMIT: i32 = 2000
+
+// Per-monitor size tier: -1 = no tier override, 0..2 = size tier passed to the layout.
+pub const TIER_NONE: i32 = -1
+pub const TIER_MAX: i32 = 2
+
+@derive(Copy) pub struct DockTarget {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+// Physical-pixel monitor rectangle (x may be negative for a monitor left of the primary).
+@derive(Copy) pub struct MonRect {
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+}
+
+@derive(Copy, std.Json) pub struct PerMonOverride {
+    mon_key: i32 // monitor cache index (primary first, then left/top)
+    xoff_dip: i32 // horizontal Dock offset in DIP for that monitor
+    tier: i32 // -1 no override, 0..2 size tier override
+    has_override: i32 // 1 when xoff_dip applies, 0 = use the global fallback
+}
+
+@derive(std.Json) pub struct OverrideList {
+    version: i32
+    items: Vec<PerMonOverride>
+}
+
+@derive(Copy) pub struct WindowMonitor {
+    center_x: i32
+    center_y: i32
+    monitor_id: i32
+}
+
+// ---- Dock target rectangle ----
+
+priv fn absf(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    absf(a - b) < 0.02
+}
+
+// Computes the Dock window rectangle (in physical pixels) on a monitor described by its
+// rcWork (work_x, work_y, work_w, work_h) and DPI scale (<= 0 falls back to 1.0):
+//   * size = bar dims * scale, clamped to the work area (never wider/taller than rcWork);
+//   * x = work_x + (work_w - w) / 2 (centered; clamped inside the work area);
+//   * bottom dock (pos_top == 0): y = work_y + work_h - h - margin*scale;
+//     top dock (pos_top != 0): y = work_y + margin*scale;
+//     margin is clamped to 0..(work_h - h) so the bar stays inside rcWork.
+pub fn dock_rect_for_monitor(work_x: f32, work_y: f32, work_w: f32, work_h: f32, scale: f32,
+                             bar_w_dip: f32, bar_h_dip: f32, pos_top: i32, margin_dip: f32) -> DockTarget {
+    let sc: f32 = if scale > 0.0 { scale } else { 1.0 }
+    let ww: f32 = if work_w > 0.0 { work_w } else { 0.0 }
+    let wh: f32 = if work_h > 0.0 { work_h } else { 0.0 }
+    let raw_w: f32 = if bar_w_dip > 0.0 { bar_w_dip * sc } else { 0.0 }
+    let raw_h: f32 = if bar_h_dip > 0.0 { bar_h_dip * sc } else { 0.0 }
+    let w: f32 = if raw_w > ww { ww } else { raw_w }
+    let h: f32 = if raw_h > wh { wh } else { raw_h }
+    let x = work_x + (ww - w) * 0.5
+    let raw_m: f32 = if margin_dip > 0.0 { margin_dip * sc } else { 0.0 }
+    let max_m: f32 = if wh > h { wh - h } else { 0.0 }
+    let m: f32 = if raw_m > max_m { max_m } else { raw_m }
+    let y: f32 = if pos_top != 0 {
+        work_y + m
+    } else {
+        work_y + wh - h - m
+    }
+    DockTarget { x: x, y: y, w: w, h: h }
+}
+
+// Indices of the monitors that should show the Dock under `policy`: primary only -> the
+// primary index (falls back to 0 when invalid); all screens -> every index 0..count-1.
+pub fn dock_screen_indices(count: i32, primary_index: i32, policy: i32) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    if count <= 0 { return out }
+    if policy == MON_ALL_SCREENS {
+        let i: i32 = 0
+        while i < count {
+            out.push(i)
+            i += 1
+        }
+        return out
+    }
+    let p = if primary_index >= 0 && primary_index < count { primary_index } else { 0 }
+    out.push(p)
+    out
+}
+
+// ---- per-monitor overrides ----
+
+priv fn clamp_xoff(v: i32) -> i32 {
+    if v < -XOFF_LIMIT { -XOFF_LIMIT } else if v > XOFF_LIMIT { XOFF_LIMIT } else { v }
+}
+
+priv fn clamp_tier(v: i32) -> i32 {
+    if v < TIER_NONE { TIER_NONE } else if v > TIER_MAX { TIER_MAX } else { v }
+}
+
+// Drops invalid entries (negative mon_key), clamps xoff/tier, normalizes has_override to
+// 0/1 and keeps the first entry for each mon_key.
+pub fn clean_overrides(overrides: Vec<PerMonOverride>) -> Vec<PerMonOverride> {
+    let out: Vec<PerMonOverride> = Vec.new()
+    let i: u64 = 0
+    while i < overrides.len() {
+        let o = overrides[i]
+        if o.mon_key >= 0 {
+            let dup = false
+            let j: u64 = 0
+            while j < out.len() {
+                if out[j].mon_key == o.mon_key {
+                    dup = true
+                    break
+                }
+                j += 1
+            }
+            if !dup {
+                out.push(PerMonOverride {
+                    mon_key: o.mon_key,
+                    xoff_dip: clamp_xoff(o.xoff_dip),
+                    tier: clamp_tier(o.tier),
+                    has_override: if o.has_override != 0 { 1 } else { 0 },
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Effective horizontal offset for monitor `mon_id`: the first active override for that
+// monitor, otherwise `fallback_xoff` (both clamped to +-XOFF_LIMIT).
+pub fn xoff_for_override(overrides: Vec<PerMonOverride>, mon_id: i32, fallback_xoff: i32) -> i32 {
+    let i: u64 = 0
+    while i < overrides.len() {
+        if overrides[i].mon_key == mon_id && overrides[i].has_override != 0 {
+            return clamp_xoff(overrides[i].xoff_dip)
+        }
+        i += 1
+    }
+    clamp_xoff(fallback_xoff)
+}
+
+// Effective size tier for monitor `mon_id`: override tier when active and >= 0, otherwise
+// `fallback_tier`.
+pub fn tier_for_override(overrides: Vec<PerMonOverride>, mon_id: i32, fallback_tier: i32) -> i32 {
+    let i: u64 = 0
+    while i < overrides.len() {
+        if overrides[i].mon_key == mon_id && overrides[i].has_override != 0 && overrides[i].tier >= 0 {
+            return clamp_tier(overrides[i].tier)
+        }
+        i += 1
+    }
+    clamp_tier(fallback_tier)
+}
+
+// Upserts the horizontal offset for `mon_id` (unique per monitor: an existing entry is
+// updated in place with its tier preserved, any duplicates are dropped; a missing entry is
+// appended with tier = TIER_NONE and has_override = 1). Returns the updated list.
+pub fn apply_xoff_override(mut list: Vec<PerMonOverride>, mon_id: i32, xoff: i32) -> Vec<PerMonOverride> {
+    let v = clamp_xoff(xoff)
+    let first: i64 = -1
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].mon_key == mon_id && first < 0 {
+            first = i.to_i64()
+        }
+        i += 1
+    }
+    if first < 0 {
+        list.push(PerMonOverride {
+            mon_key: mon_id,
+            xoff_dip: v,
+            tier: TIER_NONE,
+            has_override: 1,
+        })
+        return list.clone()
+    }
+    let fi = first.to_u64()
+    let old_tier = list[fi].tier
+    list[fi] = PerMonOverride {
+        mon_key: mon_id,
+        xoff_dip: v,
+        tier: clamp_tier(old_tier),
+        has_override: 1,
+    }
+    // Drop any duplicate rows for the same monitor (backwards so indices stay valid).
+    let j = list.len()
+    while j > 0 {
+        j -= 1
+        if j > fi && list[j].mon_key == mon_id {
+            let _ = list.try_remove(j)
+        }
+    }
+    list.clone()
+}
+
+// Persistence: {"version":1,"items":[{...}]}. Cleaned before encoding.
+pub fn to_json(overrides: Vec<PerMonOverride>) -> str {
+    let clean = clean_overrides(overrides)
+    std.json.encode(OverrideList { version: 1, items: clean })
+}
+
+// Parses the JSON written by to_json(); junk or non-object text yields an empty list and
+// valid rows are cleaned/clamped (never traps).
+pub fn from_json(text: str) -> Vec<PerMonOverride> {
+    let t = std.text.trim(text)
+    if !std.text.starts_with(t, "{") || !std.text.ends_with(t, "}") {
+        let empty: Vec<PerMonOverride> = Vec.new()
+        return empty
+    }
+    let decoded = std.json.decode<OverrideList>(t) catch {
+        std.json.Bad { .. } => {
+            let empty: Vec<PerMonOverride> = Vec.new()
+            return empty
+        }
+    }
+    clean_overrides(decoded.items)
+}
+
+// ---- per-screen Open apps window visibility ----
+
+// Index of the monitor rectangle containing (px, py) in physical pixels; half-open
+// [x, x + w) x [y, y + h) so adjacent monitors never both claim a shared edge; -1 outside.
+pub fn monitor_of_point(px: i32, py: i32, rects: Vec<MonRect>) -> i32 {
+    let i: u64 = 0
+    while i < rects.len() {
+        let r = rects[i]
+        if r.w > 0 && r.h > 0 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}
+
+// Window monitor assignment by center: a window spanning two screens belongs to the screen
+// holding its center (fallback_id when the center lies outside every monitor).
+pub fn window_monitor_for_rect(rc: MonRect, rects: Vec<MonRect>, fallback_id: i32) -> WindowMonitor {
+    let cx = rc.x + rc.w / 2
+    let cy = rc.y + rc.h / 2
+    let found = monitor_of_point(cx, cy, rects)
+    let mid = if found >= 0 { found } else { fallback_id }
+    WindowMonitor { center_x: cx, center_y: cy, monitor_id: mid }
+}
+
+// Open apps per-screen policy:
+//   POLICY_ALL_WINDOWS (0) -> every window appears on every screen;
+//   POLICY_SCREEN_ONLY (1) -> only windows whose center monitor == screen_mon_id.
+pub fn visible_for_screen(wm: WindowMonitor, screen_mon_id: i32, policy: i32) -> bool {
+    if policy == POLICY_SCREEN_ONLY { return wm.monitor_id == screen_mon_id }
+    true
+}
+
+// ---------- tests ----------
+
+test "dock rect bottom dock on primary 1920x1080 at 100 percent" {
+    let t = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(t.w, 600.0) && near(t.h, 72.0)
+    assert near(t.x, 660.0)
+    assert near(t.y, 956.0) // 1040 - 72 - 12
+    assert MON_ONLY_PRIMARY == 0 && MON_ALL_SCREENS == 1
+}
+
+test "dock rect top dock sits below the work-area top margin" {
+    let t = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.0, 600.0, 72.0, 1, 12.0)
+    assert near(t.x, 660.0) && near(t.y, 12.0) && near(t.w, 600.0) && near(t.h, 72.0)
+    // any non-zero pos flag means top
+    let t2 = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.0, 600.0, 72.0, 7, 12.0)
+    assert near(t2.y, 12.0)
+}
+
+test "dock rect scales sizes and margins at 125 percent" {
+    // 600x72 DIP -> 750x90 px; margin 12 DIP -> 15 px
+    let t = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.25, 600.0, 72.0, 0, 12.0)
+    assert near(t.w, 750.0) && near(t.h, 90.0)
+    assert near(t.x, 585.0) // (1920 - 750) / 2
+    assert near(t.y, 935.0) // 1040 - 90 - 15
+    let top = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.25, 600.0, 72.0, 1, 12.0)
+    assert near(top.y, 15.0)
+}
+
+test "dock rect scales sizes and margins at 150 percent" {
+    let t = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.5, 600.0, 72.0, 0, 12.0)
+    assert near(t.w, 900.0) && near(t.h, 108.0)
+    assert near(t.x, 510.0)
+    assert near(t.y, 914.0) // 1040 - 108 - 18
+    let top = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.5, 600.0, 72.0, 1, 12.0)
+    assert near(top.y, 18.0)
+}
+
+test "dock rect on a second monitor with a non-zero origin" {
+    // second screen to the right: work (2560, 0, 2560, 1400)
+    let t = dock_rect_for_monitor(2560.0, 0.0, 2560.0, 1400.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(t.x, 3540.0) // 2560 + (2560 - 600) / 2
+    assert near(t.y, 1316.0) // 1400 - 72 - 12
+    let top = dock_rect_for_monitor(2560.0, 0.0, 2560.0, 1400.0, 1.0, 600.0, 72.0, 1, 12.0)
+    assert near(top.x, 3540.0) && near(top.y, 12.0)
+}
+
+test "dock rect on a left monitor with negative x" {
+    // monitor left of the primary: (-1920, 0, 1920, 1040)
+    let t = dock_rect_for_monitor(-1920.0, 0.0, 1920.0, 1040.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(t.x, -1260.0) // -1920 + 660
+    assert near(t.y, 956.0)
+    let scaled = dock_rect_for_monitor(-2560.0, 0.0, 2560.0, 1440.0, 1.5, 600.0, 72.0, 1, 12.0)
+    assert near(scaled.w, 900.0) && near(scaled.h, 108.0)
+    assert near(scaled.x, -1730.0) // -2560 + (2560 - 900) / 2
+    assert near(scaled.y, 18.0)
+}
+
+test "dock rect clamps a bar wider than the work area" {
+    let t = dock_rect_for_monitor(0.0, 0.0, 500.0, 800.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(t.w, 500.0) && near(t.x, 0.0)
+    assert near(t.h, 72.0) && near(t.y, 716.0)
+    // 1.5x bar is 900 px on a 500 px work area -> clamped to 500 and left aligned
+    let s = dock_rect_for_monitor(0.0, 0.0, 500.0, 800.0, 1.5, 600.0, 72.0, 1, 12.0)
+    assert near(s.w, 500.0) && near(s.x, 0.0) && near(s.h, 108.0) && near(s.y, 18.0)
+    // narrow monitor with negative origin still clamps inside [work_x, work_x + work_w]
+    let n = dock_rect_for_monitor(-400.0, 0.0, 300.0, 600.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(n.w, 300.0) && near(n.x, -400.0)
+}
+
+test "dock rect clamps a bar taller than the work area" {
+    let t = dock_rect_for_monitor(0.0, 0.0, 1920.0, 60.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(t.h, 60.0) && near(t.y, 0.0) && near(t.x, 660.0)
+    let top = dock_rect_for_monitor(0.0, 0.0, 1920.0, 60.0, 1.0, 600.0, 72.0, 1, 12.0)
+    assert near(top.h, 60.0) && near(top.y, 0.0)
+}
+
+test "dock rect clamps the margin so the dock never leaves the work area" {
+    // work height 80, bar 72 -> at most 8 px margin
+    let bottom = dock_rect_for_monitor(0.0, 0.0, 1920.0, 80.0, 1.0, 600.0, 72.0, 0, 50.0)
+    assert near(bottom.y, 0.0) && near(bottom.h, 72.0)
+    let top = dock_rect_for_monitor(0.0, 0.0, 1920.0, 80.0, 1.0, 600.0, 72.0, 1, 50.0)
+    assert near(top.y, 8.0) && near(top.y + top.h, 80.0)
+    // fractional margin at 1.5x: 12.5 DIP -> 18.75 px
+    let frac = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.5, 600.0, 72.0, 1, 12.5)
+    assert near(frac.y, 18.75)
+    // negative margin is treated as zero (never pushes the dock outside)
+    let neg = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 1.0, 600.0, 72.0, 1, -20.0)
+    assert near(neg.y, 0.0)
+}
+
+test "dock rect handles degenerate work areas and invalid scale safely" {
+    let z = dock_rect_for_monitor(100.0, 200.0, 0.0, 0.0, 1.0, 600.0, 72.0, 0, 12.0)
+    assert near(z.w, 0.0) && near(z.h, 0.0) && near(z.x, 100.0) && near(z.y, 200.0)
+    let n = dock_rect_for_monitor(0.0, 0.0, -100.0, -50.0, 1.0, 600.0, 72.0, 1, 12.0)
+    assert near(n.w, 0.0) && near(n.h, 0.0)
+    // scale <= 0 falls back to 1.0
+    let a = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, 0.0, 600.0, 72.0, 0, 12.0)
+    assert near(a.w, 600.0) && near(a.h, 72.0) && near(a.x, 660.0) && near(a.y, 956.0)
+    let b = dock_rect_for_monitor(0.0, 0.0, 1920.0, 1040.0, -2.0, 600.0, 72.0, 0, 12.0)
+    assert near(b.w, 600.0) && near(b.y, 956.0)
+    // non-positive bar dimensions collapse to zero size but stay anchored at work_x
+    let c = dock_rect_for_monitor(10.0, 20.0, 1000.0, 800.0, 1.0, 0.0, 0.0, 0, 12.0)
+    assert near(c.w, 0.0) && near(c.h, 0.0) && near(c.x, 510.0) && near(c.y, 808.0)
+}
+
+test "dock_screen_indices implements primary-only and all-screens policies" {
+    let only = dock_screen_indices(3, 1, MON_ONLY_PRIMARY)
+    assert only.len() == 1 && only[0] == 1
+    let all = dock_screen_indices(3, 1, MON_ALL_SCREENS)
+    assert all.len() == 3 && all[0] == 0 && all[1] == 1 && all[2] == 2
+    // invalid primary falls back to index 0
+    let bad = dock_screen_indices(2, 9, MON_ONLY_PRIMARY)
+    assert bad.len() == 1 && bad[0] == 0
+    let neg = dock_screen_indices(2, -1, MON_ONLY_PRIMARY)
+    assert neg.len() == 1 && neg[0] == 0
+    // zero/negative count -> empty regardless of policy
+    assert dock_screen_indices(0, 0, MON_ALL_SCREENS).len() == 0
+    assert dock_screen_indices(-3, 0, MON_ONLY_PRIMARY).len() == 0
+    // unknown policy behaves like primary-only
+    let odd = dock_screen_indices(2, 1, 99)
+    assert odd.len() == 1 && odd[0] == 1
+}
+
+test "xoff_for_override falls back and honours only active overrides" {
+    let none: Vec<PerMonOverride> = Vec.new()
+    assert xoff_for_override(none, 0, 120) == 120
+    assert xoff_for_override(none, 1, -45) == -45
+    // fallback is clamped like the stored values
+    assert xoff_for_override(none, 0, 5000) == XOFF_LIMIT
+    assert xoff_for_override(none, 0, -5000) == -XOFF_LIMIT
+
+    let rows: Vec<PerMonOverride> = Vec.new()
+    rows.push(PerMonOverride { mon_key: 0, xoff_dip: 40, tier: 0, has_override: 1 })
+    rows.push(PerMonOverride { mon_key: 1, xoff_dip: -80, tier: 1, has_override: 1 })
+    rows.push(PerMonOverride { mon_key: 2, xoff_dip: 200, tier: 2, has_override: 0 })
+    assert xoff_for_override(rows, 0, 999) == 40
+    assert xoff_for_override(rows, 1, 999) == -80
+    // has_override == 0 means the row is not active -> fallback
+    assert xoff_for_override(rows, 2, 999) == 999
+    // monitor without any row -> fallback
+    assert xoff_for_override(rows, 7, -33) == -33
+}
+
+test "xoff_for_override keeps two monitors independent" {
+    let rows: Vec<PerMonOverride> = Vec.new()
+    rows.push(PerMonOverride { mon_key: 0, xoff_dip: 15, tier: 0, has_override: 1 })
+    rows.push(PerMonOverride { mon_key: 1, xoff_dip: -150, tier: 0, has_override: 1 })
+    assert xoff_for_override(rows, 0, 0) == 15
+    assert xoff_for_override(rows, 1, 0) == -150
+    assert xoff_for_override(rows, 0, 0) != xoff_for_override(rows, 1, 0)
+    assert xoff_for_override(rows, 2, 0) == 0
+}
+
+test "tier_for_override uses active tiers and falls back otherwise" {
+    let rows: Vec<PerMonOverride> = Vec.new()
+    rows.push(PerMonOverride { mon_key: 0, xoff_dip: 0, tier: 2, has_override: 1 })
+    rows.push(PerMonOverride { mon_key: 1, xoff_dip: 10, tier: 0, has_override: 0 })
+    rows.push(PerMonOverride { mon_key: 2, xoff_dip: 10, tier: TIER_NONE, has_override: 1 })
+    assert tier_for_override(rows, 0, 1) == 2
+    // inactive row -> fallback
+    assert tier_for_override(rows, 1, 1) == 1
+    // active row without a tier -> fallback
+    assert tier_for_override(rows, 2, 1) == 1
+    // missing monitor -> fallback, clamped to 0..TIER_MAX
+    assert tier_for_override(rows, 9, 1) == 1
+    assert tier_for_override(rows, 9, 99) == TIER_MAX
+    assert tier_for_override(rows, 9, -99) == TIER_NONE
+}
+
+test "apply_xoff_override appends a new monitor row with tier none" {
+    let list: Vec<PerMonOverride> = Vec.new()
+    let out = apply_xoff_override(mut list, 1, 64)
+    assert out.len() == 1
+    assert out[0].mon_key == 1 && out[0].xoff_dip == 64
+    assert out[0].tier == TIER_NONE && out[0].tier == -1
+    assert out[0].has_override == 1
+}
+
+test "apply_xoff_override updates in place without duplicating and preserves tier" {
+    let list: Vec<PerMonOverride> = Vec.new()
+    list.push(PerMonOverride { mon_key: 0, xoff_dip: 10, tier: 2, has_override: 1 })
+    let a = apply_xoff_override(mut list, 0, 55)
+    assert a.len() == 1
+    assert a[0].mon_key == 0 && a[0].xoff_dip == 55 && a[0].tier == 2 && a[0].has_override == 1
+    // applying again is idempotent in length and value
+    let b = apply_xoff_override(mut a, 0, 55)
+    assert b.len() == 1 && b[0].xoff_dip == 55 && b[0].tier == 2
+    let c = apply_xoff_override(mut b, 0, -30)
+    assert c.len() == 1 && c[0].xoff_dip == -30
+}
+
+test "apply_xoff_override keeps two monitors independent and collapses duplicates" {
+    let list: Vec<PerMonOverride> = Vec.new()
+    let a = apply_xoff_override(mut list, 0, 20)
+    let b = apply_xoff_override(mut a, 1, -60)
+    assert b.len() == 2
+    assert b[0].mon_key == 0 && b[0].xoff_dip == 20
+    assert b[1].mon_key == 1 && b[1].xoff_dip == -60
+    // updating monitor 0 leaves monitor 1 untouched
+    let c = apply_xoff_override(mut b, 0, 75)
+    assert c.len() == 2
+    assert c[0].xoff_dip == 75 && c[1].mon_key == 1 && c[1].xoff_dip == -60
+    // duplicate rows for the same monitor collapse to the first slot
+    let dirty: Vec<PerMonOverride> = Vec.new()
+    dirty.push(PerMonOverride { mon_key: 1, xoff_dip: 1, tier: 1, has_override: 1 })
+    dirty.push(PerMonOverride { mon_key: 1, xoff_dip: 2, tier: 0, has_override: 1 })
+    dirty.push(PerMonOverride { mon_key: 0, xoff_dip: 3, tier: 0, has_override: 1 })
+    let fixed = apply_xoff_override(mut dirty, 1, 99)
+    assert fixed.len() == 2
+    assert fixed[0].mon_key == 1 && fixed[0].xoff_dip == 99 && fixed[0].tier == 1
+    assert fixed[1].mon_key == 0 && fixed[1].xoff_dip == 3
+}
+
+test "apply_xoff_override clamps offsets to the shared 2000 DIP limit" {
+    let list: Vec<PerMonOverride> = Vec.new()
+    let hi = apply_xoff_override(mut list, 0, 99999)
+    assert hi[0].xoff_dip == XOFF_LIMIT && hi[0].xoff_dip == 2000
+    let lo = apply_xoff_override(mut hi, 1, -99999)
+    assert lo[1].xoff_dip == -XOFF_LIMIT
+    assert xoff_for_override(lo, 0, 0) == 2000
+    assert xoff_for_override(lo, 1, 0) == -2000
+}
+
+test "overrides round-trip through json preserving order and values" {
+    let list: Vec<PerMonOverride> = Vec.new()
+    list.push(PerMonOverride { mon_key: 0, xoff_dip: 24, tier: 1, has_override: 1 })
+    list.push(PerMonOverride { mon_key: 2, xoff_dip: -140, tier: 2, has_override: 1 })
+    let json = to_json(list)
+    assert std.text.starts_with(json, "{")
+    assert std.text.contains(json, "\"items\"")
+    let back = from_json(json)
+    assert back.len() == 2
+    assert back[0].mon_key == 0 && back[0].xoff_dip == 24 && back[0].tier == 1 && back[0].has_override == 1
+    assert back[1].mon_key == 2 && back[1].xoff_dip == -140 && back[1].tier == 2 && back[1].has_override == 1
+    // empty list also round-trips
+    let none: Vec<PerMonOverride> = Vec.new()
+    assert from_json(to_json(none)).len() == 0
+}
+
+test "from_json returns empty for junk or wrong shapes" {
+    assert from_json("").len() == 0
+    assert from_json("not json").len() == 0
+    assert from_json("[1,2,3]").len() == 0
+    assert from_json("{}").len() == 0
+    assert from_json("{\"version\":1}").len() == 0
+    assert from_json("{\"version\":1,\"items\":\"nope\"}").len() == 0
+    assert from_json("{\"version\":\"x\",\"items\":[]}").len() == 0
+}
+
+test "from_json sanitizes invalid rows clamps values and dedupes by monitor" {
+    let raw = "{\"version\":1,\"items\":["
+    std.text.push(mut raw, "{\"mon_key\":-1,\"xoff_dip\":10,\"tier\":0,\"has_override\":1},")
+    std.text.push(mut raw, "{\"mon_key\":0,\"xoff_dip\":99999,\"tier\":9,\"has_override\":5},")
+    std.text.push(mut raw, "{\"mon_key\":0,\"xoff_dip\":-50,\"tier\":0,\"has_override\":1},")
+    std.text.push(mut raw, "{\"mon_key\":1,\"xoff_dip\":-99999,\"tier\":-7,\"has_override\":0}]}")
+    let rows = from_json(raw)
+    assert rows.len() == 2
+    assert rows[0].mon_key == 0 && rows[0].xoff_dip == XOFF_LIMIT && rows[0].tier == TIER_MAX && rows[0].has_override == 1
+    assert rows[1].mon_key == 1 && rows[1].xoff_dip == -XOFF_LIMIT && rows[1].tier == TIER_NONE && rows[1].has_override == 0
+    // inactive row does not override the fallback
+    assert xoff_for_override(rows, 1, 77) == 77
+    assert xoff_for_override(rows, 0, 77) == 2000
+}
+
+test "monitor_of_point resolves adjacent and negative-origin rectangles" {
+    let rects: Vec<MonRect> = Vec.new()
+    rects.push(MonRect { x: 0, y: 0, w: 1920, h: 1080 })
+    rects.push(MonRect { x: 1920, y: 0, w: 2560, h: 1440 })
+    rects.push(MonRect { x: -1920, y: 0, w: 1920, h: 1080 })
+    assert monitor_of_point(100, 100, rects) == 0
+    assert monitor_of_point(1919, 1079, rects) == 0
+    // shared edge belongs to the right-hand monitor only (half-open bounds)
+    assert monitor_of_point(1920, 0, rects) == 1
+    assert monitor_of_point(2000, 1300, rects) == 1
+    assert monitor_of_point(-1, 500, rects) == 2
+    assert monitor_of_point(-1920, 0, rects) == 2
+    // outside the virtual desktop -> -1
+    assert monitor_of_point(-1921, 0, rects) == -1
+    assert monitor_of_point(4480, 0, rects) == -1
+    assert monitor_of_point(500, 1080, rects) == -1
+    let empty: Vec<MonRect> = Vec.new()
+    assert monitor_of_point(0, 0, empty) == -1
+}
+
+test "window_monitor_for_rect assigns spanning windows by their center" {
+    let rects: Vec<MonRect> = Vec.new()
+    rects.push(MonRect { x: 0, y: 0, w: 1920, h: 1080 })
+    rects.push(MonRect { x: 1920, y: 0, w: 2560, h: 1440 })
+    rects.push(MonRect { x: -1920, y: 0, w: 1920, h: 1080 })
+    // window 1500..2700 spans both screens; center 2100 is on monitor 1
+    let wm = window_monitor_for_rect(MonRect { x: 1500, y: 100, w: 1200, h: 800 }, rects, 0)
+    assert wm.center_x == 2100 && wm.center_y == 500 && wm.monitor_id == 1
+    // mostly-left window with center 900 stays on monitor 0
+    let wl = window_monitor_for_rect(MonRect { x: 300, y: 0, w: 1200, h: 1080 }, rects, 0)
+    assert wl.center_x == 900 && wl.monitor_id == 0
+    // window on the negative-origin left monitor
+    let wn = window_monitor_for_rect(MonRect { x: -1900, y: 0, w: 400, h: 600 }, rects, 0)
+    assert wn.center_x == -1700 && wn.center_y == 300 && wn.monitor_id == 2
+    // center outside every monitor -> fallback id
+    let wo = window_monitor_for_rect(MonRect { x: 10000, y: 0, w: 100, h: 100 }, rects, 2)
+    assert wo.center_x == 10050 && wo.monitor_id == 2
+}
+
+test "visible_for_screen applies all-windows and screen-only policies" {
+    let wmA = WindowMonitor { center_x: 900, center_y: 500, monitor_id: 0 }
+    let wmB = WindowMonitor { center_x: 2600, center_y: 500, monitor_id: 1 }
+    // policy 0: every window is visible on every screen
+    assert visible_for_screen(wmA, 0, POLICY_ALL_WINDOWS)
+    assert visible_for_screen(wmA, 1, POLICY_ALL_WINDOWS)
+    assert visible_for_screen(wmB, 0, POLICY_ALL_WINDOWS)
+    assert visible_for_screen(wmB, 1, POLICY_ALL_WINDOWS)
+    // policy 1: only windows centred on that screen
+    assert visible_for_screen(wmA, 0, POLICY_SCREEN_ONLY)
+    assert !visible_for_screen(wmA, 1, POLICY_SCREEN_ONLY)
+    assert visible_for_screen(wmB, 1, POLICY_SCREEN_ONLY)
+    assert !visible_for_screen(wmB, 0, POLICY_SCREEN_ONLY)
+    assert !visible_for_screen(wmB, 2, POLICY_SCREEN_ONLY)
+    // policy constants are distinct and stable
+    assert POLICY_ALL_WINDOWS == 0 && POLICY_SCREEN_ONLY == 1
+}
