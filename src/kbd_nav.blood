@@ -1,0 +1,498 @@
+namespace tidebar.kbd_nav
+
+// PRD-ID: G-02 — keyboard-only navigation model for every panel / popup (pure, deterministic).
+//
+// The bar and panels are custom-drawn, so keyboard focus is a model: a ring of focusable node
+// ids (usually the same ids exposed to UI Automation via tidebar.uia_tree) plus the focused
+// index and whether the high-contrast focus ring is visible.
+//
+// Behaviour (PRD G-02):
+//   * Tab / Shift+Tab cycle the ring (wrapping, also starting from "no focus");
+//   * arrow keys / Home / End / PageUp / PageDown move focus (grid-aware callers pass a
+//     horizontal step of +-1 or a vertical step of +-cols to arrow_move);
+//   * Enter / Space activate the focused node; Esc closes / cancels (the host closes the
+//     panel and returns focus to the previous window);
+//   * moving the mouse hides the focus ring but keeps the focused node; any keyboard
+//     navigation brings the ring back;
+//   * an empty ring never crashes (all moves return -1);
+//   * focus_ring_rect() gives the high-contrast ring geometry (padded outside the target box)
+//     so the bar / panel only has to paint a 2 DIP accent stroke around it.
+//
+// Key codes are Windows virtual-key codes (the host passes TbEvent kind 8 `pad` = VK directly).
+
+// Action codes returned by activate_key(vk).
+pub const ACT_NONE: i32 = 0
+pub const ACT_ACTIVATE: i32 = 1 // Enter / Space: invoke the focused node
+pub const ACT_CLOSE: i32 = 2    // Esc: close / cancel and restore focus to the previous window
+pub const ACT_MOVE: i32 = 3     // Tab / Shift+Tab: move focus in the ring
+pub const ACT_NAV: i32 = 4      // arrows / Home / End / PageUp / PageDown: move focus
+
+// Windows virtual-key codes (subset used by the ring).
+pub const VK_TAB: i32 = 9
+pub const VK_RETURN: i32 = 13
+pub const VK_ESCAPE: i32 = 27
+pub const VK_SPACE: i32 = 32
+pub const VK_PRIOR: i32 = 33
+pub const VK_NEXT: i32 = 34
+pub const VK_END: i32 = 35
+pub const VK_HOME: i32 = 36
+pub const VK_LEFT: i32 = 37
+pub const VK_UP: i32 = 38
+pub const VK_RIGHT: i32 = 39
+pub const VK_DOWN: i32 = 40
+
+// PageUp / PageDown step in ring items.
+pub const PAGE_STEP: i32 = 5
+
+// High-contrast focus ring: 2 DIP outside the target box, corner radius capped at 14 + pad.
+pub const FOCUS_RING_PAD: f32 = 2.0
+pub const FOCUS_RING_R_MAX: f32 = 14.0
+
+@derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32, r: f32 }
+
+// Focus state of one surface (bar, panel, popup). `cur` is an index into `ids` (-1 = none).
+pub struct FocusRing {
+    ids: Vec<i32>
+    cur: i32
+    visible: bool
+}
+
+// ---- construction / reset ----
+
+pub fn ring_new() -> FocusRing {
+    FocusRing { ids: Vec.new(), cur: -1, visible: false }
+}
+
+pub fn ring_with(move ids: Vec<i32>) -> FocusRing {
+    FocusRing { ids: move ids, cur: -1, visible: false }
+}
+
+// Replace the focusable ids (panel content changed). Keeps the focused node when it still
+// exists; otherwise clamps the index to the new range (-1 when empty).
+pub fn ring_set_ids(mut r: FocusRing, move ids: Vec<i32>) {
+    r.ids = move ids
+    let n = r.ids.len().to_i32()
+    if n <= 0 { r.cur = -1; return }
+    if r.cur >= n { r.cur = n - 1 }
+    if r.cur < -1 { r.cur = -1 }
+}
+
+// Clear focus and hide the ring (panel closed / Esc handled).
+pub fn ring_reset(mut r: FocusRing) {
+    r.cur = -1
+    r.visible = false
+}
+
+pub fn ring_count(r: FocusRing) -> i32 {
+    r.ids.len().to_i32()
+}
+
+pub fn ring_visible(r: FocusRing) -> bool {
+    r.visible
+}
+
+// Index of the focused id, -1 when none.
+pub fn ring_index(r: FocusRing) -> i32 {
+    r.cur
+}
+
+// Focused node id, -1 when none or out of range.
+pub fn current_id(r: FocusRing) -> i32 {
+    let n = r.ids.len()
+    if n == 0 || r.cur < 0 || r.cur.to_u64() >= n { return -1 }
+    r.ids[r.cur.to_u64()]
+}
+
+// Put focus on `id` if it is in the ring (e.g. after a click); returns its index or -1.
+// Does not change the ring's visibility (the caller decides via mouse_move / keyboard_activity).
+pub fn focus_node(mut r: FocusRing, id: i32) -> i32 {
+    let n = r.ids.len()
+    let i: u64 = 0
+    while i < n {
+        if r.ids[i] == id {
+            r.cur = i.to_i32()
+            return r.cur
+        }
+        i += 1
+    }
+    -1
+}
+
+// ---- movement ----
+
+priv fn clamp_index(r: FocusRing) -> i32 {
+    let n = r.ids.len().to_i32()
+    if n <= 0 { return -1 }
+    if r.cur < 0 || r.cur >= n { return -1 }
+    r.cur
+}
+
+// Tab (shift = false) / Shift+Tab (shift = true). Wraps around; from "no focus" forward lands
+// on the first item and backward on the last. Shows the focus ring and returns the new id.
+pub fn tab_next(mut r: FocusRing, shift: bool) -> i32 {
+    r.visible = true
+    let n = r.ids.len().to_i32()
+    if n <= 0 { r.cur = -1; return -1 }
+    let cur = clamp_index(r)
+    if shift {
+        if cur < 0 { r.cur = n - 1 }
+        else if cur == 0 { r.cur = n - 1 }
+        else { r.cur = cur - 1 }
+    } else {
+        if cur < 0 { r.cur = 0 }
+        else { r.cur = (cur + 1) % n }
+    }
+    current_id(r)
+}
+
+// Arrow keys: move by a signed step. A non-zero dx wins over dy, so horizontal callers pass
+// (dx = +-1, dy = 0) and grid callers pass (dx = 0, dy = +-cols). Wraps around. Shows the ring.
+pub fn arrow_move(mut r: FocusRing, dx: i32, dy: i32) -> i32 {
+    r.visible = true
+    let n = r.ids.len().to_i32()
+    if n <= 0 { r.cur = -1; return -1 }
+    let cur = clamp_index(r)
+    let step = if dx != 0 { dx } else { dy }
+    if step == 0 {
+        if cur < 0 { r.cur = 0 }
+        return current_id(r)
+    }
+    if cur < 0 {
+        r.cur = if step > 0 { 0 } else { n - 1 }
+        return current_id(r)
+    }
+    let t = (cur + step) % n
+    r.cur = if t < 0 { t + n } else { t }
+    current_id(r)
+}
+
+// Home / End / PageUp / PageDown. Any other key returns the current id unchanged (ring shown).
+pub fn page_move(mut r: FocusRing, vk: i32) -> i32 {
+    r.visible = true
+    let n = r.ids.len().to_i32()
+    if n <= 0 { r.cur = -1; return -1 }
+    let cur = clamp_index(r)
+    if vk == VK_HOME {
+        r.cur = 0
+    } else if vk == VK_END {
+        r.cur = n - 1
+    } else if vk == VK_PRIOR {
+        let base = if cur < 0 { PAGE_STEP } else { cur }
+        let t = base - PAGE_STEP
+        r.cur = if t < 0 { 0 } else if t > n - 1 { n - 1 } else { t }
+    } else if vk == VK_NEXT {
+        let base = if cur < 0 { -1 } else { cur }
+        let t = base + PAGE_STEP
+        r.cur = if t < 0 { 0 } else if t > n - 1 { n - 1 } else { t }
+    } else if cur < 0 {
+        r.cur = 0
+    }
+    current_id(r)
+}
+
+// ---- ring visibility (PRD: mouse hides the ring, keyboard shows it) ----
+
+// Pointer moved: hide the high-contrast ring but keep the focused node; returns the focused id.
+pub fn mouse_move(mut r: FocusRing) -> i32 {
+    r.visible = false
+    current_id(r)
+}
+
+// Any keyboard activity (even a non-navigation key): bring the ring back; returns the id.
+pub fn keyboard_activity(mut r: FocusRing) -> i32 {
+    r.visible = true
+    current_id(r)
+}
+
+// ---- key mapping ----
+
+// Classify a virtual key into ACT_ACTIVATE / ACT_CLOSE / ACT_MOVE / ACT_NAV / ACT_NONE.
+pub fn activate_key(vk: i32) -> i32 {
+    if vk == VK_RETURN || vk == VK_SPACE { return ACT_ACTIVATE }
+    if vk == VK_ESCAPE { return ACT_CLOSE }
+    if vk == VK_TAB { return ACT_MOVE }
+    if vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN { return ACT_NAV }
+    if vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT { return ACT_NAV }
+    ACT_NONE
+}
+
+// Node id to activate for `vk`: the focused id for Enter / Space, -1 for anything else.
+pub fn action_id(r: FocusRing, vk: i32) -> i32 {
+    if activate_key(vk) == ACT_ACTIVATE { return current_id(r) }
+    -1
+}
+
+// ---- focus ring geometry ----
+
+// High-contrast focus ring around the target box (x, y, w, h): expanded by FOCUS_RING_PAD on
+// every side, corner radius = min(min(w, h) / 2, FOCUS_RING_R_MAX) + pad. Zero/negative sizes
+// collapse to a zero ring (still padded so the stroke stays legal).
+pub fn focus_ring_rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    let ww = if w > 0.0 { w } else { 0.0 }
+    let hh = if h > 0.0 { h } else { 0.0 }
+    let base_r = (if ww < hh { ww } else { hh }) * 0.5
+    let rr = if base_r > FOCUS_RING_R_MAX { FOCUS_RING_R_MAX } else { base_r }
+    Rect {
+        x: x - FOCUS_RING_PAD,
+        y: y - FOCUS_RING_PAD,
+        w: ww + FOCUS_RING_PAD * 2.0,
+        h: hh + FOCUS_RING_PAD * 2.0,
+        r: rr + FOCUS_RING_PAD,
+    }
+}
+
+// ---- tests ----
+
+priv fn ids_of(n: i32) -> Vec<i32> {
+    let v: Vec<i32> = Vec.new()
+    let i: i32 = 0
+    while i < n {
+        v.push(100 + i)
+        i += 1
+    }
+    v
+}
+
+test "kbd_nav key constants match Windows virtual-key codes" {
+    assert VK_TAB == 9 && VK_RETURN == 13 && VK_ESCAPE == 27 && VK_SPACE == 32
+    assert VK_LEFT == 37 && VK_UP == 38 && VK_RIGHT == 39 && VK_DOWN == 40
+    assert VK_HOME == 36 && VK_END == 35 && VK_PRIOR == 33 && VK_NEXT == 34
+    assert ACT_NONE == 0 && ACT_ACTIVATE == 1 && ACT_CLOSE == 2 && ACT_MOVE == 3 && ACT_NAV == 4
+}
+
+test "kbd_nav tab cycles forward and wraps around" {
+    let r = ring_with(ids_of(4))
+    assert ring_count(r) == 4
+    assert ring_index(r) == -1 && current_id(r) == -1 && !ring_visible(r)
+    assert tab_next(mut r, false) == 100
+    assert ring_visible(r) && ring_index(r) == 0
+    assert tab_next(mut r, false) == 101
+    assert tab_next(mut r, false) == 102
+    assert tab_next(mut r, false) == 103
+    assert tab_next(mut r, false) == 100 // wrap
+    assert ring_index(r) == 0
+}
+
+test "kbd_nav shift+tab cycles backward and starts at the last item" {
+    let r = ring_with(ids_of(3))
+    assert tab_next(mut r, true) == 102
+    assert ring_index(r) == 2
+    assert tab_next(mut r, true) == 101
+    assert tab_next(mut r, true) == 100
+    assert tab_next(mut r, true) == 102 // wrap backward
+    // single-item ring stays put in both directions
+    let s = ring_with(ids_of(1))
+    assert tab_next(mut s, false) == 100
+    assert tab_next(mut s, false) == 100
+    assert tab_next(mut s, true) == 100
+    assert ring_index(s) == 0
+}
+
+test "kbd_nav empty ring never crashes and keeps focus at -1" {
+    let r = ring_new()
+    assert ring_count(r) == 0 && current_id(r) == -1
+    assert tab_next(mut r, false) == -1
+    assert tab_next(mut r, true) == -1
+    assert arrow_move(mut r, 1, 0) == -1
+    assert arrow_move(mut r, 0, -1) == -1
+    assert page_move(mut r, VK_END) == -1
+    assert mouse_move(mut r) == -1
+    assert keyboard_activity(mut r) == -1
+    assert ring_index(r) == -1
+    assert ring_visible(r) // keyboard navigation still raises the (empty) keyboard mode
+    let e = ring_with(ids_of(0))
+    assert ring_count(e) == 0 && tab_next(mut e, false) == -1
+}
+
+test "kbd_nav arrow_move steps horizontally and wraps both ways" {
+    let r = ring_with(ids_of(4))
+    assert arrow_move(mut r, 1, 0) == 100 // from no focus a positive step lands on the first
+    assert arrow_move(mut r, 1, 0) == 101
+    assert arrow_move(mut r, -1, 0) == 100
+    assert arrow_move(mut r, -1, 0) == 103 // wrap backward
+    assert arrow_move(mut r, 1, 0) == 100
+    assert ring_visible(r)
+    // negative step from no focus lands on the last item
+    let q = ring_with(ids_of(4))
+    assert arrow_move(mut q, -1, 0) == 103
+    assert arrow_move(mut q, 0, -1) == 102
+    // zero step just establishes focus when none
+    let z = ring_with(ids_of(3))
+    assert arrow_move(mut z, 0, 0) == 100
+    assert ring_index(z) == 0
+}
+
+test "kbd_nav arrow_move vertical uses the dy step when dx is zero" {
+    let r = ring_with(ids_of(9))
+    assert arrow_move(mut r, 0, 3) == 100 // grid vertical step = cols (3)
+    assert arrow_move(mut r, 0, 3) == 103
+    assert arrow_move(mut r, 0, -3) == 100
+    assert arrow_move(mut r, 0, -3) == 106 // wrap
+    // large steps modulo the ring size: cur index 6 + 7 = 13 -> 4 (id 104)
+    assert arrow_move(mut r, 7, 0) == 104
+    // 4 - 14 = -10 -> -1 -> wrap to index 8 (id 108)
+    assert arrow_move(mut r, -14, 0) == 108
+    assert arrow_move(mut r, -13, 0) == 104
+    // dx wins over dy
+    let p = ring_with(ids_of(5))
+    assert arrow_move(mut p, 1, 4) == 100
+    assert arrow_move(mut p, 1, 4) == 101
+}
+
+test "kbd_nav page_move handles Home End PageUp PageDown and clamps" {
+    let r = ring_with(ids_of(12))
+    assert page_move(mut r, VK_END) == 111
+    assert page_move(mut r, VK_HOME) == 100
+    assert page_move(mut r, VK_NEXT) == 105 // index 0 + PAGE_STEP(5) -> index 5
+    assert ring_index(r) == 5
+    assert page_move(mut r, VK_NEXT) == 110 // index 10
+    assert page_move(mut r, VK_NEXT) == 111 // clamp at the last
+    assert page_move(mut r, VK_PRIOR) == 106
+    assert page_move(mut r, VK_PRIOR) == 101
+    assert page_move(mut r, VK_PRIOR) == 100 // clamp at 0
+    // no focus: PageDown lands one page in, PageUp stays at the first
+    let q = ring_with(ids_of(12))
+    assert page_move(mut q, VK_NEXT) == 104
+    let s = ring_with(ids_of(12))
+    assert page_move(mut s, VK_PRIOR) == 100
+    // unrelated key keeps the current focus and shows the ring
+    let t = ring_with(ids_of(3))
+    tab_next(mut t, false)
+    assert page_move(mut t, 65) == 100
+    assert ring_visible(t)
+}
+
+test "kbd_nav activate_key maps Enter Space Esc Tab and arrows" {
+    assert activate_key(VK_RETURN) == ACT_ACTIVATE
+    assert activate_key(VK_SPACE) == ACT_ACTIVATE
+    assert activate_key(VK_ESCAPE) == ACT_CLOSE
+    assert activate_key(VK_TAB) == ACT_MOVE
+    assert activate_key(VK_LEFT) == ACT_NAV
+    assert activate_key(VK_RIGHT) == ACT_NAV
+    assert activate_key(VK_UP) == ACT_NAV
+    assert activate_key(VK_DOWN) == ACT_NAV
+    assert activate_key(VK_HOME) == ACT_NAV
+    assert activate_key(VK_END) == ACT_NAV
+    assert activate_key(VK_PRIOR) == ACT_NAV
+    assert activate_key(VK_NEXT) == ACT_NAV
+    assert activate_key(65) == ACT_NONE // 'A'
+    assert activate_key(8) == ACT_NONE  // Backspace is not a ring action here
+    assert activate_key(0) == ACT_NONE
+}
+
+test "kbd_nav mouse hides the ring while keyboard brings it back" {
+    let r = ring_with(ids_of(3))
+    assert !ring_visible(r)
+    assert tab_next(mut r, false) == 100
+    assert ring_visible(r)
+    assert tab_next(mut r, false) == 101
+    // hovering / moving the mouse hides the ring but keeps the focused node
+    assert mouse_move(mut r) == 101
+    assert !ring_visible(r)
+    assert current_id(r) == 101 && ring_index(r) == 1
+    // arrow keys bring the ring back and continue from the kept focus
+    assert arrow_move(mut r, 1, 0) == 102
+    assert ring_visible(r)
+    assert mouse_move(mut r) == 102
+    assert keyboard_activity(mut r) == 102
+    assert ring_visible(r)
+    assert current_id(r) == 102
+}
+
+test "kbd_nav focus_node moves focus onto a clicked node" {
+    let r = ring_with(ids_of(4))
+    assert focus_node(mut r, 102) == 2
+    assert current_id(r) == 102 && ring_index(r) == 2
+    assert !ring_visible(r) // mouse click does not show the keyboard ring by itself
+    assert tab_next(mut r, false) == 103
+    assert ring_visible(r)
+    assert focus_node(mut r, 999) == -1
+    assert current_id(r) == 103 // unknown id keeps the current focus
+}
+
+test "kbd_nav ring_set_ids keeps or clamps the focused node" {
+    let r = ring_with(ids_of(5))
+    assert tab_next(mut r, false) == 100
+    assert tab_next(mut r, false) == 101
+    assert tab_next(mut r, false) == 102 // index 2
+    ring_set_ids(mut r, ids_of(2))
+    assert ring_index(r) == 1 && current_id(r) == 101 // clamped to the new last item
+    assert ring_count(r) == 2
+    ring_set_ids(mut r, ids_of(0))
+    assert ring_index(r) == -1 && current_id(r) == -1 && ring_count(r) == 0
+    assert tab_next(mut r, false) == -1
+    ring_set_ids(mut r, ids_of(3))
+    assert ring_index(r) == -1 // stayed empty after the clear
+    assert tab_next(mut r, false) == 100
+}
+
+test "kbd_nav ring_reset clears focus and ring visibility" {
+    let r = ring_with(ids_of(3))
+    assert tab_next(mut r, false) == 100
+    assert tab_next(mut r, false) == 101
+    ring_reset(mut r)
+    assert ring_index(r) == -1 && current_id(r) == -1 && !ring_visible(r)
+    assert ring_count(r) == 3 // ids survive; only the focus state resets
+    assert tab_next(mut r, false) == 100
+}
+
+test "kbd_nav action_id activates only the focused node on Enter or Space" {
+    let r = ring_with(ids_of(3))
+    assert action_id(r, VK_RETURN) == -1 // nothing focused yet
+    tab_next(mut r, false)
+    tab_next(mut r, false)
+    assert current_id(r) == 101
+    assert action_id(r, VK_RETURN) == 101
+    assert action_id(r, VK_SPACE) == 101
+    assert action_id(r, VK_ESCAPE) == -1
+    assert action_id(r, VK_TAB) == -1
+    assert action_id(r, VK_RIGHT) == -1
+    assert action_id(r, 65) == -1
+    // empty ring activates nothing
+    let e = ring_new()
+    assert action_id(e, VK_RETURN) == -1
+}
+
+test "kbd_nav focus_ring_rect pads the target box and caps the radius" {
+    // capsule button 40 x 40 -> ring 44 x 44 at (8, 18), radius capped at 14 + 2
+    let a = focus_ring_rect(10.0, 20.0, 40.0, 40.0)
+    assert a.x == 8.0 && a.y == 18.0 && a.w == 44.0 && a.h == 44.0
+    assert a.r == 16.0
+    // wide card row 200 x 60 -> radius capped at 14 + 2
+    let b = focus_ring_rect(100.0, 200.0, 200.0, 60.0)
+    assert b.x == 98.0 && b.y == 198.0 && b.w == 204.0 && b.h == 64.0
+    assert b.r == 16.0
+    // small pill 16 x 8 -> radius 4 + 2
+    let c = focus_ring_rect(0.0, 0.0, 16.0, 8.0)
+    assert c.x == -2.0 && c.y == -2.0 && c.w == 20.0 && c.h == 12.0 && c.r == 6.0
+    // degenerate sizes stay non-negative and never panic
+    let z = focus_ring_rect(5.0, 5.0, 0.0, 0.0)
+    assert z.w == 4.0 && z.h == 4.0 && z.x == 3.0 && z.y == 3.0 && z.r == 2.0
+    let n = focus_ring_rect(5.0, 5.0, -10.0, -10.0)
+    assert n.w == 4.0 && n.h == 4.0 && n.r == 2.0
+    // monotonic in target size
+    let p1 = focus_ring_rect(0.0, 0.0, 20.0, 20.0)
+    let p2 = focus_ring_rect(0.0, 0.0, 24.0, 24.0)
+    assert p2.w > p1.w && p2.r >= p1.r
+}
+
+test "kbd_nav keyboard walkthrough tab move enter esc reset" {
+    // bar ring: [start, clock, volume, dnd]
+    let r = ring_with(ids_of(4))
+    // user presses Tab twice then Enter -> third node activates
+    assert activate_key(VK_TAB) == ACT_MOVE
+    assert tab_next(mut r, false) == 100
+    assert tab_next(mut r, false) == 101
+    let act = activate_key(VK_RETURN)
+    assert act == ACT_ACTIVATE
+    assert action_id(r, VK_RETURN) == 101
+    // mouse moves -> ring hidden, focus kept
+    assert mouse_move(mut r) == 101 && !ring_visible(r)
+    // user presses Down -> ring returns and focus moves on (grid step 1)
+    assert activate_key(VK_DOWN) == ACT_NAV
+    assert arrow_move(mut r, 0, 1) == 102 && ring_visible(r)
+    // Esc closes the panel: host calls ring_reset and returns focus to the previous window
+    assert activate_key(VK_ESCAPE) == ACT_CLOSE
+    ring_reset(mut r)
+    assert current_id(r) == -1 && !ring_visible(r)
+}
