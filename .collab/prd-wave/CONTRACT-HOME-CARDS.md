@@ -224,7 +224,7 @@ pub fn home_draw_cfg(px: f32, py: f32, p: ... , state, board, today, mins, timer
 blood check                       -> ok: check
 blood test -k home_cards_cfg      -> 23/23（见 §4）
 ```
-未跑全量 `blood test` / `blood build` / 任何 GUI verify；未用 `tidebar.exe` / `taskkill`。`main.blood` / `comp_host.cpp` 片段为接线建议，未在临时副本编译验证（本任务仅交付纯模型 + 契约）。
+未跑全量 `blood test` / `blood build` / 任何 GUI verify；未用 `tidebar.exe` / `taskkill`。`main.blood` / `comp_host.cpp` 片段为接线建议，未在临时副本编译验证（本任务仅交付纯模型 + 契约）。commit：`fb9bed1` on `TryWorld2026/s6-stash-shot`（基线 `6524af5`）。
 
 ## 4. 测试覆盖（23 条）
 1. 默认 8 卡：天气唯一关闭、其它 7 开、order=id-1、密度全标准、未知 id 读 false/标准、`valid_card_id`。

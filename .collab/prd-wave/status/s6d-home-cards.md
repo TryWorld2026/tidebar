@@ -2,7 +2,7 @@
 
 更新时间：2026-12-29 03:43（Worker：S6 / Claude Code，task `task_af98dd657853`，dispatch `ctx_ffc5f9a46aba`）
 
-## 状态：模块/契约完成；home_cards_cfg 测试运行中，随后 commit + worker_done
+## 状态：完成（已 commit，待 integrator 合入；未 push）
 
 基线：`git merge main` 已快进对齐 `6524af5`；未 push、未 merge main 到远端；未启动 `tidebar.exe`、未 `blood build`、未 GUI verify、未 `taskkill`。
 
@@ -24,10 +24,9 @@
 
 ### 验证
 - `blood check` → ok
-- `blood test -k home_cards_cfg` → 运行中（首次跑；已预先修正 2 处测试期望：sanitize 测试的启用数 7、天气上移 3 步落 index 3）
+- `blood test -k home_cards_cfg` → **23/23**（首次 22/23：天气在测试前段已上移 2 步，再上移 3 步落 index 1 而非 index 3，修正断言后全绿）
 - 未跑全量 `blood test` / `blood build` / GUI。
 
-### 待办
-- [ ] 等待 `blood test -k home_cards_cfg` 23/23 结果（不符则修）
-- [ ] commit `src/home_cards_cfg.blood`（不 push），记录 commit hash
-- [ ] `worker_done`
+### 提交
+- commit：`fb9bed1` on `TryWorld2026/s6-stash-shot`（基线 `6524af5`；仅新增 `src/home_cards_cfg.blood`，966 行）
+- 未 push、未 merge main 到远端；未启动 tidebar.exe、未 GUI verify、未 taskkill、未 blood build、未跑全量 blood test。

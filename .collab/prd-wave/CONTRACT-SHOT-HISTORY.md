@@ -13,7 +13,7 @@
 已跑验证：
 
 - `blood check` → `ok: check`
-- `blood test -k shot_history` → 见 §7 交付记录（28 条）
+- `blood test -k shot_history` → **`28/28 passed`**（`picked=28 executed=28 passed=28 failed=0`）
 - 契约补丁自检（临时副本）：套用 §2/§3 片段后 `blood check` → **ok**（`shot_history` 纯模块无 provide 负担）。
 - 未跑全量 `blood test` / `blood build`：Integration Pass 1 正在跑 m0_gate，按协调者安静窗口要求只跑 `-k` 与静态检查。
 
@@ -198,5 +198,7 @@ priv fn shot_hist_save(h: tidebar.shot_history.Hist) needs { std.sys.Env, std.sy
 
 ## 7. 交付记录
 
-- 分支：`TryWorld2026/s2-clip-session`，仅新增 `src/shot_history.blood`；commit 待 `blood test -k shot_history` 全绿后填入。
-- 补丁自检：§3 片段在临时副本 `blood check` ok（`full.clone()` 必须早于 `history_push(move full)`）。
+- 分支：`TryWorld2026/s2-clip-session`，commit `4395f98` —— 仅新增 `src/shot_history.blood`（未改任何现有文件；未 push / 未 merge main）。
+- 验证：`blood check` ok；`blood test -k shot_history` **28/28 passed**；§3 片段在临时副本 `blood check` ok（`full.clone()` 必须早于 `history_push(move full)`）。
+- 全量 `blood test` / `blood build`：按 Integration Pass 1 安静窗口（m0_gate）要求未发起，仅 `-k` 与静态检查；新增模块不改既有文件，待集成窗口结束后由门禁补跑。
+- 剩余：integrator 合入 §3 片段后 Hub 实机验收（shot-history.json 落盘/重启回读/6s 自动收起/索引删除不删 PNG）；飞入视觉待 `panel_pill`（surface 13）接线后按 §4 显示。

@@ -4,7 +4,7 @@
 - 工作树：`C:\Users\18225\orca\workspaces\Tidebar\s2-clip-session`，分支 `TryWorld2026/s2-clip-session`，已 `git merge main` 到 `04567e2`
 - 契约：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-SHOT-HISTORY.md`
 
-## 当前状态：实现完成，`blood check` 通过；待 `-k shot_history` 结果与提交
+## 当前状态：完成（已 commit `4395f98`，待 integrator 接线与 Hub 实机验收）
 
 ### 新增文件（只此一个；未改任何现有文件；未运行 tidebar.exe / GUI / 输入模拟）
 - `src/shot_history.blood`（namespace `tidebar.shot_history`，纯 Blood、零 extern service、28 条测试）：
@@ -16,12 +16,13 @@
 
 ### 验证记录
 - `blood check` → `ok: check`
-- `blood test -k shot_history` → 运行中（后台任务；完成后填结果）
+- `blood test -k shot_history` → **`28/28 passed`**（`picked=28 executed=28 passed=28 failed=0`）
+- commit：`4395f98`（分支 `TryWorld2026/s2-clip-session`，仅新增 `src/shot_history.blood`）
 - 契约补丁自检（临时副本）：§3 片段（helpers/state/save block/tick block）套入 `main.blood` 后 `blood check` → **ok**（注意 `shot_history.push(..., full.clone(), ...)` 必须在 `screenshot.history_push(mut sh_hist, full, now_u)` **之前**，否则 Blood 报 use_after_move）
 - 安静窗口 + Integration Pass 1 GUI 隔离：未发起全量 `blood test` / `blood build`；仅 `blood check` 与 `-k shot_history`
 
 ### 待办
-- [ ] `blood test -k shot_history` 全绿（28/28）→ commit 仅 `src/shot_history.blood` 并回报 commit hash
+- [x] `blood test -k shot_history` 全绿（28/28）→ commit `4395f98`，回报 worker_done
 - [ ] integrator 按契约 §3 接线后 Hub 实机验收（shot-history.json 落盘/重启回读/6s 自动收起/索引删除不删 PNG）；飞入视觉待 pill（surface 13）接线后按 §4 显示
 
 ### 诚实边界

@@ -176,9 +176,23 @@ priv fn statusline_fast() -> u8 needs { tidebar.bridge.Win, std.mem.Arena, tideb
 
 ---
 
-## 5. 端到端实测（`D:/18225/Temp/s4c-dry` 临时副本）
+## 5. 端到端实测（`D:/18225/Temp/s4c-dry` 临时副本：`blood build` 成功 → 真实 exe 运行 `--statusline`）
 
-见文末「端到端记录」小节（构建与运行后回填）。
+临时副本：拷贝工作树 `src/ win/ package.blood` → 应用 §3 两处补丁（`package.blood` 加 `win/statusline_host.cpp`；`main.blood` 加 `main()` 顶部快路径 + `statusline_fast()`）→ `blood build -o D:/18225/Temp/s4c-dry/tidebar_sl.exe` → **`ok: built tidebar.main.main -> D:/18225/Temp/s4c-dry/tidebar_sl.exe`（1,344,000 字节）**。产物 PE 导入表：零 `VCRUNTIME140*` / `MSVCP140*` / `MSVCR*`（仅系统 DLL + `api-ms-win-crt-*`，M0 零 VC 运行时门禁保持绿色）。
+
+用 Python `subprocess` 以 `APPDATA=<临时目录>` 隔离运行该 exe（从不启动窗口；机器当时有其它 worker 的 4–6 个 `blood.exe` 负载）：
+
+| 用例 | 结果 |
+|---|---|
+| 合法 2.2 KB JSON（中文标签，管道写入后关 stdin），12 次热运行 | exit 0；stdout = `Claude · 5h:23% 周:41%`；`%APPDATA%\Tidebar\statusline-usage.json` 2268 字节，**SHA-256 == stdin（9f71300c8d119554…）**；wall **min 123.8 ms / median 146.9 ms**（< 200 ms）；`FindWindow("TidebarGlassWnd") == 0`（未创建主窗口） |
+| 同上首次冷启动 3 次（含新建 1.3 MB exe 的页入/查毒） | 308.6 / 252.0 / 197.9 ms（最慢一次受机器负载影响 > 200 ms，其余 < 200 ms） |
+| 预热后 `--statusline` + `stdin=DEVNULL`（进程启动开销下界） | wall 93.7–129.3 ms，exit 0，stdout 空，cache 不变 |
+| 非法输入 `not json at all` / `{"unrelated": true}` | exit 0，stdout 空，已有合法 cache **未被覆盖** |
+| 立即关闭的空 stdin 管道 | exit 0，stdout 空，wall ≈ 97.5 ms（进程内 read ≈ 0.02 ms） |
+| 两个并发 `--statusline`（不同 payload 11%/22% 与 33%/44%） | 两者均 exit 0 且各自 stdout 正确（不受单实例互斥影响）；最终 cache 为其中一个完整 payload（原子写，无撕裂） |
+| 48 KB 负载 | exit 0，stdout 正确，cache 48029 字节 SHA-256 与输入一致，wall ≈ 245 ms（进程内聚合读 ~35 ms） |
+
+由探针（`tools/verify-statusline.py`）测得 `tb_sl_read_stdin + tb_sl_write_stdout` 进程内耗时仅 **0.036 ms**（2264 B），因此 `--statusline` 的 wall 时间主要是 GUI-subsystem 进程启动/退出与原子写盘的 `FlushFileBuffers`（约 40 ms）；解压后（本机常态）稳定 < 200 ms。若要在负载极重的机器上进一步压缩，可在后续把 `tb_write_atomic` 的刷盘改为可选的 `FlushFileBuffers` 省略（本任务不改共享文件，未做）。
 
 ---
 
