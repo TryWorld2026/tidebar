@@ -1,0 +1,28 @@
+你是 Tidebar PRD 冲刺的续作 worker（沿用你当前工作树 `C:/Users/18225/orca/workspaces/Tidebar/b2-code-spike`，先 `git status` 确认干净后 `git merge main` 对齐最新 main）。
+**当前仍有 CPU 静默窗口：禁止全量 `blood test`、`blood build`；只跑 `blood check`（一次）与 `blood test -k system_sources`！禁止运行 `tidebar.exe`、GUI verify、`taskkill`、模拟鼠标键盘！**
+只新建一个纯 Blood 文件；绝不 push/merge main。共享契约/status 写主工作树绝对路径 `E:/CodingXM/Tidebar/.collab/prd-wave/...`。Blood：`let` 可重赋值、无 `let mut`、`mut` 参数、无分号、`while`、顶层 `test`；含 `str` 的 struct 不加 `@derive(Copy)`。
+
+# 任务：PRD `B-02` 剩余「更多系统源聚合」—— 常用 Windows 管理工具 / 控制面板 / 系统设置源（`src/system_sources.blood`）
+状态文件（新）：`E:/CodingXM/Tidebar/.collab/prd-wave/status/b2d-sys-src.md`
+契约文件（新）：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-SYS-SOURCES.md`
+
+## 你的文件（只新建这一个纯 Blood 文件；零 extern service）
+- `src/system_sources.blood`（namespace `tidebar.system_sources`，测试同文件）
+
+## 先读（只读）
+- `src/search.blood`（`SearchResult` struct 精确字段与构造函数/字面量写法、`KIND_*` 常量值——**关键：选一个现有 `main.blood` `sm_activate` 已经会直接用 `open_target(sr.value)` 打开处理的 kind**（读 `src/main.blood` 的 `sm_activate` 函数确认 `KIND_DEEPLINK` 与 `KIND_PATH` 是不是走 `bridge_launcher.Native.open_target(sr.value)`：读代码确认！`ms-settings:` 是 deep link；`.msc`/`.cpl`/`.exe` 或 `C:\\Windows\\System32\\...` 路径如果 `KIND_PATH` 调 `open_target` 就直接能开！核对 `sm_activate` 里对 `KIND_PATH` 是 `ShellExecute open` 还是 `open_file_location` 还是别的分支——按真实分支行为选 kind！），保证 integrator **只需要把搜索结果拼进列表、不用新增 `sm_activate` 分支**！）；
+- `src/panel_start.blood` 的 `build`/`is_special_row`（`kind != KIND_APPS && kind != KIND_QUERY` 即视为特殊行排在顶部——你的搜索结果若用 `KIND_DEEPLINK` 自动排进特殊结果区，`panel_start` 已有标签显示「设置」/「系统」，读 `kind_label` 看显示文字是什么并在契约写明）。
+
+## 交付：`src/system_sources.blood`
+1. 内置 **36–48 个** 常用系统管理入口（静态目录，本地数据零联网，**不要收录**会导致破坏的项如 `format`/`diskpart`/注册表删除脚本；常规管理工具如注册表编辑器 `regedit` 若收录标注 subtitle `系统工具（高级）`，也可以不收录 regedit 选择更安全的 36 个常规工具）：
+   - `.msc` 管理控制台（给完整路径 `C:\\Windows\\System32\\<name>.msc` 保证 `ShellExecute` 直接打开）：设备管理器（`devmgmt.msc`，别名 `设备管理 device manager devmgmt hardware`）、磁盘管理（`diskmgmt.msc`，`磁盘管理 磁盘分区 disk management`）、计算机管理（`compmgmt.msc`）、服务（`services.msc`，`服务 services`）、本地用户和组（`lusrmgr.msc`，若家庭版无此工具在 subtitle 标注 `(专业版)`）、任务计划程序（`taskschd.msc`）、性能监视器（`perfmon.msc`）、资源监视器（`resmon.exe` `C:\\Windows\\System32\\resmon.exe`）、事件查看器（`eventvwr.msc`）、打印管理（`printmanagement.msc`）；
+   - 经典 `.cpl` / 系统工具（完整路径或系统命令名，选 `ShellExecute` 确定能打开的完整路径 `C:\\Windows\\System32\\<x>.cpl`）：控制面板（`control.exe`）、网络连接（`ncpa.cpl` 网络适配器）、声音设置面板（`mmsys.cpl` 声音 扬声器 麦克风）、系统属性（`sysdm.cpl` 系统属性 环境变量——环境变量单独给 `rundll32.exe sysdm.cpl,EditEnvironmentVariables`? 别用 rundll32 参数复杂项，保持简单路径）、防火墙（`firewall.cpl` Windows 防火墙）、用户账户（`netplwiz` 路径 `C:\\Windows\\System32\\netplwiz.exe`）、任务管理器（`taskmgr.exe`）、Windows 安全中心/Defender 防火墙安全（`windowsdefender:` 或 `ms-settings:windowssecurity` 读 `open_target` 支持的深链格式）；
+   - `ms-settings:` 深链（补充搜索聚合常用的系统设置直达，若 `search.blood` 已有一部分则选它**没有**的项避免重复——先 grep `ms-settings:` `src/search.blood` 看已有的深链 key，只加未重复的！）：蓝牙和其他设备（`ms-settings:bluetooth`）、网络状态（`ms-settings:network-status`）、Wi-Fi（`ms-settings:network-wifi`）、显示设置（`ms-settings:display`）、声音设置（`ms-settings:sound`）、电源睡眠（`ms-settings:powersleep`）、存储（`ms-settings:storagesense`）、应用和功能/卸载（`ms-settings:appsfeatures`）、默认应用（`ms-settings:defaultapps`）、Windows 更新（`ms-settings:windowsupdate`）、隐私麦克风权限（`ms-settings:privacy-microphone`）、隐私摄像头权限（`ms-settings:privacy-webcam`）、时间和语言（`ms-settings:time-language`）；
+   - 系统实用程序完整路径：记事本（`notepad.exe`）、画图（`mspaint.exe`）、截图工具（`SnippingTool.exe` 路径在 System32 或写 `ms-screensketch:`? 用已验证存在的路径规则 `C:\\Windows\\System32\\mspaint.exe`/`notepad.exe` 一定存在）、命令提示符（`cmd.exe`）、PowerShell（`WindowsPowerShell\\v1.0\\powershell.exe` 完整路径）、任务管理器、系统信息（`msinfo32.exe`）、 DirectX 诊断（`dxdiag.exe`）。
+2. 匹配函数 `search_sources(query: str, max_hits: i32) -> Vec<tidebar.search.SearchResult>`：
+   - 纯内存遍历静态目录：query trim 后为空返回空 Vec；大小写不敏感匹配 `title` / `subtitle` / `keywords`（每个条目 keywords 含中文名+英文别名拼音首字母可选），打分：title 完全相等 > title 前缀 > keyword 完全相等 > keyword 子串 > title 子串（给 score 整数），按 score 降序稳定排序（实现简单选择/冒泡排序对 ≤ 12 个命中排个序，代码量小）后截断到 `max_hits`（clamp 1..12）。
+   - 返回 `SearchResult` 的 `kind` 选现有 `sm_activate` 已支持直接 `open_target(value)` 的类型，`value` 填完整路径或 `ms-settings:` URI，`title` 中文名（含别名括号可选），`subtitle` 简短说明（如 `管理控制台`、`系统设置`），确保 `panel_start` 的 `kind_label` 显示合理文字（若是 `KIND_DEEPLINK` 显示「设置」，`.msc` 也用 `KIND_DEEPLINK` 走 `open_target` 完全 OK——**一切以 `sm_activate` 真实代码里 `open_target(value)` 能启动为准**，读准 `sm_activate` 再定！）。
+3. ≥ 20 条测试：中文搜「设备」「防火墙」「声音」命中对应项、英文搜「services」「device manager」「taskmgr」命中、大小写混合、空 query 返回空、`max_hits` 截断、结果 `kind` 属于 integrator 直接 `open_target` 的 kind（断言 `kind != KIND_APPS` 成为特殊行直接显示顶部）、所有 `value` 非空、无重复 value 重复返回、打分完全匹配排在子串前面。
+
+## 契约（给 integrator 极简接线片段）
+给出 `main.blood` 搜索刷新的两处/四处 `panel_start.build(sm_query, sm_apps)` 调用点（grep `panel_start.build` `src/main.blood` 找全部调用位置列全！）：每次 `build` 得到 `(r1, k1)` 后，把 `tidebar.system_sources.search_sources(sm_query, 5)` 的结果 append 到 `r1` 的**特殊行前部还是后部**——注意 `panel_start` 列表结构是「前 `n_spec` 个特殊行 + 后 `rank.len()` 个应用行」！**绝不能把特殊行 append 到 `r1` 末尾**（会被当成应用行索引错位！）——**读 `panel_start.build` 的返回结构，写一个正确的合并函数 `merge_system_into_start(mut res, sys: Vec<SearchResult>, k: Vec<i32>) -> (Vec<SearchResult>, Vec<i32>)` 放在你自己的 `system_sources.blood` 里**（把新特殊结果插入到 `n_spec` 原有特殊行之后、第一个 `KIND_APPS` 应用行之前，同时保持 `rank`（应用下标 Vec）不变或同步调整——`panel_start` 用 `idx < n_spec` 判特殊行、`idx - n_spec` 索引 `rank` 时，只要在 `res` 的前部插入特殊行，后面的 `KIND_APPS` 行会自然后移且 `rank` 顺序不变就完全一致！读 `panel_start.draw`/`total_rows`/`special_at` 核实这个下标不变量后写合并函数并用测试验证 `panel_start.total_rows`/`special_at` 兼容！）。这是最容易踩坑的点，写 ≥ 4 条专门测试验证「插入 system_sources 后：`res` 前 `new_n_spec` 全是特殊行、后面按序跟 `KIND_APPS` 行、`special_at(res, i)` 对原特殊行与插入系统行都取对值」。契约给 integrator 的就是一行包装调用（零 `sm_activate` 改动）。在仓库外临时副本跑 `blood check` 验证片段。commit 仅你的新文件，worker_done 简明回报。目标 25 分钟。
