@@ -298,7 +298,7 @@ priv fn screen_snapshot(s: tidebar.screentime.Store, date: i32) -> (i32, Vec<i32
 ## 5. 验证结果
 - `blood check` → `ok: check`（本工作树，仅新增 2 个 .blood）
 - `blood test -k battery_alert` → **15/15**；`blood test -k panel_screen` → **13/13**
-- 全量 `blood test` → 结果见 status / worker_done
+- 全量 `blood test` → **753/753**（`ok listed=0 picked=753 executed=753 passed=753 failed=0`）
 - 仓库外临时副本 `D:/18225/Temp/scr-bat-int`（复制本工作树 + 应用 §3.1–3.7 全部片段）：`blood check` → `ok: check`
 - 未运行 `tidebar.exe` / GUI verify / `taskkill`（遵守 Integration Pass 1 期间禁 GUI 规则）。
 

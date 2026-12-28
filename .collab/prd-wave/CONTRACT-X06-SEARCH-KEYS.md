@@ -1,5 +1,29 @@
 # CONTRACT — X-06：搜索 / 启动器键盘交互矩阵（`src/search_keys.blood`）
 
+> ## ⚠️ S3e 更新：launcher 扩展已正式交付（`win/launch_ext.cpp` + `src/launch_ext_bridge.blood`），中文退格安全入口 `safe_drop_cp`
+>
+> **状态（2026-12-29 03:42，commit `8fed581cd8c45319949da4b100c686cd7feeb58e`）**：原 §2.5 的可选 launcher 扩展已正式落地为**独立新 TU**，**integrator 不要再手抄任何 C++ / bridge 代码**；原 §2.5(a)(b)（在 `win/launcher.cpp`/`src/launcher_bridge.blood` 里加索引版导出）**作废，不要应用**。详细 ABI、探针、干跑结果见 **`CONTRACT-S3E-LAUNCH-EXT.md`**。
+>
+> ### S3e 已交付文件
+> - `win/launch_ext.cpp`（独立 C++20 TU，纯 C ABI `tb_launch_open_as` / `tb_launch_open_new` / `tb_launch_reveal`，**UTF-8 路径入参 `(ptr_addr, byte_len)`**；每个导出先用 `GetFileAttributesW` 校验存在再 `ShellExecute*`，缺失/空/超长路径直接 0，不弹窗不 UAC；`open_as` 带 `SEE_MASK_FLAG_NO_UI` 并拒绝目录）
+> - `src/launch_ext_bridge.blood`（`namespace tidebar.bridge_launch_ext`，`extern service Native`；包装 `open_as(path)` / `open_new(path)` / `reveal(path)`）
+> - `tools/probe_launch_ext.py`（安全探针：17/17；21 次缺失/空/超长路径调用全部返回 0，`launch_ext_link_ok`；绝不传真实程序路径）
+> - `src/search_keys.blood` 新增 `pub fn safe_drop_cp(s: str) -> str`（`drop_last_cp_local` 本就已是 `pub`，`safe_drop_cp` 作为对外修复入口）+ 3 条测试 → `blood test -k search_keys` **27/27**
+>
+> ### integrator 仅需 4 步
+> 1. **`package.blood`** `c_sources` 末尾追加 `"win/launch_ext.cpp"`（`libs` 已有 `shell32`/`user32`/`ole32`，无需新增）。
+> 2. **`src/main.blood` `main()` provide 链**：**嵌套合并**加入 `provide { tidebar.bridge_launch_ext.Native } { ... }`（放在 `return run_app()` 外层；若 Pass 1 已加 `bridge_na` / `bridge_clip_paste` / `bridge_power` / `bridge_uninst` 等，只在其内层/外层追加，**绝不覆盖删除**其它 service）。
+> 3. **`run_app()` `needs`** 末尾追加 `, tidebar.bridge_launch_ext.Native`。
+> 4. **Enter 族分支**：用 `CONTRACT-S3E-LAUNCH-EXT.md` §3.4 的精确片段替换原 §2.3 的 `SK_RUN || SK_RUN_ADMIN || SK_RUN_NEW_INSTANCE || SK_OPEN_LOCATION` 分支（`lidx → bridge_launcher.app_exe/app_path → bridge_launch_ext.open_as/open_new/reveal`；成功完成动作，失败/特殊行/UAC 取消 → `SK_FALLBACK_RUN` 普通 `sm_activate`）。
+>
+> ### 中文/Emoji 退格修复（`safe_drop_cp`）
+> `src/main.blood` 里两处 `tidebar.panel_start.drop_last_cp(...)` 替换为 `tidebar.search_keys.safe_drop_cp(...)`：
+> - `src/main.blood:2375`（开始面板退格；若 S3d §2.3 键盘块已应用，其 `SK_BACKSPACE` 分支直接写 `safe_drop_cp`）
+> - `src/main.blood:2473`（剪贴板面板退格：`cl_query = tidebar.search_keys.safe_drop_cp(cl_query)`）
+> （`panel_start.blood:368` 定义与内部测试不改；外部不再调用后中文 trap 失效。`drop_last_cp_local` 与 `safe_drop_cp` 均为 `pub` 且等价。）
+>
+> 原 §2.1–§2.4 其余内容与 §1/§3 测试清单保持有效；原 §2.5(c) 以 S3e 契约 §3.4 为准。
+
 > 工作树：`C:/Users/18225/orca/workspaces/Tidebar/s3-shortcuts`（分支 `TryWorld2026/s3-shortcuts`，已 `git merge main` 到 `4aadf06`；**commit `99e7116f6b88e7651c69b119ae6aac6563cd917e`** 仅 1 文件 `src/search_keys.blood`，754 行，未 push/未 merge）
 > 单写者新文件：**仅 `src/search_keys.blood`**（`namespace tidebar.search_keys`，纯函数无 extern/无 I/O；未改 `search.blood` / `panel_start.blood` / `main.blood`）
 > PRD 行：`X-06`（搜索/启动器键盘交互：Esc 清空/关闭、Enter 族修饰键、上下翻页/Home/End、Tab 补全、过滤分类、词删除）

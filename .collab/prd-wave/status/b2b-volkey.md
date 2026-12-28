@@ -25,7 +25,8 @@
       `g_volkey_menu_checked` + `tb_set_volkey_checked` + 顶级菜单 cmd 320；`main.blood` provide/needs/状态/loop 轮询/
       cmd 320/勾选同步/idle_ms 32/退出清理）——已在仓库外临时副本（`C:/Users/18225/AppData/Local/Temp/b2b_contract_check`）
       贴入全部片段并 `blood check` → `ok: check`。
-- [ ] commit 4 个新文件
+- [x] commit 4 个新文件：`fb5e6a3 feat(x04): experimental default-off hardware volume key hook host + control model`
+- [x] 契约/状态文件已更新；未 push、未 merge main（仅已 `git merge main` 对齐）、未改现有文件
 
 ## 验证记录
 
