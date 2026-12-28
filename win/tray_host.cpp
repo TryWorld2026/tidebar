@@ -20,6 +20,16 @@
 // No C++ stdlib is used so the TU builds both inside Blood's static-CRT exe and standalone
 // (tools/tray_probe.cpp, mingw clang++).
 //
+// B5 additions (CONTRACT-B5-TRAY.md):
+//   * Real icon pixels without injection: while the overflow flyout is open (or for the
+//     always-visible taskbar buttons) refresh() centre-crops a <= 36 px square from the
+//     desktop via BitBlt and builds a circular-masked HICON (tb_tray_hicon). A flat/blank
+//     crop yields no HICON and the UI falls back to its monogram badge.
+//   * Right-click forwarding (tb_tray_invoke_right): briefly moves the cursor to the icon
+//     centre, sends a real right click with mouse_event (WM_CONTEXTMENU at the owner) and
+//     restores the cursor position. Overflow icons leave the flyout open; the owner's menu
+//     dismisses it.
+//
 // Timing (Windows 11 26300, measured): a cold tb_tray_refresh() costs ~0.6-0.75 s because
 // Explorer animates the overflow flyout (open ~125 ms, layout settle ~260 ms, close ~300 ms).
 // When the flyout is already open only the UIA scan runs (~0.1 s). Callers must throttle
@@ -71,6 +81,7 @@ struct Entry {
     int32_t kind;
     RECT rc;
     wchar_t name[kNameCap];
+    HICON icon; // screen-extracted real icon (B5); nullptr -> monogram fallback
 };
 
 struct Found {
@@ -97,6 +108,7 @@ struct TrayNode {
 
 Entry g_entries[kMaxIcons];
 int32_t g_count = 0;
+int32_t g_iconGen = 0; // bumped by every refresh; bitmap caches drop stale HICON copies
 IUIAutomation* g_uia = nullptr;
 bool g_com_attempted = false;
 
@@ -512,6 +524,147 @@ int32_t visible_count() {
     return n;
 }
 
+// ---------- B5: real icon pixels (screen capture, zero injection) ----------
+
+void release_icons() {
+    for (int32_t i = 0; i < g_count; ++i) {
+        if (g_entries[i].icon) {
+            DestroyIcon(g_entries[i].icon);
+            g_entries[i].icon = nullptr;
+        }
+    }
+}
+
+// Centre-crop a square (<= 36 physical px) of the desktop around `rc` and turn it into an
+// HICON with a soft circular alpha edge: overflow cells are 60x60 with a 24x24 icon in the
+// middle, visible tray buttons are 36-81 x 48 with the same 24x24 glyph. Returns nullptr when
+// the crop leaves the virtual screen or is a flat colour (empty cell / hidden taskbar), so
+// the caller keeps the monogram badge.
+HICON capture_icon(const RECT& rc) {
+    const int cw = (int)(rc.right - rc.left);
+    const int ch = (int)(rc.bottom - rc.top);
+    if (cw < 8 || ch < 8) return nullptr;
+    int side = cw < ch ? cw : ch;
+    if (side > 36) side = 36;
+    const int sx = (int)((rc.left + rc.right) / 2) - side / 2;
+    const int sy = (int)((rc.top + rc.bottom) / 2) - side / 2;
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (sx < vx || sy < vy || sx + side > vx + vw || sy + side > vy + vh) return nullptr;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+    HDC mem = CreateCompatibleDC(screen);
+    if (!mem) {
+        ReleaseDC(nullptr, screen);
+        return nullptr;
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = side;
+    bi.bmiHeader.biHeight = -side; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    if (dib && bits) {
+        HGDIOBJ old = SelectObject(mem, dib);
+        ok = BitBlt(mem, 0, 0, side, side, screen, sx, sy, SRCCOPY) != 0;
+        if (old && old != HGDI_ERROR) SelectObject(mem, old);
+    }
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (!ok || !dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return nullptr;
+    }
+
+    // 32bpp BI_RGB pixels are 0x00RRGGBB little-endian (B,G,R,pad). Reject flat crops: an
+    // icon has antialiased edges, so require at least 3 distinct 5-bit RGB buckets.
+    uint32_t* px = static_cast<uint32_t*>(bits);
+    uint32_t seen[3];
+    int nseen = 0;
+    const int total = side * side;
+    for (int i = 0; i < total && nseen < 3; ++i) {
+        const uint32_t p = px[i];
+        const uint32_t key = (((p >> 19) & 0x1Fu) << 10) | (((p >> 11) & 0x1Fu) << 5)
+                             | ((p >> 3) & 0x1Fu);
+        bool dup = false;
+        for (int k = 0; k < nseen; ++k) {
+            if (seen[k] == key) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) seen[nseen++] = key;
+    }
+    if (nseen < 3) {
+        DeleteObject(dib);
+        return nullptr;
+    }
+
+    // Circular alpha (opaque core, ~1.5 px feathered rim) so the square crop reads as a round
+    // icon chip; corners drop to transparent. The 1bpp mask matches it for GDI consumers that
+    // ignore the alpha channel.
+    const float half = (float)side * 0.5f;
+    float r_in = half - 1.5f;
+    if (r_in < 0.0f) r_in = 0.0f;
+    const float in2 = r_in * r_in;
+    const float out2 = half * half;
+    float span = out2 - in2;
+    if (span < 0.0001f) span = 0.0001f;
+    const int stride = ((side + 15) / 16) * 2; // WORD-aligned mask rows (side <= 36)
+    uint8_t maskBits[512]{};
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const float dx = (float)x + 0.5f - half;
+            const float dy = (float)y + 0.5f - half;
+            const float d2 = dx * dx + dy * dy;
+            float a = (out2 - d2) / span;
+            if (d2 <= in2) a = 1.0f;
+            else if (a < 0.0f) a = 0.0f;
+            const uint32_t au = (uint32_t)(a * 255.0f + 0.5f);
+            const int idx = y * side + x;
+            px[idx] = (au << 24) | (px[idx] & 0x00FFFFFFu);
+            if (au < 128u) maskBits[y * stride + (x >> 3)] |= (uint8_t)(0x80u >> (x & 7));
+        }
+    }
+
+    HBITMAP hbmMask = CreateBitmap(side, side, 1, 1, maskBits);
+    HICON hicon = nullptr;
+    if (hbmMask) {
+        ICONINFO ii{};
+        ii.fIcon = TRUE;
+        ii.hbmMask = hbmMask;
+        ii.hbmColor = dib;
+        hicon = CreateIconIndirect(&ii);
+        DeleteObject(hbmMask);
+    }
+    DeleteObject(dib);
+    return hicon;
+}
+
+// Right-click at a screen point without permanently stealing the user's pointer: remember the
+// cursor, jump to (x, y), send a real right button down/up, let the shell dispatch the
+// context-menu request, then restore the cursor. Returns 1 when the events were sent.
+int32_t right_click_at(int x, int y, UINT settle_ms) {
+    POINT saved{};
+    if (!GetCursorPos(&saved)) return 0;
+    if (!SetCursorPos(x, y)) return 0;
+    Sleep(15); // let the pointer position register before the button events
+    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+    Sleep(20);
+    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    Sleep(settle_ms);
+    SetCursorPos(saved.x, saved.y);
+    return 1;
+}
+
 } // namespace
 
 extern "C" {
@@ -536,7 +689,9 @@ __declspec(dllexport) int32_t tb_tray_avail(void) {
 // animation settles, and closed again; if it was already open it is left open.
 // Returns the cached icon count (0..=64); 0 when UIA/Explorer is unavailable.
 __declspec(dllexport) int32_t tb_tray_refresh(void) {
+    release_icons();
     g_count = 0;
+    ++g_iconGen;
     IUIAutomation* uia = uia_instance();
     if (!uia) return 0;
 
@@ -547,10 +702,15 @@ __declspec(dllexport) int32_t tb_tray_refresh(void) {
         Entry& e = g_entries[g_count++];
         e.kind = nodes[i].kind;
         e.rc = nodes[i].rc;
+        e.icon = nullptr;
         get_str_prop(nodes[i].el, UIA_NamePropertyId, e.name, kNameCap);
     }
     for (int32_t i = 0; i < nn; ++i) {
         if (nodes[i].el) nodes[i].el->Release();
+    }
+    // Visible taskbar buttons are always on screen: capture their real icon pixels now.
+    for (int32_t i = 0; i < g_count; ++i) {
+        g_entries[i].icon = capture_icon(g_entries[i].rc);
     }
 
     HWND ov = find_overflow_window();
@@ -559,15 +719,22 @@ __declspec(dllexport) int32_t tb_tray_refresh(void) {
         const bool is_open = was_open || overflow_open_impl(uia) != 0;
         if (is_open) {
             wait_overflow_settled(uia, kSettleWaitMs);
+            Sleep(25); // let the last flyout frame composite before the screen read
             FoundList items;
             items.n = 0;
             HWND cur = find_overflow_window();
             if (cur) scan_overflow(uia, cur, items);
+            const int32_t ov_first = g_count;
             for (int32_t i = 0; i < items.n && g_count < kMaxIcons; ++i) {
                 Entry& e = g_entries[g_count++];
                 e.kind = KIND_OVERFLOW;
                 e.rc = items.items[i].rc;
+                e.icon = nullptr;
                 copy_wide(e.name, kNameCap, items.items[i].name);
+            }
+            // The flyout is open and settled: crop each cell's real pixels before it closes.
+            for (int32_t i = ov_first; i < g_count; ++i) {
+                g_entries[i].icon = capture_icon(g_entries[i].rc);
             }
         }
         // Close when WE opened it (or when the open landed just after our visibility wait
@@ -645,6 +812,18 @@ __declspec(dllexport) int32_t tb_tray_rect4(int32_t i, uint8_t* out, size_t cap)
     return 1;
 }
 
+// Address of the cached real-icon HICON for icon i (0 for an invalid index or when the
+// screen crop was flat / out of range). Icons are owned by the host cache, destroyed and
+// rebuilt by every tb_tray_refresh(); do not DestroyIcon the returned handle.
+__declspec(dllexport) int64_t tb_tray_hicon(int32_t i) {
+    if (i < 0 || i >= g_count) return 0;
+    return static_cast<int64_t>(reinterpret_cast<INT_PTR>(g_entries[i].icon));
+}
+
+// Bumped by every tb_tray_refresh() (even when UIA is unavailable) so bitmap caches in
+// content.cpp drop bitmaps built from HICON handles that were destroyed / reused.
+__declspec(dllexport) int32_t tb_tray_icon_gen(void) { return g_iconGen; }
+
 // Left-activate icon i through IUIAutomationInvokePattern (real NIN_SELECT at the owner).
 // Overflow icons briefly open the flyout when it is closed, invoke, then close it again.
 // Returns 1 when Invoke succeeded, 0 for an invalid index / missing element / UIA failure.
@@ -719,6 +898,87 @@ __declspec(dllexport) int32_t tb_tray_invoke(int32_t i) {
     int32_t ok = invoke_pattern(pick);
     pick->Release();
     return ok;
+}
+
+// Right-activate icon i (B5): UIA cannot request a context menu, so send a real right click
+// at the icon's settled screen centre with a temporarily moved cursor and restore the
+// cursor afterwards. Visible buttons (kind 1/2) click their current taskbar rect; overflow
+// icons (kind 0) open the flyout when closed, click the settled cell centre and leave the
+// flyout open (the owner's menu or the caller's cleanup dismisses it). 1 when the click was
+// sent, 0 for an invalid index / missing target / failed cursor move.
+__declspec(dllexport) int32_t tb_tray_invoke_right(int32_t i) {
+    if (i < 0 || i >= g_count) return 0;
+    IUIAutomation* uia = uia_instance();
+    if (!uia) return 0;
+    const Entry& e = g_entries[i];
+
+    if (e.kind == KIND_OVERFLOW) {
+        const int32_t pos = i - visible_count();
+        HWND ov = find_overflow_window();
+        if (!ov) return 0;
+        const bool was_open = IsWindowVisible(ov) != 0;
+        if (!was_open) {
+            if (!overflow_open_impl(uia)) return 0;
+            wait_overflow_settled(uia, kSettleWaitMs);
+        }
+        RECT rc{};
+        bool have_rc = false;
+        ULONGLONG start = GetTickCount64();
+        for (;;) {
+            ov = find_overflow_window();
+            if (!ov) break;
+            IUIAutomationElement* target = find_overflow_target(uia, ov, pos, e.name);
+            if (target) {
+                RECT trc{};
+                if (SUCCEEDED(target->get_CurrentBoundingRectangle(&trc))
+                    && trc.right > trc.left && trc.bottom > trc.top) {
+                    rc = trc;
+                    have_rc = true;
+                }
+                target->Release();
+                if (have_rc) break;
+            }
+            if (GetTickCount64() - start >= (ULONGLONG)kSettleWaitMs) break;
+            Sleep(20);
+        }
+        if (!have_rc) {
+            // Fall back to the cached rect from refresh(); still a valid click target when
+            // the flyout did not move since it was scanned.
+            rc = e.rc;
+            have_rc = rc.right > rc.left && rc.bottom > rc.top;
+        }
+        if (!have_rc) {
+            if (!was_open) overflow_close_impl(uia);
+            return 0;
+        }
+        return right_click_at((int)((rc.left + rc.right) / 2), (int)((rc.top + rc.bottom) / 2), 80);
+    }
+
+    // Visible tray button: re-read the current taskbar layout so the click lands on the
+    // icon's real position even when the tray shifted since refresh().
+    TrayNode nodes[kMaxNodes];
+    int32_t nn = 0;
+    if (!tray_elements(uia, nodes, nn, kMaxNodes)) return 0;
+    RECT rc{};
+    bool found = false;
+    for (int32_t k = 0; k < nn && !found; ++k) {
+        if (iabs32((int32_t)(nodes[k].rc.left - e.rc.left)) <= 1
+            && iabs32((int32_t)(nodes[k].rc.top - e.rc.top)) <= 1
+            && iabs32((int32_t)(nodes[k].rc.right - e.rc.right)) <= 1
+            && iabs32((int32_t)(nodes[k].rc.bottom - e.rc.bottom)) <= 1) {
+            rc = nodes[k].rc;
+            found = true;
+        }
+    }
+    if (!found && i >= 0 && i < nn) {
+        rc = nodes[i].rc;
+        found = true;
+    }
+    for (int32_t k = 0; k < nn; ++k) {
+        if (nodes[k].el) nodes[k].el->Release();
+    }
+    if (!found) return 0;
+    return right_click_at((int)((rc.left + rc.right) / 2), (int)((rc.top + rc.bottom) / 2), 60);
 }
 
 // Open the overflow flyout (no-op when already open). 1 when the flyout is visible

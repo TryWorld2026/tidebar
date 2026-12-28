@@ -7,20 +7,31 @@ single-instance mutex or %APPDATA%/Tidebar):
                                (tooltip "TidebarTrayProbeFixture") and logs every callback it
                                receives to --log;
   * tools/tray_probe.cpp + win/tray_host.cpp - CLI over tb_tray_* (avail / list / invoke /
-                               open-overflow / close-overflow).
+                               invoke-right / open-overflow / close-overflow).
 
 Sequence:
   1. Start the fixture, wait for NIM_ADD ok=1.
   2. probe avail  -> avail=1 (Shell_TrayWnd + UI Automation reachable).
   3. probe list   -> count>=1, the fixture tooltip is listed (retry while Explorer registers
                      the new icon), rects are valid physical pixels, boundary probes fail
-                     cleanly (-1 / 0).
+                     cleanly (-1 / 0), and B5 real icon pixels were extracted from the screen
+                     (icons_ok > 0, the fixture overflow cell carries a HICON, visible system
+                     buttons carry HICONs, tb_tray_hicon boundary probes are 0/0) plus a pure
+                     code check for the panel_tray / bridge / content.cpp real-icon API.
   4. probe invoke <fixture_index> -> result=1, and the fixture log shows a real callback
                      delivered by Explorer: NIN_SELECT (and/or WM_LBUTTONDOWN) with id=7.
   5. open-overflow twice -> result=1 / visible=1 (idempotent); close-overflow twice ->
                      result=1 / visible=0 (idempotent); the overflow window is checked from
                      this process with FindWindowW + IsWindowVisible.
-  6. Close the fixture via WM_CLOSE; its log must show NIM_DELETE ok=1.
+  6. B5 invoke-right <fixture_index> -> result=1, the fixture log shows a real
+                     WM_CONTEXTMENU / WM_RBUTTON* callback, the cursor is restored afterwards
+                     (the probe moves it to the icon for <1 s during the call) and Esc +
+                     close-overflow leave no flyout open. The fixture shows no real menu, so
+                     Esc is a best-effort cleanup for owners that do.
+  7. Close the fixture via WM_CLOSE (after one Esc); its log must show NIM_DELETE ok=1.
+
+Note: this script briefly moves the user's cursor during step 6 and always restores it; run
+it on a quiet desktop (not while another GUI soak / demo is running).
 
 Log: docs/verify/m2/verify-tray.log (created when missing).
 Exit code 0 only when every check passed.
@@ -46,7 +57,7 @@ FIXTURE_UID = 7
 FIXTURE_SECONDS = 40
 
 ICON_RE = re.compile(
-    r"^icon (-?\d+) kind=(-?\d+) rect_ok=(\d+) rect=(-?\d+),(-?\d+),(-?\d+),(-?\d+) name=(.*)$")
+    r"^icon (-?\d+) kind=(-?\d+) rect_ok=(\d+) rect=(-?\d+),(-?\d+),(-?\d+),(-?\d+) hicon=(\d+) name=(.*)$")
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -80,8 +91,38 @@ u32.IsWindowVisible.restype = wintypes.BOOL
 u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 u32.PostMessageW.restype = wintypes.BOOL
 
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+u32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+u32.GetCursorPos.restype = wintypes.BOOL
+u32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p]
+u32.keybd_event.restype = None
+
 WM_CLOSE = 0x0010
+VK_ESCAPE = 0x1B
+KEYEVENTF_KEYUP = 0x0002
 OVERFLOW_CLASSES = ("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow")
+
+
+def cursor_pos():
+    """Current physical-pixel cursor position as (x, y); (-1, -1) when unavailable."""
+    p = _POINT()
+    if not u32.GetCursorPos(ctypes.byref(p)):
+        return (-1, -1)
+    return (int(p.x), int(p.y))
+
+
+def send_escape():
+    """Best-effort Esc key tap to dismiss any context menu / popup; immediate key-up."""
+    try:
+        u32.keybd_event(VK_ESCAPE, 0, 0, None)
+        time.sleep(0.02)
+        u32.keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, None)
+    except Exception:
+        pass
 
 
 def overflow_visible_py():
@@ -155,7 +196,8 @@ def parse_icons(out):
             "kind": int(m.group(2)),
             "rect_ok": int(m.group(3)),
             "rect": (int(m.group(4)), int(m.group(5)), int(m.group(6)), int(m.group(7))),
-            "name": m.group(8),
+            "hicon": int(m.group(8)),
+            "name": m.group(9),
         })
     return icons
 
@@ -219,7 +261,7 @@ def main():
             return finish(rc)
         ok, _ = compile_exe(
             cc, ["-std=c++20", "-O2", probe_src, host_src,
-                 "-lole32", "-loleaut32", "-luuid", "-luser32"],
+                 "-lole32", "-loleaut32", "-luuid", "-luser32", "-lgdi32"],
             probe_exe)
         if not check("build tray_probe.cpp + win/tray_host.cpp", ok and os.path.exists(probe_exe)):
             return finish(rc)
@@ -282,6 +324,32 @@ def main():
               kv.get("invalid_kind") == "-1/-1" and kv.get("invalid_rect") == "0/0/0"
               and kv.get("invalid_name") == "-1/-1",
               f"kind={kv.get('invalid_kind')} rect={kv.get('invalid_rect')} name={kv.get('invalid_name')}")
+        # ---- B5: real icon pixels captured from the screen (no injection) ----
+        icons_ok = int(kv.get("icons_ok", "-1"))
+        sys_ok = int(kv.get("icons_sys_ok", "-1"))
+        ov_ok = int(kv.get("icons_overflow_ok", "-1"))
+        check("real tray icon HICONs extracted from screen pixels (icons_ok > 0)",
+              icons_ok > 0, f"icons_ok={icons_ok} sys_ok={sys_ok} overflow_ok={ov_ok}")
+        check("fixture overflow icon carries extracted icon pixels (hicon=1)",
+              fix.get("hicon") == 1, f"fixture kind={fix['kind']} hicon={fix.get('hicon')}")
+        check("visible taskbar buttons also yield real icon pixels (sys_ok >= 1)",
+              sys_ok >= 1, f"sys_ok={sys_ok}")
+        check("tb_tray_hicon boundary probes fail cleanly (0 for -1 and count)",
+              kv.get("invalid_hicon") == "0/0", kv.get("invalid_hicon", ""))
+        api_missing = []
+        for rel, needle in (
+            ("src/panel_tray.blood", "pub fn draw2("),
+            ("src/panel_tray.blood", "pub fn slot_icon_intent("),
+            ("src/tray_host_bridge.blood", "fn icon(i: i32, cx: f32, cy: f32, size: f32)"),
+            ("src/tray_host_bridge.blood", "fn invoke_right(i: i32) -> i32"),
+            ("win/content.cpp", "tb_tray_icon"),
+            ("win/tray_host.cpp", "tb_tray_hicon"),
+            ("win/tray_host.cpp", "tb_tray_invoke_right"),
+        ):
+            if needle not in read_text(os.path.join(ROOT, rel)):
+                api_missing.append(rel + " :: " + needle)
+        check("panel_tray real-icon API surface present (pure code check)",
+              len(api_missing) == 0, "; ".join(api_missing))
         log("")
 
         # ---- 4. invoke the fixture icon -> real callback at the owner window ----
@@ -337,8 +405,49 @@ def main():
               f"result={kv.get('result')} probe_visible={kv.get('visible')} py_visible={int(vis_py)}")
         log("")
 
+        # ---- 5b. B5 right-click forwarding -> real WM_CONTEXTMENU at the owner ----
+        log("[invoke-right] right-click the fixture icon (cursor moves briefly, then restores)")
+        cursor_before = cursor_pos()
+        before_events = len(callback_events(read_text(fixture_log)))
+        code, out = run_probe(probe_exe, "invoke-right", str(fixture_idx))
+        kv = parse_kv(out)
+        cursor_after = cursor_pos()
+        check("tb_tray_invoke_right(fixture) -> result=1",
+              code == 0 and kv.get("result") == "1", out.strip())
+        txt = wait_fixture_log(
+            fixture_log,
+            lambda t: any(("WM_CONTEXTMENU" in ln or "WM_RBUTTON" in ln)
+                          for ln in callback_events(t)[before_events:]),
+            4.0)
+        events = callback_events(txt)
+        new_events = events[before_events:]
+        for line in txt.splitlines():
+            if "callback event=" in line or "coords" in line:
+                log("  fixture| " + line.strip())
+        ctx = [ln for ln in new_events if "WM_CONTEXTMENU" in ln or "WM_RBUTTON" in ln]
+        check("fixture received a real context-menu callback (WM_CONTEXTMENU / WM_RBUTTON*)",
+              len(ctx) > 0, f"{len(new_events)} new callback line(s)")
+        check("cursor restored after right-click",
+              cursor_before[0] >= 0
+              and abs(cursor_after[0] - cursor_before[0]) <= 2
+              and abs(cursor_after[1] - cursor_before[1]) <= 2,
+              f"before={cursor_before} after={cursor_after}")
+        # Cleanup: Esc dismisses any popup menu, close-overflow hides the flyout we left open.
+        send_escape()
+        time.sleep(0.12)
+        code, out = run_probe(probe_exe, "close-overflow")
+        kv = parse_kv(out)
+        time.sleep(0.08)
+        vis_py = overflow_visible_py()
+        check("overflow flyout hidden after right-click cleanup (Esc + close-overflow)",
+              code == 0 and kv.get("result") == "1" and not vis_py,
+              f"result={kv.get('result')} visible={int(vis_py)}")
+        log("")
+
         # ---- 6. fixture cleanup ----
         log("[cleanup] close fixture via WM_CLOSE")
+        send_escape()  # dismiss any popup before closing the owner window
+        time.sleep(0.05)
         hwnd = u32.FindWindowW("TidebarTrayFixtureWnd", None)
         if hwnd:
             u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
@@ -371,6 +480,8 @@ def main():
     finally:
         if fixture_proc is not None and fixture_proc.poll() is None:
             try:
+                send_escape()  # dismiss any leftover popup menu before closing the fixture
+                time.sleep(0.05)
                 hwnd = u32.FindWindowW("TidebarTrayFixtureWnd", None)
                 if hwnd:
                     u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)

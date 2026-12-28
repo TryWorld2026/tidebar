@@ -1,15 +1,21 @@
 // PRD-ID: D-03, X-09
 // Standalone command-line probe for win/tray_host.cpp (no Blood, no Tidebar main.exe).
 // Built by tools/verify-tray.py:
-//   clang++ -std=c++20 -O2 tools/tray_probe.cpp win/tray_host.cpp -lole32 -loleaut32 -luuid -luser32 -o tray_probe.exe
+//   clang++ -std=c++20 -O2 tools/tray_probe.cpp win/tray_host.cpp -lole32 -loleaut32 -luuid -luser32 -lgdi32 -o tray_probe.exe
 //
 // Subcommands (stdout is UTF-8, one record per line; control characters in tooltips are
 // escaped so every icon stays on one line):
 //   avail           tb_tray_avail() -> "avail=<0|1>"
 //   list            tb_tray_refresh() then "count=<n>" and one
-//                   "icon <i> kind=<k> rect=<x>,<y>,<w>,<h> name=<escaped>" line per icon
+//                   "icon <i> kind=<k> rect=<x>,<y>,<w>,<h> hicon=<0|1> name=<escaped>" line
+//                   per icon, plus "icons_ok=..." / "icons_sys_ok=..." / "icons_overflow_ok=..."
+//                   (B5 real-icon capture counts) and boundary probes.
 //   invoke <i>      refreshes first when the process-local cache is empty (one-shot CLI),
 //                   then tb_tray_invoke(i) -> "invoke i=<i> result=<0|1>"
+//   invoke-right <i> refreshes first when the cache is empty, then tb_tray_invoke_right(i)
+//                   (B5: briefly moves the cursor to the icon centre, right-clicks, restores
+//                   the cursor; overflow icons leave the flyout open) ->
+//                   "invoke-right i=<i> result=<0|1> ms=<n> visible=<0|1>"
 //   open-overflow   tb_tray_overflow_open()  -> "open-overflow result=<0|1> visible=<0|1>"
 //   close-overflow  tb_tray_overflow_close() -> "close-overflow result=<0|1> visible=<0|1>"
 
@@ -32,6 +38,8 @@ int32_t tb_tray_kind(int32_t i);
 int32_t tb_tray_name(int32_t i, uint8_t* out, size_t cap);
 int32_t tb_tray_rect(int32_t i, float* x, float* y, float* w, float* h);
 int32_t tb_tray_invoke(int32_t i);
+int32_t tb_tray_invoke_right(int32_t i);
+int64_t tb_tray_hicon(int32_t i);
 int32_t tb_tray_overflow_open(void);
 int32_t tb_tray_overflow_close(void);
 }
@@ -87,7 +95,7 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
 
     if (argc < 2) {
-        out("usage: tray_probe.exe avail|list|invoke <i>|open-overflow|close-overflow");
+        out("usage: tray_probe.exe avail|list|invoke <i>|invoke-right <i>|open-overflow|close-overflow");
         return 2;
     }
     const char* cmd = argv[1];
@@ -104,18 +112,28 @@ int main(int argc, char** argv) {
         ULONGLONG ms = GetTickCount64() - start;
         out("count=" + std::to_string(n));
         out("refresh_ms=" + std::to_string((unsigned long long)ms));
+        int32_t icons_ok = 0, sys_ok = 0, ov_ok = 0;
         for (int32_t i = 0; i < n; ++i) {
             float x = 0, y = 0, w = 0, h = 0;
             int32_t rok = tb_tray_rect(i, &x, &y, &w, &h);
             int32_t kind = tb_tray_kind(i);
+            int32_t hicon = tb_tray_hicon(i) != 0 ? 1 : 0;
+            if (hicon) {
+                ++icons_ok;
+                if (kind == 0) ++ov_ok;
+                else if (kind == 1) ++sys_ok;
+            }
             uint8_t buf[1024];
             int32_t len = tb_tray_name(i, buf, sizeof(buf));
             std::string name = (len > 0) ? std::string((const char*)buf, (size_t)len) : std::string();
             char head[256];
-            std::snprintf(head, sizeof(head), "icon %d kind=%d rect_ok=%d rect=%.0f,%.0f,%.0f,%.0f name=",
-                          (int)i, (int)kind, (int)rok, x, y, w, h);
+            std::snprintf(head, sizeof(head), "icon %d kind=%d rect_ok=%d rect=%.0f,%.0f,%.0f,%.0f hicon=%d name=",
+                          (int)i, (int)kind, (int)rok, x, y, w, h, (int)hicon);
             out(std::string(head) + escape(name));
         }
+        out("icons_ok=" + std::to_string(icons_ok));
+        out("icons_sys_ok=" + std::to_string(sys_ok));
+        out("icons_overflow_ok=" + std::to_string(ov_ok));
         out("count_check=" + std::to_string(tb_tray_count()));
         // Boundary probes: invalid indices must fail cleanly, never crash.
         out("invalid_kind=" + std::to_string(tb_tray_kind(-1)) + "/" + std::to_string(tb_tray_kind(n)));
@@ -125,6 +143,8 @@ int main(int argc, char** argv) {
             + std::to_string(tb_tray_rect(0, nullptr, nullptr, nullptr, nullptr)));
         out("invalid_name=" + std::to_string(tb_tray_name(-1, nullptr, 0)) + "/"
             + std::to_string(tb_tray_name(n, nullptr, 0)));
+        out("invalid_hicon=" + std::to_string((long long)tb_tray_hicon(-1)) + "/"
+            + std::to_string((long long)tb_tray_hicon(n)));
         return 0;
     }
 
@@ -143,6 +163,25 @@ int main(int argc, char** argv) {
         ULONGLONG ms = GetTickCount64() - start;
         out("invoke i=" + std::to_string(i) + " result=" + std::to_string(r) + " ms="
             + std::to_string((unsigned long long)ms));
+        return r == 1 ? 0 : 1;
+    }
+
+    if (std::strcmp(cmd, "invoke-right") == 0) {
+        if (argc < 3) {
+            out("usage: tray_probe.exe invoke-right <i>");
+            return 2;
+        }
+        int32_t i = std::atoi(argv[2]);
+        if (tb_tray_count() <= 0) {
+            int32_t refreshed = tb_tray_refresh();
+            out("refreshed=" + std::to_string(refreshed));
+        }
+        ULONGLONG start = GetTickCount64();
+        int32_t r = tb_tray_invoke_right(i);
+        ULONGLONG ms = GetTickCount64() - start;
+        out("invoke-right i=" + std::to_string(i) + " result=" + std::to_string(r) + " ms="
+            + std::to_string((unsigned long long)ms) + " visible="
+            + std::to_string(overflow_window_visible() ? 1 : 0));
         return r == 1 ? 0 : 1;
     }
 
