@@ -401,7 +401,7 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
             time.sleep(0.03)
             u.mouse_event(0x0004, 0, 0, 0, 0)
             trk = trace_win(g_hwnd, t0k, 900)
-            clip_w, clip_h, _ = panel_dims("src/panel_clipboard.blood", 460.0, 520.0)
+            clip_w, clip_h, _ = panel_dims("src/panel_clipboard.blood", 720.0, 500.0)
             clip_fin = expected_win(clip_w, clip_h, bar_w)
             min_h = min(s[2] for s in trk)
             log(f"  quick->clipboard redirect: clicked at h={h_at_click:.1f} DIP; trace min={min_h:.1f}, "

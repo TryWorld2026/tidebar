@@ -4,7 +4,7 @@
 Opens every panel from the dock menu 面板与工具 and verifies:
 1. 面板与工具 submenu lists all eleven tools.
 2. Each panel grows the window to its designed size (720x588 start, 480x596 quick,
-   540x648 clipboard, 464x548 timer, 500x380 media, 680x688 home, 500x448 AI usage,
+   800x628 clipboard, 464x548 timer, 500x380 media, 680x688 home, 500x448 AI usage,
    1040x728 screenshot overlay, 536x472 tray, 540x628 notification center) and paints live
    content (bright pixel thresholds), while the bar stays at the bottom row.
 3. Quick Settings tile 剪贴板 jumps to the clipboard panel; Timer starts/pauses by click;
@@ -50,7 +50,7 @@ ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄�
 PANELS = [
     ("开始菜单", "start", 640.0, 460.0),
     ("快捷设置", "quick", 400.0, 468.0),
-    ("剪贴板历史", "clip", 460.0, 520.0),
+    ("剪贴板历史", "clip", 720.0, 500.0),
     ("计时器", "timer", 384.0, 420.0),
     ("媒体控制", "media", 420.0, 252.0),
     ("主页", "home", 600.0, 560.0),
@@ -267,10 +267,10 @@ def main():
         # 剪贴板 tile: right column of the second tile row (x 206..380, y 124..186 -> centre 293,155).
         click_panel(400.0, 468.0, 293.0, 155.0)
         w, h, _, _ = win_dip(g_hwnd)
-        hit_jump = abs(w - 540.0) < 3.0 and abs(h - 648.0) < 4.0
+        hit_jump = abs(w - 800.0) < 3.0 and abs(h - 628.0) < 4.0
         check("快捷设置: 剪贴板 tile opens the clipboard panel", hit_jump, win_dip(g_hwnd)[:2])
         if hit_jump:
-            close_panel(520.0)
+            close_panel(500.0)
             wait_dip(*WIN0)
         else:
             close_panel(468.0)
@@ -297,9 +297,9 @@ def main():
         subprocess.run(["cmd", "/c", f"echo {probe_txt}| clip"], capture_output=True)
         time.sleep(0.9)
         open_panel("剪贴板历史")
-        wait_dip(540.0, 56.0 + 60.0 + 520.0 + 12.0)
+        wait_dip(800.0, 56.0 + 60.0 + 500.0 + 12.0)
         rc_c = win_dip(g_hwnd)[2]
-        nc, imc = bright_count(rc_c, X.scale_of(g_hwnd), 540.0, 648.0)
+        nc, imc = bright_count(rc_c, X.scale_of(g_hwnd), 800.0, 628.0)
         imc.save(os.path.join(OUT_DIR, "panel-clipboard-items.png"))
         check("剪贴板历史: captured clipboard text appears as a row", nc > 2000, f"bright={nc}")
         # Copies the first row back (Enter) and closes.

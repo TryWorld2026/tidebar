@@ -50,7 +50,7 @@ EXE = os.path.join(ROOT, "dist", "tidebar.exe")
 DEFAULT_OUT = os.path.join(ROOT, "docs", "verify", "showcase")
 CFG_DIR = os.path.join(os.environ.get("APPDATA", ""), "Tidebar")
 LOCAL_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Tidebar")  # notes / screentime
-DUMMY_SRC = os.path.join(ROOT, "tools", "dummy_window.cpp")
+DUMMY_SRC = os.path.join(ROOT, "tools", "mock_app.cpp")
 
 # Reuse the tested automation helpers from the verify suites (no GUI is touched at import time).
 _x02_spec = importlib.util.spec_from_file_location("tb_showcase_x02", os.path.join(ROOT, "tools", "verify-x02.py"))
@@ -279,11 +279,12 @@ def build_wallpaper(w, h):
     lw, lh = max(2, w // 8), max(2, h // 8)
     im = Image.new("RGB", (lw, lh))
     px = im.load()
-    tl, tr, bl, br = (10, 12, 30), (22, 22, 58), (14, 16, 40), (40, 21, 54)
+    tl, tr, bl, br = (16, 14, 44), (32, 18, 62), (18, 22, 52), (46, 22, 56)
     glows = [
-        (0.16, 0.20, 0.34, 34, 42, 96, 1.0),
-        (0.80, 0.28, 0.28, 72, 30, 64, 0.9),
-        (0.55, 0.92, 0.30, 18, 52, 66, 0.85),
+        (0.24, 0.24, 0.42, 118, 62, 210, 0.95),
+        (0.86, 0.20, 0.38, 214, 68, 150, 0.92),
+        (0.88, 0.86, 0.40, 232, 132, 78, 0.88),
+        (0.18, 0.88, 0.38, 52, 116, 196, 0.75),
     ]
     gm = float(max(lw, lh))
     glow_px = [(gx * lw, gy * lh, gr * gm, dr, dg, db, amt) for gx, gy, gr, dr, dg, db, amt in glows]
@@ -364,7 +365,7 @@ class Backdrop:
                 raise RuntimeError("CreateWindowExW STATIC failed")
             u.SendMessageW(hwnd, STM_SETIMAGE, 0, hbmp)
             u.SetWindowPos(hwnd, None, self.x, self.y, self.w, self.h,
-                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW)
             u.UpdateWindow(hwnd)
             X.pump()
             self.hwnd = hwnd
@@ -381,7 +382,8 @@ class Backdrop:
 
     def raise_(self):
         if self.hwnd and u.IsWindow(self.hwnd):
-            u.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            u.SetWindowPos(self.hwnd, None, self.x, self.y, self.w, self.h,
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW)
 
     def destroy(self):
         if self.fallback is not None:
@@ -771,11 +773,10 @@ def scene_alt_tab(ctx):
 
 
 def capture_spring_sequence(ctx):
-    """Sample ~18 frames every ~40 ms right after opening a panel.
+    """Record panel spring open + hold + close + rest with timestamped frames.
 
-    With the G3 panel spring wired, intermediate window heights appear and we save
-    panel-spring.gif. On a baseline without spring (instant open) we report SKIP so the hover
-    showcase GIF remains the fallback.
+    Uses a tight crop box and per-grab monotonic timestamps so GIF frames are resampled onto
+    a uniform timeline rather than spreading grabs over seconds.
     """
     ok_bar, dims = ensure_bar_idle(ctx)
     if not ok_bar:
@@ -785,16 +786,15 @@ def capture_spring_sequence(ctx):
     bar_w_dip = (r0 - l0) / s
     bar_h_dip = (b0 - t0) / s
     cx = (l0 + r0) * 0.5
-    max_win_w_dip = max(bar_w_dip, 720.0)  # widest current panel (640 DIP) + 2 * 40 pad
+    crop_w_dip = max(bar_w_dip, 640.0) + 36.0
+    crop_h_px = (bar_h_dip + 620.0) * s
     box0 = clamp_box((
-        cx - max_win_w_dip * s * 0.5 - 36,
-        max(screen_bounds()[1], b0 - 800.0 * s),  # tallest panel (688 DIP window) + overshoot margin
-        cx + max_win_w_dip * s * 0.5 + 36,
-        b0 + 26,
+        cx - crop_w_dip * s * 0.5,
+        b0 - crop_h_px,
+        cx + crop_w_dip * s * 0.5,
+        b0 + 16.0 * s,
     ))
-    # Rest-bar frame so the GIF starts from the idle dock before the panel springs out.
-    # (Grab it BEFORE opening the context menu, otherwise the open menu would be in frame.)
-    rest_frame = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
+    rest_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
     rest_rc = (l0, t0, r0, b0)
     prep = None
     for needles in (["主页"], ["快捷设置"]):
@@ -806,54 +806,81 @@ def capture_spring_sequence(ctx):
             return "FAIL", "could not open the dock menu / 面板与工具 submenu"
     if prep is None:
         return "SKIP", "neither 主页 nor 快捷设置 is listed under 面板与工具"
-    n_frames = 12 if ctx.fast else 18
-    interval = 0.045 if ctx.fast else 0.040
-    frames = [rest_frame]
-    rects = [rest_rc]
-    click_item(prep)
-    t_start = time.time()
-    for i in range(n_frames):
-        X.pump()
-        rects.append(wrect(g_hwnd))
-        frames.append(ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB"))
-        dt = t_start + (i + 1) * interval - time.time()
-        time.sleep(dt if dt > 0 else 0.004)
-    _opened, _pdims = wait_panel_open(ctx)
-    final_rc = wrect(g_hwnd)
-    rects.append(final_rc)
-    final_w_dip = (final_rc[2] - final_rc[0]) / s
-    final_h_dip = (final_rc[3] - final_rc[1]) / s
-    if final_h_dip <= bar_h_dip + 8.0 and final_w_dip <= bar_w_dip + 8.0:
+
+    # ---- open phase ----
+    t0p = time.perf_counter()
+    open_samples = []
+    while (time.perf_counter() - t0p) < 0.68:
+        img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
+        open_samples.append((time.perf_counter() - t0p, img, wrect(g_hwnd)))
+    wait_panel_open(ctx)
+    opened_rc = wrect(g_hwnd)
+    opened_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
+    t_hold = time.perf_counter() - t0p
+    final_w_dip = (opened_rc[2] - opened_rc[0]) / s
+    final_h_dip = (opened_rc[3] - opened_rc[1]) / s
+
+    # ---- close phase ----
+    t1p = time.perf_counter()
+    u.keybd_event(0x1B, u.MapVirtualKeyW(0x1B, 0) & 0xFF, 0, 0)
+    time.sleep(0.025)
+    u.keybd_event(0x1B, u.MapVirtualKeyW(0x1B, 0) & 0xFF, 2, 0)
+    close_samples = []
+    while (time.perf_counter() - t1p) < 0.58:
+        img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
+        close_samples.append((t_hold + 0.16 + (time.perf_counter() - t1p), img, wrect(g_hwnd)))
+    closed = wait_until_bar(1.2)
+    if not closed:
         recover_to_bar(ctx)
-        return "FAIL", f"panel did not open after clicking {prep['label']!r} (window stayed bar-sized)"
+        if not wait_until_bar(1.2):
+            return "FAIL", "saved spring frames but the panel did not close"
+    end_rc = wrect(g_hwnd)
+    end_img = ImageGrab.grab(bbox=box0, all_screens=True).convert("RGB")
+
+    # Timeline: open samples, hold (0.16s), close samples, rest (0.22s).
+    all_pts = [(t, img, rc) for (t, img, rc) in open_samples]
+    for i in range(3):
+        all_pts.append((t_hold + 0.02 * i, opened_img, opened_rc))
+    base_c = t_hold + 0.16
+    for (dt, img, rc) in close_samples:
+        all_pts.append((base_c + dt - (t_hold + 0.16), img, rc))
+    t_end = max(p[0] for p in all_pts) + 0.06
+    for i in range(5):
+        all_pts.append((t_end + 0.05 * i, end_img, end_rc))
+    all_pts.sort(key=lambda p: p[0])
+    t_end = all_pts[-1][0]
+
+    # Resample onto uniform 50 ms timeline (16..22 frames) for smooth GIF playback.
+    target_frames = 16 if ctx.fast else 22
+    use_dur = 55
+    span_s = max(0.5, t_end - 0.0)
+    if span_s > target_frames * 0.065:
+        use_dur = int(round(min(85.0, span_s / target_frames * 1000.0)))
+    timeline = [i * (use_dur / 1000.0) for i in range(target_frames)]
+    picked = []
+    j = 0
+    for ts in timeline:
+        while j + 1 < len(all_pts) and abs(all_pts[j + 1][0] - ts) <= abs(all_pts[j][0] - ts):
+            j += 1
+        picked.append(all_pts[j][1])
+
     mids = 0
-    for rc in rects[1:]:
+    for (_, _, rc) in open_samples + close_samples:
         fw = (rc[2] - rc[0]) / s
         fh = (rc[3] - rc[1]) / s
         h_mid = bar_h_dip + 8.0 < fh < final_h_dip - 8.0
         w_mid = final_w_dip > bar_w_dip + 8.0 and bar_w_dip + 8.0 < fw < final_w_dip - 8.0
         if h_mid or w_mid:
             mids += 1
-    ux0 = max(box0[0], min(rc[0] for rc in rects) - 28)
-    uy0 = max(box0[1], min(rc[1] for rc in rects) - 28)
-    ux1 = min(box0[2], max(rc[2] for rc in rects) + 28)
-    uy1 = min(box0[3], max(rc[3] for rc in rects) + 28)
-    crop_box = (ux0 - box0[0], uy0 - box0[1], ux1 - box0[0], uy1 - box0[1])
-    cropped = [f.crop(crop_box) for f in frames]
-    closed = close_panel(ctx)
-    if not closed:
-        recover_to_bar(ctx)
-        if not wait_until_bar(1.0):
-            return "FAIL", "saved spring frames but the panel did not close"
+
     target = os.path.join(ctx.out_dir, "panel-spring.gif")
     if mids >= 2:
-        size, gdims = save_gif(cropped, target, duration=80, max_width=1100, max_frames=24)
+        size, gdims = save_gif(picked, target, duration=use_dur, max_width=1000, max_frames=24)
         mb = size / 1048576.0
         return "PASS", (
-            f"panel-spring.gif {gdims[0]}x{gdims[1]} {len(cropped)}f {mb:.2f}MB "
+            f"panel-spring.gif {gdims[0]}x{gdims[1]} {len(picked)}f {mb:.2f}MB "
             f"panel={prep['label']} mid_frames={mids} final={final_w_dip:.0f}x{final_h_dip:.0f} DIP"
         )
-    # No spring observed: remove a stale spring GIF so the directory stays truthful.
     if os.path.isfile(target):
         try:
             os.remove(target)
@@ -987,6 +1014,7 @@ class Context:
         self.dummies = []
         self.exes = []
         self.backdrop = None
+        self.overlappers = []
         self.step = 0.05 if fast else 0.06
         self.need = 2 if fast else 3
 
@@ -1058,6 +1086,51 @@ def wait_bar_loaded(ctx, timeout=7.0):
                     return True, (w2, h2)
         time.sleep(0.06)
     return False, win_dip(g_hwnd)[:2]
+
+
+def minimize_overlappers():
+    """Minimize large desktop-covering host windows (e.g. a maximized Orca window or Settings)
+    so the showcase wallpaper backdrop sits right behind the glass, then restore them later."""
+    out = []
+    screen_area = float(max(1, u.GetSystemMetrics(0)) * max(1, u.GetSystemMetrics(1)))
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _lp):
+        try:
+            if not u.IsWindowVisible(h) or u.IsIconic(h):
+                return True
+            title = ctypes.create_unicode_buffer(256)
+            cls = ctypes.create_unicode_buffer(128)
+            u.GetWindowTextW(h, title, 256)
+            u.GetClassNameW(h, cls, 128)
+            if title.value not in ("Orca", "设置", "Windows 安全中心", "Settings"):
+                return True
+            if title.value in ("设置", "Settings") and cls.value != "ApplicationFrameWindow":
+                return True
+            r = wintypes.RECT()
+            u.GetWindowRect(h, ctypes.byref(r))
+            area = float(max(0, r.right - r.left) * max(0, r.bottom - r.top))
+            if area >= screen_area * 0.4:
+                u.ShowWindow(h, 6)  # SW_MINIMIZE
+                out.append(int(h))
+        except Exception:
+            pass
+        return True
+
+    u.EnumWindows(cb, 0)
+    time.sleep(0.3)
+    return out
+
+
+def restore_overlappers(hwnds):
+    for h in hwnds or []:
+        try:
+            if u.IsWindow(h):
+                u.ShowWindow(h, 9)  # SW_RESTORE
+        except Exception:
+            pass
+    if hwnds:
+        time.sleep(0.2)
 
 
 def setup(ctx):
@@ -1257,10 +1330,13 @@ def main(argv=None):
     ctx = Context(out_dir, args.fast, tmp)
     failed = 0
     try:
+        ctx.overlappers = minimize_overlappers()
         setup(ctx)
         print(f"INFO capturing scenes: {', '.join(scenes)} -> {out_dir}")
         for key in scenes:
             try:
+                if ctx.backdrop is not None:
+                    ctx.backdrop.raise_()
                 status, detail = SCENES[key](ctx)
             except Exception as exc:
                 traceback.print_exc()
@@ -1278,6 +1354,7 @@ def main(argv=None):
         failed += 1
     finally:
         cleanup(ctx)
+        restore_overlappers(ctx.overlappers)
 
     passed = sum(1 for _, st, _ in RESULTS if st == "PASS")
     skipped = sum(1 for _, st, _ in RESULTS if st == "SKIP")
