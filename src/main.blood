@@ -80,7 +80,7 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
                    hover_pill: tidebar.physics.Spring2, hover_a: tidebar.physics.Spring,
                    ripples: Vec<tidebar.main.Ripple>,
                    f: tidebar.layout.PrevFrame, prev_group: i32, prev_count: i32, prev_total: i32,
-                   prev_card_hover: i32, prev_close_hover: i32, prev_press: i32,
+                   prev_card_hover: i32, prev_close_hover: i32, prev_tool_hover: i32, prev_press: i32,
                    bounce_idx: i32, bounce_dy: f32, flash_mask: i32)
     needs { tidebar.bridge.Win, std.mem.Arena } {
     let cy = sp.pill_h * 0.5
@@ -111,11 +111,47 @@ priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr:
                 tidebar.bridge.Win.draw_round_stroke(th.x + 0.5, th.y + 0.5, th.w - 1.0, th.h - 1.0, 8.0, 1.0, p.faint)
             }
             let extra = prev_total > tidebar.layout.PREV_MAX && ci == prev_count - 1
-            let ti = tidebar.layout.prev_title_rect(ps, c, extra)
+            let tools_on = tidebar.layout.prev_tools_on(prev_total)
+            let ti = tidebar.layout.prev_title_rect_t(ps, c, extra, tools_on)
             tidebar.bridge.Win.prev_title(prev_group, ci, ti.x, ti.y, ti.w, ti.h, ps.title_size, p.text, 0, 1)
             if extra {
                 let more = prev_total - tidebar.layout.PREV_MAX
                 draw_label(plus_label(more), ti.x + ti.w, ti.y, 22.0, ti.h, ps.title_size - 0.5, p.dim, 2, 1)
+            }
+            // Arrange toolbar (A-06): cascade, side-by-side, 2x2 grid, quadrants.
+            if tools_on {
+                let tcy = tidebar.layout.prev_close_cy(ps, c)
+                let k: i32 = 0
+                while k < 4 {
+                    let tcx = tidebar.layout.prev_tool_cx(ps, c, k)
+                    let tcode = 200 + ci * 4 + k
+                    let thot = prev_tool_hover == tcode || prev_press == tcode
+                    if thot {
+                        tidebar.bridge.Win.draw_round_rect(tcx - 8.0, tcy - 8.0, 16.0, 16.0, 5.0, p.tile)
+                    }
+                    let tcol = if thot { p.text } else { p.dim }
+                    if k == 0 {
+                        // Cascade: back outline behind a front block.
+                        tidebar.bridge.Win.draw_round_stroke(tcx - 4.5, tcy - 5.0, 7.0, 7.0, 1.5, 1.2, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx - 1.5, tcy - 1.5, 6.5, 6.5, 1.5, tcol)
+                    } else if k == 1 {
+                        // Side-by-side: two tall columns.
+                        tidebar.bridge.Win.draw_round_rect(tcx - 5.0, tcy - 4.5, 4.0, 9.0, 1.2, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx + 1.0, tcy - 4.5, 4.0, 9.0, 1.2, tcol)
+                    } else if k == 2 {
+                        // 2x2 grid: four tiles.
+                        tidebar.bridge.Win.draw_round_rect(tcx - 5.0, tcy - 5.0, 4.0, 4.0, 1.0, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx + 1.0, tcy - 5.0, 4.0, 4.0, 1.0, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx - 5.0, tcy + 1.0, 4.0, 4.0, 1.0, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx + 1.0, tcy + 1.0, 4.0, 4.0, 1.0, tcol)
+                    } else {
+                        // Quadrants: an outlined square split by a cross.
+                        tidebar.bridge.Win.draw_round_stroke(tcx - 5.0, tcy - 5.0, 10.0, 10.0, 2.0, 1.2, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx - 0.6, tcy - 4.2, 1.2, 8.4, 0.5, tcol)
+                        tidebar.bridge.Win.draw_round_rect(tcx - 4.2, tcy - 0.6, 8.4, 1.2, 0.5, tcol)
+                    }
+                    k += 1
+                }
             }
             let ccx = tidebar.layout.prev_close_cx(ps, c)
             let ccy = tidebar.layout.prev_close_cy(ps, c)
@@ -484,7 +520,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let prev_press: i32 = -1
     let prev_card_hover: i32 = -1
     let prev_close_hover: i32 = -1
+    let prev_tool_hover: i32 = -1
     let prev_thumb_key: i32 = 0
+    // Drag-out-of-preview state (A-06): press a card, move past 8 DIP, window follows the cursor.
+    let prev_down_x = 0.0
+    let prev_down_y = 0.0
+    let pulling = false
 
     let xs: Vec<tidebar.physics.Spring2> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring2(-9999.0, 0.0))
     let scales: Vec<tidebar.physics.Spring> = Vec.filled(tidebar.layout.MAX_GROUPS.to_u64(), tidebar.physics.spring(1.0))
@@ -544,8 +585,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 hover_on = true
                 cur_hit = hit
                 if ph >= 0 {
-                    // Press starts on a preview card or its close button.
+                    // Press starts on a preview card, close button or arrange button.
                     prev_press = ph
+                    prev_down_x = ev.x
+                    prev_down_y = ev.y
                     pressed = tidebar.layout.HIT_NONE
                     drag_on = false
                     drag_active = false
@@ -575,26 +618,42 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     repaint = true
                 }
             } else if ev.kind == 2 {
-                if prev_press >= 0 {
-                    // Release over the same preview target: activate (card) or close (×) that window.
+                if pulling {
+                    // Drag-out dropped: the window stays where the cursor left it.
+                    pulling = false
+                    tidebar.bridge.Win.pull_end(0)
+                    prev_press = -1
+                    pressed = tidebar.layout.HIT_NONE
+                    drag_on = false
+                    refresh_ms = 0
+                    repaint = true
+                } else if prev_press >= 0 {
+                    // Release over the same target: activate (card), close (×) or arrange (toolbar).
                     let act = prev_press
                     prev_press = -1
                     if ph == act {
-                        if act >= 100 {
-                            tidebar.bridge.Win.prev_action(prev_group, act - 100, 2)
+                        if act >= 200 {
+                            let mode = (act - 200) % 4
+                            tidebar.bridge.Win.group_arrange(prev_group, mode)
                             refresh_ms = 0
                         } else {
-                            tidebar.bridge.Win.prev_action(prev_group, act, 1)
+                            if act >= 100 {
+                                tidebar.bridge.Win.prev_action(prev_group, act - 100, 2)
+                                refresh_ms = 0
+                            } else {
+                                tidebar.bridge.Win.prev_action(prev_group, act, 1)
+                            }
+                            prev_on = false
+                            prev_count = 0
+                            prev_grace_ms = 0
+                            dwell_slot = -1
+                            dwell_ms = 0
+                            prev_card_hover = -1
+                            prev_close_hover = -1
+                            prev_tool_hover = -1
+                            hover_mx = -9999.0
+                            hover_my = -9999.0
                         }
-                        prev_on = false
-                        prev_count = 0
-                        prev_grace_ms = 0
-                        dwell_slot = -1
-                        dwell_ms = 0
-                        prev_card_hover = -1
-                        prev_close_hover = -1
-                        hover_mx = -9999.0
-                        hover_my = -9999.0
                     }
                     pressed = tidebar.layout.HIT_NONE
                     drag_on = false
@@ -649,13 +708,38 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 hover_my = ev.y
                 hover_on = true
                 cur_hit = hit
-                if ph >= 0 {
+                if ph >= 200 {
+                    if prev_tool_hover != ph {
+                        prev_tool_hover = ph
+                        prev_card_hover = -1
+                        prev_close_hover = -1
+                        repaint = true
+                    }
+                } else if ph >= 0 {
+                    prev_tool_hover = -1
                     prev_card_hover = ph % 100
                     prev_close_hover = if ph >= 100 { ph - 100 } else { -1 }
                     repaint = true
-                } else if prev_card_hover >= 0 || prev_close_hover >= 0 {
+                } else if prev_card_hover >= 0 || prev_close_hover >= 0 || prev_tool_hover >= 0 {
                     prev_card_hover = -1
                     prev_close_hover = -1
+                    prev_tool_hover = -1
+                    repaint = true
+                }
+                // Drag-out (A-06): once the pointer travels 8 DIP from a card press, the
+                // window follows the cursor; release drops it, Esc restores its rectangle.
+                if prev_press >= 0 && prev_press < 100 && !pulling {
+                    let ddx = ev.x - prev_down_x
+                    let ddy = ev.y - prev_down_y
+                    if ddx * ddx + ddy * ddy > 64.0 {
+                        if tidebar.bridge.Win.pull_start(prev_group, prev_press) != 0 {
+                            pulling = true
+                            repaint = true
+                        }
+                    }
+                }
+                if pulling {
+                    tidebar.bridge.Win.pull_move()
                     repaint = true
                 }
                 if drag_on && pressed >= 0 && pressed < n_vis {
@@ -694,6 +778,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 cur_hit = tidebar.layout.HIT_NONE
                 prev_card_hover = -1
                 prev_close_hover = -1
+                prev_tool_hover = -1
                 if !drag_active {
                     pressed = tidebar.layout.HIT_NONE
                     drag_on = false
@@ -845,6 +930,16 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             }
         }
 
+        // Drag-out cancel (A-06): Esc restores the pulled window to its original rectangle.
+        if pulling && tidebar.bridge.Win.key_down(27) != 0 {
+            pulling = false
+            tidebar.bridge.Win.pull_end(1)
+            prev_press = -1
+            pressed = tidebar.layout.HIT_NONE
+            drag_on = false
+            repaint = true
+        }
+
         // ---- hover preview (A-06) ----
         let ps_t = tidebar.layout.prev_spec(sp, if prev_count > 0 { prev_count } else { 1 })
         let slot_rx_t = if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x }
@@ -873,6 +968,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         prev_grace_ms = 0
                         prev_card_hover = -1
                         prev_close_hover = -1
+                        prev_tool_hover = -1
                         repaint = true
                     }
                 }
@@ -891,6 +987,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     prev_grace_ms = 0
                     prev_card_hover = -1
                     prev_close_hover = -1
+                    prev_tool_hover = -1
                     repaint = true
                 }
             }
@@ -907,6 +1004,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     dwell_ms = 0
                     prev_card_hover = -1
                     prev_close_hover = -1
+                    prev_tool_hover = -1
                     repaint = true
                 }
             }
@@ -939,6 +1037,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         prev_press = -1
                         prev_card_hover = -1
                         prev_close_hover = -1
+                        prev_tool_hover = -1
+                        if pulling {
+                            pulling = false
+                            tidebar.bridge.Win.pull_end(1)
+                        }
                     }
                 }
             } else if near {
@@ -966,6 +1069,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     prev_press = -1
                     prev_card_hover = -1
                     prev_close_hover = -1
+                    prev_tool_hover = -1
+                    if pulling {
+                        pulling = false
+                        tidebar.bridge.Win.pull_end(1)
+                    }
                 }
             }
             if prev_on {
@@ -973,6 +1081,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 if cnt3 <= 0 {
                     prev_on = false
                     prev_count = 0
+                    prev_press = -1
+                    prev_tool_hover = -1
+                    if pulling {
+                        pulling = false
+                        tidebar.bridge.Win.pull_end(1)
+                    }
                     repaint = true
                 } else {
                     let cap3 = if cnt3 > tidebar.layout.PREV_MAX { tidebar.layout.PREV_MAX } else { cnt3 }
@@ -1239,7 +1353,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         if repaint || dirty_flag != 0 {
             tidebar.bridge.Win.draw_begin()
             draw_frame(p, sp, arr, n, mins, date_num, use_24h, hover_x, hover_on, pressed, xs, scales, hover_pill, hover_a, ripples,
-                f, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_press,
+                f, prev_group, prev_count, prev_total, prev_card_hover, prev_close_hover, prev_tool_hover, prev_press,
                 bounce_idx, bounce_dy, flash_mask)
             tidebar.bridge.Win.draw_end()
             repaint = animating

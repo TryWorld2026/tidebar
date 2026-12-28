@@ -74,6 +74,12 @@ int window_count(int index);
 HWND window_hwnd(int index, int wi);
 int window_action(int index, int wi, int act);
 std::wstring window_title(int index, int wi);
+// A-06 quick window arrangements: mode 0 cascade, 1 side-by-side, 2 grid, 3 quadrants.
+int arrange(int index, int mode);
+// A-06 drag-out: move one group window with the cursor; cancel restores the original rect.
+int pull_start(int index, int wi);
+int pull_move();
+int pull_end(bool cancel);
 int show_desktop();
 int dock_covered();
 int import_taskbar_pins(const std::wstring& dir_override);

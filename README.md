@@ -134,9 +134,10 @@ Icons are **real open top-level windows** grouped by AppUserModelID (fallback: p
 | M1 X-01 end-task confirm + properties suite | `python E:/tmp/tbcap/x01d.py` | 18 / 18 PASS — 「结束任务…」弹 Tidebar 确认框（含目标 exe 名与未保存数据警告）；选「否」两应用存活、栏宽 503 px 不变；选「是」终止 beta.exe、槽位消失（503 → 451 px）、alpha 不受影响；「属性」打开 Shell 属性页「alpha 属性」，取消可关闭 |
 | M1 X-01 end-task + properties captures | `docs/verify/m1/x01-endtask-confirm.png` `docs/verify/m1/x01-properties.png` | 2 live captures: 结束任务确认框、exe 属性页 |
 | X-01 black-box suite (repo) | `python tools/verify-x01.py` | 52 / 52 PASS — real `dist/tidebar.exe` against two dummy apps: menu items, properties sheet, end-task confirm/yes/no, `.png` custom icon via system dialog + sidecar, reset icon, click bounce (lift 9 px), `FlashWindowEx` amber highlight + focus clear, hide app (`hidden.txt` lowercased key hash, persists restart, restore via dock menu), restart persistence, kill target. Log: `docs/verify/m0/verify-x01.log` |
+| A-06 quick-arrange + drag-out suite (repo) | `python tools/verify-a06.py` | 22 / 22 PASS — real `dist/tidebar.exe` against five 5-window dummies: preview frame 536×442 DIP, card toolbar buttons lay the five windows out as cascade / side-by-side / 3×2 grid / 2×3 quadrants on the work area (all rect-checked, preview stays open, windows survive), small jitter ignored, drag-out past 8 DIP moves exactly that window with the pointer and drops in place with no accidental activation, Esc mid-drag restores the pre-drag rect. Log: `docs/verify/m0/verify-a06.log`, captures `docs/verify/m1/a06-*.png` |
 | M1 S2 captures | `docs/verify/m1/s2-*.png` | 15 live captures: blood/light, size3, top, 3 menus, drag-mid, pinned, relaunch, auto-hide, 4 hover-preview |
 | Black-box taskbar suite | `python tools/verify-taskbar.py` | 14 / 14 PASS |
-| M0 gate | `python tools/tests/m0_gate.py` | 10 / 10 PASS — verify-taskbar, verify-x01, license, PE imports, single instance, 200-cycle leak, clock cycling, 3 preset rest+hover pixel checks |
+| M0 gate | `python tools/tests/m0_gate.py` | 11 / 11 PASS — verify-taskbar, verify-x01, verify-a06, license, PE imports, single instance, 200-cycle leak, clock cycling, 3 preset rest+hover pixel checks |
 | License check | `python tools/check-license.py` | PASS |
 | PRD coverage | `python tools/check-prd-coverage.py` | PASS (50 IDs 1:1) |
 

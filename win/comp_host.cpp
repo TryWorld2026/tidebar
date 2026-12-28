@@ -1569,6 +1569,18 @@ __declspec(dllexport) int32_t tb_prev_action(int32_t group, int32_t wi, int32_t 
     return r;
 }
 
+// ---- preview quick arrange + drag-out window move (A-06) ----
+__declspec(dllexport) int32_t tb_group_arrange(int32_t index, int32_t mode) {
+    int r = tbenum::arrange(index, mode);
+    g_dirty_flag = true;
+    return r;
+}
+
+__declspec(dllexport) int32_t tb_pull_start(int32_t group, int32_t wi) { return tbenum::pull_start(group, wi); }
+__declspec(dllexport) int32_t tb_pull_move() { return tbenum::pull_move(); }
+__declspec(dllexport) int32_t tb_pull_end(int32_t cancel) { return tbenum::pull_end(cancel != 0); }
+__declspec(dllexport) int32_t tb_key_down(int32_t vk) { return (GetAsyncKeyState(vk) & 0x8000) ? 1 : 0; }
+
 // Draws the UTF-8 window title of (group, wi) on the surface under the text rect centre.
 __declspec(dllexport) void tb_prev_title(int32_t group, int32_t wi, float x, float y, float w, float h,
                                          float size, uint32_t argb, int32_t align, int32_t weight) {

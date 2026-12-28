@@ -5,6 +5,8 @@
    click/wheel/middle behavior, idle CPU, --middle=close).
 1b. Runs tools/verify-x01.py (X-01 app context menu: change/reset icon incl. PNG decode, hide app,
    end-task confirm, properties sheet, launch bounce, HSHELL_FLASH amber highlight).
+1c. Runs tools/verify-a06.py (A-06 preview quick-arrange toolbar: cascade/side/grid/quadrant on
+   five windows, drag-out follows and drops, Esc restores the pre-drag rectangle).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -202,6 +204,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-x01.log").write_text(x01_log, encoding="utf-8")
     record_run("tools/verify-x01.py", x01_rc, "M0", "docs/verify/m0/verify-x01.log")
     record("verify_x01_regression", x01_rc == 0, f"exit={x01_rc}")
+
+    # 1c. verify-a06.py
+    a06_rc, a06_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-a06.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        a06_rc = p.returncode
+        a06_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        a06_log = repr(exc)
+    (VERIFY_DIR / "verify-a06.log").write_text(a06_log, encoding="utf-8")
+    record_run("tools/verify-a06.py", a06_rc, "M0", "docs/verify/m0/verify-a06.log")
+    record("verify_a06_regression", a06_rc == 0, f"exit={a06_rc}")
 
     # 2. License check
     try:

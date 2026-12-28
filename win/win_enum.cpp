@@ -1137,7 +1137,22 @@ int import_taskbar_pins(const std::wstring& dir_override) {
     return added;
 }
 
+// Drag-out (A-06): grab a preview thumbnail's window and move it with the cursor. The grab anchor
+// is the cursor position at drag start; a cancelled drag restores the original rect and window state.
+namespace {
+struct PullState {
+    bool active = false;
+    HWND hwnd = nullptr;
+    RECT orig{};
+    POINT grab{};
+    bool was_max = false;
+    bool was_min = false;
+};
+PullState g_pull;
+} // namespace
+
 void cleanup() {
+    if (g_pull.active) pull_end(true);
     clear_groups();
 }
 
@@ -1174,6 +1189,124 @@ int window_action(int index, int wi, int act) {
     return 0;
 }
 
+// Quick arrangements (A-06) for multi-window groups: cascade, side-by-side columns, uniform grid
+// (ceil(sqrt(n)) columns) and 2x2 quadrants, laid out in the work area of the group's monitor.
+int arrange(int index, int mode) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    const Group& g = g_groups[index];
+    if (g.count < 2 || mode < 0 || mode > 3) return 0;
+    HWND ref = GetForegroundWindow();
+    if (!ref || !hwnd_in_group(g, ref)) {
+        ref = g.hwnds[0];
+        for (int i = 0; i < g.count; ++i) {
+            if (!IsIconic(g.hwnds[i])) { ref = g.hwnds[i]; break; }
+        }
+    }
+    HMONITOR hm = MonitorFromWindow(ref, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return 0;
+    const RECT wa = mi.rcWork;
+    const int W = wa.right - wa.left;
+    const int H = wa.bottom - wa.top;
+    if (W <= 0 || H <= 0) return 0;
+    for (int i = 0; i < g.count; ++i) {
+        if (IsIconic(g.hwnds[i])) ShowWindow(g.hwnds[i], SW_RESTORE);
+    }
+    for (int i = 0; i < g.count; ++i) {
+        HWND h = g.hwnds[i];
+        if (!h || !IsWindow(h)) continue;
+        int x = wa.left, y = wa.top, w = W, hgt = H;
+        if (mode == 0) {
+            // Cascade: 75% of the work area, stepped 28 px, clamped inside the work area.
+            const int cw = (W * 3) / 4, ch = (H * 3) / 4;
+            const int k = i % 8;
+            const int maxx = wa.right - cw, maxy = wa.bottom - ch;
+            x = wa.left + (W - cw) / 2 + k * 28;
+            y = wa.top + (H - ch) / 2 + k * 28;
+            if (x > maxx) x = maxx;
+            if (y > maxy) y = maxy;
+            w = cw;
+            hgt = ch;
+        } else if (mode == 1) {
+            // Side-by-side: full-height columns left to right.
+            const int colW = W / g.count;
+            x = wa.left + i * colW;
+            w = (i == g.count - 1) ? (wa.right - x) : colW;
+        } else if (mode == 2) {
+            // Uniform grid: columns = ceil(sqrt(n)), rows = ceil(n / columns).
+            int cols = 1;
+            while (cols * cols < g.count) ++cols;
+            const int rows = (g.count + cols - 1) / cols;
+            const int colW = W / cols, rowH = H / rows;
+            const int cx = i % cols, cy = i / cols;
+            x = wa.left + cx * colW;
+            y = wa.top + cy * rowH;
+            w = (cx == cols - 1) ? (wa.right - x) : colW;
+            hgt = (cy == rows - 1) ? (wa.bottom - y) : rowH;
+        } else {
+            // Quadrants: two columns filled top-to-bottom quadrant by quadrant (TL, TR, BL, BR).
+            const int rows = (g.count + 1) / 2;
+            const int colW = W / 2, rowH = H / rows;
+            const int cx = i % 2, cy = i / 2;
+            x = wa.left + cx * colW;
+            y = wa.top + cy * rowH;
+            w = (cx == 1) ? (wa.right - x) : colW;
+            hgt = (cy == rows - 1) ? (wa.bottom - y) : rowH;
+        }
+        SetWindowPos(h, nullptr, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    ++g_epoch;
+    return 1;
+}
+
+int pull_start(int index, int wi) {
+    if (index < 0 || index >= static_cast<int>(g_groups.size())) return 0;
+    const Group& g = g_groups[index];
+    if (wi < 0 || wi >= g.count) return 0;
+    HWND h = g.hwnds[wi];
+    if (!h || !IsWindow(h)) return 0;
+    if (g_pull.active) pull_end(true);
+    g_pull = PullState{};
+    g_pull.hwnd = h;
+    g_pull.was_max = IsZoomed(h) != FALSE;
+    g_pull.was_min = IsIconic(h) != FALSE;
+    if (g_pull.was_max || g_pull.was_min) ShowWindow(h, SW_RESTORE);
+    GetWindowRect(h, &g_pull.orig);
+    GetCursorPos(&g_pull.grab);
+    g_pull.active = true;
+    ++g_epoch;
+    return 1;
+}
+
+int pull_move() {
+    if (!g_pull.active || !g_pull.hwnd || !IsWindow(g_pull.hwnd)) return 0;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return 0;
+    SetWindowPos(g_pull.hwnd, nullptr, g_pull.orig.left + (pt.x - g_pull.grab.x), g_pull.orig.top + (pt.y - g_pull.grab.y),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return 1;
+}
+
+int pull_end(bool cancel) {
+    if (!g_pull.active) return 0;
+    HWND h = g_pull.hwnd;
+    g_pull.active = false;
+    if (h && IsWindow(h)) {
+        if (cancel) {
+            SetWindowPos(h, nullptr, g_pull.orig.left, g_pull.orig.top, g_pull.orig.right - g_pull.orig.left,
+                         g_pull.orig.bottom - g_pull.orig.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (g_pull.was_max) ShowWindow(h, SW_SHOWMAXIMIZED);
+            else if (g_pull.was_min) ShowWindow(h, SW_SHOWMINIMIZED);
+        }
+    }
+    g_pull.hwnd = nullptr;
+    g_pull.was_max = false;
+    g_pull.was_min = false;
+    ++g_epoch;
+    return 1;
+}
+
 std::wstring window_title(int index, int wi) {
     if (index < 0 || index >= static_cast<int>(g_groups.size())) return L"";
     const Group& g = g_groups[index];
@@ -1191,3 +1324,5 @@ std::wstring window_title(int index, int wi) {
 int tb_enum_middle_click(int index) {
     return tbenum::middle_click(index);
 }
+
+int tb_enum_arrange(int index, int mode) { return tbenum::arrange(index, mode); }
