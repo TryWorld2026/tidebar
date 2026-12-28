@@ -4,7 +4,7 @@
 - 工作树：`C:\Users\18225\orca\workspaces\Tidebar\s7-settings-edit`，分支 `TryWorld2026/s7-settings-edit`，已 `git merge main` → `d5aa9d8`
 - 契约：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-TIMER-AI-I18N.md`
 
-## 当前状态：实现完成，panel_i18n 37/37 通过，panel_timer / panel_ai 测试运行中
+## 当前状态：实现 + 模块测试完成，已提交（commit `b34e8b2`）
 
 ### 已完成
 - `src/panel_i18n.blood`（追加，原 Home/Quick/Notify 函数与测试未动）：
@@ -22,9 +22,9 @@
 
 ### 验证记录
 - `blood check` → `ok: check`
-- `blood test -k panel_i18n` → **37/37**
-- `blood test -k panel_timer` → 运行中
-- `blood test -k panel_ai` → 等待
+- `blood test -k panel_i18n` → **37/37**（原 28 + 新 9）
+- `blood test -k panel_timer` → **12/12**（原 8 + 新 4）
+- `blood test -k panel_ai` → **12/12**（原 8 + 新 4）
 - 未跑全量 `blood test`/`build`/GUI（静默窗口纪律）
 
 ### 关键接线（契约 §4）
@@ -38,5 +38,6 @@
 - zh-TW 复用简体；8..15 回退英文；面板 W/H 与 hit/click 全未变。
 
 ### 待办
-- [ ] panel_timer / panel_ai 测试绿
-- [ ] commit 3 个文件并回报
+- [x] panel_timer 12/12、panel_ai 12/12 全绿
+- [x] commit 3 个文件 → `b34e8b2`
+- [x] worker_done 回报

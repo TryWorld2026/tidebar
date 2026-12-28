@@ -24,7 +24,8 @@
     各加 2 行合并调用；已在仓库外临时副本 `C:/Users/18225/AppData/Local/Temp/b2d_contract_check`
     贴入全部 4 处并 `blood check` → `ok: check`；注明 `kind_label("设置")`/`special_glyph("⚙")`、
     `file_append` 顺序安全、`sm_activate` 无需改动。
-- [ ] commit 仅 `src/system_sources.blood`
+- [x] commit 仅 `src/system_sources.blood`：`9c34d54 feat(search): aggregate Windows management consoles and system settings sources`
+- [x] 契约/状态已写主工作树 `.collab/prd-wave/`；未 push、未改现有文件
 
 ## 验证记录
 

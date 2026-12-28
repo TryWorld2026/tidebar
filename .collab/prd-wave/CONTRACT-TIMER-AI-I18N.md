@@ -7,9 +7,9 @@
 
 验证（工作树，CPU 静默窗口内只跑模块测试）：
 - `blood check` → `ok: check`
-- `blood test -k panel_i18n` → 见状态文件（原 28 + 新 9）
-- `blood test -k panel_timer` → 见状态文件（原 12 + 新 4）
-- `blood test -k panel_ai` → 见状态文件（原 8 + 新 4）
+- `blood test -k panel_i18n` → **37/37**（原 28 + 新 9）
+- `blood test -k panel_timer` → **12/12**（原 8 + 新 4）
+- `blood test -k panel_ai` → **12/12**（原 8 + 新 4）
 - 未跑全量 `blood test` / `blood build` / GUI
 
 ---
@@ -158,4 +158,4 @@ pub fn draw(px, py, p, u0, u1, u2)   // 旧签名保留 -> draw_lang(..., -1)
 ## 6. 交付 commit
 
 - 文件：`src/panel_i18n.blood`、`src/panel_timer.blood`、`src/panel_ai.blood`
-- 分支 `TryWorld2026/s7-settings-edit`；commit：**`见状态文件 / worker_done`**（未 push、未 merge main）
+- 分支 `TryWorld2026/s7-settings-edit`；commit：**`b34e8b2`**（未 push、未 merge main）
