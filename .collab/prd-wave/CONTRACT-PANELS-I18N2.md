@@ -152,4 +152,5 @@ pub fn draw(px, py, p, status, items, sel, scroll, hover)   // 旧签名保留 -
 ## 6. 交付 commit
 
 - 文件：`src/panel_i18n.blood`、`src/panel_quick.blood`、`src/panel_notify.blood`
-- 分支 `TryWorld2026/s7-settings-edit`；commit：**`见状态文件 / worker_done`**（未 push、未 merge main）
+- 分支 `TryWorld2026/s7-settings-edit`；commit：**`2ee6e69`**（未 push、未 merge main）
+- 验证：`blood check` ok；`-k panel_i18n` 28/28；`-k panel_quick` 29/29（原 24 + 新 5）；`-k panel_notify` 15/15（原 10 + 新 5）；未跑全量/GUI
