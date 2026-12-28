@@ -284,6 +284,32 @@ def main():
         f0 = slot0_fg(lambda f: f in hwnd_set)
         check("visible slot 0 activates a dummy window", f0 in hwnd_set, f0)
 
+        # Popup cell clicks: activating a folded window closes the popup, but foreground hand-off
+        # can be refused transiently while another app is active, so reopen + retry a few times.
+        def popup_open():
+            okd, _dd = wait_size(g_hwnd, WIN_W, OPEN_H, 0.15)
+            if okd:
+                time.sleep(0.3)
+                return True
+            click_at_dip(g_hwnd, ISLAND_CX, ISLAND_CY_CLOSED)
+            okd, _dd = wait_size(g_hwnd, WIN_W, OPEN_H, 2.5)
+            if okd:
+                time.sleep(0.35)
+            return okd
+
+        def cell_fg(cx, cy, pred, tries=3):
+            fg = 0
+            for _ in range(tries):
+                if not popup_open():
+                    break
+                click_at_dip(g_hwnd, cx, cy)
+                if wait_until(lambda: pred(u.GetForegroundWindow()), 1.8):
+                    X.pump()
+                    return u.GetForegroundWindow()
+                fg = u.GetForegroundWindow()
+                wait_size(g_hwnd, WIN_W, CLOSED_H, 1.2)
+            return fg
+
         # Predict the screen box the popup will occupy when the window grows upward by OV_EXTRA.
         l, t, rr, b = wrect(g_hwnd)
         s = scale_of(g_hwnd)
@@ -306,10 +332,7 @@ def main():
         check("overflow popup renders visibly over the background", d > 300, f"changed_px={d}")
 
         # ---- 2. Each popup cell activates a distinct folded window ----
-        click_at_dip(g_hwnd, CELL0_CX2, CELL_CY2)
-        wait_until(lambda: u.GetForegroundWindow() not in (0, f0) and u.GetForegroundWindow() in hwnd_set, 2.5)
-        X.pump()
-        fg_cell0 = u.GetForegroundWindow()
+        fg_cell0 = cell_fg(CELL0_CX2, CELL_CY2, lambda f: f in hwnd_set and f != f0)
         ok, dims = wait_size(g_hwnd, WIN_W, CLOSED_H, 2.5)
         check("popup cell 0 activates a folded dummy window", fg_cell0 in hwnd_set and fg_cell0 != f0, fg_cell0)
         check("popup closes after activating folded cell 0", ok, dims)
@@ -317,10 +340,7 @@ def main():
         click_at_dip(g_hwnd, ISLAND_CX, ISLAND_CY_CLOSED)
         ok, dims = wait_size(g_hwnd, WIN_W, OPEN_H, 2.5)
         check("reopening the overflow popup works", ok, dims)
-        click_at_dip(g_hwnd, CELL1_CX2, CELL_CY2)
-        wait_until(lambda: u.GetForegroundWindow() not in (0, f0, fg_cell0) and u.GetForegroundWindow() in hwnd_set, 2.5)
-        X.pump()
-        fg_cell1 = u.GetForegroundWindow()
+        fg_cell1 = cell_fg(CELL1_CX2, CELL_CY2, lambda f: f in hwnd_set and f not in (f0, fg_cell0))
         ok, dims = wait_size(g_hwnd, WIN_W, CLOSED_H, 2.5)
         check("popup cell 1 activates the other folded dummy window",
               fg_cell1 in hwnd_set and fg_cell1 not in (f0, fg_cell0), fg_cell1)
@@ -357,8 +377,15 @@ def main():
         check("single-app overflow popup opens (height 188 DIP)", ok, dims)
         time.sleep(0.4)
         grab_window(g_hwnd, "a05-overflow-single.png")
-        click_at_dip(g_hwnd, CELL0_CX1, CELL_CY1)
-        got = wait_until(lambda: u.GetForegroundWindow() == fg_cell1, 2.5)
+        got = False
+        for _ in range(3):
+            if not popup_open():
+                break
+            click_at_dip(g_hwnd, CELL0_CX1, CELL_CY1)
+            if wait_until(lambda: u.GetForegroundWindow() == fg_cell1, 1.8):
+                got = True
+                break
+            wait_size(g_hwnd, WIN_W, CLOSED_H, 1.2)
         check("remaining folded cell activates the window that was folded second", got, u.GetForegroundWindow())
         ok, dims = wait_size(g_hwnd, WIN_W, CLOSED_H, 2.5)
         check("popup closes after activating the last folded app", ok, dims)
