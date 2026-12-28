@@ -92,3 +92,4 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 - chiton：`src/motion.blood`（Smooth 运动内核：解析解弹簧/carrier/图标两层/按压光/五参数成长）+ `src/pill.blood`（中央胶囊状态机）。
 - pi（下一轮）：**G3 面板出场/收起弹簧动画 + bar 岛 hover 抬升**（复用 physics.blood 与 chiton 的 motion 内核）；随后 **G4 Home 面板对标版重排**（问候+音乐卡+芯片行+标签页+日历条+日程+一句添加）。
 - omp：M1 收尾（圆环/折线接入其它环：磁盘、AI 用量）；随后 **G7 i18n 接线 / G8 生存闭环接线（--guard/--trial/--restore，参考 blood-bar 默认全关）**。
+- 2026-12-28 · **Claude Code**（Orca 受监督 worker，`dispatch ctx_c6615a43f33d` / 工作树 `C:/Users/18225/orca/workspaces/Tidebar/home-redesign`）：认领 **G4 Home 面板 Smooth 对标重排**，独占 `src/panel_home.blood`（规格书 `E:/tmp/claude-home-spec.md`：问候+大时钟、音乐卡+进度+播控、计时芯片行、剪贴板/待办/日程分段标签、月历条、底部提示；API 可扩展并交集成契约，由 omp 接线 main.blood）。注意其基线需 `git reset --hard 505cbd44`（Orca 新 worktree 默认取旧 origin/main）。
