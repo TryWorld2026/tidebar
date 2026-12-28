@@ -1,0 +1,803 @@
+namespace tidebar.panel_stash
+
+// PRD-ID: C-09
+// Stash shelf panel (panel_id 14, 480 x 460 DIP): header with title + count pill, primary
+// "添加剪贴板文本" (id 20) and "清空未固定" (id 21) buttons and close ×; a scrollable list of
+// 7 rows, each with a kind-coloured icon seat (file page / folder / picture frame / "Aa"),
+// a fitted name, a one-line path-or-snippet preview, a pin toggle and a delete ×. A thin
+// scrollbar sits in the right margin while the list overflows. Empty state shows a soft
+// shelf motif and an honest hint: the drag-in copy only appears when the host passes
+// drop_ready = true (no WM_DROPFILES / OLE drop bridge is wired yet).
+//
+// Coordinates are panel-local window DIPs; draw() adds (px, py) = panel top-left.
+// Element ids returned by hit():
+//   20            add current clipboard text (host reads the clipboard and calls stash_add)
+//   21            clear unpinned entries (host persists; list is cleared here by click)
+//   100..106      row body click -> copy payload (host: bridge_clip.Native.write_text)
+//   210           close panel
+//   1000..1006    pin toggle (row slot)
+//   2000..2006    delete × (row slot)
+//   3000..3006    icon seat of a file/folder/image row -> open path with the default app
+// Row ids carry the SCREEN slot; absolute index = clamp_scroll(scroll, total) + slot.
+//
+// click() returns an action code:
+//   SA_NONE=0  nothing
+//   SA_COPY=1  host: write drag_payload(item_at) to the clipboard
+//   SA_OPEN_PATH=2  host: bridge_launcher.Native.open_target(path)
+//   SA_ADD_CLIP=3  host: read clipboard text, stash_add, persist
+//   SA_CLEAR=4  unpinned entries were cleared here; host: persist
+//   SA_PIN=5  pin was toggled here; host: persist
+//   SA_REMOVE=6  row was removed here; host: persist
+//   SA_CLOSE=7  host: close the panel
+
+pub const W: f32 = 480.0
+pub const H: f32 = 460.0
+pub const PAD: f32 = 16.0
+
+// ---- header ----
+pub const TITLE_X: f32 = 18.0
+pub const TITLE_Y: f32 = 14.0
+pub const TITLE_H: f32 = 30.0
+pub const COUNT_X: f32 = 132.0
+pub const COUNT_Y: f32 = 19.0
+pub const COUNT_W: f32 = 48.0
+pub const COUNT_H: f32 = 20.0
+
+pub const CLOSE_X: f32 = 436.0
+pub const CLOSE_Y: f32 = 14.0
+pub const CLOSE_W: f32 = 28.0
+pub const CLOSE_H: f32 = 28.0
+
+pub const CLEAR_X: f32 = 344.0
+pub const CLEAR_Y: f32 = 14.0
+pub const CLEAR_W: f32 = 84.0
+pub const CLEAR_H: f32 = 28.0
+
+pub const ADD_X: f32 = 232.0
+pub const ADD_Y: f32 = 14.0
+pub const ADD_W: f32 = 104.0
+pub const ADD_H: f32 = 28.0
+
+// ---- list ----
+pub const LIST_Y: f32 = 58.0
+pub const ROW_H: f32 = 52.0
+pub const ROW_VIS_H: f32 = 48.0
+pub const ROWS: i32 = 7
+pub const ROW_RADIUS: f32 = 14.0
+pub const SEAT: f32 = 32.0
+pub const SEAT_INSET: f32 = 10.0
+pub const TEXT_X: f32 = 52.0
+pub const TEXT_PAD_R: f32 = 88.0 // text column keeps this much room for pin + delete
+pub const PIN_INSET: f32 = 62.0
+pub const DEL_INSET: f32 = 24.0
+pub const BTN_R: f32 = 13.0 // pin / delete hit radius (contract: >= 10 DIP)
+
+// ---- footer ----
+pub const FOOT_Y: f32 = 430.0
+pub const FOOT_H: f32 = 26.0
+pub const KEYCAP_H: f32 = 18.0
+pub const SCROLL_X: f32 = W - 10.0
+pub const SCROLL_W: f32 = 3.0
+
+// ---- ids / actions ----
+pub const ID_ADD_CLIP: i32 = 20
+pub const ID_CLEAR_UNPINNED: i32 = 21
+pub const ID_ROW_BASE: i32 = 100
+pub const ID_CLOSE: i32 = 210
+pub const ID_PIN_BASE: i32 = 1000
+pub const ID_DEL_BASE: i32 = 2000
+pub const ID_OPEN_BASE: i32 = 3000
+
+pub const SA_NONE: i32 = 0
+pub const SA_COPY: i32 = 1
+pub const SA_OPEN_PATH: i32 = 2
+pub const SA_ADD_CLIP: i32 = 3
+pub const SA_CLEAR: i32 = 4
+pub const SA_PIN: i32 = 5
+pub const SA_REMOVE: i32 = 6
+pub const SA_CLOSE: i32 = 7
+
+// ---- empty-state copy ----
+pub const EMPTY_TITLE: str = "Stash 暂存架还空着"
+pub const EMPTY_DRAG_HINT: str = "把文件或文字拖到这里暂存"
+pub const EMPTY_CLIP_HINT: str = "点击右上角「添加剪贴板文本」暂存当前剪贴板"
+pub const EMPTY_SUB_HINT: str = "文件、文件夹、图片与文本片段都能暂存"
+
+// ---- per-kind accents (readable on dark and light glass; deepened in light mode) ----
+pub const KIND_FILE_COLOR: u32 = 0xFF7AA2F7
+pub const KIND_FOLDER_COLOR: u32 = 0xFFF6A96B
+pub const KIND_IMAGE_COLOR: u32 = 0xFF7FD08C
+pub const KIND_TEXT_COLOR: u32 = 0xFFB49CFA
+
+// Keeps the RGB of an ARGB colour and clamps the alpha byte to 0..255.
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+// ---------- surface tokens (Smooth card / well / raised / line; see QUALITY-TOKENS) ----------
+
+// Inner card / row surface: dark = white 6.5 %, light = bright white card (~47 %).
+pub fn card_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 16) } else { 0x78FFFFFFu32 }
+}
+
+// Icon seat / keycap: dark = white 6.5 %, light = black 8 %.
+pub fn well_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 16) } else { with_alpha(p.text, 20) }
+}
+
+// Hover lift: dark = white 16.5 %, light = white 88 %.
+pub fn raised_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 42) } else { 0xE0FFFFFFu32 }
+}
+
+// Hairline divider: dark = white 9 %, light = black 8 %.
+pub fn line_bg(p: tidebar.palette.Palette) -> u32 {
+    if p.dark { with_alpha(p.text, 23) } else { with_alpha(p.text, 20) }
+}
+
+// ---------- geometry ----------
+
+pub fn inner_w() -> f32 { W - PAD * 2.0 }
+
+// Top y (panel-local DIP) of screen row r.
+pub fn row_top(r: i32) -> f32 { LIST_Y + r.to_f32() * ROW_H }
+
+// Vertical centre of screen row r.
+pub fn row_mid(r: i32) -> f32 { row_top(r) + ROW_VIS_H * 0.5 }
+
+// Left x of the 32 DIP icon seat.
+pub fn seat_x() -> f32 { PAD + SEAT_INSET }
+
+// Left x / width of the name + preview column.
+pub fn text_x() -> f32 { PAD + TEXT_X }
+pub fn text_w() -> f32 { inner_w() - TEXT_X - TEXT_PAD_R }
+
+// Centre x of the pin and delete targets (constant across rows).
+pub fn pin_cx() -> f32 { PAD + inner_w() - PIN_INSET }
+pub fn del_cx() -> f32 { PAD + inner_w() - DEL_INSET }
+
+pub fn visible_rows() -> i32 { ROWS }
+
+pub fn max_scroll(total: i32) -> i32 {
+    if total > ROWS { total - ROWS } else { 0 }
+}
+
+pub fn clamp_scroll(scroll: i32, total: i32) -> i32 {
+    let m = max_scroll(total)
+    if scroll < 0 { 0 } else if scroll > m { m } else { scroll }
+}
+
+fn in_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+fn in_circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
+    let dx = x - cx
+    let dy = y - cy
+    dx * dx + dy * dy <= r * r
+}
+
+pub fn close_hit(x: f32, y: f32) -> bool { in_rect(x, y, CLOSE_X, CLOSE_Y, CLOSE_W, CLOSE_H) }
+pub fn add_hit(x: f32, y: f32) -> bool { in_rect(x, y, ADD_X, ADD_Y, ADD_W, ADD_H) }
+pub fn clear_hit(x: f32, y: f32) -> bool { in_rect(x, y, CLEAR_X, CLEAR_Y, CLEAR_W, CLEAR_H) }
+
+pub fn row_hit(r: i32, x: f32, y: f32) -> bool {
+    if r < 0 || r >= ROWS { return false }
+    in_rect(x, y, PAD, row_top(r), inner_w(), ROW_VIS_H)
+}
+
+pub fn seat_hit(r: i32, x: f32, y: f32) -> bool {
+    if r < 0 || r >= ROWS { return false }
+    in_rect(x, y, seat_x(), row_top(r) + (ROW_VIS_H - SEAT) * 0.5, SEAT, SEAT)
+}
+
+pub fn pin_hit(r: i32, x: f32, y: f32) -> bool {
+    if r < 0 || r >= ROWS { return false }
+    in_circle(x, y, pin_cx(), row_mid(r), BTN_R)
+}
+
+pub fn del_hit(r: i32, x: f32, y: f32) -> bool {
+    if r < 0 || r >= ROWS { return false }
+    in_circle(x, y, del_cx(), row_mid(r), BTN_R)
+}
+
+// Item shown in screen slot `slot` for the given scroll position (display order = stash_order).
+pub fn slot_item(s: tidebar.stash.Stash, scroll: i32, slot: i32) -> Option<tidebar.stash.StashItem> {
+    if slot < 0 || slot >= ROWS { return Option.None }
+    let ord = tidebar.stash.stash_order(s)
+    let total = ord.len().to_i32()
+    let abs = clamp_scroll(scroll, total) + slot
+    if abs < 0 || abs >= total { return Option.None }
+    tidebar.stash.stash_get(s, ord[abs.to_u64()])
+}
+
+// Element id under panel-local (x, y), or -1. Header targets come first, then rows; the
+// icon seat of a file/folder/image row yields 3000 + slot, other seats are part of the row.
+pub fn hit(s: tidebar.stash.Stash, scroll: i32, x: f32, y: f32) -> i32 {
+    if x < 0.0 || y < 0.0 || x >= W || y >= H { return -1 }
+    if close_hit(x, y) { return ID_CLOSE }
+    if add_hit(x, y) { return ID_ADD_CLIP }
+    if clear_hit(x, y) { return ID_CLEAR_UNPINNED }
+    let ord = tidebar.stash.stash_order(s)
+    let total = ord.len().to_i32()
+    let sc = clamp_scroll(scroll, total)
+    let r: i32 = 0
+    while r < ROWS {
+        let abs = sc + r
+        if abs >= total { break }
+        if row_hit(r, x, y) {
+            if del_hit(r, x, y) { return ID_DEL_BASE + r }
+            if pin_hit(r, x, y) { return ID_PIN_BASE + r }
+            if seat_hit(r, x, y) {
+                if tidebar.stash.stash_get(s, ord[abs.to_u64()]) is .Some(item) {
+                    if item.kind != tidebar.stash.KIND_TEXT { return ID_OPEN_BASE + r }
+                }
+            }
+            return ID_ROW_BASE + r
+        }
+        r += 1
+    }
+    -1
+}
+
+// Applies local model changes for `id` and returns the host action code (see header).
+pub fn click(id: i32, mut s: tidebar.stash.Stash, mut scroll: i32) -> i32 {
+    if id == ID_CLOSE { return SA_CLOSE }
+    if id == ID_ADD_CLIP { return SA_ADD_CLIP }
+    if id == ID_CLEAR_UNPINNED {
+        tidebar.stash.stash_clear_unpinned(mut s)
+        scroll = clamp_scroll(scroll, tidebar.stash.stash_count(s))
+        return SA_CLEAR
+    }
+    let ord = tidebar.stash.stash_order(s)
+    let total = ord.len().to_i32()
+    let sc = clamp_scroll(scroll, total)
+    if id >= ID_ROW_BASE && id < ID_ROW_BASE + ROWS {
+        let r = id - ID_ROW_BASE
+        if sc + r >= total { return SA_NONE }
+        return SA_COPY
+    }
+    if id >= ID_OPEN_BASE && id < ID_OPEN_BASE + ROWS {
+        let r = id - ID_OPEN_BASE
+        let abs = sc + r
+        if abs >= total { return SA_NONE }
+        if tidebar.stash.stash_get(s, ord[abs.to_u64()]) is .Some(item) {
+            if item.kind != tidebar.stash.KIND_TEXT { return SA_OPEN_PATH }
+        }
+        return SA_NONE
+    }
+    if id >= ID_DEL_BASE && id < ID_DEL_BASE + ROWS {
+        let r = id - ID_DEL_BASE
+        let abs = sc + r
+        if abs >= total { return SA_NONE }
+        if !tidebar.stash.stash_remove(mut s, ord[abs.to_u64()]) { return SA_NONE }
+        let m = max_scroll(tidebar.stash.stash_count(s))
+        scroll = if sc > m { m } else { sc }
+        return SA_REMOVE
+    }
+    if id >= ID_PIN_BASE && id < ID_PIN_BASE + ROWS {
+        let r = id - ID_PIN_BASE
+        let abs = sc + r
+        if abs >= total { return SA_NONE }
+        if !tidebar.stash.stash_toggle_pin(mut s, ord[abs.to_u64()]) { return SA_NONE }
+        scroll = clamp_scroll(scroll, tidebar.stash.stash_count(s))
+        return SA_PIN
+    }
+    SA_NONE
+}
+
+// ---------- labels ----------
+
+pub fn count_text(total: i32) -> str {
+    "${tidebar.draw.num(total)} 项"
+}
+
+pub fn footer_stats(total: i32, pinned: i32) -> str {
+    "${tidebar.draw.num(total)} 项 · ${tidebar.draw.num(pinned)} 固定"
+}
+
+pub fn empty_title() -> str { EMPTY_TITLE.clone() }
+
+// Honest empty hint: the drag-in copy only appears once the host wires a drop target.
+pub fn empty_hint(drop_ready: bool) -> str {
+    if drop_ready { EMPTY_DRAG_HINT.clone() } else { EMPTY_CLIP_HINT.clone() }
+}
+
+pub fn kind_color(kind: i32) -> u32 {
+    if kind == tidebar.stash.KIND_FOLDER { KIND_FOLDER_COLOR }
+    else if kind == tidebar.stash.KIND_IMAGE { KIND_IMAGE_COLOR }
+    else if kind == tidebar.stash.KIND_TEXT { KIND_TEXT_COLOR }
+    else { KIND_FILE_COLOR }
+}
+
+fn shade(argb: u32, num: i32, den: i32) -> u32 {
+    let r = ((((argb >> 16) & 255).to_i32() * num) / den).to_u32()
+    let g = ((((argb >> 8) & 255).to_i32() * num) / den).to_u32()
+    let b = (((argb & 255).to_i32() * num) / den).to_u32()
+    (argb & 0xFF000000u32) | (r << 16) | (g << 8) | b
+}
+
+// Kind colour tuned for the palette: pastel on dark glass, ~75 % deepened on light glass.
+pub fn kind_color_for(p: tidebar.palette.Palette, kind: i32) -> u32 {
+    let c = kind_color(kind)
+    if p.dark { c } else { shade(c, 190, 255) }
+}
+
+// ---------- drawing ----------
+
+priv fn draw_icon_seat(px: f32, py: f32, p: tidebar.palette.Palette, kind: i32, r: i32,
+                       hot: bool) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let ox = px + seat_x()
+    let oy = py + row_top(r) + (ROW_VIS_H - SEAT) * 0.5
+    let col = kind_color_for(p, kind)
+    tidebar.draw.rr(ox, oy, SEAT, SEAT, 10.0, with_alpha(col, if hot { 52 } else { 36 }))
+    if hot {
+        tidebar.draw.rrs(ox + 0.75, oy + 0.75, SEAT - 1.5, SEAT - 1.5, 9.25, 1.2, with_alpha(col, 190))
+    }
+    if kind == tidebar.stash.KIND_FOLDER {
+        // folder: tab + body
+        tidebar.draw.rr(ox + 7.0, oy + 9.0, 12.0, 5.0, 2.0, col)
+        tidebar.draw.rr(ox + 6.0, oy + 13.0, 20.0, 12.0, 3.0, col)
+    } else if kind == tidebar.stash.KIND_IMAGE {
+        // picture frame with sun + two hills (all inside the frame)
+        tidebar.draw.rrs(ox + 7.5, oy + 8.5, 17.0, 15.0, 3.0, 1.6, col)
+        tidebar.draw.circle(ox + 12.0, oy + 13.0, 1.8, col)
+        tidebar.draw.circle(ox + 14.5, oy + 18.5, 2.8, with_alpha(col, 170))
+        tidebar.draw.circle(ox + 19.5, oy + 19.0, 2.2, with_alpha(col, 170))
+    } else if kind == tidebar.stash.KIND_TEXT {
+        // "Aa" glyph
+        tidebar.draw.label("Aa", ox, oy, SEAT, SEAT, 12.5, col, 1, 1)
+    } else {
+        // file: page outline + two text lines
+        tidebar.draw.rrs(ox + 9.5, oy + 7.5, 13.0, 17.0, 2.5, 1.6, col)
+        tidebar.draw.rr(ox + 12.0, oy + 13.0, 8.0, 1.6, 0.8, col)
+        tidebar.draw.rr(ox + 12.0, oy + 17.0, 6.0, 1.6, 0.8, col)
+    }
+}
+
+// Geometric pushpin (font-independent): round head + stem. Filled accent when pinned,
+// hollow dim when not.
+priv fn draw_pin(cx: f32, cy: f32, pinned: bool, col: u32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    if pinned {
+        tidebar.draw.circle(cx, cy - 3.4, 3.8, col)
+        tidebar.draw.rr(cx - 1.3, cy + 0.4, 2.6, 7.0, 1.3, col)
+    } else {
+        tidebar.draw.rrs(cx - 3.8, cy - 7.2, 7.6, 7.6, 3.8, 1.3, col)
+        tidebar.draw.rr(cx - 1.0, cy + 0.4, 2.0, 6.4, 1.0, col)
+    }
+}
+
+priv fn draw_row(px: f32, py: f32, p: tidebar.palette.Palette, it: tidebar.stash.StashItem,
+                 r: i32, hover: i32) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let rx = px + PAD
+    let ry = py + row_top(r)
+    let rw = inner_w()
+    let sl = hover == ID_ROW_BASE + r || hover == ID_OPEN_BASE + r
+    if sl {
+        tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, ROW_RADIUS, raised_bg(p))
+        tidebar.draw.rrs(rx + 0.75, ry + 0.75, rw - 1.5, ROW_VIS_H - 1.5, ROW_RADIUS - 0.75, 1.0,
+                         with_alpha(p.accent, 170))
+    } else {
+        tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, ROW_RADIUS, card_bg(p))
+        if it.pinned {
+            tidebar.draw.rrs(rx + 0.75, ry + 0.75, rw - 1.5, ROW_VIS_H - 1.5, ROW_RADIUS - 0.75, 1.0,
+                             with_alpha(p.accent, 110))
+        }
+    }
+
+    draw_icon_seat(px, py, p, it.kind, r, hover == ID_OPEN_BASE + r || hover == ID_ROW_BASE + r)
+
+    // name (semibold) + one-line path / snippet preview
+    let tx = px + text_x()
+    let tw = text_w()
+    tidebar.draw.label(tidebar.notify.fit_text(it.name, tw, 13.0), tx, ry + 5.0, tw, 20.0, 13.0,
+                       p.text, 0, 1)
+    tidebar.draw.label(tidebar.notify.fit_text(it.path_or_text, tw, 10.5), tx, ry + 25.0, tw, 16.0,
+                       10.5, p.dim, 0, 0)
+
+    // pin toggle
+    let mid = py + row_mid(r)
+    let phov = hover == ID_PIN_BASE + r
+    let pcx = px + pin_cx()
+    if phov {
+        tidebar.draw.circle(pcx, mid, BTN_R, with_alpha(p.text, 30))
+    }
+    let pcol = if phov { p.text } else if it.pinned { p.accent } else { p.dim }
+    draw_pin(pcx, mid, it.pinned, pcol)
+
+    // delete ×
+    let dhover = hover == ID_DEL_BASE + r
+    let dcx = px + del_cx()
+    if dhover {
+        tidebar.draw.circle(dcx, mid, BTN_R, with_alpha(p.text, 34))
+    }
+    tidebar.draw.label("×", dcx - 12.0, mid - 12.0, 24.0, 24.0, 13.0,
+                       if dhover { p.text } else { p.dim }, 1, 1)
+}
+
+priv fn draw_scrollbar(px: f32, py: f32, p: tidebar.palette.Palette, total: i32, scroll: i32)
+    needs { tidebar.bridge.Win } {
+    let track_y = py + LIST_Y
+    let track_h = (ROWS - 1).to_f32() * ROW_H + ROW_VIS_H
+    tidebar.draw.rr(px + SCROLL_X, track_y, SCROLL_W, track_h, SCROLL_W * 0.5, line_bg(p))
+    let frac = ROWS.to_f32() / total.to_f32()
+    let th = if track_h * frac < 36.0 { 36.0 } else { track_h * frac }
+    let m = max_scroll(total)
+    let travel = track_h - th
+    let off = if m > 0 { travel * (scroll.to_f32() / m.to_f32()) } else { 0.0 }
+    tidebar.draw.rr(px + SCROLL_X, track_y + off, SCROLL_W, th, SCROLL_W * 0.5,
+                    with_alpha(p.text, 110))
+}
+
+priv fn draw_hint(px: f32, py: f32, p: tidebar.palette.Palette, x: f32, cap: str, text: str) -> f32
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let kw = tidebar.panel_clipboard.keycap_w(cap, 10.0)
+    let ky = py + FOOT_Y + (FOOT_H - KEYCAP_H) * 0.5
+    tidebar.draw.rr(px + x, ky, kw, KEYCAP_H, 6.0, well_bg(p))
+    tidebar.draw.rrs(px + x + 0.5, ky + 0.5, kw - 1.0, KEYCAP_H - 1.0, 5.5, 1.0, line_bg(p))
+    tidebar.draw.label(cap, px + x, ky, kw, KEYCAP_H, 10.0, p.text, 1, 1)
+    let tx = x + kw + 4.0
+    let tw = tidebar.panel_clipboard.text_width(text, 10.5) + 2.0
+    tidebar.draw.label(text, px + tx, py + FOOT_Y, tw, FOOT_H, 10.5, p.dim, 0, 0)
+    tx + tw
+}
+
+// Paint the whole panel in window DIPs (px, py = panel top-left). `s` is the shelf, `scroll`
+// is clamped internally, `hover` is a hit() id (or -1), `drop_ready` enables the drag-in copy
+// in the empty state only when the host actually wires a file/text drop target.
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, s: tidebar.stash.Stash, scroll: i32,
+            hover: i32, drop_ready: bool) needs { tidebar.bridge.Win, std.mem.Arena } {
+    let total = tidebar.stash.stash_count(s)
+    let pinned_n = tidebar.stash.stash_pinned_count(s)
+
+    // ---- header: title + count pill + actions + close ----
+    tidebar.draw.label("Stash 暂存架", px + TITLE_X, py + TITLE_Y, 110.0, TITLE_H, 17.0, p.text, 0, 1)
+    tidebar.draw.rr(px + COUNT_X, py + COUNT_Y, COUNT_W, COUNT_H, COUNT_H * 0.5, well_bg(p))
+    tidebar.draw.label(count_text(total), px + COUNT_X, py + COUNT_Y, COUNT_W, COUNT_H, 10.5,
+                       p.dim, 1, 1)
+
+    let ahov = hover == ID_ADD_CLIP
+    tidebar.draw.rr(px + ADD_X, py + ADD_Y, ADD_W, ADD_H, 14.0,
+                    with_alpha(p.accent, if ahov { 78 } else { 44 }))
+    tidebar.draw.rrs(px + ADD_X + 0.75, py + ADD_Y + 0.75, ADD_W - 1.5, ADD_H - 1.5, 13.25, 1.0,
+                     with_alpha(p.accent, if ahov { 235 } else { 150 }))
+    tidebar.draw.label("添加剪贴板文本", px + ADD_X, py + ADD_Y, ADD_W, ADD_H, 10.5, p.accent, 1, 1)
+
+    let chov = hover == ID_CLEAR_UNPINNED
+    let has_unpinned = total > pinned_n
+    tidebar.draw.rr(px + CLEAR_X, py + CLEAR_Y, CLEAR_W, CLEAR_H, 14.0,
+                    if chov && has_unpinned { raised_bg(p) } else { card_bg(p) })
+    tidebar.draw.rrs(px + CLEAR_X + 0.75, py + CLEAR_Y + 0.75, CLEAR_W - 1.5, CLEAR_H - 1.5, 13.25,
+                     1.0, if chov && has_unpinned { p.accent } else { line_bg(p) })
+    tidebar.draw.label("清空未固定", px + CLEAR_X, py + CLEAR_Y, CLEAR_W, CLEAR_H, 11.0,
+                       if !has_unpinned { p.faint } else if chov { p.text } else { p.dim }, 1, 1)
+
+    let xhov = hover == ID_CLOSE
+    tidebar.draw.rr(px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 10.0,
+                    with_alpha(p.text, if xhov { 34 } else { 16 }))
+    tidebar.draw.label("×", px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 15.0,
+                       if xhov { p.text } else { p.dim }, 1, 1)
+
+    if total > 0 {
+        // ---- list ----
+        let ord = tidebar.stash.stash_order(s)
+        let sc = clamp_scroll(scroll, total)
+        let r: i32 = 0
+        while r < ROWS {
+            let abs = sc + r
+            if abs >= total { break }
+            if tidebar.stash.stash_get(s, ord[abs.to_u64()]) is .Some(it) {
+                draw_row(px, py, p, it, r, hover)
+            }
+            r += 1
+        }
+        if total > ROWS {
+            draw_scrollbar(px, py, p, total, sc)
+        }
+        // ---- footer: keycap hints + count ----
+        let hx = px + PAD + 2.0
+        let x1 = draw_hint(px, py, p, hx, "点击", "复制")
+        let x2 = draw_hint(px, py, p, x1 + 12.0, "点图标", "打开")
+        let x3 = draw_hint(px, py, p, x2 + 12.0, "×", "移除")
+        let _ = x3
+        tidebar.draw.label(footer_stats(total, pinned_n), px + PAD + inner_w() - 140.0, py + FOOT_Y,
+                           140.0, FOOT_H, 10.5, p.dim, 2, 0)
+    } else {
+        // ---- empty state: soft shelf motif + honest hint ----
+        let cx = px + W * 0.5
+        let cy = py + 160.0
+        tidebar.draw.circle(cx, cy, 30.0, with_alpha(p.accent, 26))
+        tidebar.draw.rr(cx - 16.0, cy - 15.0, 32.0, 9.0, 4.0, with_alpha(p.accent, 160))
+        tidebar.draw.rr(cx - 13.0, cy - 3.0, 26.0, 8.0, 3.5, with_alpha(p.accent, 108))
+        tidebar.draw.rr(cx - 10.0, cy + 8.0, 20.0, 7.0, 3.0, with_alpha(p.accent, 72))
+        tidebar.draw.label(empty_title(), px + PAD, py + 212.0, inner_w(), 28.0, 16.0, p.text, 1, 1)
+        tidebar.draw.label(tidebar.notify.fit_text(empty_hint(drop_ready), inner_w() - 32.0, 12.0),
+                           px + PAD + 16.0, py + 246.0, inner_w() - 32.0, 22.0, 12.0, p.dim, 1, 0)
+        tidebar.draw.label(EMPTY_SUB_HINT, px + PAD + 16.0, py + 270.0, inner_w() - 32.0, 20.0,
+                           10.5, p.dim, 1, 0)
+        let _ = draw_hint(px, py, p, px + PAD + 2.0, "Esc", "关闭")
+        tidebar.draw.label(footer_stats(0, 0), px + PAD + inner_w() - 140.0, py + FOOT_Y, 140.0,
+                           FOOT_H, 10.5, p.dim, 2, 0)
+    }
+}
+
+// ---------- tests ----------
+
+fn mk(kind: i32, payload: str, t: i32) -> tidebar.stash.StashItem {
+    tidebar.stash.StashItem {
+        id: 0,
+        kind: kind,
+        name: tidebar.stash.stash_name_for(kind, payload),
+        path_or_text: payload.clone(),
+        added_min: t,
+        pinned: false,
+    }
+}
+
+fn sample(n: i32) -> tidebar.stash.Stash {
+    let s = tidebar.stash.stash_new()
+    let i: i32 = 0
+    while i < n {
+        let k: i32 = if i % 4 == 0 { tidebar.stash.KIND_FILE }
+            else if i % 4 == 1 { tidebar.stash.KIND_TEXT }
+            else if i % 4 == 2 { tidebar.stash.KIND_FOLDER }
+            else { tidebar.stash.KIND_IMAGE }
+        let payload: str = if k == tidebar.stash.KIND_TEXT { "snippet ${i}" }
+            else if k == tidebar.stash.KIND_FOLDER { "C:\\资料\\文件夹 ${i}" }
+            else if k == tidebar.stash.KIND_IMAGE { "D:/图库/pic_${i}.png" }
+            else { "C:\\Users\\张三\\file_${i}.txt" }
+        let _ = tidebar.stash.stash_add(mut s, k, "", payload, 100 + i)
+        i += 1
+    }
+    s
+}
+
+test "panel_stash geometry fits the 480x460 panel and id bands do not collide" {
+    assert W == 480.0 && H == 460.0 && ROWS == 7 && PAD == 16.0
+    let last_bottom = row_top(ROWS - 1) + ROW_VIS_H
+    assert last_bottom <= FOOT_Y
+    assert FOOT_Y + FOOT_H <= H - 2.0
+    assert LIST_Y >= TITLE_Y + TITLE_H + 8.0
+    // header buttons inside the panel, left to right with gaps
+    assert CLOSE_X + CLOSE_W <= W - PAD + 0.001
+    assert CLEAR_X + CLEAR_W <= CLOSE_X - 2.0
+    assert ADD_X + ADD_W <= CLEAR_X - 2.0
+    assert ADD_X >= PAD
+    assert COUNT_X + COUNT_W <= ADD_X
+    assert TITLE_X >= PAD && TITLE_X + 110.0 <= COUNT_X
+    // row columns: seat, text, pin, delete never overlap
+    assert seat_x() >= PAD
+    assert seat_x() + SEAT <= text_x()
+    assert text_w() > 180.0
+    assert text_x() + text_w() <= pin_cx() - BTN_R
+    assert pin_cx() + BTN_R < del_cx() - BTN_R
+    assert del_cx() + BTN_R <= PAD + inner_w()
+    assert BTN_R >= 10.0
+    // scrollbar lives in the right margin, inside the panel
+    assert SCROLL_X >= PAD + inner_w()
+    assert SCROLL_X + SCROLL_W <= W
+    // id bands
+    assert ID_ADD_CLIP < ID_CLEAR_UNPINNED && ID_CLEAR_UNPINNED < ID_ROW_BASE
+    assert ID_ROW_BASE + ROWS < ID_CLOSE && ID_CLOSE < ID_PIN_BASE
+    assert ID_PIN_BASE + ROWS < ID_DEL_BASE && ID_DEL_BASE + ROWS < ID_OPEN_BASE
+}
+
+test "panel_stash scroll helpers clamp to the seven visible rows" {
+    assert visible_rows() == ROWS
+    assert max_scroll(0) == 0 && max_scroll(7) == 0 && max_scroll(8) == 1
+    assert max_scroll(60) == 53
+    assert clamp_scroll(-5, 10) == 0
+    assert clamp_scroll(0, 10) == 0
+    assert clamp_scroll(2, 10) == 2
+    assert clamp_scroll(3, 10) == 3
+    assert clamp_scroll(99, 10) == 3
+    assert clamp_scroll(4, 3) == 0
+    assert clamp_scroll(0, 0) == 0
+}
+
+test "panel_stash hit maps header and row elements from shared geometry" {
+    let s = sample(10)
+    // header targets
+    assert hit(s, 0, CLOSE_X + 4.0, CLOSE_Y + 4.0) == ID_CLOSE
+    assert hit(s, 0, ADD_X + 4.0, ADD_Y + 4.0) == ID_ADD_CLIP
+    assert hit(s, 0, CLEAR_X + 4.0, CLEAR_Y + 4.0) == ID_CLEAR_UNPINNED
+    assert hit(s, 0, TITLE_X + 6.0, TITLE_Y + 8.0) == -1
+    assert hit(s, 0, W * 0.5, FOOT_Y + 8.0) == -1
+    // outside
+    assert hit(s, 0, -2.0, 10.0) == -1
+    assert hit(s, 0, W + 2.0, 10.0) == -1
+    assert hit(s, 0, 10.0, H + 2.0) == -1
+    // rows 0..6: newest-first order is abs 9..3 for sample(10) -> abs 9 is folder, 8 image, 7 file, 6 text
+    let r: i32 = 0
+    while r < ROWS {
+        let it = slot_item(s, 0, r) ?? mk(tidebar.stash.KIND_TEXT, "", 0)
+        // row body (right of the text column, left of the pin)
+        assert hit(s, 0, PAD + 320.0, row_mid(r)) == ID_ROW_BASE + r
+        // pin and delete centres
+        assert hit(s, 0, pin_cx(), row_mid(r)) == ID_PIN_BASE + r
+        assert hit(s, 0, del_cx(), row_mid(r)) == ID_DEL_BASE + r
+        // icon seat opens paths only; the seat of a text row is part of the row
+        let sx = seat_x() + SEAT * 0.5
+        let sy = row_top(r) + ROW_VIS_H * 0.5
+        if it.kind == tidebar.stash.KIND_TEXT {
+            assert hit(s, 0, sx, sy) == ID_ROW_BASE + r
+        } else {
+            assert hit(s, 0, sx, sy) == ID_OPEN_BASE + r
+        }
+        r += 1
+    }
+    // gap between rows hits nothing
+    assert hit(s, 0, PAD + 200.0, row_top(0) + ROW_VIS_H + 2.0) == -1
+    // 3 items: row 3 is empty
+    let s3 = sample(3)
+    assert hit(s3, 0, PAD + 320.0, row_mid(2)) == ID_ROW_BASE + 2
+    assert hit(s3, 0, PAD + 320.0, row_mid(3)) == -1
+    assert hit(s3, 0, pin_cx(), row_mid(3)) == -1
+    // scroll clamps: 10 items at scroll 99 behave like scroll 3
+    let top3 = slot_item(s, 99, 0) ?? mk(tidebar.stash.KIND_TEXT, "", 0)
+    assert hit(s, 99, PAD + 320.0, row_mid(0)) == ID_ROW_BASE + 0
+    assert top3.path_or_text != (slot_item(s, 0, 0) ?? mk(tidebar.stash.KIND_TEXT, "", 0)).path_or_text
+    assert slot_item(s, 0, 7) is .None
+    assert slot_item(s, 0, -1) is .None
+}
+
+test "panel_stash click returns host actions and mutates pin delete clear locally" {
+    let s = sample(4)
+    // header passthrough
+    let sc0: i32 = 0
+    assert click(ID_ADD_CLIP, mut s, mut sc0) == SA_ADD_CLIP
+    assert click(ID_CLOSE, mut s, mut sc0) == SA_CLOSE
+    assert tidebar.stash.stash_count(s) == 4
+    // row click copies (no mutation)
+    let sc1: i32 = 0
+    assert click(ID_ROW_BASE + 1, mut s, mut sc1) == SA_COPY
+    assert tidebar.stash.stash_count(s) == 4
+    // icon seat of a folder/image/file opens; text rows refuse
+    let top = slot_item(s, 0, 0) ?? mk(tidebar.stash.KIND_TEXT, "", 0)
+    let top_id = tidebar.stash.stash_order(s)[0]
+    let sc: i32 = 0
+    if top.kind != tidebar.stash.KIND_TEXT {
+        assert click(ID_OPEN_BASE + 0, mut s, mut sc) == SA_OPEN_PATH
+    } else {
+        assert click(ID_OPEN_BASE + 0, mut s, mut sc) == SA_NONE
+    }
+    // find a text row and a path row on screen
+    let r: i32 = 0
+    let text_slot: i32 = -1
+    let path_slot: i32 = -1
+    while r < 4 {
+        let it = slot_item(s, 0, r) ?? mk(tidebar.stash.KIND_TEXT, "", 0)
+        if it.kind == tidebar.stash.KIND_TEXT && text_slot < 0 { text_slot = r }
+        if it.kind != tidebar.stash.KIND_TEXT && path_slot < 0 { path_slot = r }
+        r += 1
+    }
+    assert text_slot >= 0 && path_slot >= 0
+    let sc2: i32 = 0
+    assert click(ID_OPEN_BASE + path_slot, mut s, mut sc2) == SA_OPEN_PATH
+    assert click(ID_OPEN_BASE + text_slot, mut s, mut sc2) == SA_NONE
+    // pin toggles and reorders; unpin restores newest-first order
+    let before = top_id
+    let sc3: i32 = 0
+    assert click(ID_PIN_BASE + 0, mut s, mut sc3) == SA_PIN
+    assert tidebar.stash.stash_is_pinned(s, before)
+    assert tidebar.stash.stash_order(s)[0] == before
+    let sc4: i32 = 0
+    assert click(ID_PIN_BASE + 0, mut s, mut sc4) == SA_PIN
+    assert !tidebar.stash.stash_is_pinned(s, before)
+    // delete row 1 removes the item that was in slot 1
+    let ord = tidebar.stash.stash_order(s)
+    let victim = ord[1]
+    let sc5: i32 = 0
+    assert click(ID_DEL_BASE + 1, mut s, mut sc5) == SA_REMOVE
+    assert tidebar.stash.stash_count(s) == 3
+    assert tidebar.stash.stash_get(s, victim) is .None
+    // invalid slots / unknown ids do nothing
+    let sc6: i32 = 0
+    assert click(ID_ROW_BASE + 6, mut s, mut sc6) == SA_NONE
+    assert click(ID_OPEN_BASE + 6, mut s, mut sc6) == SA_NONE
+    assert click(ID_PIN_BASE + 6, mut s, mut sc6) == SA_NONE
+    assert click(ID_DEL_BASE + 6, mut s, mut sc6) == SA_NONE
+    assert click(0, mut s, mut sc6) == SA_NONE
+    assert click(99, mut s, mut sc6) == SA_NONE
+    assert click(107, mut s, mut sc6) == SA_NONE
+    assert click(1107, mut s, mut sc6) == SA_NONE
+    assert click(2107, mut s, mut sc6) == SA_NONE
+    assert click(3107, mut s, mut sc6) == SA_NONE
+    assert click(-1, mut s, mut sc6) == SA_NONE
+    assert tidebar.stash.stash_count(s) == 3
+}
+
+test "panel_stash delete and clear keep scroll clamped on the shorter list" {
+    let s = sample(10)
+    // scroll 3 shows abs 3..9; deleting slot 6 (abs 9) leaves 9 items -> max scroll 2
+    let sc: i32 = 3
+    assert click(ID_DEL_BASE + 6, mut s, mut sc) == SA_REMOVE
+    assert tidebar.stash.stash_count(s) == 9
+    assert sc == 2
+    // pin two entries, then clear unpinned keeps only the pins
+    let sc2: i32 = 0
+    assert click(ID_PIN_BASE + 0, mut s, mut sc2) == SA_PIN
+    let sc3: i32 = 0
+    assert click(ID_PIN_BASE + 1, mut s, mut sc3) == SA_PIN
+    assert tidebar.stash.stash_pinned_count(s) == 2
+    let sc4: i32 = 2
+    assert click(ID_CLEAR_UNPINNED, mut s, mut sc4) == SA_CLEAR
+    assert tidebar.stash.stash_count(s) == 2
+    assert tidebar.stash.stash_pinned_count(s) == 2
+    assert sc4 == 0
+}
+
+test "panel_stash hit and click agree on every visible row" {
+    let s = sample(8)
+    let r: i32 = 0
+    while r < ROWS {
+        let it = slot_item(s, 0, r) ?? mk(tidebar.stash.KIND_TEXT, "", 0)
+        let hid = hit(s, 0, PAD + 320.0, row_mid(r))
+        assert hid == ID_ROW_BASE + r
+        let s1 = sample(8)
+        let sc: i32 = 0
+        assert click(hid, mut s1, mut sc) == SA_COPY
+        let pid = hit(s, 0, pin_cx(), row_mid(r))
+        assert pid == ID_PIN_BASE + r
+        let s2 = sample(8)
+        let sc2: i32 = 0
+        assert click(pid, mut s2, mut sc2) == SA_PIN
+        let did = hit(s, 0, del_cx(), row_mid(r))
+        assert did == ID_DEL_BASE + r
+        let s3 = sample(8)
+        let sc3: i32 = 0
+        assert click(did, mut s3, mut sc3) == SA_REMOVE
+        let sx = seat_x() + SEAT * 0.5
+        let sy = row_top(r) + ROW_VIS_H * 0.5
+        let sid = hit(s, 0, sx, sy)
+        if it.kind == tidebar.stash.KIND_TEXT {
+            assert sid == ID_ROW_BASE + r
+        } else {
+            assert sid == ID_OPEN_BASE + r
+            let s4 = sample(8)
+            let sc4: i32 = 0
+            assert click(sid, mut s4, mut sc4) == SA_OPEN_PATH
+        }
+        r += 1
+    }
+}
+
+test "panel_stash empty copy swatches and labels" {
+    assert empty_title() == "Stash 暂存架还空着"
+    assert EMPTY_DRAG_HINT == "把文件或文字拖到这里暂存"
+    assert empty_hint(true) == EMPTY_DRAG_HINT
+    assert empty_hint(false) == EMPTY_CLIP_HINT
+    assert empty_hint(false) != empty_hint(true)
+    assert std.text.contains(empty_hint(false), "添加剪贴板文本")
+    assert std.text.len(EMPTY_SUB_HINT) > 6
+    assert count_text(0) == "0 项"
+    assert count_text(12) == "12 项"
+    assert count_text(60) == "60 项"
+    assert footer_stats(5, 2) == "5 项 · 2 固定"
+    assert footer_stats(0, 0) == "0 项 · 0 固定"
+    // kind colours are opaque, distinct, and deepened on light glass
+    let c1 = kind_color(tidebar.stash.KIND_FILE)
+    let c2 = kind_color(tidebar.stash.KIND_FOLDER)
+    let c3 = kind_color(tidebar.stash.KIND_IMAGE)
+    let c4 = kind_color(tidebar.stash.KIND_TEXT)
+    assert (c1 >> 24) == 255u32 && (c2 >> 24) == 255u32
+    assert c1 != c2 && c2 != c3 && c3 != c4 && c1 != c4
+    assert kind_color(99) == c1
+    let pd = tidebar.palette.make(0, true, tidebar.palette.vivid(tidebar.palette.rgb(0xd05070)), 0.7)
+    let pl = tidebar.palette.make(0, false, tidebar.palette.vivid(tidebar.palette.rgb(0xd05070)), 0.7)
+    assert kind_color_for(pd, tidebar.stash.KIND_FILE) == c1
+    let light = kind_color_for(pl, tidebar.stash.KIND_FILE)
+    assert (light & 0xFFu32) < (c1 & 0xFFu32)
+    assert (light >> 24) == 255u32
+    // alpha helper clamps
+    assert with_alpha(0xFF112233, 46) == 0x2E112233u32
+    assert with_alpha(0xFF112233, 999) == 0xFF112233u32
+    assert with_alpha(0xFF112233, -5) == 0x00112233u32
+    assert card_bg(pd) != card_bg(pl)
+    assert well_bg(pd) != well_bg(pl)
+    assert raised_bg(pd) != raised_bg(pl)
+    assert line_bg(pd) != line_bg(pl)
+}

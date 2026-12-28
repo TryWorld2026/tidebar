@@ -1,0 +1,641 @@
+namespace tidebar.stash
+
+// PRD-ID: C-09, X-05
+// Pure Stash shelf model (panel_id 14): up to 60 entries of files, folders, image paths or
+// text snippets, with kind classification from a path/snippet, dedupe-to-newest, pin (pinned
+// entries sort above the rest), remove / clear-unpinned, oldest-unpinned eviction, drag
+// payload text (path for file kinds, text for snippets) and JSON persistence.
+//
+// Storage order is oldest first and newest last, so `stash_order` is a linear reverse pass
+// (pinned block first). Ids start at 1 and only ever increase (`next_id`).
+//
+// JSON follows the repo's verified pattern (clipboard.blood / notes.blood): @derive(std.Json)
+// with std.json.encode / decode, a strict object check and a sanitize pass that repairs or
+// drops invalid entries. Garbage in `from_json` yields an empty Stash, never a trap.
+
+pub const KIND_FILE: i32 = 1
+pub const KIND_FOLDER: i32 = 2
+pub const KIND_TEXT: i32 = 3
+pub const KIND_IMAGE: i32 = 4
+
+pub const MAX_STASH: i32 = 60
+pub const NAME_MAX: i32 = 28
+
+@derive(std.Json) pub struct StashItem {
+    id: i32
+    kind: i32 // 1 file path, 2 folder, 3 text snippet, 4 image file path
+    name: str
+    path_or_text: str
+    added_min: i32 // absolute minute stamp (owner picks the epoch)
+    pinned: bool
+}
+
+@derive(std.Json) pub struct Stash {
+    next_id: i32
+    items: Vec<StashItem> // oldest first, newest last
+}
+
+pub fn stash_new() -> Stash {
+    Stash { next_id: 1, items: Vec.new() }
+}
+
+pub fn clamp_kind(kind: i32) -> i32 {
+    if kind >= KIND_FILE && kind <= KIND_IMAGE { kind } else { KIND_TEXT }
+}
+
+pub fn stash_count(s: Stash) -> i32 {
+    s.items.len().to_i32()
+}
+
+pub fn stash_pinned_count(s: Stash) -> i32 {
+    let n: i32 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].pinned { n += 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn find_index(s: Stash, id: i32) -> i64 {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn stash_get(s: Stash, id: i32) -> Option<StashItem> {
+    let idx = find_index(s, id)
+    if idx < 0 { return Option.None }
+    let i = idx.to_u64()
+    if i >= s.items.len() { return Option.None }
+    Option.Some(s.items[i].clone())
+}
+
+pub fn stash_is_pinned(s: Stash, id: i32) -> bool {
+    let idx = find_index(s, id)
+    if idx < 0 { return false }
+    s.items[idx.to_u64()].pinned
+}
+
+// ---- string helpers ----
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if std.text.len(a) != std.text.len(b) { return false }
+    let n = std.text.len(a)
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if std.text.len(a) != std.text.len(b) { return false }
+    let n = std.text.len(a)
+    let i: u64 = 0
+    while i < n {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_image_ext(ext: str) -> bool {
+    eq_ci(ext, "png") || eq_ci(ext, "jpg") || eq_ci(ext, "jpeg") || eq_ci(ext, "gif")
+        || eq_ci(ext, "webp") || eq_ci(ext, "bmp")
+}
+
+priv fn basename_of(path: str) -> str {
+    let n = std.text.len(path)
+    if n == 0 { return "".clone() }
+    let cut: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+            seen = true
+        }
+        i += 1
+    }
+    if !seen { return path.clone() }
+    if cut >= n { return "".clone() }
+    path[cut..n].clone()
+}
+
+// Drops trailing "/" or "\" but keeps a drive root such as "C:\".
+priv fn strip_trailing_seps(path: str) -> str {
+    let n = std.text.len(path)
+    let end = n
+    while end > 1 {
+        let b = path.byte(end - 1)
+        if b == 47 || b == 92 {
+            if end == 3 && path.byte(end - 2) == 58 { break }
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == n { path.clone() } else { path[0..end].clone() }
+}
+
+// ---- classification ----
+
+// Heuristic kind for a dragged path or pasted text:
+//   - a path with a separator and a non-empty extension is a file (1), or an image (4) for
+//     .png/.jpg/.jpeg/.gif/.webp/.bmp (case-insensitive); a dotfile like ".gitignore" counts;
+//   - a path with a separator and no extension (or a trailing separator) is a folder (2);
+//   - anything without a separator is a text snippet (3).
+pub fn stash_kind_of_path(path: str) -> i32 {
+    let t = std.text.trim(path)
+    let n = std.text.len(t)
+    if n == 0 { return KIND_TEXT }
+    let last_sep: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == 92 || b == 47 { last_sep = i.to_i64() }
+        i += 1
+    }
+    if last_sep < 0 { return KIND_TEXT }
+    let start = last_sep.to_u64() + 1
+    if start >= n { return KIND_FOLDER }
+    let last_dot: i64 = -1
+    let j = start
+    while j < n {
+        if t.byte(j) == 46 { last_dot = j.to_i64() }
+        j += 1
+    }
+    if last_dot < 0 { return KIND_FOLDER }
+    let dot_u = last_dot.to_u64()
+    if dot_u + 1 >= n { return KIND_FOLDER }
+    let ext = t[dot_u + 1..n]
+    if is_image_ext(ext) { KIND_IMAGE } else { KIND_FILE }
+}
+
+// Display name derived from a payload: basename for paths, first line (<= NAME_MAX code
+// points, "…" when cut) for snippets, "文本片段" when a snippet is blank.
+pub fn stash_name_for(kind: i32, payload: str) -> str {
+    let k = clamp_kind(kind)
+    let t = std.text.trim(payload)
+    if k != KIND_TEXT {
+        let p = strip_trailing_seps(t)
+        let b = basename_of(p)
+        if std.text.len(b) > 0 { return b }
+        if std.text.len(p) > 0 { return p.clone() }
+        return "未命名".clone()
+    }
+    let b = std.text.Builder.new()
+    let n: i32 = 0
+    let total: i32 = 0
+    let stop = false
+    for ch in std.text.chars(t) {
+        if !stop {
+            let c = ch.to_i32()
+            if c == 10 || c == 13 {
+                stop = true
+            } else {
+                total += 1
+                if n < NAME_MAX {
+                    if c == 9 { b.push_scalar(32) } else { b.push_scalar(ch) }
+                    n += 1
+                }
+            }
+        }
+    }
+    let line = b.finish()
+    if std.text.len(line) == 0 { return "文本片段".clone() }
+    if total > NAME_MAX { "${line}…" } else { line }
+}
+
+// ---- mutations ----
+
+// Adds (kind, payload) refreshed at the newest position; an existing entry with the same
+// kind and payload is refreshed (newer name/time, pin kept) instead of duplicated. Returns
+// the item id, or 0 when the payload is blank or the shelf is full of pinned entries.
+pub fn stash_add(mut s: Stash, kind: i32, name: str, payload: str, now_min: i32) -> i32 {
+    let k = clamp_kind(kind)
+    let p = std.text.trim(payload)
+    if std.text.len(p) == 0 { return 0 }
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].kind == k && str_eq(s.items[i].path_or_text, p) {
+            let old = s.items[i].clone()
+            let nm = std.text.trim(name)
+            let kept_name = if std.text.len(nm) > 0 { nm.clone() } else { old.name.clone() }
+            let refreshed = StashItem {
+                id: old.id,
+                kind: k,
+                name: kept_name,
+                path_or_text: old.path_or_text.clone(),
+                added_min: now_min,
+                pinned: old.pinned,
+            }
+            let _ = s.items.try_remove(i)
+            s.items.push(refreshed)
+            return old.id
+        }
+        i += 1
+    }
+    if s.items.len().to_i32() >= MAX_STASH {
+        // Evict the oldest unpinned entry; an all-pinned shelf refuses the new item.
+        let victim: i64 = -1
+        let j: u64 = 0
+        while j < s.items.len() {
+            if !s.items[j].pinned {
+                victim = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if victim < 0 { return 0 }
+        let _ = s.items.try_remove(victim.to_u64())
+    }
+    let id = if s.next_id < 1 { 1 } else { s.next_id }
+    s.next_id = id + 1
+    let nm = std.text.trim(name)
+    let nm_fixed = if std.text.len(nm) > 0 { nm.clone() } else { stash_name_for(k, p) }
+    s.items.push(StashItem {
+        id: id,
+        kind: k,
+        name: nm_fixed,
+        path_or_text: p.clone(),
+        added_min: now_min,
+        pinned: false,
+    })
+    id
+}
+
+pub fn stash_remove(mut s: Stash, id: i32) -> bool {
+    let idx = find_index(s, id)
+    if idx < 0 { return false }
+    let _ = s.items.try_remove(idx.to_u64())
+    true
+}
+
+// Flips the pinned flag. Returns true when the item was found and toggled (read the new
+// state with stash_is_pinned / stash_get).
+pub fn stash_toggle_pin(mut s: Stash, id: i32) -> bool {
+    let idx = find_index(s, id)
+    if idx < 0 { return false }
+    let i = idx.to_u64()
+    let old = s.items[i].clone()
+    s.items[i] = StashItem {
+        id: old.id,
+        kind: old.kind,
+        name: old.name.clone(),
+        path_or_text: old.path_or_text.clone(),
+        added_min: old.added_min,
+        pinned: !old.pinned,
+    }
+    true
+}
+
+pub fn stash_clear_unpinned(mut s: Stash) {
+    let i = s.items.len()
+    while i > 0 {
+        i -= 1
+        if !s.items[i].pinned {
+            let _ = s.items.try_remove(i)
+        }
+    }
+}
+
+// Display order: pinned entries first, then the rest, newest first in each block.
+pub fn stash_order(s: Stash) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let pass: i32 = 0
+    while pass < 2 {
+        let want_pin = pass == 0
+        let i = s.items.len()
+        while i > 0 {
+            i -= 1
+            if s.items[i].pinned == want_pin {
+                out.push(s.items[i].id)
+            }
+        }
+        pass += 1
+    }
+    out
+}
+
+// ---- drag payload (C-09 / X-05) ----
+
+// File kinds (1/2/4) yield the path for CF_HDROP / OLE drag; snippets yield their text.
+pub fn drag_payload(item: StashItem) -> str {
+    item.path_or_text.clone()
+}
+
+pub fn drag_is_file(item: StashItem) -> bool {
+    item.kind == KIND_FILE || item.kind == KIND_FOLDER || item.kind == KIND_IMAGE
+}
+
+pub fn kind_label(kind: i32) -> str {
+    if kind == KIND_FILE { "文件" }
+    else if kind == KIND_FOLDER { "文件夹" }
+    else if kind == KIND_IMAGE { "图片" }
+    else { "文本" }
+}
+
+// ---- JSON persistence ----
+
+pub fn to_json(s: Stash) -> str {
+    std.json.encode(s)
+}
+
+priv fn id_taken(items: Vec<StashItem>, id: i32) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn dup_index(items: Vec<StashItem>, kind: i32, payload: str) -> i64 {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].kind == kind && str_eq(items[i].path_or_text, payload) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+// Repairs a decoded Stash: clamps kinds, trims payloads, drops blank payloads, non-positive
+// or duplicate ids, blanks names become derived names, duplicates keep the newer entry, and
+// the list is capped at MAX_STASH (oldest unpinned dropped first, then oldest).
+pub fn stash_sanitize(s: Stash) -> Stash {
+    let out: Vec<StashItem> = Vec.new()
+    let max_id: i32 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        let raw = s.items[i].clone()
+        let k = clamp_kind(raw.kind)
+        let p = std.text.trim(raw.path_or_text)
+        let ok = raw.id > 0 && std.text.len(p) > 0 && !id_taken(out, raw.id)
+        if ok {
+            let di = dup_index(out, k, p)
+            let keep = true
+            if di >= 0 {
+                let d = di.to_u64()
+                if raw.added_min >= out[d].added_min {
+                    let _ = out.try_remove(d)
+                } else {
+                    keep = false
+                }
+            }
+            if keep {
+                let nm = std.text.trim(raw.name)
+                let name_fixed = if std.text.len(nm) > 0 { nm.clone() } else { stash_name_for(k, p) }
+                out.push(StashItem {
+                    id: raw.id,
+                    kind: k,
+                    name: name_fixed,
+                    path_or_text: p.clone(),
+                    added_min: raw.added_min,
+                    pinned: raw.pinned,
+                })
+                if raw.id > max_id { max_id = raw.id }
+            }
+        }
+        i += 1
+    }
+    while out.len() > MAX_STASH.to_u64() {
+        let victim: i64 = -1
+        let j: u64 = 0
+        while j < out.len() {
+            if !out[j].pinned {
+                victim = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if victim < 0 { victim = 0 }
+        let _ = out.try_remove(victim.to_u64())
+    }
+    let nid = if s.next_id > max_id + 1 { s.next_id } else { max_id + 1 }
+    Stash { next_id: if nid < 1 { 1 } else { nid }, items: out }
+}
+
+// Bad or non-object JSON yields an empty Stash.
+pub fn from_json(t: str) -> Stash {
+    let tt = std.text.trim(t)
+    if !std.text.starts_with(tt, "{") || !std.text.ends_with(tt, "}") { return stash_new() }
+    let decoded = std.json.decode<Stash>(tt) catch { std.json.Bad { .. } => { return stash_new() } }
+    stash_sanitize(decoded)
+}
+
+// ---- tests ----
+
+test "stash add dedupes by kind and payload and keeps ids increasing" {
+    let s = stash_new()
+    assert stash_count(s) == 0 && s.next_id == 1
+    assert stash_add(mut s, KIND_FILE, "", "C:\\Users\\张三\\报告.docx", 100) == 1
+    assert stash_add(mut s, KIND_TEXT, "", "hello", 101) == 2
+    assert stash_add(mut s, KIND_FOLDER, "", "C:\\Users\\张三\\文档", 102) == 3
+    assert stash_add(mut s, KIND_IMAGE, "", "D:\\图库\\风景.PNG", 103) == 4
+    assert stash_count(s) == 4 && s.next_id == 5
+    // derived names
+    let f = stash_get(s, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    assert f.name == "报告.docx" && f.kind == KIND_FILE
+    // same kind + payload refreshes at newest without duplicating
+    assert stash_add(mut s, KIND_FILE, "新名字", "C:\\Users\\张三\\报告.docx", 200) == 1
+    assert stash_count(s) == 4 && s.next_id == 5
+    let f2 = stash_get(s, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    assert f2.added_min == 200 && f2.name == "新名字"
+    let ord = stash_order(s)
+    assert ord.len().to_i32() == 4 && ord[0] == 1
+    // same payload under another kind stays a separate entry
+    assert stash_add(mut s, KIND_TEXT, "", "C:\\Users\\张三\\报告.docx", 201) == 5
+    assert stash_count(s) == 5
+    // blank payloads are rejected and do not consume ids
+    assert stash_add(mut s, KIND_TEXT, "", "   ", 202) == 0
+    assert stash_add(mut s, KIND_FILE, "", "", 203) == 0
+    assert stash_count(s) == 5 && s.next_id == 6
+}
+
+test "stash pin orders above newest and remove clear keep other entries" {
+    let s = stash_new()
+    let a = stash_add(mut s, KIND_FILE, "", "C:\\a.txt", 10)
+    let b = stash_add(mut s, KIND_TEXT, "", "beta", 20)
+    let c = stash_add(mut s, KIND_IMAGE, "", "C:\\c.png", 30)
+    assert stash_order(s)[0] == c && stash_order(s)[2] == a
+    // pin the oldest: it floats above everything; pin block is newest-first
+    assert stash_toggle_pin(mut s, a) == true
+    assert stash_is_pinned(s, a)
+    let o1 = stash_order(s)
+    assert o1[0] == a && o1[1] == c && o1[2] == b
+    // pin the newest too: newest of the pinned block leads
+    assert stash_toggle_pin(mut s, b) == true
+    let o2 = stash_order(s)
+    assert o2[0] == b && o2[1] == a && o2[2] == c
+    assert stash_pinned_count(s) == 2
+    // unknown ids are ignored
+    assert stash_toggle_pin(mut s, 999) == false
+    assert stash_remove(mut s, 999) == false
+    // unpin a: back below the pinned block
+    assert stash_toggle_pin(mut s, a) == true
+    let o3 = stash_order(s)
+    assert o3[0] == b && o3[1] == c && o3[2] == a
+    // clear unpinned keeps only pinned
+    stash_clear_unpinned(mut s)
+    assert stash_count(s) == 1 && stash_get(s, b) is .Some(_)
+    assert stash_get(s, a) is .None
+    // remove
+    assert stash_remove(mut s, b) == true
+    assert stash_count(s) == 0 && stash_order(s).len() == 0
+}
+
+test "stash evicts the oldest unpinned at the cap and refuses an all-pinned shelf" {
+    let s = stash_new()
+    let i: i32 = 0
+    while i < MAX_STASH {
+        assert stash_add(mut s, KIND_TEXT, "", "item-${i}", i) > 0
+        i += 1
+    }
+    assert stash_count(s) == MAX_STASH
+    // pin item 1 (oldest) so the next add evicts item 2, not item 1
+    assert stash_toggle_pin(mut s, 1) == true
+    let nid = stash_add(mut s, KIND_TEXT, "", "overflow", 999)
+    assert nid == MAX_STASH + 1
+    assert stash_count(s) == MAX_STASH
+    assert stash_get(s, 1) is .Some(_)
+    assert stash_get(s, 2) is .None
+    assert stash_get(s, nid) is .Some(_)
+    // dedupe at the cap does not evict anything
+    let before = stash_count(s)
+    assert stash_add(mut s, KIND_TEXT, "", "overflow", 1000) == nid
+    assert stash_count(s) == before
+    // pin everything: adding a brand new item is refused (nothing evictable)
+    let k: i32 = 1
+    while k <= nid {
+        if !stash_is_pinned(s, k) { let _ = stash_toggle_pin(mut s, k) }
+        k += 1
+    }
+    assert stash_pinned_count(s) == MAX_STASH
+    assert stash_add(mut s, KIND_TEXT, "", "new-while-full", 1001) == 0
+    assert stash_count(s) == MAX_STASH
+}
+
+test "stash classifies windows paths with CJK spaces and images" {
+    // files
+    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档\\报告.docx") == KIND_FILE
+    assert stash_kind_of_path("C:/Program Files/App/data.json") == KIND_FILE
+    assert stash_kind_of_path("C:\\Users\\张三\\a.b.c") == KIND_FILE
+    assert stash_kind_of_path("C:\\Users\\张三\\.gitignore") == KIND_FILE
+    // images (case-insensitive)
+    assert stash_kind_of_path("D:\\图库\\风景 2026\\海边.PNG") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.jpg") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.jpeg") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.gif") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.webp") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.BMP") == KIND_IMAGE
+    assert stash_kind_of_path("C:\\pics\\a.svg") == KIND_FILE
+    // folders: no extension after the last separator, trailing separator, root, dot in dir only
+    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档") == KIND_FOLDER
+    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档\\") == KIND_FOLDER
+    assert stash_kind_of_path("C:\\") == KIND_FOLDER
+    assert stash_kind_of_path("D:/相册/2026.12.29/合影") == KIND_FOLDER
+    assert stash_kind_of_path("C:\\dir.v2\\folder") == KIND_FOLDER
+    // text: no separator (short, multi-line, very long) or blank
+    assert stash_kind_of_path("hello") == KIND_TEXT
+    assert stash_kind_of_path("第一行\n第二行") == KIND_TEXT
+    assert stash_kind_of_path("   ") == KIND_TEXT
+    assert stash_kind_of_path("") == KIND_TEXT
+    let long = ""
+    let i: i32 = 0
+    while i < 90 {
+        long.push("x")
+        i += 1
+    }
+    assert stash_kind_of_path(long) == KIND_TEXT
+}
+
+test "stash name derivation and drag payload" {
+    assert stash_name_for(KIND_FILE, "C:\\Users\\张三\\我的 文档\\报告.docx") == "报告.docx"
+    assert stash_name_for(KIND_FOLDER, "C:\\Users\\张三\\我的 文档\\") == "我的 文档"
+    assert stash_name_for(KIND_FOLDER, "C:\\") == "C:\\"
+    assert stash_name_for(KIND_IMAGE, "D:/图库/海边.PNG") == "海边.PNG"
+    assert stash_name_for(KIND_TEXT, "  第一行内容\n第二行") == "第一行内容"
+    assert stash_name_for(KIND_TEXT, "  \n\t ") == "文本片段"
+    let long = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"
+    let nm = stash_name_for(KIND_TEXT, long)
+    assert std.text.contains(nm, "…")
+    assert nm == "一二三四五六七八九十一二三四五六七八九十一二三四五六七八…"
+    // drag payload: path for files/folders/images, text for snippets
+    let file = StashItem { id: 1, kind: KIND_FILE, name: "a.txt", path_or_text: "C:\\Users\\张三\\a.txt", added_min: 5, pinned: false }
+    let snip = StashItem { id: 2, kind: KIND_TEXT, name: "hi", path_or_text: "你好 \"世界\"", added_min: 6, pinned: false }
+    assert drag_payload(file) == "C:\\Users\\张三\\a.txt"
+    assert drag_payload(snip) == "你好 \"世界\""
+    assert drag_is_file(file) == true && drag_is_file(snip) == false
+    let folder = StashItem { id: 3, kind: KIND_FOLDER, name: "d", path_or_text: "C:\\d", added_min: 7, pinned: false }
+    let img = StashItem { id: 4, kind: KIND_IMAGE, name: "p.png", path_or_text: "C:\\p.png", added_min: 8, pinned: false }
+    assert drag_is_file(folder) && drag_is_file(img)
+    assert kind_label(KIND_FILE) == "文件" && kind_label(KIND_FOLDER) == "文件夹"
+    assert kind_label(KIND_IMAGE) == "图片" && kind_label(KIND_TEXT) == "文本"
+}
+
+test "stash json round-trips CJK quotes backslashes and newlines" {
+    let s = stash_new()
+    let p1 = "C:\\Users\\张三\\我的 文档\\\"年度\"报告.docx"
+    let p2 = "第一行 \"引号\"\n第二行 \\ 反斜杠"
+    assert stash_add(mut s, KIND_FILE, "", p1, 120) == 1
+    assert stash_add(mut s, KIND_TEXT, "备注 \"A\"", p2, 121) == 2
+    assert stash_add(mut s, KIND_IMAGE, "", "D:\\图库\\海边.PNG", 122) == 3
+    assert stash_toggle_pin(mut s, 1) == true
+    let json = to_json(s)
+    let back = from_json(json)
+    assert stash_count(back) == 3 && back.next_id == 4
+    let b1 = stash_get(back, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    let b2 = stash_get(back, 2) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    let b3 = stash_get(back, 3) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    assert b1.path_or_text == p1 && b1.kind == KIND_FILE && b1.pinned == true && b1.added_min == 120
+    assert b2.name == "备注 \"A\"" && b2.path_or_text == p2 && b2.kind == KIND_TEXT && b2.pinned == false
+    assert b3.path_or_text == "D:\\图库\\海边.PNG" && b3.kind == KIND_IMAGE && b3.name == "海边.PNG"
+    // order survives: pinned first, then newest first
+    let o = stash_order(back)
+    assert o[0] == 1 && o[1] == 3 && o[2] == 2
+    // re-encoding the decoded shelf is stable
+    let again = from_json(to_json(back))
+    assert stash_count(again) == 3 && again.next_id == 4
+    assert (stash_get(again, 2) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }).path_or_text == p2
+}
+
+test "stash from_json rejects junk and sanitize repairs hand-edited data" {
+    assert from_json("").next_id == 1 && stash_count(from_json("")) == 0
+    assert stash_count(from_json("not json")) == 0
+    assert stash_count(from_json("[1,2,3]")) == 0
+    assert stash_count(from_json("{\"bogus\":1}")) == 0
+    assert stash_count(from_json("{\"next_id\":1,\"items\":[")) == 0
+    // hand-built invalid entries: bad kind, blank payload, non-positive id, duplicate id,
+    // duplicate payload (the newer one wins), blank name (derived), stale next_id
+    let items: Vec<StashItem> = Vec.new()
+    items.push(StashItem { id: 1, kind: 99, name: "", path_or_text: "  C:\\Users\\张三\\a.txt  ", added_min: 10, pinned: true })
+    items.push(StashItem { id: 2, kind: KIND_TEXT, name: "x", path_or_text: "   ", added_min: 11, pinned: false })
+    items.push(StashItem { id: 0, kind: KIND_TEXT, name: "zero", path_or_text: "zero-id", added_min: 12, pinned: false })
+    items.push(StashItem { id: 3, kind: KIND_TEXT, name: "short", path_or_text: "same", added_min: 13, pinned: false })
+    items.push(StashItem { id: 4, kind: KIND_TEXT, name: "long", path_or_text: "same", added_min: 14, pinned: false })
+    let dirty = Stash { next_id: 2, items: items }
+    let clean = stash_sanitize(dirty)
+    assert stash_count(clean) == 2
+    assert clean.next_id == 5
+    let c1 = stash_get(clean, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    // kind 99 clamps to TEXT, so the blank name is derived from the snippet's first line
+    assert c1.kind == KIND_TEXT && c1.path_or_text == "C:\\Users\\张三\\a.txt" && c1.name == "C:\\Users\\张三\\a.txt" && c1.pinned == true
+    // duplicate payload: the newer entry (id 4, added_min 14) is kept
+    assert stash_get(clean, 3) is .None
+    let c4 = stash_get(clean, 4) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
+    assert c4.name == "long" && c4.path_or_text == "same" && c4.added_min == 14
+    // and the sanitized shelf still round-trips
+    let again = from_json(to_json(clean))
+    assert stash_count(again) == 2 && again.next_id == 5
+}
