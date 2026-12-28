@@ -1,0 +1,949 @@
+namespace tidebar.ai_accounts
+
+// PRD-ID: F-01 (multi-account remainder)
+// Pure multi-source / multi-account merge model for the AI plan-usage island. No I/O, no
+// extern service, no clocks: the host hands in already-read raw source text plus each
+// source's stamp and this module parses through tidebar.ai_usage, deduplicates sources per
+// account and produces deterministic display rows.
+//
+// AccountUsage numeric semantics (verified in src/ai_usage.blood):
+//   * window_5h_pct / window_week_pct are USED percent 0..100 (not remaining).
+//   * reset_5h_min / reset_week_min are minutes until reset, -1 = unknown.
+//   * valid: parser found usable data.
+// AcctEntry below mirrors those directly: used_5h / used_week are USED percent (same as
+// AccountUsage.window_5h_pct/window_week_pct), reset_5h/reset_week are minutes until reset
+// (-1 unknown), so panel_ai's existing usage_line/reset_line semantics stay unchanged.
+//
+// Merge rules (documented + tested):
+//   * Parse every SourceBlob with tidebar.ai_usage; failed/empty/invalid sources are skipped
+//     (never show fake rows).
+//   * Key: provider id alone when account_hint is blank after trim; otherwise
+//     "<provider>:<ascii-lower(trim(hint))>". Same provider + different hints => separate
+//     rows; same provider + empty hint across sources (e.g. Claude statusline + Claude file)
+//     => merged into the one default account.
+//   * Effective stamp: stamp_sec == 0 means "now" (now_sec); otherwise stamp_sec as given.
+//   * Same key: the source with the LARGEST effective stamp wins; equal stamps keep the
+//     first source in input order (its data/label/source_kind stay). Missing windows
+//     (has_5h = used>0 || reset>=0, has_week likewise) are filled from older/other sources
+//     for the same key that do have them, without overriding the winner's present windows.
+//   * Stale legacy sources: a source with stamp_sec > 0 that trails the newest other parsed
+//     source by more than max_age_sec (default 86400 s) is dropped before merging. A single
+//     source with no other parsed source is never considered stale; stamp_sec == 0 is fresh;
+//     max_age_sec < 0 disables the check.
+//   * Label: provider_label(provider) when hint is blank, else "<provider_label> · <trim(hint)>"
+//     (hint keeps the winning source's original case).
+//   * Output sorted by source_kind ascending, then label lexicographically (byte order), then
+//     key_str for a fully deterministic tie-break.
+
+// Source kinds: map to tidebar.ai_usage providers in provider_for_source.
+pub const SRC_CLAUDE_STATUSLINE: i32 = 1
+pub const SRC_CLAUDE_FILE: i32 = 2
+pub const SRC_CODEX: i32 = 3
+pub const SRC_T3: i32 = 4
+
+// Default legacy-source cutoff (one day).
+pub const DEFAULT_MAX_AGE_SEC: i64 = 86400
+
+// Raw source fragment supplied by the host (no disk access here).
+pub struct SourceBlob {
+    source_kind: i32
+    account_hint: str
+    raw: str
+    stamp_sec: i64
+}
+
+// One merged account row. Numeric fields mirror AccountUsage (USED percent, reset minutes).
+pub struct AcctEntry {
+    key_str: str
+    label: str
+    source_kind: i32
+    provider: i32
+    used_5h: i32       // USED percent 0..100 (AccountUsage.window_5h_pct)
+    used_week: i32     // USED percent 0..100 (AccountUsage.window_week_pct)
+    reset_5h: i32      // minutes until reset, -1 unknown (AccountUsage.reset_5h_min)
+    reset_week: i32    // minutes until reset, -1 unknown (AccountUsage.reset_week_min)
+}
+
+// Internal parsed source fragment.
+struct Parsed {
+    source_kind: i32
+    provider: i32
+    hint: str
+    key_str: str
+    raw_stamp: i64
+    stamp: i64
+    used_5h: i32
+    used_week: i32
+    reset_5h: i32
+    reset_week: i32
+    has_5h: bool
+    has_week: bool
+}
+
+// Internal per-key merge slot.
+struct Slot {
+    key_str: str
+    label: str
+    hint: str
+    provider: i32
+    source_kind: i32
+    stamp: i64
+    used_5h: i32
+    used_week: i32
+    reset_5h: i32
+    reset_week: i32
+    has_5h: bool
+    has_week: bool
+}
+
+// ---------- string helpers ----------
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn dup(s: str) -> str {
+    let n = std.text.len(s)
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn trim_dup(s: str) -> str {
+    dup(std.text.trim(s))
+}
+
+// ASCII lowercase, preserving all non-ASCII UTF-8 bytes (CJK hints stay intact).
+fn lower_ascii(s: str) -> str {
+    let n = std.text.len(s)
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(fold_byte(std.text.byte(s, i)))
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ---------- classification / labels ----------
+
+// Provider id for a source kind, -1 for an unknown kind.
+pub fn provider_for_source(source_kind: i32) -> i32 {
+    if source_kind == SRC_CLAUDE_STATUSLINE || source_kind == SRC_CLAUDE_FILE {
+        return tidebar.ai_usage.PROVIDER_CLAUDE
+    }
+    if source_kind == SRC_CODEX { return tidebar.ai_usage.PROVIDER_CODEX }
+    if source_kind == SRC_T3 { return tidebar.ai_usage.PROVIDER_T3 }
+    -1
+}
+
+// Account merge key: "<provider>" for a blank hint, else "<provider>:<lower(hint)>".
+pub fn key_of(provider: i32, account_hint: str) -> str {
+    let h = trim_dup(account_hint)
+    if std.text.len(h) == 0 { return "${provider}" }
+    "${provider}:${lower_ascii(h)}"
+}
+
+// Display label: provider label alone for a blank hint, else "<provider_label> · <hint>".
+pub fn label_of(provider: i32, account_hint: str) -> str {
+    let h = trim_dup(account_hint)
+    let pl = tidebar.ai_usage.provider_label(provider)
+    if std.text.len(h) == 0 { return pl }
+    "${pl} · ${h}"
+}
+
+// Default source kind for a provider when the host reads that provider's fixed candidate
+// files or a custom account path (Claude accepts statusline/stat/transcript via
+// parse_for_provider, Codex/T3 use their own parsers).
+pub fn source_kind_for_provider(provider: i32) -> i32 {
+    if provider == tidebar.ai_usage.PROVIDER_CLAUDE { return SRC_CLAUDE_FILE }
+    if provider == tidebar.ai_usage.PROVIDER_CODEX { return SRC_CODEX }
+    if provider == tidebar.ai_usage.PROVIDER_T3 { return SRC_T3 }
+    0
+}
+
+// One entry of the optional user config %APPDATA%\Tidebar\ai-accounts.json:
+//   [{"provider": 0, "label": "work", "path": "C:\\Users\\me\\.claude\\work-usage.json"}, ...]
+// provider: 0 Claude Code, 1 Codex, 2 T3 Code; label becomes account_hint; path is a raw
+// usage file read by the host (this module never touches the filesystem).
+@derive(std.Json) pub struct AccountSourceCfg {
+    provider: i32
+    label: str
+    path: str
+}
+
+@derive(std.Json) struct AccountSourceCfgFile {
+    accounts: Vec<AccountSourceCfg>
+}
+
+// Parses the custom-account config text. Accepts either a JSON array of AccountSourceCfg or
+// an object {"accounts":[...]}; junk/empty text returns an empty list (never traps).
+// Entries with unknown provider or blank path are dropped.
+pub fn decode_accounts_config(text: str) -> Vec<AccountSourceCfg> {
+    let out: Vec<AccountSourceCfg> = Vec.new()
+    let t = std.text.trim(text)
+    if std.text.len(t) == 0 { return out }
+    let raw: Vec<AccountSourceCfg> = Vec.new()
+    if std.text.starts_with(t, "[") {
+        raw = std.json.decode<Vec<AccountSourceCfg>>(t) catch {
+            std.json.Bad { .. } => { return out }
+        }
+    } else if std.text.starts_with(t, "{") {
+        let wrapped = std.json.decode<AccountSourceCfgFile>(t) catch {
+            std.json.Bad { .. } => { return out }
+        }
+        raw = wrapped.accounts
+    } else {
+        return out
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        let p = std.text.trim(c.path)
+        if source_kind_for_provider(c.provider) != 0 && std.text.len(p) > 0 {
+            out.push(AccountSourceCfg {
+                provider: c.provider,
+                label: c.label.clone(),
+                path: p,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- parsing ----------
+
+// Parses one source blob using the matching tidebar.ai_usage parser. Unknown source kinds,
+// blank raw text and parser failures return None. Claude statusline is strict to
+// parse_claude_statusline; Claude file accepts either shape via parse_for_provider
+// (statusline first, transcript JSONL fallback).
+pub fn parse_blob(blob: SourceBlob, now_sec: i64) -> Option<tidebar.ai_usage.AccountUsage> {
+    let kind = blob.source_kind
+    let raw = blob.raw
+    let parsed: Option<tidebar.ai_usage.AccountUsage> = if kind == SRC_CLAUDE_STATUSLINE {
+        tidebar.ai_usage.parse_claude_statusline(raw, now_sec)
+    } else if kind == SRC_CLAUDE_FILE {
+        tidebar.ai_usage.parse_for_provider(tidebar.ai_usage.PROVIDER_CLAUDE, raw, now_sec)
+    } else if kind == SRC_CODEX {
+        tidebar.ai_usage.parse_codex_usage(raw, now_sec)
+    } else if kind == SRC_T3 {
+        tidebar.ai_usage.parse_t3_usage(raw, now_sec)
+    } else {
+        Option.None
+    }
+    match parsed {
+        .Some(u) => {
+            if !u.valid { Option.None } else { Option.Some(u) }
+        }
+        .None => Option.None,
+    }
+}
+
+// Window presence heuristic: AccountUsage's pct fields are plain i32 (no Option/0-vs-absent
+// distinction), and a parser can leave a flat reset key populating the other window's reset
+// countdown. A window is therefore treated as present when its USED pct is positive (> 0);
+// absent windows (0 pct) can be back-filled from another source for the same account.
+pub fn has_5h(u: tidebar.ai_usage.AccountUsage) -> bool {
+    u.window_5h_pct > 0
+}
+
+pub fn has_week(u: tidebar.ai_usage.AccountUsage) -> bool {
+    u.window_week_pct > 0
+}
+
+// Effective timestamp: 0 means "now" (now_sec); any other value is used as-is.
+pub fn effective_stamp(stamp_sec: i64, now_sec: i64) -> i64 {
+    if stamp_sec == 0 { now_sec } else { stamp_sec }
+}
+
+// ---------- stale legacy-source check ----------
+
+// True when `blob` is a stale legacy cache: it has a real positive stamp, there IS at least
+// one other parsed source (newest_stamp_of_others > 0; 0/negative means "none"), and it
+// trails that newest other source by more than max_age_sec seconds. Only the one blob is
+// killed, never a sole source; stamp_sec == 0 is current freshness; max_age_sec < 0 disables.
+pub fn is_stale_source(blob: SourceBlob, newest_stamp_of_others: i64, now_sec: i64, max_age_sec: i64) -> bool {
+    if max_age_sec < 0 { return false }
+    if blob.stamp_sec <= 0 { return false }
+    if newest_stamp_of_others <= 0 { return false }
+    let newest = effective_stamp(newest_stamp_of_others, now_sec)
+    if blob.stamp_sec >= newest { return false }
+    newest - blob.stamp_sec > max_age_sec
+}
+
+// ---------- merge helpers ----------
+
+fn find_slot(slots: Vec<Slot>, key: str) -> i32 {
+    let i: u64 = 0
+    while i < slots.len() {
+        if slots[i].key_str == key { return i.to_i32() }
+        i += 1
+    }
+    -1
+}
+
+fn slot_before(a: Slot, b: Slot) -> bool {
+    if a.source_kind != b.source_kind { return a.source_kind < b.source_kind }
+    if a.label != b.label { return a.label < b.label }
+    a.key_str < b.key_str
+}
+
+fn parsed_to_entry(s: Slot) -> AcctEntry {
+    AcctEntry {
+        key_str: s.key_str.clone(),
+        label: s.label.clone(),
+        source_kind: s.source_kind,
+        provider: s.provider,
+        used_5h: s.used_5h,
+        used_week: s.used_week,
+        reset_5h: s.reset_5h,
+        reset_week: s.reset_week,
+    }
+}
+
+// Maps a merged row back to AccountUsage for existing panel_ai.draw / ai_remind call sites.
+pub fn to_usage(e: AcctEntry) -> tidebar.ai_usage.AccountUsage {
+    tidebar.ai_usage.AccountUsage {
+        provider: e.provider,
+        label: e.label.clone(),
+        window_5h_pct: e.used_5h,
+        window_week_pct: e.used_week,
+        reset_5h_min: e.reset_5h,
+        reset_week_min: e.reset_week,
+        valid: true,
+    }
+}
+
+// ---------- main collect ----------
+
+// Collects merged account rows with the default 1-day stale cutoff (DEFAULT_MAX_AGE_SEC).
+pub fn collect(blobs: Vec<SourceBlob>, now_sec: i64) -> Vec<AcctEntry> {
+    collect_with(blobs, now_sec, DEFAULT_MAX_AGE_SEC)
+}
+
+// Full collect with configurable stale cutoff (max_age_sec < 0 disables stale filtering).
+pub fn collect_with(blobs: Vec<SourceBlob>, now_sec: i64, max_age_sec: i64) -> Vec<AcctEntry> {
+    // 1. Parse every valid blob (invalid / empty sources are skipped).
+    let parsed: Vec<Parsed> = Vec.new()
+    let bi: u64 = 0
+    while bi < blobs.len() {
+        let kind = blobs[bi].source_kind
+        let hint = trim_dup(blobs[bi].account_hint)
+        let raw_stamp = blobs[bi].stamp_sec
+        let probe = SourceBlob {
+            source_kind: kind,
+            account_hint: hint.clone(),
+            raw: blobs[bi].raw.clone(),
+            stamp_sec: raw_stamp,
+        }
+        let po = parse_blob(probe, now_sec)
+        if po is .Some(u) {
+            let prov = u.provider
+            parsed.push(move Parsed {
+                source_kind: kind,
+                provider: prov,
+                hint: hint.clone(),
+                key_str: key_of(prov, hint),
+                raw_stamp: raw_stamp,
+                stamp: effective_stamp(raw_stamp, now_sec),
+                used_5h: u.window_5h_pct,
+                used_week: u.window_week_pct,
+                reset_5h: u.reset_5h_min,
+                reset_week: u.reset_week_min,
+                has_5h: has_5h(u),
+                has_week: has_week(u),
+            })
+        }
+        bi += 1
+    }
+    if parsed.len() == 0 { return Vec.new<AcctEntry>() }
+
+    // 2. Drop stale legacy sources (unless it is the only parsed source).
+    let active: Vec<Parsed> = Vec.new()
+    let pi: u64 = 0
+    while pi < parsed.len() {
+        let pv = parsed[pi]
+        let newest_others: i64 = 0
+        let pj: u64 = 0
+        while pj < parsed.len() {
+            if pj != pi {
+                let s = parsed[pj].stamp
+                if s > newest_others { newest_others = s }
+            }
+            pj += 1
+        }
+        let probe = SourceBlob {
+            source_kind: pv.source_kind,
+            account_hint: pv.hint.clone(),
+            raw: "",
+            stamp_sec: pv.raw_stamp,
+        }
+        if !is_stale_source(probe, newest_others, now_sec, max_age_sec) {
+            active.push(move Parsed {
+                source_kind: pv.source_kind,
+                provider: pv.provider,
+                hint: pv.hint.clone(),
+                key_str: pv.key_str.clone(),
+                raw_stamp: pv.raw_stamp,
+                stamp: pv.stamp,
+                used_5h: pv.used_5h,
+                used_week: pv.used_week,
+                reset_5h: pv.reset_5h,
+                reset_week: pv.reset_week,
+                has_5h: pv.has_5h,
+                has_week: pv.has_week,
+            })
+        }
+        pi += 1
+    }
+    if active.len() == 0 { return Vec.new<AcctEntry>() }
+
+    // 3. Merge per key: newest effective stamp wins (tie: earlier input), fill missing windows.
+    let slots: Vec<Slot> = Vec.new()
+    let ai: u64 = 0
+    while ai < active.len() {
+        let p = active[ai]
+        let si = find_slot(slots, p.key_str)
+        if si < 0 {
+            slots.push(move Slot {
+                key_str: p.key_str.clone(),
+                label: label_of(p.provider, p.hint),
+                hint: p.hint.clone(),
+                provider: p.provider,
+                source_kind: p.source_kind,
+                stamp: p.stamp,
+                used_5h: p.used_5h,
+                used_week: p.used_week,
+                reset_5h: p.reset_5h,
+                reset_week: p.reset_week,
+                has_5h: p.has_5h,
+                has_week: p.has_week,
+            })
+        } else {
+            let cur = slots[si.to_u64()]
+            if p.stamp > cur.stamp {
+                // Candidate is newer: it becomes the winner; fill its missing windows from cur.
+                let n_has5 = p.has_5h || cur.has_5h
+                let n_hasw = p.has_week || cur.has_week
+                let n_used5 = if p.has_5h { p.used_5h } else if cur.has_5h { cur.used_5h } else { p.used_5h }
+                let n_reset5 = if p.has_5h { p.reset_5h } else if cur.has_5h { cur.reset_5h } else { p.reset_5h }
+                let n_usedw = if p.has_week { p.used_week } else if cur.has_week { cur.used_week } else { p.used_week }
+                let n_resetw = if p.has_week { p.reset_week } else if cur.has_week { cur.reset_week } else { p.reset_week }
+                slots[si.to_u64()] = Slot {
+                    key_str: p.key_str.clone(),
+                    label: label_of(p.provider, p.hint),
+                    hint: p.hint.clone(),
+                    provider: p.provider,
+                    source_kind: p.source_kind,
+                    stamp: p.stamp,
+                    used_5h: n_used5,
+                    used_week: n_usedw,
+                    reset_5h: n_reset5,
+                    reset_week: n_resetw,
+                    has_5h: n_has5,
+                    has_week: n_hasw,
+                }
+            } else {
+                // Winner stays (older or tie); only fill windows the winner lacks.
+                let fill5 = !cur.has_5h && p.has_5h
+                let fillw = !cur.has_week && p.has_week
+                if fill5 || fillw {
+                    slots[si.to_u64()] = Slot {
+                        key_str: cur.key_str.clone(),
+                        label: cur.label.clone(),
+                        hint: cur.hint.clone(),
+                        provider: cur.provider,
+                        source_kind: cur.source_kind,
+                        stamp: cur.stamp,
+                        used_5h: if fill5 { p.used_5h } else { cur.used_5h },
+                        used_week: if fillw { p.used_week } else { cur.used_week },
+                        reset_5h: if fill5 { p.reset_5h } else { cur.reset_5h },
+                        reset_week: if fillw { p.reset_week } else { cur.reset_week },
+                        has_5h: cur.has_5h || p.has_5h,
+                        has_week: cur.has_week || p.has_week,
+                    }
+                }
+            }
+        }
+        ai += 1
+    }
+
+    // 4. Deterministic order: source_kind asc, label asc, key_str asc (selection sort).
+    let out: Vec<AcctEntry> = Vec.new()
+    let used: Vec<bool> = Vec.filled(slots.len(), false)
+    let round: u64 = 0
+    while round < slots.len() {
+        let best: i64 = -1
+        let i: u64 = 0
+        while i < slots.len() {
+            if !used[i] {
+                if best < 0 {
+                    best = i.to_i64()
+                } else if slot_before(slots[i], slots[best.to_u64()]) {
+                    best = i.to_i64()
+                }
+            }
+            i += 1
+        }
+        if best >= 0 {
+            let b = best.to_u64()
+            used[b] = true
+            out.push(parsed_to_entry(slots[b]))
+        }
+        round += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+fn claude_json(used5: i32, usedw: i32, r5_sec: i32, rw_sec: i32) -> str {
+    "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":${used5},\"resets_in_seconds\":${r5_sec}},\"seven_day\":{\"used_percentage\":${usedw},\"resets_in_seconds\":${rw_sec}}}}"
+}
+
+fn claude_only5_json(used5: i32, r5_sec: i32) -> str {
+    "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":${used5},\"resets_in_seconds\":${r5_sec}}}}"
+}
+
+fn codex_json(u5: i32, uw: i32, r5_sec: i32, rw_sec: i32) -> str {
+    "{\"rate_limits\":{\"primary\":{\"used_percent\":${u5},\"resets_in_seconds\":${r5_sec}},\"secondary\":{\"used_percent\":${uw},\"resets_in_seconds\":${rw_sec}}}}"
+}
+
+fn codex_week_only_json(uw: i32, rw_sec: i32) -> str {
+    "{\"rate_limits\":{\"secondary\":{\"used_percent\":${uw},\"resets_in_seconds\":${rw_sec}}}}"
+}
+
+fn t3_json(u5: i32, uw: i32, r5_sec: i32, rw_sec: i32) -> str {
+    "{\"five_hour_used_percentage\":${u5},\"seven_day_used_percentage\":${uw},\"five_hour_resets_in_seconds\":${r5_sec},\"seven_day_resets_in_seconds\":${rw_sec}}"
+}
+
+fn blob(kind: i32, hint: str, raw: str, stamp: i64) -> SourceBlob {
+    SourceBlob {
+        source_kind: kind,
+        account_hint: hint.clone(),
+        raw: raw.clone(),
+        stamp_sec: stamp,
+    }
+}
+
+fn blobs2(move a: SourceBlob, move b: SourceBlob) -> Vec<SourceBlob> {
+    let v: Vec<SourceBlob> = Vec.new()
+    v.push(move a)
+    v.push(move b)
+    v
+}
+
+fn one_entry(blobs: Vec<SourceBlob>, now_sec: i64) -> AcctEntry {
+    let rows = collect(blobs, now_sec)
+    assert rows.len() == 1
+    let r = rows[0]
+    AcctEntry {
+        key_str: r.key_str.clone(),
+        label: r.label.clone(),
+        source_kind: r.source_kind,
+        provider: r.provider,
+        used_5h: r.used_5h,
+        used_week: r.used_week,
+        reset_5h: r.reset_5h,
+        reset_week: r.reset_week,
+    }
+}
+
+test "ai_accounts source kinds map to providers and reject unknown kinds" {
+    assert provider_for_source(SRC_CLAUDE_STATUSLINE) == tidebar.ai_usage.PROVIDER_CLAUDE
+    assert provider_for_source(SRC_CLAUDE_FILE) == tidebar.ai_usage.PROVIDER_CLAUDE
+    assert provider_for_source(SRC_CODEX) == tidebar.ai_usage.PROVIDER_CODEX
+    assert provider_for_source(SRC_T3) == tidebar.ai_usage.PROVIDER_T3
+    assert provider_for_source(0) == -1
+    assert provider_for_source(99) == -1
+    let bad = blob(99, "work", claude_json(10, 20, 3600, 7200), 1000)
+    assert parse_blob(bad, 1000) is .None
+}
+
+test "ai_accounts parse_blob dispatches per source kind" {
+    let now = 1000000
+    let cs = parse_blob(blob(SRC_CLAUDE_STATUSLINE, "", claude_json(23, 41, 3600, 7200), 0), now)
+    assert cs is .Some(u1) && u1.window_5h_pct == 23 && u1.window_week_pct == 41
+    let cf_raw = r#"{"message":{"usage":{"input_tokens":30000,"output_tokens":0}}}"#
+    let cf = parse_blob(blob(SRC_CLAUDE_FILE, "", cf_raw, 0), now)
+    assert cf is .Some(u2) && u2.provider == tidebar.ai_usage.PROVIDER_CLAUDE && u2.window_5h_pct == 2
+    let cx = parse_blob(blob(SRC_CODEX, "", codex_json(42, 7, 3600, 5400), 0), now)
+    assert cx is .Some(u3) && u3.window_5h_pct == 42 && u3.window_week_pct == 7
+    let t3 = parse_blob(blob(SRC_T3, "", t3_json(12, 34, 3600, 7200), 0), now)
+    assert t3 is .Some(u4) && u4.window_5h_pct == 12 && u4.window_week_pct == 34
+    assert parse_blob(blob(SRC_CLAUDE_STATUSLINE, "", "", 0), now) is .None
+    assert parse_blob(blob(SRC_CLAUDE_STATUSLINE, "", "not json", 0), now) is .None
+    assert parse_blob(blob(SRC_CODEX, "", "{}", 0), now) is .None
+}
+
+test "ai_accounts key_of and label_of trim and lowercase hints" {
+    assert key_of(tidebar.ai_usage.PROVIDER_CLAUDE, "") == "0"
+    assert key_of(tidebar.ai_usage.PROVIDER_CLAUDE, "   ") == "0"
+    assert key_of(tidebar.ai_usage.PROVIDER_CLAUDE, " Work ") == "0:work"
+    assert key_of(tidebar.ai_usage.PROVIDER_CODEX, "Personal") == "1:personal"
+    assert key_of(tidebar.ai_usage.PROVIDER_T3, "账户 甲") == "2:账户 甲"
+    assert label_of(tidebar.ai_usage.PROVIDER_CLAUDE, "") == "Claude Code"
+    assert label_of(tidebar.ai_usage.PROVIDER_CLAUDE, " work ") == "Claude Code · work"
+    assert label_of(tidebar.ai_usage.PROVIDER_CODEX, "Work") == "Codex · Work"
+    assert label_of(tidebar.ai_usage.PROVIDER_T3, "   ") == "T3 Code"
+}
+
+test "ai_accounts same provider different hints split into separate accounts" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CLAUDE_STATUSLINE, "work", claude_json(23, 41, 3600, 7200), 900),
+        blob(SRC_CLAUDE_STATUSLINE, "personal", claude_json(5, 12, 1800, 3600), 900))
+    let rows = collect(bl, now)
+    assert rows.len() == 2
+    assert rows[0].label == "Claude Code · personal" && rows[1].label == "Claude Code · work"
+    assert rows[0].key_str == "0:personal" && rows[1].key_str == "0:work"
+    assert rows[0].used_5h == 5 && rows[1].used_5h == 23
+    assert rows[0].provider == 0 && rows[1].provider == 0
+}
+
+test "ai_accounts same hint on different providers stays independent" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CLAUDE_STATUSLINE, "work", claude_json(20, 30, 3600, 7200), 500),
+        blob(SRC_CODEX, "work", codex_json(40, 50, 3600, 5400), 500))
+    let rows = collect(bl, now)
+    assert rows.len() == 2
+    // source_kind 1 (Claude) sorts before 3 (Codex).
+    assert rows[0].label == "Claude Code · work" && rows[0].source_kind == 1
+    assert rows[1].label == "Codex · work" && rows[1].source_kind == 3
+    assert rows[0].key_str == "0:work" && rows[1].key_str == "1:work"
+}
+
+test "ai_accounts blank hint merges sources of the same provider into one row" {
+    let now = 1000000
+    // Claude statusline (kind 1) + Claude file/transcript (kind 2), both default account.
+    let transcript = r#"{"message":{"usage":{"input_tokens":30000,"output_tokens":0}}}"#
+    let bl = blobs2(
+        blob(SRC_CLAUDE_FILE, "", transcript, 500),
+        blob(SRC_CLAUDE_STATUSLINE, "", claude_json(23, 41, 3600, 7200), 800))
+    let row = one_entry(bl, now)
+    assert row.key_str == "0" && row.label == "Claude Code"
+    // Statusline is newer -> wins; used values + resets mapped from it.
+    assert row.source_kind == SRC_CLAUDE_STATUSLINE
+    assert row.used_5h == 23 && row.used_week == 41
+    assert row.reset_5h == 60 && row.reset_week == 120
+}
+
+test "ai_accounts used vs remaining direction mirrors AccountUsage used pct" {
+    let now = 1000000
+    // rows sorted by source_kind: Claude first, Codex second.
+    let rows = collect(blobs2(
+        blob(SRC_CLAUDE_STATUSLINE, "", claude_json(23, 41, 3600, 7200), 100),
+        blob(SRC_CODEX, "", codex_json(1, 2, 60, 60), 100)), now)
+    assert rows.len() == 2
+    // used_5h/used_week are USED percent (23/41), not remaining (77/59).
+    assert rows[0].used_5h == 23 && rows[0].used_week == 41
+    assert rows[0].used_5h != tidebar.ai_usage.remaining_pct(23)
+    assert rows[0].reset_5h == 60 && rows[0].reset_week == 120
+    assert rows[1].used_5h == 1 && rows[1].used_week == 2
+    assert rows[0].key_str == "0"
+    // to_usage round-trips used pct into AccountUsage for panel_ai's usage_line.
+    let u = to_usage(rows[0])
+    assert u.valid && u.provider == 0
+    assert u.window_5h_pct == 23 && u.window_week_pct == 41
+    assert u.reset_5h_min == 60 && u.reset_week_min == 120
+    assert u.label == "Claude Code"
+    assert tidebar.panel_ai.usage_line(u) == "5 小时 23% · 本周 41%"
+    assert tidebar.ai_usage.tightest_remaining(u) == 59
+}
+
+test "ai_accounts newer source wins on same key and carries its source_kind" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CODEX, "work", codex_json(10, 20, 3600, 7200), 100),
+        blob(SRC_CODEX, "work", codex_json(55, 66, 1800, 3600), 200))
+    let row = one_entry(bl, now)
+    assert row.used_5h == 55 && row.used_week == 66
+    assert row.reset_5h == 30 && row.reset_week == 60
+    assert row.source_kind == SRC_CODEX && row.provider == 1
+    assert row.label == "Codex · work" && row.key_str == "1:work"
+}
+
+test "ai_accounts equal stamps keep the first source in input order" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CLAUDE_STATUSLINE, "a", claude_json(10, 20, 3600, 7200), 500),
+        blob(SRC_CLAUDE_STATUSLINE, "a", claude_json(90, 80, 60, 120), 500))
+    let row = one_entry(bl, now)
+    assert row.used_5h == 10 && row.used_week == 20
+    assert row.reset_5h == 60 && row.reset_week == 120
+    assert row.source_kind == SRC_CLAUDE_STATUSLINE
+}
+
+test "ai_accounts newer source missing a window fills it from the older source" {
+    let now = 1000000
+    // Older has both windows (30/40, resets 60/120); newer Codex only reports the week window.
+    let bl = blobs2(
+        blob(SRC_CODEX, "work", codex_json(30, 40, 3600, 7200), 100),
+        blob(SRC_CODEX, "work", codex_week_only_json(55, 5400), 200))
+    let row = one_entry(bl, now)
+    // Newer wins week + source_kind + stamp; missing 5h is back-filled from older.
+    assert row.used_week == 55 && row.reset_week == 90
+    assert row.used_5h == 30 && row.reset_5h == 60
+    assert row.source_kind == SRC_CODEX
+}
+
+test "ai_accounts older source fills a missing window on the tied winner" {
+    let now = 1000000
+    // Same stamp: first (week-only) stays winner; second supplies the missing 5h window.
+    let bl = blobs2(
+        blob(SRC_CODEX, "", codex_week_only_json(55, 5400), 300),
+        blob(SRC_CODEX, "", codex_json(30, 40, 3600, 7200), 300))
+    let row = one_entry(bl, now)
+    assert row.source_kind == SRC_CODEX
+    assert row.used_week == 55 && row.reset_week == 90
+    assert row.used_5h == 30 && row.reset_5h == 60
+}
+
+test "ai_accounts winner present window is not overridden by older source" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CODEX, "", codex_json(30, 40, 3600, 7200), 100),
+        blob(SRC_CODEX, "", codex_week_only_json(55, 5400), 200))
+    let row = one_entry(bl, now)
+    // Newer explicitly has week 55; older week 40 must not override it.
+    assert row.used_week == 55 && row.reset_week == 90
+    assert row.used_5h == 30
+}
+
+test "ai_accounts stamp_sec zero means now for merge freshness" {
+    let now = 1000000
+    // First source has a stale-looking explicit stamp; second has 0 (=now) so it must win.
+    let bl = blobs2(
+        blob(SRC_CODEX, "", codex_json(70, 80, 3600, 7200), 900000),
+        blob(SRC_CODEX, "", codex_json(15, 25, 1800, 3600), 0))
+    let row = one_entry(bl, now)
+    assert row.used_5h == 15 && row.used_week == 25
+    assert row.reset_5h == 30 && row.reset_week == 60
+    assert effective_stamp(0, now) == now
+    assert effective_stamp(123, now) == 123
+}
+
+test "ai_accounts parse failures and empty sources are skipped without fake rows" {
+    let now = 1000000
+    let bl: Vec<SourceBlob> = Vec.new()
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "work", "", 500))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "work", "   ", 500))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "work", "{broken", 500))
+    bl.push(blob(SRC_CODEX, "bad", "{}", 500))
+    bl.push(blob(SRC_T3, "bad", "[]", 500))
+    bl.push(blob(77, "bad", claude_json(10, 20, 3600, 7200), 500))
+    let rows = collect(bl, now)
+    assert rows.len() == 0
+}
+
+test "ai_accounts label includes hint and falls back to provider label" {
+    let now = 1000000
+    let bl: Vec<SourceBlob> = Vec.new()
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "", claude_json(10, 20, 3600, 7200), 500))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "  family  ", claude_json(11, 21, 3600, 7200), 500))
+    bl.push(blob(SRC_CODEX, "Work", codex_json(30, 40, 3600, 7200), 500))
+    let rows = collect(bl, now)
+    assert rows.len() == 3
+    // source_kind 1 rows sorted by label: "Claude Code" < "Claude Code · family"
+    assert rows[0].label == "Claude Code" && rows[0].key_str == "0"
+    assert rows[1].label == "Claude Code · family" && rows[1].key_str == "0:family"
+    assert rows[2].label == "Codex · Work" && rows[2].key_str == "1:work"
+}
+
+test "ai_accounts hints differing only by case share one key and row" {
+    let now = 1000000
+    let bl = blobs2(
+        blob(SRC_CODEX, "Work", codex_json(10, 20, 3600, 7200), 100),
+        blob(SRC_CODEX, "work", codex_json(30, 40, 3600, 7200), 200))
+    let row = one_entry(bl, now)
+    assert row.key_str == "1:work"
+    // Winner is the second (newer) source; its hint casing is used for the label.
+    assert row.label == "Codex · work"
+    assert row.used_5h == 30 && row.used_week == 40
+}
+
+test "ai_accounts output order is source_kind asc then label lexicographic" {
+    let now = 1000000
+    let bl: Vec<SourceBlob> = Vec.new()
+    bl.push(blob(SRC_T3, "zeta", t3_json(10, 20, 3600, 7200), 500))
+    bl.push(blob(SRC_CODEX, "b", codex_json(10, 20, 3600, 7200), 500))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "m", claude_json(10, 20, 3600, 7200), 500))
+    bl.push(blob(SRC_CLAUDE_FILE, "a", r#"{"message":{"usage":{"input_tokens":30000}}}"#, 500))
+    bl.push(blob(SRC_CODEX, "a", codex_json(10, 20, 3600, 7200), 500))
+    let rows = collect(bl, now)
+    assert rows.len() == 5
+    assert rows[0].source_kind == 1 && rows[0].label == "Claude Code · m"
+    assert rows[1].source_kind == 2 && rows[1].label == "Claude Code · a"
+    assert rows[2].source_kind == 3 && rows[2].label == "Codex · a"
+    assert rows[3].source_kind == 3 && rows[3].label == "Codex · b"
+    assert rows[4].source_kind == 4 && rows[4].label == "T3 Code · zeta"
+}
+
+test "ai_accounts empty and whitespace-only hint collapse to the default key" {
+    let rows = collect(blobs2(
+        blob(SRC_CLAUDE_STATUSLINE, "", claude_json(10, 20, 3600, 7200), 500),
+        blob(SRC_CLAUDE_STATUSLINE, "   ", claude_json(10, 20, 3600, 7200), 500)), 1000000)
+    assert rows.len() == 1 && rows[0].key_str == "0" && rows[0].label == "Claude Code"
+}
+
+test "ai_accounts empty input returns an empty list" {
+    let empty: Vec<SourceBlob> = Vec.new()
+    let rows = collect(empty, 1000000)
+    assert rows.len() == 0
+}
+
+test "ai_accounts stale T3 source 2 days behind newest is dropped" {
+    let now = 1000000
+    let old = now - 2 * 86400
+    let bl = blobs2(
+        blob(SRC_T3, "leftover", t3_json(70, 80, 3600, 7200), old),
+        blob(SRC_CLAUDE_STATUSLINE, "work", claude_json(20, 30, 3600, 7200), now - 60))
+    let rows = collect(bl, now)
+    assert rows.len() == 1
+    assert rows[0].label == "Claude Code · work" && rows[0].source_kind == SRC_CLAUDE_STATUSLINE
+}
+
+test "ai_accounts sole stale-looking source is still displayed" {
+    let now = 1000000
+    let old = now - 5 * 86400
+    let bl = blobs2(
+        blob(SRC_T3, "solo", t3_json(44, 88, 3600, 7200), old),
+        blob(SRC_T3, "solo", "", old))  // invalid second source must not count as an other
+    let rows = collect(bl, now)
+    assert rows.len() == 1
+    assert rows[0].label == "T3 Code · solo"
+    assert rows[0].used_5h == 44 && rows[0].used_week == 88
+    assert rows[0].source_kind == SRC_T3
+    assert !is_stale_source(blob(SRC_T3, "", "", old), 0, now, DEFAULT_MAX_AGE_SEC)
+}
+
+test "ai_accounts stale threshold boundary and disabled cutoff" {
+    let now = 1000000
+    let exact = now - 86400
+    let older = now - 86401
+    assert !is_stale_source(blob(SRC_T3, "", "", exact), now, now, 86400)
+    assert is_stale_source(blob(SRC_T3, "", "", older), now, now, 86400)
+    assert !is_stale_source(blob(SRC_T3, "", "", now - 10 * 86400), now, now, -1)
+    // Fresh stamp 0 is never stale; no-other sentinel 0 is never stale.
+    assert !is_stale_source(blob(SRC_T3, "", "", 0), now, now, 86400)
+    assert !is_stale_source(blob(SRC_T3, "", "", older), 0, now, 86400)
+    // Disabled cutoff via collect_with keeps the old account.
+    let bl = blobs2(
+        blob(SRC_T3, "old", t3_json(70, 80, 3600, 7200), now - 3 * 86400),
+        blob(SRC_CLAUDE_STATUSLINE, "new", claude_json(20, 30, 3600, 7200), now))
+    assert collect(bl, now).len() == 1
+    let bl2 = blobs2(
+        blob(SRC_T3, "old", t3_json(70, 80, 3600, 7200), now - 3 * 86400),
+        blob(SRC_CLAUDE_STATUSLINE, "new", claude_json(20, 30, 3600, 7200), now))
+    assert collect_with(bl2, now, -1).len() == 2
+}
+
+test "ai_accounts stale old source cannot fill missing window of same key" {
+    let now = 1000000
+    let old = now - 2 * 86400
+    // Old T3 (same key) has both windows; new T3 only week. Old is stale -> dropped before merge.
+    let bl = blobs2(
+        blob(SRC_T3, "work", t3_json(30, 40, 3600, 7200), old),
+        blob(SRC_T3, "work", "{\"seven_day_used_percentage\":55,\"seven_day_resets_in_seconds\":5400}", now))
+    let row = one_entry(bl, now)
+    assert row.used_week == 55 && row.reset_week == 90
+    assert row.used_5h == 0 && row.reset_5h == -1
+    assert row.source_kind == SRC_T3
+}
+
+test "ai_accounts multiple providers and accounts sort stably" {
+    let now = 1000000
+    let bl: Vec<SourceBlob> = Vec.new()
+    bl.push(blob(SRC_CODEX, "work", codex_json(42, 7, 3600, 5400), now))
+    bl.push(blob(SRC_CODEX, "personal", codex_json(5, 8, 1800, 3600), now))
+    bl.push(blob(SRC_T3, "", t3_json(12, 34, 3600, 7200), now))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "", claude_json(23, 41, 3600, 7200), now))
+    bl.push(blob(SRC_CLAUDE_STATUSLINE, "work", claude_json(65, 75, 300, 600), now))
+    let rows = collect(bl, now)
+    assert rows.len() == 5
+    assert rows[0].label == "Claude Code" && rows[1].label == "Claude Code · work"
+    assert rows[2].label == "Codex · personal" && rows[3].label == "Codex · work"
+    assert rows[4].label == "T3 Code"
+    // Re-run identical input -> identical order/values (deterministic).
+    let bl2: Vec<SourceBlob> = Vec.new()
+    bl2.push(blob(SRC_CODEX, "work", codex_json(42, 7, 3600, 5400), now))
+    bl2.push(blob(SRC_CODEX, "personal", codex_json(5, 8, 1800, 3600), now))
+    bl2.push(blob(SRC_T3, "", t3_json(12, 34, 3600, 7200), now))
+    bl2.push(blob(SRC_CLAUDE_STATUSLINE, "", claude_json(23, 41, 3600, 7200), now))
+    bl2.push(blob(SRC_CLAUDE_STATUSLINE, "work", claude_json(65, 75, 300, 600), now))
+    let rows2 = collect(bl2, now)
+    assert rows2.len() == rows.len()
+    let i: u64 = 0
+    while i < rows.len() {
+        assert rows[i].key_str == rows2[i].key_str
+        assert rows[i].used_5h == rows2[i].used_5h
+        assert rows[i].used_week == rows2[i].used_week
+        i += 1
+    }
+}
+
+test "ai_accounts invalid source must not make sole valid source look stale" {
+    let now = 1000000
+    let old = now - 3 * 86400
+    let bl = blobs2(
+        blob(SRC_T3, "solo", t3_json(11, 22, 3600, 7200), old),
+        blob(SRC_CLAUDE_STATUSLINE, "work", "{bad json", now))
+    let rows = collect(bl, now)
+    assert rows.len() == 1
+    assert rows[0].key_str == "2:solo"
+    assert rows[0].used_5h == 11 && rows[0].used_week == 22
+}
+
+test "ai_accounts has_5h and has_week detect present windows" {
+    let now = 1000000
+    let full = parse_blob(blob(SRC_CLAUDE_STATUSLINE, "", claude_json(10, 20, 3600, 7200), 0), now)
+    assert full is .Some(u1) && has_5h(u1) && has_week(u1)
+    let only5 = parse_blob(blob(SRC_CLAUDE_STATUSLINE, "", claude_only5_json(10, 3600), 0), now)
+    assert only5 is .Some(u2) && has_5h(u2) && !has_week(u2)
+    let onlyw = parse_blob(blob(SRC_CODEX, "", codex_week_only_json(55, 5400), 0), now)
+    assert onlyw is .Some(u3) && !has_5h(u3) && has_week(u3)
+}
+
+test "ai_accounts to_usage keeps fields aligned for legacy callers" {
+    let now = 1000000
+    let row = one_entry(blobs2(
+        blob(SRC_CODEX, "work", codex_json(42, 7, 3600, 5400), now),
+        blob(SRC_CODEX, "work", codex_json(1, 1, 60, 60), now - 10)), now)
+    assert row.used_5h == 42 && row.used_week == 7 && row.reset_5h == 60 && row.reset_week == 90
+    let u = to_usage(row)
+    assert u.provider == tidebar.ai_usage.PROVIDER_CODEX
+    assert u.label == "Codex · work"
+    assert u.window_5h_pct == 42 && u.window_week_pct == 7
+    assert u.reset_5h_min == 60 && u.reset_week_min == 90
+    assert u.valid
+    assert tidebar.panel_ai.usage_line(u) == "5 小时 42% · 本周 7%"
+}
+
+test "ai_accounts source_kind_for_provider maps fixed providers" {
+    assert source_kind_for_provider(tidebar.ai_usage.PROVIDER_CLAUDE) == SRC_CLAUDE_FILE
+    assert source_kind_for_provider(tidebar.ai_usage.PROVIDER_CODEX) == SRC_CODEX
+    assert source_kind_for_provider(tidebar.ai_usage.PROVIDER_T3) == SRC_T3
+    assert source_kind_for_provider(77) == 0
+}
+
+test "ai_accounts decode_accounts_config accepts array or accounts object and drops invalid rows" {
+    let arr = r#"[{"provider":0,"label":"work","path":"C:\\u\\.claude\\work.json"},{"provider":9,"label":"bad","path":"x"},{"provider":1,"label":"personal","path":"  "},{"provider":2,"label":"t3","path":"C:\\t3.json"}]"#
+    let rows = decode_accounts_config(arr)
+    assert rows.len() == 2
+    assert rows[0].provider == 0 && rows[0].label == "work"
+    assert rows[0].path == "C:\\u\\.claude\\work.json"
+    assert rows[1].provider == 2 && rows[1].label == "t3"
+    let obj = r#"{"accounts":[{"provider":1,"label":"c","path":"C:\\c.json"}]}"#
+    let rows2 = decode_accounts_config(obj)
+    assert rows2.len() == 1 && rows2[0].provider == 1 && rows2[0].label == "c"
+    assert decode_accounts_config("").len() == 0
+    assert decode_accounts_config("   ").len() == 0
+    assert decode_accounts_config("not json").len() == 0
+    assert decode_accounts_config("[{bad").len() == 0
+}
