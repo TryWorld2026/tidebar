@@ -1939,6 +1939,9 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpn, MF_STRING, 283, L"计时器 / 番茄钟");
         AppendMenuW(mpn, MF_STRING, 284, L"设置");
         AppendMenuW(mpn, MF_STRING, 285, L"截图");
+        AppendMenuW(mpn, MF_STRING, 287, L"媒体控制");
+        AppendMenuW(mpn, MF_STRING, 288, L"主页 / 待办与便签");
+        AppendMenuW(mpn, MF_STRING, 289, L"AI 用量");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";

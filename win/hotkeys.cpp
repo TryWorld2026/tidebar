@@ -194,8 +194,15 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
     const KBDLLHOOKSTRUCT* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
     if (!k) return CallNextHookEx(nullptr, code, wp, lp);
-    // Ignore synthetic input (our own SendInput paste helpers etc.).
-    if ((k->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0) return CallNextHookEx(nullptr, code, wp, lp);
+    // Ignore synthetic input (our own SendInput paste helpers etc.), except under the
+    // automated-test switch TIDEBAR_TEST_KEYS=1 so verify scripts can drive the hook.
+    static int injected_ok = -1;
+    if (injected_ok < 0) {
+        wchar_t v[8];
+        DWORD n = GetEnvironmentVariableW(L"TIDEBAR_TEST_KEYS", v, 8);
+        injected_ok = (n > 0 && v[0] == L'1') ? 1 : 0;
+    }
+    if (!injected_ok && (k->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0) return CallNextHookEx(nullptr, code, wp, lp);
 
     const int32_t cfg = static_cast<int32_t>(InterlockedCompareExchange(&g_cfg, 0, 0));
     if (cfg == 0) return CallNextHookEx(nullptr, code, wp, lp);

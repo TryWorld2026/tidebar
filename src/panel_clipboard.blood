@@ -1,0 +1,368 @@
+namespace tidebar.panel_clipboard
+
+// PRD-ID: C-08
+// Clipboard history panel (surface 11, 460 x 520 DIP): title + filter chip + search box in the
+// header, a scrollable list of 54-DIP rows (colour swatch or kind glyph tile, truncated text
+// preview, source basename + relative time, pin marker), an empty state and a key-hint footer.
+// Pure helpers here; mutable selection/scroll/query state lives in main.blood.
+
+pub const W: f32 = 460.0
+pub const H: f32 = 520.0
+pub const PAD: f32 = 16.0
+
+pub const TITLE_Y: f32 = 15.0
+pub const CHIP_Y: f32 = 16.0
+pub const CHIP_W: f32 = 124.0
+pub const CHIP_H: f32 = 28.0
+pub const SEARCH_Y: f32 = 52.0
+pub const SEARCH_H: f32 = 38.0
+
+pub const LIST_Y: f32 = 102.0
+pub const ROW_H: f32 = 54.0
+pub const ROW_VIS_H: f32 = 50.0
+pub const ROWS: i32 = 7
+pub const FOOT_H: f32 = 24.0
+
+pub const TILE: f32 = 34.0
+pub const PREVIEW_CHARS: i32 = 48
+
+// ---------- labels / helpers ----------
+
+pub fn filter_name(filter: i32) -> str {
+    if filter == tidebar.clipboard.FILTER_IMAGE { return "图片".clone() }
+    if filter == tidebar.clipboard.FILTER_TEXT { return "文本".clone() }
+    if filter == tidebar.clipboard.FILTER_FILES { return "文件".clone() }
+    "全部".clone()
+}
+
+pub fn kind_glyph(kind: i32) -> str {
+    if kind == tidebar.clipboard.KIND_IMAGE { return "图".clone() }
+    if kind == tidebar.clipboard.KIND_FILES { return "件".clone() }
+    "文".clone()
+}
+
+// 0xRRGGBB for a text clip that is a pure colour, else -1 (kind glyph tile instead).
+pub fn tile_swatch_color(kind: i32, color: str) -> i32 {
+    if kind != tidebar.clipboard.KIND_TEXT { return -1 }
+    tidebar.clipboard.color_hex(color)
+}
+
+// Basename of a Windows or POSIX path ("" when the path ends with a separator or is empty).
+pub fn basename(path: str) -> str {
+    let n = std.text.len(path)
+    if n == 0 { return "".clone() }
+    let cut: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            cut = i + 1
+            seen = true
+        }
+        i += 1
+    }
+    if !seen { return path.clone() }
+    if cut >= n { return "".clone() }
+    path[cut..n].clone()
+}
+
+// Single-line preview: trims, flattens newlines/tabs to spaces and truncates on a UTF-8
+// code-point boundary to `max_chars`, appending an ellipsis when cut.
+pub fn preview_text(s: str, max_chars: i32) -> str {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n == 0 || max_chars <= 0 { return "".clone() }
+    let out = ""
+    let count: i32 = 0
+    let i: u64 = 0
+    let cut = false
+    while i < n {
+        let raw = t.byte(i)
+        if raw == 13 {
+            i += 1
+        } else {
+            // end of the current UTF-8 code point
+            let j = i + 1
+            while j < n {
+                let bj = t.byte(j)
+                if (bj & 192) != 128 { break }
+                j += 1
+            }
+            if count >= max_chars {
+                cut = true
+                break
+            }
+            if raw == 10 || raw == 9 {
+                std.text.push(mut out, " ")
+            } else {
+                std.text.push(mut out, t[i..j])
+            }
+            count += 1
+            i = j
+        }
+    }
+    if cut {
+        std.text.push(mut out, "…")
+    }
+    out
+}
+
+// True when the clip has no text payload (images, whitespace-only files) -> dim preview.
+pub fn preview_dim(text: str) -> bool {
+    std.text.len(std.text.trim(text)) == 0
+}
+
+pub fn preview_of(kind: i32, text: str, bytes: u64) -> str {
+    if kind == tidebar.clipboard.KIND_IMAGE {
+        return "图片 · ${tidebar.clipboard.format_size(bytes)}"
+    }
+    let pv = preview_text(text, PREVIEW_CHARS)
+    if std.text.len(pv) > 0 { return pv }
+    if kind == tidebar.clipboard.KIND_FILES { return "文件".clone() }
+    "".clone()
+}
+
+// ---------- geometry ----------
+
+pub fn visible_rows() -> i32 { ROWS }
+
+pub fn row_top(r: i32) -> f32 {
+    LIST_Y + r.to_f32() * ROW_H
+}
+
+pub fn clamp_scroll(scroll: i32, total: i32) -> i32 {
+    let maxs = if total > ROWS { total - ROWS } else { 0 }
+    if scroll < 0 { 0 } else if scroll > maxs { maxs } else { scroll }
+}
+
+// Absolute filtered-list index under a panel-local y, or -1 outside the row rects.
+pub fn row_at(y_local: f32, scroll: i32, total: i32) -> i32 {
+    if y_local < LIST_Y { return -1 }
+    let rel = y_local - LIST_Y
+    let r = (rel / ROW_H).to_i32()
+    if r < 0 || r >= ROWS { return -1 }
+    let in_row = rel - r.to_f32() * ROW_H
+    if in_row >= ROW_VIS_H { return -1 }
+    let idx = scroll + r
+    if idx < 0 || idx >= total { return -1 }
+    idx
+}
+
+// ---------- interaction ----------
+
+// Element id under panel-local (x, y): 1 filter chip, 100+filtered-index rows, else -1.
+pub fn hit(x: f32, y: f32, h: tidebar.clipboard.History, query: str, filter: i32,
+           scroll: i32) -> i32 {
+    if x < PAD || x > W - PAD { return -1 }
+    let cx = W - PAD - CHIP_W
+    if x >= cx && y >= CHIP_Y && y <= CHIP_Y + CHIP_H { return 1 }
+    let ids = tidebar.clipboard.filter_ids(h, query, filter)
+    let total = ids.len().to_i32()
+    let idx = row_at(y, scroll, total)
+    if idx < 0 { return -1 }
+    100 + idx
+}
+
+// 1 -> filter chip (host cycles via next_filter, no change here); 100+r -> copy text back to
+// the clipboard. Images/files return 0 (not handled by the simple paste path).
+pub fn click(id: i32, mut h: tidebar.clipboard.History, query: str, filter: i32,
+             now_min: i32) -> i32
+    needs { tidebar.bridge_clip.Native, std.mem.Arena } {
+    let _ = now_min
+    if id == 1 { return 0 }
+    if id < 100 { return 0 }
+    let r = id - 100
+    let ids = tidebar.clipboard.filter_ids(h, query, filter)
+    if r < 0 || r >= ids.len().to_i32() { return 0 }
+    let ii = tidebar.clipboard.find_index(h, ids[r.to_u64()])
+    if ii < 0 { return 0 }
+    let idx = ii.to_u64()
+    if h.items[idx].kind != tidebar.clipboard.KIND_TEXT { return 0 }
+    let txt = h.items[idx].text.clone()
+    if std.text.len(txt) == 0 { return 0 }
+    let raw = std.bytes.of_str(txt)
+    let n = tidebar.bridge_clip.Native.write_text(raw.view_of())
+    if n > 0 { 1 } else { 0 }
+}
+
+// ---------- drawing ----------
+
+// Paint the whole panel in window DIPs (px,py = panel top-left).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, h: tidebar.clipboard.History,
+            query: str, filter: i32, now_min: i32, sel: i32, scroll: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let inner_w = W - PAD * 2.0
+    let ids = tidebar.clipboard.filter_ids(h, query, filter)
+    let total = ids.len().to_i32()
+
+    // ---- header: title + filter chip ----
+    tidebar.draw.label("剪贴板历史", px + PAD + 2.0, py + TITLE_Y, inner_w - CHIP_W - 12.0, 30.0,
+                       17.0, p.text, 0, 1)
+
+    let chip_x = px + W - PAD - CHIP_W
+    let chip_y = py + CHIP_Y
+    let chip_active = filter != tidebar.clipboard.FILTER_ALL
+    let chip_stroke = if chip_active { p.accent } else { p.faint }
+    let chip_text = if chip_active { p.accent } else { p.text }
+    tidebar.draw.rr(chip_x, chip_y, CHIP_W, CHIP_H, 14.0, p.tile)
+    tidebar.draw.rrs(chip_x + 0.75, chip_y + 0.75, CHIP_W - 1.5, CHIP_H - 1.5, 13.25, 1.0,
+                     chip_stroke)
+    let chip_label = "${filter_name(filter)} ${tidebar.draw.num(total)}"
+    tidebar.draw.label(chip_label, chip_x, chip_y, CHIP_W, CHIP_H, 12.0, chip_text, 1, 1)
+
+    // ---- search box ----
+    let sx = px + PAD
+    let sy = py + SEARCH_Y
+    tidebar.draw.rr(sx, sy, inner_w, SEARCH_H, 12.0, p.tile)
+    tidebar.draw.rrs(sx + 0.75, sy + 0.75, inner_w - 1.5, SEARCH_H - 1.5, 11.25, 1.0, p.faint)
+    if std.text.len(query) > 0 {
+        tidebar.draw.label(query, sx + 14.0, sy, inner_w - 28.0, SEARCH_H, 14.0, p.text, 0, 0)
+        let qw = std.text.len(query).to_f32() * 8.2 + 1.0
+        tidebar.draw.rr(sx + 14.0 + qw, sy + 10.0, 1.6, SEARCH_H - 20.0, 0.8, p.accent)
+    } else {
+        tidebar.draw.label("搜索剪贴板…", sx + 14.0, sy, inner_w - 28.0, SEARCH_H, 14.0, p.dim, 0, 0)
+    }
+
+    // ---- item rows ----
+    let sc = clamp_scroll(scroll, total)
+    let rx = px + PAD
+    let rw = inner_w
+    let r: i32 = 0
+    while r < ROWS {
+        let sidx = sc + r
+        if sidx >= total { break }
+        let ry = py + row_top(r)
+        let ii = tidebar.clipboard.find_index(h, ids[sidx.to_u64()])
+        if ii >= 0 {
+            let it = ii.to_u64()
+            let kind = h.items[it].kind
+            if sidx == sel {
+                tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, 12.0, p.tile)
+                tidebar.draw.rrs(rx + 0.75, ry + 0.75, rw - 1.5, ROW_VIS_H - 1.5, 11.25, 1.0, p.accent)
+            }
+
+            // tile: colour swatch or kind glyph
+            let tx = rx + 12.0
+            let ty = ry + (ROW_VIS_H - TILE) * 0.5
+            let sw = tile_swatch_color(kind, h.items[it].color)
+            if sw >= 0 {
+                tidebar.draw.rr(tx, ty, TILE, TILE, 10.0, 0xFF000000u32 | sw.to_u32())
+                tidebar.draw.rrs(tx + 0.75, ty + 0.75, TILE - 1.5, TILE - 1.5, 9.25, 1.0, p.faint)
+            } else {
+                tidebar.draw.rr(tx, ty, TILE, TILE, 10.0, p.tile)
+                tidebar.draw.rrs(tx + 0.75, ty + 0.75, TILE - 1.5, TILE - 1.5, 9.25, 1.0, p.accent)
+                tidebar.draw.label(kind_glyph(kind), tx, ty, TILE, TILE, 13.0, p.accent, 1, 1)
+            }
+
+            // preview line
+            let content_x = rx + 56.0
+            let pinned = h.items[it].pinned
+            let pw: f32 = rw - 56.0 - 12.0
+            if pinned { pw = pw - 52.0 }
+            let pv = preview_of(kind, h.items[it].text, h.items[it].bytes)
+            let pv_argb = if preview_dim(h.items[it].text) { p.dim } else { p.text }
+            tidebar.draw.label(pv, content_x, ry + 5.0, pw, 22.0, 13.0, pv_argb, 0, 0)
+
+            if pinned {
+                tidebar.draw.label("固定的", rx + rw - 12.0 - 46.0, ry + 6.0, 46.0, 16.0, 10.5,
+                                   p.accent, 2, 1)
+            }
+
+            // source basename (left) + relative time (right)
+            let src = basename(h.items[it].source)
+            let src_label = if std.text.len(src) > 0 { src } else { "剪贴板".clone() }
+            tidebar.draw.label(src_label, content_x, ry + 27.0, rw - 56.0 - 12.0 - 112.0, 18.0,
+                               11.0, p.dim, 0, 0)
+            let rel = tidebar.clipboard.relative_label(now_min - h.items[it].minute)
+            tidebar.draw.label(rel, rx + rw - 12.0 - 110.0, ry + 27.0, 110.0, 18.0, 11.0,
+                               p.dim, 2, 0)
+        }
+        r += 1
+    }
+
+    if total == 0 {
+        tidebar.draw.label("暂无剪贴板记录", px, py + LIST_Y + 140.0, W, 28.0, 14.0, p.dim, 1, 0)
+        tidebar.draw.label("复制任意内容后会出现在这里", px, py + LIST_Y + 168.0, W, 20.0, 11.0,
+                           p.faint, 1, 0)
+    }
+
+    // ---- footer ----
+    let fy = py + H - FOOT_H - 6.0
+    tidebar.draw.label("↑↓ 选择   Enter 复制   Esc 关闭", sx + 2.0, fy, inner_w * 0.7, FOOT_H,
+                       11.0, p.dim, 0, 0)
+    let cnt = "共 ${tidebar.draw.num(total)} 项"
+    tidebar.draw.label(cnt, sx + inner_w - 160.0, fy, 158.0, FOOT_H, 11.0, p.dim, 2, 0)
+}
+
+// ---------- tests ----------
+
+test "row layout hit-tests rows and skips the inter-row gap" {
+    assert row_top(0) == LIST_Y
+    assert row_top(3) == LIST_Y + 3.0 * ROW_H
+    assert visible_rows() == ROWS && ROWS == 7
+    assert row_at(LIST_Y - 1.0, 0, 5) == -1
+    assert row_at(LIST_Y + 1.0, 0, 5) == 0
+    assert row_at(row_top(2) + 10.0, 0, 5) == 2
+    assert row_at(row_top(2) + 10.0, 2, 8) == 4
+    assert row_at(LIST_Y + ROW_VIS_H + 1.0, 0, 5) == -1
+    assert row_at(LIST_Y + ROW_H + 1.0, 0, 5) == 1
+    assert row_at(row_top(3) + 10.0, 0, 3) == -1
+    assert row_at(row_top(ROWS) + 5.0, 0, 20) == -1
+    assert clamp_scroll(99, 12) == 5 && clamp_scroll(-3, 12) == 0 && clamp_scroll(2, 5) == 0
+}
+
+test "preview truncates on code point boundaries and flattens whitespace" {
+    assert preview_text("  hello\nworld\t!  ", 48) == "hello world !"
+    assert preview_text("hello", 3) == "hel…"
+    assert preview_text("你好世界", 2) == "你好…"
+    assert preview_text("你好世界", 10) == "你好世界"
+    assert preview_text("   ", 10) == ""
+    assert preview_text("a", 0) == ""
+    assert preview_dim("   ") && !preview_dim("x")
+    assert preview_of(tidebar.clipboard.KIND_IMAGE, "", 1536) == "图片 · 1 KB"
+    assert preview_of(tidebar.clipboard.KIND_TEXT, "abc", 3) == "abc"
+    assert preview_of(tidebar.clipboard.KIND_FILES, "", 0) == "文件"
+}
+
+test "basename strips either path separator" {
+    assert basename("C:\\Windows\\notepad.exe") == "notepad.exe"
+    assert basename("chrome.exe") == "chrome.exe"
+    assert basename("a/b/c.txt") == "c.txt"
+    assert basename("") == ""
+    assert basename("C:\\dir\\") == ""
+}
+
+test "tile picks a colour swatch only for pure-colour text clips" {
+    let h = tidebar.clipboard.new_history()
+    tidebar.clipboard.add_text(mut h, "#ff8800", "app.exe", 1)
+    tidebar.clipboard.add_text(mut h, "plain text", "app.exe", 2)
+    tidebar.clipboard.add_image(mut h, "digest", 1536, "app.exe", 3)
+    assert tile_swatch_color(h.items[0].kind, h.items[0].color) == -1
+    assert tile_swatch_color(h.items[1].kind, h.items[1].color) == -1
+    assert tile_swatch_color(h.items[2].kind, h.items[2].color) == 0xFF8800
+    assert kind_glyph(tidebar.clipboard.KIND_TEXT) == "文"
+    assert kind_glyph(tidebar.clipboard.KIND_IMAGE) == "图"
+    assert kind_glyph(tidebar.clipboard.KIND_FILES) == "件"
+    assert filter_name(tidebar.clipboard.FILTER_ALL) == "全部"
+    assert filter_name(tidebar.clipboard.FILTER_TEXT) == "文本"
+    assert filter_name(tidebar.clipboard.FILTER_IMAGE) == "图片"
+    assert filter_name(tidebar.clipboard.FILTER_FILES) == "文件"
+}
+
+test "hit maps the filter chip and filtered rows to element ids" {
+    let h = tidebar.clipboard.new_history()
+    tidebar.clipboard.add_text(mut h, "one", "a.exe", 1)
+    tidebar.clipboard.add_text(mut h, "two", "a.exe", 2)
+    tidebar.clipboard.add_image(mut h, "img", 2048, "a.exe", 3)
+    // newest first: [0]=image, [1]=two, [2]=one
+    assert hit(W - PAD - 4.0, CHIP_Y + 4.0, h, "", tidebar.clipboard.FILTER_ALL, 0) == 1
+    assert hit(2.0, CHIP_Y + 4.0, h, "", tidebar.clipboard.FILTER_ALL, 0) == -1
+    assert hit(PAD + 20.0, LIST_Y + 5.0, h, "", tidebar.clipboard.FILTER_ALL, 0) == 100
+    assert hit(PAD + 20.0, row_top(1) + 5.0, h, "", tidebar.clipboard.FILTER_ALL, 0) == 101
+    assert hit(PAD + 20.0, row_top(2) + 5.0, h, "", tidebar.clipboard.FILTER_TEXT, 0) == -1
+    assert hit(PAD + 20.0, row_top(2) + 5.0, h, "", tidebar.clipboard.FILTER_ALL, 0) == 102
+    assert hit(PAD + 20.0, row_top(1) + 5.0, h, "", tidebar.clipboard.FILTER_ALL, 1) == 102
+    assert hit(PAD + 20.0, row_top(1) + 5.0, h, "", tidebar.clipboard.FILTER_ALL, 2) == -1
+    assert hit(PAD + 20.0, LIST_Y + 5.0, h, "two", tidebar.clipboard.FILTER_ALL, 0) == 100
+}

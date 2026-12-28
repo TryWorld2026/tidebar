@@ -240,9 +240,9 @@ __declspec(dllexport) int64_t tb_shot_window_at(int32_t x, int32_t y) {
 }
 
 // Writes {x, y, w, h} in physical virtual-screen pixels to out4 (4 int32).
-__declspec(dllexport) int32_t tb_shot_window_rect(int64_t hwnd, int32_t* out4) {
+__declspec(dllexport) int32_t tb_shot_window_rect(int64_t hwnd, int32_t* out4, size_t cap) {
     try {
-        if (!out4 || hwnd == 0) return 0;
+        if (!out4 || hwnd == 0 || cap < 16) return 0;
         HWND h = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd));
         if (!IsWindow(h)) return 0;
         RECT r{};

@@ -1,0 +1,408 @@
+namespace tidebar.panel_ai
+
+// PRD-ID: F-01, F-02
+// AI usage panel (surface 11, 420 x 320 DIP): one row per provider (Claude Code / Codex /
+// T3 Code) with a remaining-quota ring (track rrs + dots along the sweep + end dot), the
+// used percentages for the 5h and weekly windows, a severity label coloured by ring_color,
+// the forecast label and the reset countdown. Pure helpers + drawing here; loading and
+// polling live in main.blood through tidebar.ai_usage.
+
+pub const W: f32 = 420.0
+pub const H: f32 = 320.0
+pub const PAD: f32 = 16.0
+pub const ROW_X: f32 = 14.0
+pub const ROW_W: f32 = 392.0
+pub const ROW_Y0: f32 = 48.0
+pub const ROW_PITCH: f32 = 88.0
+pub const ROW_H: f32 = 80.0
+pub const RING_DX: f32 = 42.0
+pub const RING_R: f32 = 23.0
+pub const WARN_RGB: u32 = 0xE5A13A
+pub const DANGER_RGB: u32 = 0xE5534B
+pub const PI: f32 = 3.14159265
+pub const HALF_PI: f32 = 1.57079633
+pub const TAU: f32 = 6.28318531
+
+// ---- Text / colour helpers ----
+
+fn glyph_w(c: i32, size: f32) -> f32 {
+    if c == 9 || c == 10 || c == 13 || c == 32 { return size * 0.30 }
+    if c >= 11896 { return size }
+    if c >= 8192 { return size * 0.62 }
+    size * 0.56
+}
+
+// Trims, flattens newlines/tabs to spaces and truncates with "…" so the text stays inside
+// `max_width` DIP at `size` (draw_text does not clip).
+pub fn fit_text(s: str, max_width: f32, size: f32) -> str {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 || size <= 0.0 || max_width <= 0.0 { return "" }
+    let total: f32 = 0.0
+    for ch in std.text.chars(t) {
+        total += glyph_w(ch.to_i32(), size)
+    }
+    let trunc = total > max_width
+    let limit = max_width
+    if trunc {
+        limit = max_width - size * 0.62
+        if limit < 0.0 { limit = 0.0 }
+    }
+    let b = std.text.Builder.new()
+    let used: f32 = 0.0
+    let full = false
+    for ch in std.text.chars(t) {
+        if !full {
+            let c = ch.to_i32()
+            let w = glyph_w(c, size)
+            if used + w > limit {
+                full = true
+            } else {
+                used += w
+                if c == 9 || c == 10 || c == 13 {
+                    b.push_scalar(32)
+                } else {
+                    b.push_scalar(ch)
+                }
+            }
+        }
+    }
+    if trunc { b.push_scalar(0x2026) }
+    b.finish()
+}
+
+// Keeps the RGB of an ARGB colour and replaces its alpha (clamped to 0..255).
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+// ---- Ring math (Blood has no libm) ----
+
+pub fn sin_rad(x: f32) -> f32 {
+    let t = x
+    while t > PI { t = t - TAU }
+    while t < 0.0 - PI { t = t + TAU }
+    if t > HALF_PI {
+        t = PI - t
+    } else if t < 0.0 - HALF_PI {
+        t = 0.0 - PI - t
+    }
+    let t2 = t * t
+    t * (1.0 + t2 * (-0.16666667 + t2 * (0.008333334 + t2 * (-0.0001984127 + t2 * 0.000002755732))))
+}
+
+pub fn cos_rad(x: f32) -> f32 {
+    let t = x
+    while t > PI { t = t - TAU }
+    while t < 0.0 - PI { t = t + TAU }
+    let sign: f32 = 1.0
+    if t > HALF_PI {
+        t = PI - t
+        sign = -1.0
+    } else if t < 0.0 - HALF_PI {
+        t = 0.0 - PI - t
+        sign = -1.0
+    }
+    let t2 = t * t
+    sign * (1.0 + t2 * (-0.5 + t2 * (0.041666668 + t2 * (-0.0013888889 + t2 * 0.000024801588))))
+}
+
+// Unit offset from the ring centre for a sweep position in permille (0 = 12 o'clock,
+// increasing clockwise): (dx, dy) where +x is right and +y is down.
+pub fn arc_unit(permille: i32) -> (f32, f32) {
+    let p = permille
+    if p < 0 { p = 0 } else if p > 1000 { p = 1000 }
+    let ang = p.to_f32() * TAU / 1000.0
+    (sin_rad(ang), 0.0 - cos_rad(ang))
+}
+
+// "65%" for the remaining pct shown inside the ring (clamped to 0..100).
+pub fn ring_pct_text(remaining: i32) -> str {
+    let r = if remaining < 0 { 0 } else if remaining > 100 { 100 } else { remaining }
+    "${r}%"
+}
+
+// Opaque ring colour (ARGB) from the remaining pct: normal = palette accent RGB,
+// warn <= 15, danger <= 5 (via ai_usage.ring_color / severity thresholds).
+pub fn ring_argb(remaining: i32, normal_rgb: u32) -> u32 {
+    let rgb = tidebar.ai_usage.ring_color(remaining, normal_rgb & 0xFFFFFF, WARN_RGB, DANGER_RGB)
+    0xFF000000u32 | (rgb & 0xFFFFFF)
+}
+
+// ---- Row text helpers ----
+
+// Provider name with the parsed account label appended when it adds information.
+pub fn provider_title(provider: i32, label: str) -> str {
+    let name = tidebar.ai_usage.provider_label(provider)
+    let l = std.text.trim(label)
+    if std.text.len(l) == 0 || l == name { return name }
+    "${name} · ${l}"
+}
+
+// "5 小时 35% · 本周 62%".
+pub fn usage_line(u: tidebar.ai_usage.AccountUsage) -> str {
+    "5 小时 ${u.window_5h_pct}% · 本周 ${u.window_week_pct}%"
+}
+
+// Reset countdown for the tighter window, falling back to the other window when the
+// tighter one has an unknown reset. Picks the window with less remaining pct.
+pub fn reset_line(u: tidebar.ai_usage.AccountUsage) -> str {
+    let r5 = tidebar.ai_usage.remaining_pct(u.window_5h_pct)
+    let rw = tidebar.ai_usage.remaining_pct(u.window_week_pct)
+    let tight_5h = r5 <= rw
+    let m = if tight_5h { u.reset_5h_min } else { u.reset_week_min }
+    if m < 0 {
+        let alt = if tight_5h { u.reset_week_min } else { u.reset_5h_min }
+        if alt < 0 { return "重置时间未知" }
+        let alt_tag = if tight_5h { "周窗口 " } else { "5 小时窗口 " }
+        return "${alt_tag}${tidebar.ai_usage.format_reset_zh(alt)}"
+    }
+    if m < 1 { return "即将重置" }
+    let tag = if tight_5h { "5 小时窗口 " } else { "周窗口 " }
+    "${tag}${tidebar.ai_usage.format_reset_zh(m)}"
+}
+
+// Burn-rate forecast of the tighter window (FORECAST_OK / TIGHT / WILL_EXHAUST / EXHAUSTED).
+pub fn forecast_status(u: tidebar.ai_usage.AccountUsage) -> i32 {
+    let r5 = tidebar.ai_usage.remaining_pct(u.window_5h_pct)
+    let rw = tidebar.ai_usage.remaining_pct(u.window_week_pct)
+    if r5 <= rw {
+        let el = tidebar.ai_usage.elapsed_minutes(tidebar.ai_usage.WINDOW_5H_MIN, u.reset_5h_min)
+        return tidebar.ai_usage.forecast(u.window_5h_pct, tidebar.ai_usage.WINDOW_5H_MIN, el)
+    }
+    let el = tidebar.ai_usage.elapsed_minutes(tidebar.ai_usage.WINDOW_WEEK_MIN, u.reset_week_min)
+    tidebar.ai_usage.forecast(u.window_week_pct, tidebar.ai_usage.WINDOW_WEEK_MIN, el)
+}
+
+// Forecast text colour: ring colour for will-exhaust / exhausted, dim otherwise.
+pub fn forecast_color(status: i32, ring: u32, dim: u32) -> u32 {
+    if status == tidebar.ai_usage.FORECAST_EXHAUSTED || status == tidebar.ai_usage.FORECAST_WILL_EXHAUST {
+        ring
+    } else {
+        dim
+    }
+}
+
+// ---- Hit / click (the AI usage panel has no interactive rows) ----
+
+pub fn hit(_x: f32, _y: f32) -> i32 { -1 }
+
+pub fn click(_id: i32) -> i32 { 0 }
+
+// ---- Drawing ----
+
+fn draw_ring(p: tidebar.palette.Palette, cx: f32, cy: f32, sweep: i32, col: u32)
+    needs { tidebar.bridge.Win } {
+    tidebar.draw.rrs(cx - RING_R, cy - RING_R, RING_R * 2.0, RING_R * 2.0, RING_R, 3.6, with_alpha(p.text, 32))
+    if sweep <= 0 { return }
+    let steps: i32 = 18
+    let j: i32 = 0
+    while j <= steps {
+        let pm = sweep * j / steps
+        let u = arc_unit(pm)
+        tidebar.draw.circle(cx + u.0 * RING_R, cy + u.1 * RING_R, 2.4, col)
+        j += 1
+    }
+    let e = arc_unit(sweep)
+    let ex = cx + e.0 * RING_R
+    let ey = cy + e.1 * RING_R
+    tidebar.draw.glow(ex, ey, 12.0, with_alpha(col, 70))
+    tidebar.draw.circle(ex, ey, 3.8, col)
+}
+
+fn draw_row_data(px: f32, p: tidebar.palette.Palette, row_y: f32, acc: tidebar.ai_usage.AccountUsage)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let cx = px + ROW_X + RING_DX
+    let cy = row_y + ROW_H * 0.5
+    let rem = tidebar.ai_usage.tightest_remaining(acc)
+    let sweep = tidebar.ai_usage.ring_sweep_permille(rem)
+    let col = ring_argb(rem, p.accent & 0xFFFFFF)
+    draw_ring(p, cx, cy, sweep, col)
+    tidebar.draw.label(ring_pct_text(rem), cx - RING_R, cy - 14.0, RING_R * 2.0, 28.0, 13.5, p.text, 1, 2)
+
+    let ix = px + ROW_X + 76.0
+    let iw = ROW_W - 76.0 - 14.0
+    let sev = tidebar.ai_usage.severity(rem)
+    let title = fit_text(provider_title(acc.provider, acc.label), iw - 74.0, 14.5)
+    tidebar.draw.label(title, ix, row_y + 9.0, iw - 74.0, 24.0, 14.5, p.text, 0, 2)
+    tidebar.draw.label(tidebar.ai_usage.severity_label(sev), ix + iw - 66.0, row_y + 9.0, 66.0, 24.0,
+                       11.5, col, 2, 1)
+
+    let fst = forecast_status(acc)
+    tidebar.draw.label(fit_text(usage_line(acc), iw - 98.0, 11.5), ix, row_y + 34.0, iw - 98.0, 18.0,
+                       11.5, p.text, 0, 0)
+    tidebar.draw.label(tidebar.ai_usage.forecast_label(fst), ix + iw - 90.0, row_y + 34.0, 90.0, 18.0,
+                       10.5, forecast_color(fst, col, p.dim), 2, 0)
+    tidebar.draw.label(fit_text(reset_line(acc), iw, 10.5), ix, row_y + 55.0, iw, 18.0, 10.5, p.dim, 0, 0)
+}
+
+fn draw_row_none(px: f32, p: tidebar.palette.Palette, row_y: f32, provider: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let cx = px + ROW_X + RING_DX
+    let cy = row_y + ROW_H * 0.5
+    tidebar.draw.rrs(cx - RING_R, cy - RING_R, RING_R * 2.0, RING_R * 2.0, RING_R, 2.8, with_alpha(p.text, 26))
+    tidebar.draw.label("--", cx - RING_R, cy - 14.0, RING_R * 2.0, 28.0, 12.0, p.dim, 1, 0)
+    let ix = px + ROW_X + 76.0
+    let iw = ROW_W - 76.0 - 14.0
+    tidebar.draw.label(tidebar.ai_usage.provider_label(provider), ix, row_y + 9.0, iw, 24.0, 14.5, p.dim, 0, 1)
+    tidebar.draw.label("未检测到本地用量数据", ix, row_y + 36.0, iw, 20.0, 11.5, p.dim, 0, 0)
+}
+
+fn draw_row(px: f32, p: tidebar.palette.Palette, row_y: f32, provider: i32,
+            u: Option<tidebar.ai_usage.AccountUsage>) needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.rr(px + ROW_X, row_y, ROW_W, ROW_H, 15.0, p.tile)
+    match u {
+        .Some(acc) => draw_row_data(px, p, row_y, acc),
+        .None => draw_row_none(px, p, row_y, provider),
+    }
+}
+
+// Paint the whole AI usage panel in window DIPs (px,py = panel top-left).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette,
+            u0: Option<tidebar.ai_usage.AccountUsage>,
+            u1: Option<tidebar.ai_usage.AccountUsage>,
+            u2: Option<tidebar.ai_usage.AccountUsage>)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.label("AI 用量", px + PAD + 2.0, py + 14.0, 160.0, 26.0, 16.0, p.text, 0, 2)
+    tidebar.draw.label("本地用量 · 5 小时 / 每周", px + W - PAD - 220.0, py + 16.0, 220.0, 22.0,
+                       10.5, p.dim, 2, 0)
+    draw_row(px, p, py + ROW_Y0, tidebar.ai_usage.PROVIDER_CLAUDE, u0)
+    draw_row(px, p, py + ROW_Y0 + ROW_PITCH, tidebar.ai_usage.PROVIDER_CODEX, u1)
+    draw_row(px, p, py + ROW_Y0 + ROW_PITCH * 2.0, tidebar.ai_usage.PROVIDER_T3, u2)
+}
+
+// ---- Tests ----
+
+fn mk(provider: i32, label: str, p5: i32, pw: i32, r5: i32, rw: i32) -> tidebar.ai_usage.AccountUsage {
+    tidebar.ai_usage.AccountUsage {
+        provider: provider,
+        label: label.clone(),
+        window_5h_pct: p5,
+        window_week_pct: pw,
+        reset_5h_min: r5,
+        reset_week_min: rw,
+        valid: true,
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    tidebar.palette.fabs(a - b) <= eps
+}
+
+test "fit_text trims flattens and truncates with ellipsis" {
+    assert fit_text("  hello  ", 100.0, 10.0) == "hello"
+    assert fit_text("a\nb\tc", 100.0, 10.0) == "a b c"
+    assert fit_text("", 100.0, 10.0) == ""
+    assert fit_text("中文字符测试", 45.0, 10.0) == "中文字…"
+    assert fit_text("abcdefghij", 30.0, 10.0) == "abcd…"
+    assert fit_text("abcd", 22.4, 10.0) == "abcd"
+}
+
+test "with_alpha keeps rgb and clamps alpha" {
+    assert with_alpha(0xFF112233, 64) == 0x40112233
+    assert with_alpha(0xFF112233, -5) == 0x00112233
+    assert with_alpha(0xFF112233, 999) == 0xFF112233
+}
+
+test "sin and cos approximations cover the ring angles" {
+    assert near(sin_rad(0.0), 0.0, 0.0001)
+    assert near(sin_rad(HALF_PI), 1.0, 0.001)
+    assert near(sin_rad(0.0 - HALF_PI), -1.0, 0.001)
+    assert near(sin_rad(PI), 0.0, 0.001)
+    assert near(sin_rad(PI / 6.0), 0.5, 0.001)
+    assert near(sin_rad(TAU), 0.0, 0.001)
+    assert near(cos_rad(0.0), 1.0, 0.0001)
+    assert near(cos_rad(PI), -1.0, 0.001)
+    assert near(cos_rad(HALF_PI), 0.0, 0.001)
+    assert near(cos_rad(PI / 3.0), 0.5, 0.001)
+    assert near(cos_rad(TAU), 1.0, 0.001)
+}
+
+test "arc_unit starts at twelve o'clock and runs clockwise" {
+    let a = arc_unit(0)
+    assert near(a.0, 0.0, 0.001) && near(a.1, -1.0, 0.001)
+    let b = arc_unit(250)
+    assert near(b.0, 1.0, 0.001) && near(b.1, 0.0, 0.001)
+    let c = arc_unit(500)
+    assert near(c.0, 0.0, 0.001) && near(c.1, 1.0, 0.001)
+    let d = arc_unit(750)
+    assert near(d.0, -1.0, 0.001) && near(d.1, 0.0, 0.001)
+    // Clamped to the full circle for out-of-range permille.
+    let lo = arc_unit(-40)
+    assert near(lo.0, 0.0, 0.001) && near(lo.1, -1.0, 0.001)
+    let hi = arc_unit(1400)
+    assert near(hi.0, 0.0, 0.001) && near(hi.1, -1.0, 0.001)
+}
+
+test "ring pct text and severity argb follow the ai_usage thresholds" {
+    assert ring_pct_text(100) == "100%"
+    assert ring_pct_text(65) == "65%"
+    assert ring_pct_text(0) == "0%"
+    assert ring_pct_text(140) == "100%"
+    assert ring_pct_text(-5) == "0%"
+    // Normal keeps the palette accent RGB with opaque alpha; alpha bits of the input drop.
+    assert ring_argb(50, 0xAA123456) == 0xFF123456
+    assert ring_argb(16, 0x123456) == 0xFF123456
+    assert ring_argb(15, 0x123456) == 0xFFE5A13A
+    assert ring_argb(6, 0x123456) == 0xFFE5A13A
+    assert ring_argb(5, 0x123456) == 0xFFE5534B
+    assert ring_argb(0, 0x123456) == 0xFFE5534B
+}
+
+test "provider titles and usage line" {
+    assert provider_title(tidebar.ai_usage.PROVIDER_CLAUDE, "") == "Claude Code"
+    assert provider_title(tidebar.ai_usage.PROVIDER_CLAUDE, "Claude Code") == "Claude Code"
+    assert provider_title(tidebar.ai_usage.PROVIDER_CLAUDE, "  max plan ") == "Claude Code · max plan"
+    assert provider_title(tidebar.ai_usage.PROVIDER_CODEX, "work") == "Codex · work"
+    assert provider_title(tidebar.ai_usage.PROVIDER_T3, "personal") == "T3 Code · personal"
+    assert provider_title(99, "") == "AI"
+    let u = mk(tidebar.ai_usage.PROVIDER_CODEX, "", 35, 62, 0, 0)
+    assert usage_line(u) == "5 小时 35% · 本周 62%"
+}
+
+test "reset line picks the tighter window and falls back when its reset is unknown" {
+    // Weekly window tighter (15% remaining) -> weekly reset (600 min = 10 h).
+    let a = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 30, 85, 10, 600)
+    assert reset_line(a) == "周窗口 10 小时后重置"
+    // 5h window tighter (10% remaining) -> 5h reset (135 min).
+    let b = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 90, 20, 135, 600)
+    assert reset_line(b) == "5 小时窗口 2 小时 15 分钟后重置"
+    // 5h tighter but its reset is unknown -> weekly reset with its tag.
+    let c = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 90, 20, -1, 45)
+    assert reset_line(c) == "周窗口 45 分钟后重置"
+    // Both unknown.
+    let d = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 90, 20, -1, -1)
+    assert reset_line(d) == "重置时间未知"
+    // Less than a minute -> imminent, no tag.
+    let e = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 90, 20, 0, 600)
+    assert reset_line(e) == "即将重置"
+    // Equal remaining: the 5h window wins the tie.
+    let f = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 50, 50, 45, 600)
+    assert reset_line(f) == "5 小时窗口 45 分钟后重置"
+}
+
+test "forecast status follows the tighter window burn rate" {
+    // 5h: used 50%, elapsed 60 of 300 -> projected 250 -> will exhaust.
+    let a = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 50, 10, 240, 1000)
+    assert forecast_status(a) == tidebar.ai_usage.FORECAST_WILL_EXHAUST
+    // 5h: used 10%, elapsed 60 -> projected 50 -> ok.
+    let b = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 10, 0, 240, -1)
+    assert forecast_status(b) == tidebar.ai_usage.FORECAST_OK
+    // 5h: used 70%, elapsed 240 of 300 -> projected 87 -> tight but survivable.
+    let c = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 70, 0, 60, -1)
+    assert forecast_status(c) == tidebar.ai_usage.FORECAST_TIGHT
+    // Already at 100% -> exhausted.
+    let d = mk(tidebar.ai_usage.PROVIDER_CLAUDE, "", 100, 0, 240, -1)
+    assert forecast_status(d) == tidebar.ai_usage.FORECAST_EXHAUSTED
+    // Weekly window tighter: used 50%, elapsed 5040 of 10080 -> projected 100 -> will exhaust.
+    let e = mk(tidebar.ai_usage.PROVIDER_CODEX, "", 0, 50, 240, 5040)
+    assert forecast_status(e) == tidebar.ai_usage.FORECAST_WILL_EXHAUST
+    // Weekly window: used 10% at the half way point -> projected 20 -> ok.
+    let f = mk(tidebar.ai_usage.PROVIDER_CODEX, "", 0, 10, 240, 5040)
+    assert forecast_status(f) == tidebar.ai_usage.FORECAST_OK
+    // Forecast colour: ring colour only for will-exhaust / exhausted.
+    assert forecast_color(tidebar.ai_usage.FORECAST_OK, 0xFF112233, 0xFF888888) == 0xFF888888
+    assert forecast_color(tidebar.ai_usage.FORECAST_TIGHT, 0xFF112233, 0xFF888888) == 0xFF888888
+    assert forecast_color(tidebar.ai_usage.FORECAST_WILL_EXHAUST, 0xFF112233, 0xFF888888) == 0xFF112233
+    assert forecast_color(tidebar.ai_usage.FORECAST_EXHAUSTED, 0xFF112233, 0xFF888888) == 0xFF112233
+}

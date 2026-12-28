@@ -1,0 +1,423 @@
+namespace tidebar.panel_shot
+
+// PRD-ID: E-04
+// Screenshot overlay panel chrome (surface 11, 960 x 600 DIP). Pure layout helpers + one
+// draw routine; the host owns all state (selection, hover window, capture, save) and draws
+// the captured pixels itself via tidebar.bridge_img (blit / blit_region). This module never
+// reads pixels — it maps between panel DIPs and capture physical pixels and paints the
+// selection border, corner handles, size pill, magnifier frame/reticle and the key hint.
+//
+// Drawing order the host should use (all on surface 11, so the session never switches):
+//   1. draw_img_bridge.blit(image_window.x, .y, .w, .h)            full desktop (letterboxed)
+//   2. tidebar.draw.rr(..., DIM_ARGB)                              dim overlay over the image
+//   3. draw_img_bridge.blit_region(<selection in capture-local px>, sel_window...)   bright selection
+//   4. if show_mag: draw_img_bridge.blit_region(magnifier_sample(...), mag_inner(mag)...)
+//   5. panel_shot.draw_chrome(pr.x, pr.y, p, sel_window, sel, cursor, show_mag, dragging)
+
+pub const W: f32 = 960.0
+pub const H: f32 = 600.0
+pub const BORDER: f32 = 2.0
+pub const HANDLE: f32 = 8.0
+pub const MAG: f32 = 160.0
+pub const MAG_INSET: f32 = 2.0
+pub const MAG_GAP: f32 = 16.0
+pub const MAG_ZOOM: i32 = 4
+pub const LABEL_H: f32 = 24.0
+pub const LABEL_SIZE: f32 = 12.0
+pub const LABEL_GAP: f32 = 6.0
+pub const FOOT_H: f32 = 26.0
+pub const FOOT_W: f32 = 252.0
+pub const FOOT_SIZE: f32 = 11.0
+pub const FOOT_BOTTOM: f32 = 8.0
+// 50% black overlay over the unselected desktop; the host draws it as a rounded rect whose
+// radius matches the panel (or 0 — the surface clip rounds the corners).
+pub const DIM_ARGB: u32 = 0x80000000
+
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---- Geometry ----
+
+// Largest rect inside the panel (0,0,W,H) with the capture's aspect ratio, centred.
+// The host blits the whole desktop into this rect (in window DIPs via image_window).
+pub fn image_rect(vw: i32, vh: i32) -> tidebar.layout.Rect {
+    if vw <= 0 || vh <= 0 {
+        return tidebar.layout.Rect { x: 0.0, y: 0.0, w: W, h: H }
+    }
+    let pa = W / H
+    let ca = vw.to_f32() / vh.to_f32()
+    if ca >= pa {
+        let ih = W / ca
+        return tidebar.layout.Rect { x: 0.0, y: (H - ih) * 0.5, w: W, h: ih }
+    }
+    let iw = H * ca
+    tidebar.layout.Rect { x: (W - iw) * 0.5, y: 0.0, w: iw, h: H }
+}
+
+// Same rect in window DIPs for a panel whose top-left is (prx, pry).
+pub fn image_window(prx: f32, pry: f32, vw: i32, vh: i32) -> tidebar.layout.Rect {
+    let r = image_rect(vw, vh)
+    tidebar.layout.Rect { x: prx + r.x, y: pry + r.y, w: r.w, h: r.h }
+}
+
+// Panel-local window DIPs (lx,ly) -> virtual-screen physical pixels. Points outside the
+// displayed image clamp to its edge, so a drag that leaves the panel still selects up to
+// the desktop border.
+pub fn to_phys(lx: f32, ly: f32, vw: i32, vh: i32, ox: i32, oy: i32) -> (i32, i32) {
+    if vw <= 0 || vh <= 0 { return (ox, oy) }
+    let ir = image_rect(vw, vh)
+    let px = clamp_i(((lx - ir.x) / ir.w * vw.to_f32()).to_i32(), 0, vw - 1)
+    let py = clamp_i(((ly - ir.y) / ir.h * vh.to_f32()).to_i32(), 0, vh - 1)
+    (px + ox, py + oy)
+}
+
+// Virtual-screen physical rect -> panel-local window DIPs.
+pub fn to_panel(rx: i32, ry: i32, rw: i32, rh: i32, vw: i32, vh: i32, ox: i32, oy: i32) -> tidebar.layout.Rect {
+    if vw <= 0 || vh <= 0 || rw <= 0 || rh <= 0 {
+        return tidebar.layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let ir = image_rect(vw, vh)
+    let kx = ir.w / vw.to_f32()
+    let ky = ir.h / vh.to_f32()
+    tidebar.layout.Rect {
+        x: ir.x + (rx - ox).to_f32() * kx,
+        y: ir.y + (ry - oy).to_f32() * ky,
+        w: rw.to_f32() * kx,
+        h: rh.to_f32() * ky,
+    }
+}
+
+// screenshot.Rect (virtual-screen physical pixels) -> panel-local window DIPs.
+pub fn sel_panel(sel: tidebar.screenshot.Rect, vw: i32, vh: i32, ox: i32, oy: i32) -> tidebar.layout.Rect {
+    to_panel(sel.x, sel.y, sel.w, sel.h, vw, vh, ox, oy)
+}
+
+// screenshot.Rect (virtual-screen physical pixels) -> window DIPs for panel at (prx, pry).
+pub fn sel_window(prx: f32, pry: f32, sel: tidebar.screenshot.Rect, vw: i32, vh: i32, ox: i32, oy: i32) -> tidebar.layout.Rect {
+    let r = sel_panel(sel, vw, vh, ox, oy)
+    tidebar.layout.Rect { x: prx + r.x, y: pry + r.y, w: r.w, h: r.h }
+}
+
+// Virtual-screen physical px -> capture-local physical px (0-based inside the capture
+// bitmap), the coordinate space tidebar.bridge_img.blit_region expects.
+pub fn capture_local(r: tidebar.screenshot.Rect, ox: i32, oy: i32) -> tidebar.screenshot.Rect {
+    tidebar.screenshot.Rect { x: r.x - ox, y: r.y - oy, w: r.w, h: r.h }
+}
+
+// ---- Magnifier ----
+
+// 160 x 160 DIP magnifier box near the cursor (cx,cy window DIPs), kept inside the panel
+// (px,py,w,h window DIPs). Default below-right of the cursor; flips left/up near the edges.
+pub fn magnifier_rect(px: f32, py: f32, w: f32, h: f32, cx: f32, cy: f32) -> tidebar.layout.Rect {
+    let x0 = px + 4.0
+    let y0 = py + 4.0
+    let x1 = px + w - MAG - 4.0
+    let y1 = py + h - MAG - 4.0
+    let rx = cx + MAG_GAP
+    let fx = if x1 < x0 {
+        px
+    } else if rx > x1 {
+        clampf(cx - MAG_GAP - MAG, x0, x1)
+    } else {
+        clampf(rx, x0, x1)
+    }
+    let ry = cy + MAG_GAP
+    let fy = if y1 < y0 {
+        py
+    } else if ry > y1 {
+        clampf(cy - MAG_GAP - MAG, y0, y1)
+    } else {
+        clampf(ry, y0, y1)
+    }
+    tidebar.layout.Rect { x: fx, y: fy, w: MAG, h: MAG }
+}
+
+// Interior of the magnifier box (inside the 2 DIP frame) — the host blits the lens crop here.
+pub fn mag_inner(r: tidebar.layout.Rect) -> tidebar.layout.Rect {
+    tidebar.layout.Rect {
+        x: r.x + MAG_INSET,
+        y: r.y + MAG_INSET,
+        w: r.w - MAG_INSET * 2.0,
+        h: r.h - MAG_INSET * 2.0,
+    }
+}
+
+// Source square shown in the magnifier for a cursor at window DIP (cx,cy): returned in
+// capture-local physical pixels (ready for blit_region). Clamped to the capture; uses
+// screenshot.magnifier_source with legend radius MAG/2 and MAG_ZOOM.
+pub fn magnifier_sample(px: f32, py: f32, cx: f32, cy: f32, vw: i32, vh: i32, ox: i32, oy: i32) -> tidebar.screenshot.Rect {
+    let (vx, vy) = to_phys(cx - px, cy - py, vw, vh, ox, oy)
+    let s = tidebar.screenshot.magnifier_source(vx, vy, (MAG * 0.5).to_i32(), MAG_ZOOM, ox, oy, vw, vh)
+    capture_local(s, ox, oy)
+}
+
+// ---- Selection chrome geometry ----
+
+// Selection border edges (top/bottom/left/right, thickness t) and the four corner handle
+// squares (size hs, centred on the selection corners), all in window DIPs.
+@derive(Copy) pub struct BorderRects {
+    top: tidebar.layout.Rect
+    bottom: tidebar.layout.Rect
+    left: tidebar.layout.Rect
+    right: tidebar.layout.Rect
+    tl: tidebar.layout.Rect
+    tr: tidebar.layout.Rect
+    bl: tidebar.layout.Rect
+    br: tidebar.layout.Rect
+}
+
+pub fn border_rects(sel: tidebar.layout.Rect, t: f32, hs: f32) -> BorderRects {
+    let w = sel.w
+    let h = sel.h
+    let hx = hs * 0.5
+    BorderRects {
+        top: tidebar.layout.Rect { x: sel.x, y: sel.y, w: w, h: t },
+        bottom: tidebar.layout.Rect { x: sel.x, y: sel.y + h - t, w: w, h: t },
+        left: tidebar.layout.Rect { x: sel.x, y: sel.y, w: t, h: h },
+        right: tidebar.layout.Rect { x: sel.x + w - t, y: sel.y, w: t, h: h },
+        tl: tidebar.layout.Rect { x: sel.x - hx, y: sel.y - hx, w: hs, h: hs },
+        tr: tidebar.layout.Rect { x: sel.x + w - hx, y: sel.y - hx, w: hs, h: hs },
+        bl: tidebar.layout.Rect { x: sel.x - hx, y: sel.y + h - hx, w: hs, h: hs },
+        br: tidebar.layout.Rect { x: sel.x + w - hx, y: sel.y + h - hx, w: hs, h: hs },
+    }
+}
+
+fn digits_i(n: i32) -> i32 {
+    let v = if n < 0 { 0 - n } else { n }
+    if v < 10 { return 1 }
+    if v < 100 { return 2 }
+    if v < 1000 { return 3 }
+    if v < 10000 { return 4 }
+    if v < 100000 { return 5 }
+    6
+}
+
+// "W × H" size label for a selection in physical pixels.
+pub fn size_label(w: i32, h: i32) -> str {
+    "${tidebar.draw.num(w)} × ${tidebar.draw.num(h)}"
+}
+
+// Estimated pill width for the size label (digits at ~7.6 DIP, " × " and pill padding).
+pub fn label_width(w: i32, h: i32) -> f32 {
+    (digits_i(w) + digits_i(h)).to_f32() * 7.6 + 38.0
+}
+
+// Size pill rect (window DIPs): above the selection's top-left, flipped below when it would
+// leave the panel top, clamped horizontally/vertically inside the panel.
+pub fn label_pos(sel: tidebar.layout.Rect, px: f32, py: f32, w: f32, h: f32, lw: f32, lh: f32) -> tidebar.layout.Rect {
+    let top_y = sel.y - lh - LABEL_GAP
+    let ry = if top_y < py + 4.0 { sel.y + LABEL_GAP } else { top_y }
+    let rx = sel.x
+    let x0 = px + 4.0
+    let x1 = px + w - lw - 4.0
+    let fx = if x1 < x0 { x0 } else { clampf(rx, x0, x1) }
+    let y0 = py + 4.0
+    let y1 = py + h - lh - 4.0
+    let fy = if y1 < y0 { y0 } else { clampf(ry, y0, y1) }
+    tidebar.layout.Rect { x: fx, y: fy, w: lw, h: lh }
+}
+
+// ---- Draw ----
+
+// Paints the overlay chrome in window DIPs. (px,py) = panel top-left = (pr.x, pr.y);
+// `sel` = selection in window DIPs; `src` = selection in virtual-screen physical pixels;
+// (cx,cy) = cursor in window DIPs; `mag_on` shows the magnifier frame/reticle (the lens
+// crop itself must be blitted into mag_inner(magnifier_rect(...)) *before* this call);
+// `handles` draws the four corner handle squares (on while dragging, off for window hover).
+pub fn draw_chrome(px: f32, py: f32, p: tidebar.palette.Palette, sel: tidebar.layout.Rect,
+                   src: tidebar.screenshot.Rect, cx: f32, cy: f32, mag_on: bool, handles: bool)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let has_sel = sel.w > 0.0 && sel.h > 0.0
+
+    if has_sel {
+        let b = border_rects(sel, BORDER, HANDLE)
+        tidebar.draw.rr(b.top.x, b.top.y, b.top.w, b.top.h, 1.0, p.accent)
+        tidebar.draw.rr(b.bottom.x, b.bottom.y, b.bottom.w, b.bottom.h, 1.0, p.accent)
+        tidebar.draw.rr(b.left.x, b.left.y, b.left.w, b.left.h, 1.0, p.accent)
+        tidebar.draw.rr(b.right.x, b.right.y, b.right.w, b.right.h, 1.0, p.accent)
+        if handles {
+            tidebar.draw.rr(b.tl.x, b.tl.y, b.tl.w, b.tl.h, 2.0, p.on_accent)
+            tidebar.draw.rr(b.tr.x, b.tr.y, b.tr.w, b.tr.h, 2.0, p.on_accent)
+            tidebar.draw.rr(b.bl.x, b.bl.y, b.bl.w, b.bl.h, 2.0, p.on_accent)
+            tidebar.draw.rr(b.br.x, b.br.y, b.br.w, b.br.h, 2.0, p.on_accent)
+            tidebar.draw.rrs(b.tl.x + 0.5, b.tl.y + 0.5, b.tl.w - 1.0, b.tl.h - 1.0, 1.5, 1.0, p.accent)
+            tidebar.draw.rrs(b.tr.x + 0.5, b.tr.y + 0.5, b.tr.w - 1.0, b.tr.h - 1.0, 1.5, 1.0, p.accent)
+            tidebar.draw.rrs(b.bl.x + 0.5, b.bl.y + 0.5, b.bl.w - 1.0, b.bl.h - 1.0, 1.5, 1.0, p.accent)
+            tidebar.draw.rrs(b.br.x + 0.5, b.br.y + 0.5, b.br.w - 1.0, b.br.h - 1.0, 1.5, 1.0, p.accent)
+        }
+        let lw = label_width(src.w, src.h)
+        let lp = label_pos(sel, px, py, W, H, lw, LABEL_H)
+        tidebar.draw.rr(lp.x, lp.y, lp.w, lp.h, LABEL_H * 0.5, p.tile)
+        tidebar.draw.rrs(lp.x + 0.5, lp.y + 0.5, lp.w - 1.0, lp.h - 1.0, LABEL_H * 0.5 - 0.5, 1.0, p.faint)
+        tidebar.draw.label(size_label(src.w, src.h), lp.x + 10.0, lp.y, lp.w - 20.0, lp.h, LABEL_SIZE, p.text, 0, 1)
+    }
+
+    if mag_on {
+        let mr = magnifier_rect(px, py, W, H, cx, cy)
+        // Soft backing + frame; the host has already blitted the lens crop inside.
+        tidebar.draw.rrs(mr.x + 0.75, mr.y + 0.75, mr.w - 1.5, mr.h - 1.5, 10.0, 1.5, p.accent)
+        let inner = mag_inner(mr)
+        let mx = inner.x + inner.w * 0.5
+        let my = inner.y + inner.h * 0.5
+        let line = (p.accent & 0x00FFFFFF) | 0x99000000
+        tidebar.draw.rr(inner.x + 6.0, my - 0.5, inner.w - 12.0, 1.0, 0.5, line)
+        tidebar.draw.rr(mx - 0.5, inner.y + 6.0, 1.0, inner.h - 12.0, 0.5, line)
+    }
+
+    // Key hint pill at the bottom centre of the panel.
+    let fx = px + (W - FOOT_W) * 0.5
+    let fy = py + H - FOOT_H - FOOT_BOTTOM
+    tidebar.draw.rr(fx, fy, FOOT_W, FOOT_H, FOOT_H * 0.5, p.tile)
+    tidebar.draw.rrs(fx + 0.5, fy + 0.5, FOOT_W - 1.0, FOOT_H - 1.0, FOOT_H * 0.5 - 0.5, 1.0, p.faint)
+    tidebar.draw.label("拖动框选区域 · Enter 保存 · Esc 取消", fx, fy, FOOT_W, FOOT_H, FOOT_SIZE, p.dim, 1, 0)
+}
+
+// ---- Tests ----
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= eps
+}
+
+test "image rect letterboxes 16:9 and 4:3 captures inside the panel" {
+    let w = image_rect(1920, 1080)
+    assert near(w.x, 0.0, 0.01) && near(w.w, 960.0, 0.01)
+    assert near(w.h, 540.0, 0.05) && near(w.y, 30.0, 0.05)
+    let t = image_rect(1600, 1200)
+    assert near(t.y, 0.0, 0.01) && near(t.h, 600.0, 0.01)
+    assert near(t.w, 800.0, 0.05) && near(t.x, 80.0, 0.05)
+    // Degenerate capture falls back to the full panel.
+    let z = image_rect(0, 0)
+    assert z.w == W && z.h == H && z.x == 0.0 && z.y == 0.0
+    let iw = image_window(100.0, 50.0, 1920, 1080)
+    assert near(iw.x, 100.0, 0.01) && near(iw.y, 80.0, 0.05) && near(iw.w, 960.0, 0.01) && near(iw.h, 540.0, 0.05)
+}
+
+test "panel DIPs and virtual-screen physical pixels round-trip" {
+    // 1920x1080 capture, primary origin (0,0): image rect = (0, 30, 960, 540).
+    let (px, py) = to_phys(240.0, 165.0, 1920, 1080, 0, 0)
+    assert px == 480 && py == 270
+    let (qx, qy) = to_phys(0.0, 30.0, 1920, 1080, 0, 0)
+    assert qx == 0 && qy == 0
+    // Outside the image clamps to the desktop edge.
+    let (ex, ey) = to_phys(-50.0, 900.0, 1920, 1080, 0, 0)
+    assert ex == 0 && ey == 1079
+    let (fx, fy) = to_phys(5000.0, -10.0, 1920, 1080, 0, 0)
+    assert fx == 1919 && fy == 0
+
+    let r = to_panel(480, 270, 480, 270, 1920, 1080, 0, 0)
+    assert near(r.x, 240.0, 0.02) && near(r.y, 165.0, 0.02)
+    assert near(r.w, 240.0, 0.02) && near(r.h, 135.0, 0.02)
+
+    // Negative monitor origin is carried through unchanged.
+    let (nx, ny) = to_phys(240.0, 165.0, 1920, 1080, -1280, 10)
+    assert nx == -800 && ny == 280
+    let nr = to_panel(-800, 280, 480, 270, 1920, 1080, -1280, 10)
+    assert near(nr.x, 240.0, 0.02) && near(nr.y, 165.0, 0.02)
+
+    // Empty rects map to an empty panel rect.
+    let z = to_panel(10, 10, 0, 10, 1920, 1080, 0, 0)
+    assert z.w == 0.0 && z.h == 0.0
+    let z2 = to_panel(10, 10, 10, 10, 0, 0, 0, 0)
+    assert z2.w == 0.0 && z2.h == 0.0
+}
+
+test "selection window rect offsets panel-local geometry by the panel origin" {
+    let sel = tidebar.screenshot.Rect { x: 480, y: 270, w: 480, h: 270 }
+    let p = sel_panel(sel, 1920, 1080, 0, 0)
+    assert near(p.x, 240.0, 0.02) && near(p.y, 165.0, 0.02) && near(p.w, 240.0, 0.02) && near(p.h, 135.0, 0.02)
+    let w = sel_window(100.0, 50.0, sel, 1920, 1080, 0, 0)
+    assert near(w.x, 340.0, 0.02) && near(w.y, 215.0, 0.02) && near(w.w, 240.0, 0.02) && near(w.h, 135.0, 0.02)
+    let cl = capture_local(tidebar.screenshot.Rect { x: -800, y: 280, w: 100, h: 50 }, -1280, 10)
+    assert cl.x == 480 && cl.y == 270 && cl.w == 100 && cl.h == 50
+}
+
+test "magnifier defaults below-right of the cursor and flips near panel edges" {
+    let px = 100.0
+    let py = 50.0
+    let m = magnifier_rect(px, py, W, H, 160.0, 120.0)
+    assert m.w == MAG && m.h == MAG
+    assert m.x == 176.0 && m.y == 136.0
+    // Near the right edge flips to the left of the cursor.
+    let r = magnifier_rect(px, py, W, H, 1000.0, 200.0)
+    assert r.x == 1000.0 - MAG_GAP - MAG && r.y == 216.0
+    // Near the bottom edge flips above the cursor.
+    let b = magnifier_rect(px, py, W, H, 300.0, 620.0)
+    assert b.x == 316.0 && b.y == 620.0 - MAG_GAP - MAG
+    // Bottom-right corner flips both ways and stays inside the panel.
+    let br = magnifier_rect(px, py, W, H, 1050.0, 640.0)
+    assert br.x + br.w <= px + W && br.y + br.h <= py + H
+    assert br.x >= px && br.y >= py
+    // Cursor pinned at the panel's top-left still keeps the lens inside.
+    let tl = magnifier_rect(px, py, W, H, 102.0, 52.0)
+    assert tl.x == 118.0 && tl.y == 68.0
+}
+
+test "magnifier inner rect insets the frame" {
+    let r = tidebar.layout.Rect { x: 200.0, y: 300.0, w: 160.0, h: 160.0 }
+    let i = mag_inner(r)
+    assert i.x == 202.0 && i.y == 302.0 && i.w == 156.0 && i.h == 156.0
+}
+
+test "magnifier sample is centre-aligned and capture-local regardless of origin" {
+    // Cursor at the centre of the displayed image: panel (480, 300) for a 1920x1080 capture.
+    let s = magnifier_sample(100.0, 50.0, 100.0 + 480.0, 50.0 + 300.0, 1920, 1080, 0, 0)
+    // sample side = MAG / MAG_ZOOM = 40 px, centred on (960, 540).
+    assert s.w == 40 && s.h == 40
+    assert s.x == 940 && s.y == 520
+    let o = magnifier_sample(100.0, 50.0, 100.0 + 480.0, 50.0 + 300.0, 1920, 1080, -1280, 10)
+    assert o.x == 940 && o.y == 520 && o.w == 40 && o.h == 40
+    // Near the corner the sample shifts in to stay inside the capture.
+    let c = magnifier_sample(100.0, 50.0, 100.0, 50.0, 1920, 1080, 0, 0)
+    assert c.x == 0 && c.y == 0 && c.w == 40 && c.h == 40
+}
+
+test "size label formats physical pixels and its pill width scales with digits" {
+    assert size_label(1920, 1080) == "1920 × 1080"
+    assert size_label(0, 0) == "0 × 0"
+    assert size_label(800, 600) == "800 × 600"
+    assert label_width(1920, 1080) > label_width(800, 600)
+    assert label_width(800, 600) > label_width(80, 60)
+    assert label_width(1920, 1080) > 60.0
+}
+
+test "size pill sits above the selection, flips below near the panel top, clamps to panel" {
+    // Panel at (100, 50), 960 x 600; selection at (140, 130) 300 x 200.
+    let sel = tidebar.layout.Rect { x: 140.0, y: 130.0, w: 300.0, h: 200.0 }
+    let l = label_pos(sel, 100.0, 50.0, W, H, 90.0, LABEL_H)
+    assert l.x == 140.0 && l.y == 130.0 - LABEL_H - LABEL_GAP
+    assert l.w == 90.0 && l.h == LABEL_H
+    // Selection near the panel top: the pill flips below the selection's top-left.
+    let top = tidebar.layout.Rect { x: 140.0, y: 55.0, w: 300.0, h: 200.0 }
+    let lt = label_pos(top, 100.0, 50.0, W, H, 90.0, LABEL_H)
+    assert lt.x == 140.0 && lt.y == 55.0 + LABEL_GAP
+    // Selection hugging the right edge: the pill clamps inside the panel.
+    let right = tidebar.layout.Rect { x: 1000.0, y: 200.0, w: 40.0, h: 40.0 }
+    let lr = label_pos(right, 100.0, 50.0, W, H, 90.0, LABEL_H)
+    assert lr.x == 100.0 + W - 90.0 - 4.0
+    assert lr.x + lr.w <= 100.0 + W
+    // Left edge clamp.
+    let left = tidebar.layout.Rect { x: 100.0, y: 200.0, w: 40.0, h: 40.0 }
+    let ll = label_pos(left, 100.0, 50.0, W, H, 90.0, LABEL_H)
+    assert ll.x == 104.0
+}
+
+test "selection border edges and corner handles hug the rect" {
+    let sel = tidebar.layout.Rect { x: 100.0, y: 100.0, w: 200.0, h: 150.0 }
+    let b = border_rects(sel, 2.0, 8.0)
+    assert b.top.x == 100.0 && b.top.y == 100.0 && b.top.w == 200.0 && b.top.h == 2.0
+    assert b.bottom.x == 100.0 && b.bottom.y == 248.0 && b.bottom.w == 200.0 && b.bottom.h == 2.0
+    assert b.left.x == 100.0 && b.left.y == 100.0 && b.left.w == 2.0 && b.left.h == 150.0
+    assert b.right.x == 298.0 && b.right.y == 100.0 && b.right.w == 2.0 && b.right.h == 150.0
+    // Handles are 8 x 8, centred on the four corners.
+    assert b.tl.x == 96.0 && b.tl.y == 96.0 && b.tl.w == 8.0 && b.tl.h == 8.0
+    assert b.tr.x == 296.0 && b.tr.y == 96.0
+    assert b.bl.x == 96.0 && b.bl.y == 246.0
+    assert b.br.x == 296.0 && b.br.y == 246.0
+}

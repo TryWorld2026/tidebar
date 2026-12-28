@@ -2,6 +2,7 @@
 #include "native.h"
 #include "ffi_ring.h"
 #include <windowsx.h>
+#include <ctime>
 
 #include <cmath>
 
@@ -143,6 +144,11 @@ __declspec(dllexport) int32_t tb_local_minutes() {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     return static_cast<int32_t>(st.wHour) * 60 + static_cast<int32_t>(st.wMinute);
+}
+
+// Unix seconds (weather cache TTL, AI usage parsers, screenshot filenames).
+__declspec(dllexport) int64_t tb_unix_now() {
+    return static_cast<int64_t>(time(nullptr));
 }
 
 // Local calendar date packed as yyyymmdd (clock pill date line).

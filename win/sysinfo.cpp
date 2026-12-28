@@ -135,4 +135,23 @@ __declspec(dllexport) int32_t tb_sys_net_up() {
     return g_net_up;
 }
 
+// E-02 battery: 0 = no battery (desktop), 1 = present. 0..100 percent, 1 = charging.
+__declspec(dllexport) int32_t tb_bat_present() {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) return 0;
+    if (sps.BatteryFlag == 128 || sps.BatteryFlag == 255) return 0;
+    return 1;
+}
+__declspec(dllexport) int32_t tb_bat_pct() {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) return -1;
+    if (sps.BatteryLifePercent > 100) return -1;
+    return static_cast<int32_t>(sps.BatteryLifePercent);
+}
+__declspec(dllexport) int32_t tb_bat_charging() {
+    SYSTEM_POWER_STATUS sps{};
+    if (!GetSystemPowerStatus(&sps)) return 0;
+    return sps.ACLineStatus == 1 ? 1 : 0;
+}
+
 } // extern "C"

@@ -1,0 +1,408 @@
+namespace tidebar.panel_home
+
+// PRD-ID: C-06
+// Home panel (surface 11, 640 x 440 DIP): three glass cards — 待办 (open todos from
+// notes.home_todos, up to HOME_TODO_MAX rows with a tappable checkbox circle), 便签
+// (recent notes with a coloured left bar) and a 今天 summary column built from
+// notes.home_summary. Pure helpers + drawing here; the Board lives in main.blood.
+
+pub const W: f32 = 640.0
+pub const H: f32 = 440.0
+pub const PAD: f32 = 16.0
+pub const CARD_Y: f32 = 16.0
+pub const CARD_H: f32 = 408.0
+pub const TODO_X: f32 = 16.0
+pub const TODO_W: f32 = 232.0
+pub const NOTE_X: f32 = 258.0
+pub const NOTE_W: f32 = 180.0
+pub const SUM_X: f32 = 448.0
+pub const SUM_W: f32 = 176.0
+pub const ROWS_Y: f32 = 66.0
+pub const TODO_ROW_H: f32 = 40.0
+pub const NOTE_ROW_H: f32 = 80.0
+pub const TODO_ID_BASE: i32 = 100
+pub const TODO_FONT: f32 = 12.5
+pub const TODO_TEXT_W: f32 = 112.0
+pub const DUE_W: f32 = 60.0
+pub const NOTE_FONT: f32 = 11.5
+pub const NOTE_TEXT_W: f32 = 122.0
+pub const SUMMARY_FONT: f32 = 11.0
+pub const SUMMARY_TEXT_W: f32 = 130.0
+
+// ---- Text / colour helpers ----
+
+// Approximate width of one scalar at `size` DIP: CJK full width, Latin/narrow glyphs
+// ~0.56 em, general punctuation ~0.62 em and whitespace/control ~0.30 em.
+fn glyph_w(c: i32, size: f32) -> f32 {
+    if c == 9 || c == 10 || c == 13 || c == 32 { return size * 0.30 }
+    if c >= 11896 { return size }
+    if c >= 8192 { return size * 0.62 }
+    size * 0.56
+}
+
+// Trims, turns newlines/tabs into spaces and truncates with "…" so the text stays within
+// `max_width` DIP at `size` (draw_text does not clip, so every label is fitted here).
+pub fn fit_text(s: str, max_width: f32, size: f32) -> str {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 || size <= 0.0 || max_width <= 0.0 { return "" }
+    let total: f32 = 0.0
+    for ch in std.text.chars(t) {
+        total += glyph_w(ch.to_i32(), size)
+    }
+    let trunc = total > max_width
+    let limit = max_width
+    if trunc {
+        limit = max_width - size * 0.62
+        if limit < 0.0 { limit = 0.0 }
+    }
+    let b = std.text.Builder.new()
+    let used: f32 = 0.0
+    let full = false
+    for ch in std.text.chars(t) {
+        if !full {
+            let c = ch.to_i32()
+            let w = glyph_w(c, size)
+            if used + w > limit {
+                full = true
+            } else {
+                used += w
+                if c == 9 || c == 10 || c == 13 {
+                    b.push_scalar(32)
+                } else {
+                    b.push_scalar(ch)
+                }
+            }
+        }
+    }
+    if trunc { b.push_scalar(0x2026) }
+    b.finish()
+}
+
+// Keeps the RGB of an ARGB colour and replaces its alpha (clamped to 0..255).
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+// Sticky-note accent bar colour for a note colour index (clamped to 0..4).
+pub fn note_color(color: i32) -> u32 {
+    let c = tidebar.notes.clamp_color(color)
+    if c == 0 { return 0xFF7AA2F7u32 }
+    if c == 1 { return 0xFFF6A96Bu32 }
+    if c == 2 { return 0xFF7FD08Cu32 }
+    if c == 3 { return 0xFFE788B8u32 }
+    0xFFB49CFAu32
+}
+
+// ---- Due / day / timer helpers ----
+
+// Due label for a todo row relative to `today`: "" when there is no due date.
+pub fn due_label(due_day: i32, today: i32) -> str {
+    if due_day <= 0 { return "" }
+    tidebar.notes.day_label(due_day, today)
+}
+
+// Overdue or due today (drawn in the accent colour).
+pub fn due_urgent(due_day: i32, today: i32) -> bool {
+    due_day != 0 && due_day <= today
+}
+
+pub fn day_header(today: i32) -> str {
+    let s = tidebar.notes.day_label(today, today)
+    if std.text.len(s) == 0 { return "今天" }
+    s
+}
+
+pub fn day_sub(today: i32) -> str {
+    "${tidebar.notes.date_label(today)} ${tidebar.notes.weekday_label(today)}"
+}
+
+// A non-blank timer label means the timer is running.
+pub fn timer_active(timer_label: str) -> bool {
+    std.text.len(std.text.trim(timer_label)) > 0
+}
+
+// ---- Hit / id mapping ----
+
+// Todo row (index into home_todos order) under a panel-local point, or -1.
+// The list geometry is fixed (ROWS_Y + HOME_TODO_MAX rows inside the todo card).
+pub fn todo_row_at(x: f32, y: f32) -> i32 {
+    if x < TODO_X || x > TODO_X + TODO_W { return -1 }
+    if y < ROWS_Y { return -1 }
+    let r = ((y - ROWS_Y) / TODO_ROW_H).to_i32()
+    if r < 0 || r >= tidebar.notes.HOME_TODO_MAX { return -1 }
+    r
+}
+
+pub fn todo_id_for_row(row: i32) -> i32 {
+    if row < 0 || row >= tidebar.notes.HOME_TODO_MAX { return -1 }
+    TODO_ID_BASE + row
+}
+
+pub fn todo_row_of_id(id: i32) -> i32 {
+    let r = id - TODO_ID_BASE
+    if r < 0 || r >= tidebar.notes.HOME_TODO_MAX { return -1 }
+    r
+}
+
+// Element id under a panel-local point: 100+i for a todo row, else -1.
+pub fn hit(x: f32, y: f32) -> i32 {
+    todo_id_for_row(todo_row_at(x, y))
+}
+
+// Toggle the todo shown at row `id - 100`. Returns 1 when the board changed.
+pub fn click(id: i32, mut board: tidebar.notes.Board, today: i32) -> i32 {
+    let row = todo_row_of_id(id)
+    if row < 0 { return 0 }
+    let todos = tidebar.notes.home_todos(board, today)
+    if row.to_u64() >= todos.len() { return 0 }
+    let tid = todos[row.to_u64()].id
+    if tidebar.notes.todo_toggle(mut board, tid) { 1 } else { 0 }
+}
+
+// ---- Aggregation for the summary column ----
+
+pub fn home_counts(board: tidebar.notes.Board, today: i32, media_title: str, timer_label: str,
+                   screentime_min: i32) -> tidebar.notes.HomeCounts {
+    let counts = tidebar.notes.board_counts(board, today)
+    tidebar.notes.HomeCounts {
+        todos_open: counts.0,
+        todos_today: counts.1,
+        notes_count: board.notes.len().to_i32(),
+        timer_running: timer_active(timer_label),
+        timer_label: timer_label.clone(),
+        media_title: media_title.clone(),
+        screentime_today_min: screentime_min,
+    }
+}
+
+// ---- Drawing ----
+
+fn summary_row(px: f32, py: f32, p: tidebar.palette.Palette, y: f32, text: str, col: u32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.rr(px + SUM_X + 10.0, py + y, SUM_W - 20.0, 56.0, 12.0, with_alpha(p.text, 14))
+    tidebar.draw.circle(px + SUM_X + 20.0, py + y + 28.0, 2.4, with_alpha(p.accent, 230))
+    tidebar.draw.label(fit_text(text, SUMMARY_TEXT_W, SUMMARY_FONT), px + SUM_X + 30.0, py + y,
+                       SUMMARY_TEXT_W, 56.0, SUMMARY_FONT, col, 0, 0)
+}
+
+// Paint the whole Home panel in window DIPs (px,py = panel top-left).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, board: tidebar.notes.Board,
+            today: i32, media_title: str, timer_label: str, screentime_min: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let top = py + CARD_Y
+    tidebar.draw.rr(px + TODO_X, top, TODO_W, CARD_H, 16.0, p.tile)
+    tidebar.draw.rr(px + NOTE_X, top, NOTE_W, CARD_H, 16.0, p.tile)
+    tidebar.draw.rr(px + SUM_X, top, SUM_W, CARD_H, 16.0, p.tile)
+
+    // ---- 待办 column ----
+    let todos = tidebar.notes.home_todos(board, today)
+    let open_n = tidebar.notes.todo_open_count(board.todos)
+    tidebar.draw.label("待办", px + TODO_X + 16.0, top + 12.0, 90.0, 26.0, 16.0, p.text, 0, 2)
+    if open_n > 0 {
+        let bx = px + TODO_X + TODO_W - 56.0
+        tidebar.draw.rr(bx, top + 14.0, 40.0, 22.0, 11.0, p.accent)
+        tidebar.draw.label(tidebar.notes.count_badge(open_n), bx, top + 14.0, 40.0, 22.0, 11.0, p.on_accent, 1, 1)
+    }
+    if todos.len() == 0 {
+        tidebar.draw.label("暂无待办", px + TODO_X, top + 196.0, TODO_W, 30.0, 13.0, p.dim, 1, 0)
+    } else {
+        let i: i32 = 0
+        while i < tidebar.notes.HOME_TODO_MAX {
+            if i.to_u64() >= todos.len() { break }
+            let t = todos[i.to_u64()].clone()
+            let ry = py + ROWS_Y + i.to_f32() * TODO_ROW_H
+            let cx = px + TODO_X + 24.0
+            let cy = ry + TODO_ROW_H * 0.5
+            if t.done {
+                tidebar.draw.circle(cx, cy, 8.0, p.accent)
+                tidebar.draw.label("✓", cx - 8.0, cy - 8.0, 16.0, 16.0, 10.0, p.on_accent, 1, 2)
+            } else {
+                let ring_col = if t.priority >= 2 { p.accent } else { p.faint }
+                tidebar.draw.rrs(cx - 8.0, cy - 8.0, 16.0, 16.0, 8.0, 1.6, ring_col)
+            }
+            let tcol = if t.done { with_alpha(p.text, 110) } else { p.text }
+            tidebar.draw.label(fit_text(t.text, TODO_TEXT_W, TODO_FONT), px + TODO_X + 38.0, ry + 4.0,
+                               TODO_TEXT_W, TODO_ROW_H - 8.0, TODO_FONT, tcol, 0, 0)
+            let dl = due_label(t.due_day, today)
+            if std.text.len(dl) > 0 {
+                let dcol = if due_urgent(t.due_day, today) { p.accent } else { p.dim }
+                tidebar.draw.label(fit_text(dl, DUE_W, 10.0), px + TODO_X + TODO_W - 14.0 - DUE_W, ry + 10.0,
+                                   DUE_W, 20.0, 10.0, dcol, 2, 0)
+            }
+            i += 1
+        }
+    }
+    tidebar.draw.label("点击圆圈切换完成", px + TODO_X + 16.0, top + CARD_H - 32.0, TODO_W - 32.0, 20.0,
+                       10.0, p.dim, 0, 0)
+
+    // ---- 便签 column ----
+    let notes = tidebar.notes.home_notes(board)
+    let note_n = board.notes.len().to_i32()
+    tidebar.draw.label("便签", px + NOTE_X + 16.0, top + 12.0, 90.0, 26.0, 16.0, p.text, 0, 2)
+    if note_n > 0 {
+        let bx = px + NOTE_X + NOTE_W - 54.0
+        tidebar.draw.rr(bx, top + 14.0, 38.0, 22.0, 11.0, with_alpha(p.text, 24))
+        tidebar.draw.label(tidebar.notes.count_badge(note_n), bx, top + 14.0, 38.0, 22.0, 11.0, p.dim, 1, 1)
+    }
+    if notes.len() == 0 {
+        tidebar.draw.label("暂无便签", px + NOTE_X, top + 196.0, NOTE_W, 30.0, 13.0, p.dim, 1, 0)
+    } else {
+        let i: i32 = 0
+        while i < tidebar.notes.HOME_NOTE_MAX {
+            if i.to_u64() >= notes.len() { break }
+            let nt = notes[i.to_u64()].clone()
+            let ny = py + ROWS_Y + i.to_f32() * NOTE_ROW_H
+            let bar = note_color(nt.color)
+            tidebar.draw.rr(px + NOTE_X + 10.0, ny + 4.0, NOTE_W - 20.0, 68.0, 12.0, with_alpha(p.text, 18))
+            tidebar.draw.rr(px + NOTE_X + 19.0, ny + 14.0, 3.5, 48.0, 1.75, bar)
+            tidebar.draw.label(fit_text(nt.text, NOTE_TEXT_W, NOTE_FONT), px + NOTE_X + 30.0, ny + 4.0,
+                               NOTE_TEXT_W, 68.0, NOTE_FONT, p.text, 0, 0)
+            if nt.pinned {
+                tidebar.draw.circle(px + NOTE_X + NOTE_W - 22.0, ny + 17.0, 3.0, bar)
+            }
+            i += 1
+        }
+    }
+
+    // ---- 今天 summary column ----
+    let hc = home_counts(board, today, media_title, timer_label, screentime_min)
+    let sum = tidebar.notes.home_summary(hc)
+    tidebar.draw.label(day_header(today), px + SUM_X + 16.0, top + 12.0, 96.0, 26.0, 16.0, p.text, 0, 2)
+    tidebar.draw.label(day_sub(today), px + SUM_X + SUM_W - 88.0, top + 14.0, 72.0, 22.0, 10.0, p.dim, 2, 0)
+    tidebar.draw.rr(px + SUM_X + 16.0, top + 48.0, SUM_W - 32.0, 1.0, 0.5, with_alpha(p.text, 30))
+    summary_row(px, py, p, ROWS_Y + 18.0, sum.todos_line.clone(), p.text)
+    summary_row(px, py, p, ROWS_Y + 82.0, sum.notes_line.clone(), p.dim)
+    summary_row(px, py, p, ROWS_Y + 146.0, sum.timer_line.clone(), p.dim)
+    summary_row(px, py, p, ROWS_Y + 210.0, sum.media_line.clone(), p.dim)
+    summary_row(px, py, p, ROWS_Y + 274.0, sum.screentime_line.clone(), p.dim)
+}
+
+// ---- Tests ----
+
+test "fit_text trims flattens whitespace and truncates with ellipsis" {
+    assert fit_text("  hello  ", 100.0, 10.0) == "hello"
+    assert fit_text("a\nb\tc", 100.0, 10.0) == "a b c"
+    assert fit_text("", 100.0, 10.0) == ""
+    assert fit_text("hello", 0.0, 10.0) == ""
+    // 4 CJK glyphs fit in 45 DIP at size 10; the 5th does not, so 3 + ellipsis.
+    assert fit_text("中文字符测试", 45.0, 10.0) == "中文字…"
+    // ASCII at 0.56 em: 4 glyphs (22.4) + ellipsis (6.2) fits 30; the 5th would not.
+    assert fit_text("abcdefghij", 30.0, 10.0) == "abcd…"
+    // Fits exactly without truncation.
+    assert fit_text("abcd", 22.4, 10.0) == "abcd"
+}
+
+test "with_alpha keeps rgb and clamps alpha" {
+    assert with_alpha(0xFF112233, 64) == 0x40112233
+    assert with_alpha(0xFF112233, -5) == 0x00112233
+    assert with_alpha(0xFF112233, 999) == 0xFF112233
+}
+
+test "note_color maps and clamps the five note colours" {
+    let c0 = note_color(0)
+    let c1 = note_color(1)
+    let c2 = note_color(2)
+    let c3 = note_color(3)
+    let c4 = note_color(4)
+    assert (c0 >> 24) == 255
+    assert c0 != c1 && c1 != c2 && c2 != c3 && c3 != c4 && c4 != c0
+    assert note_color(-3) == c0
+    assert note_color(99) == c4
+    assert note_color(tidebar.notes.NOTE_COLORS) == c4
+}
+
+test "due labels and urgency follow notes.day_label" {
+    let today = 20815
+    assert due_label(0, today) == ""
+    assert due_label(today, today) == "今天"
+    assert due_label(today + 1, today) == "明天"
+    assert due_label(today - 3, today) == "已过期 3 天"
+    assert due_label(today + 3, today) == "12/31 周四"
+    assert due_urgent(today, today) == true
+    assert due_urgent(today - 1, today) == true
+    assert due_urgent(today + 1, today) == false
+    assert due_urgent(0, today) == false
+}
+
+test "day header, date sub-label and timer activity" {
+    let today = 20815
+    assert day_header(today) == "今天"
+    assert day_header(0) == "今天"
+    assert day_sub(today) == "12/28 周一"
+    assert timer_active("24:59") == true
+    assert timer_active("  ") == false
+    assert timer_active("") == false
+}
+
+test "todo row geometry maps y to ids in the todo card only" {
+    assert hit(TODO_X - 1.0, ROWS_Y + 5.0) == -1
+    assert hit(TODO_X + TODO_W + 1.0, ROWS_Y + 5.0) == -1
+    assert hit(NOTE_X + 10.0, ROWS_Y + 5.0) == -1
+    assert hit(SUM_X + 10.0, ROWS_Y + 5.0) == -1
+    assert hit(TODO_X + 20.0, ROWS_Y - 1.0) == -1
+    assert hit(TODO_X + 20.0, ROWS_Y + 1.0) == 100
+    assert hit(TODO_X + 20.0, ROWS_Y + TODO_ROW_H * 3.0 + 39.0) == 103
+    assert hit(TODO_X + 20.0, ROWS_Y + TODO_ROW_H * tidebar.notes.HOME_TODO_MAX.to_f32()) == -1
+    assert todo_row_at(TODO_X + 20.0, ROWS_Y + 41.0) == 1
+    assert todo_id_for_row(0) == 100
+    assert todo_id_for_row(tidebar.notes.HOME_TODO_MAX - 1) == 107
+    assert todo_id_for_row(-1) == -1
+    assert todo_id_for_row(tidebar.notes.HOME_TODO_MAX) == -1
+    assert todo_row_of_id(100) == 0
+    assert todo_row_of_id(107) == 7
+    assert todo_row_of_id(99) == -1
+    assert todo_row_of_id(108) == -1
+    assert todo_row_of_id(-4) == -1
+}
+
+test "click toggles the todo at the home_todos row and ignores misses" {
+    let today = 20815
+    let b = tidebar.notes.board_new()
+    tidebar.notes.todo_add(mut b, "no due", 0, 0, today)
+    tidebar.notes.todo_add(mut b, "today high", 2, today, today)
+    tidebar.notes.todo_add(mut b, "future", 0, today + 3, today)
+    // home_todos order: today high (id 2), future (id 3), no due (id 1).
+    let ordered = tidebar.notes.home_todos(b, today)
+    assert ordered.len() == 3 && ordered[0].id == 2 && ordered[1].id == 3 && ordered[2].id == 1
+    assert click(99, mut b, today) == 0
+    assert click(100 + 3, mut b, today) == 0
+    assert click(100 + 9, mut b, today) == 0
+    assert click(100, mut b, today) == 1
+    let t2 = tidebar.notes.todo_get(b, 2) ?? tidebar.notes.todo_make(0, "", 0, 0, 0)
+    assert t2.done == true
+    let after = tidebar.notes.home_todos(b, today)
+    assert after.len() == 2 && after[0].id == 3 && after[1].id == 1
+    // Row 2 no longer exists (only 2 open) -> no change.
+    assert click(102, mut b, today) == 0
+    assert click(101, mut b, today) == 1
+    let t1 = tidebar.notes.todo_get(b, 1) ?? tidebar.notes.todo_make(0, "", 0, 0, 0)
+    assert t1.done == true
+    assert tidebar.notes.home_todos(b, today).len() == 1
+}
+
+test "home_counts feeds home_summary from the board" {
+    let today = 20815
+    let b = tidebar.notes.board_new()
+    tidebar.notes.todo_add(mut b, "a", 0, today, today)
+    tidebar.notes.todo_add(mut b, "b", 1, 0, today)
+    let done_id = tidebar.notes.todo_add(mut b, "c", 0, today, today)
+    tidebar.notes.todo_toggle(mut b, done_id)
+    tidebar.notes.note_add(mut b, "n1", 0, 100)
+    let hc = home_counts(b, today, "晴天", "24:59", 80)
+    assert hc.todos_open == 2 && hc.todos_today == 1 && hc.notes_count == 1
+    assert hc.timer_running == true
+    let sum = tidebar.notes.home_summary(hc)
+    assert sum.todos_line == "2 项待办 · 1 项今日到期"
+    assert sum.notes_line == "1 条便签"
+    assert sum.timer_line == "计时中 24:59"
+    assert sum.media_line == "正在播放 晴天"
+    assert sum.screentime_line == "今日屏幕 1 小时 20 分钟"
+    let empty = tidebar.notes.board_new()
+    let hc2 = home_counts(empty, today, "", "", 0)
+    assert hc2.todos_open == 0 && hc2.notes_count == 0 && hc2.timer_running == false
+    let sum2 = tidebar.notes.home_summary(hc2)
+    assert sum2.todos_line == "待办已清空"
+    assert sum2.notes_line == "暂无便签"
+    assert sum2.screentime_line == "今日屏幕 0 分钟"
+}

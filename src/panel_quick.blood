@@ -1,0 +1,535 @@
+namespace tidebar.panel_quick
+
+// PRD-ID: D-02, X-08
+// Quick Settings panel (surface 11, 400 x 468 DIP): 快捷设置 title, two-column tiles
+// (Wi-Fi read-only, Bluetooth toggle, 截图 / 剪贴板 host actions, full-width 计时器 host
+// action), a 音量 card (− / + step 5, mute pill, thin bar), a 电源模式 row cycling active power
+// plans, an optional 亮度 row (only when DDC/CI brightness is supported) and a footer with
+// battery state or idle text. Drawn in panel-local DIPs offset by (px, py); every shape/text
+// centre stays inside the panel rect. The module is stateless: each frame reads the hardware
+// state through the native bridge and click() writes straight back to it.
+
+pub const W: f32 = 400.0
+pub const H: f32 = 468.0
+pub const PAD: f32 = 20.0
+
+pub const TITLE_Y: f32 = 14.0
+pub const TITLE_H: f32 = 30.0
+
+pub const TILES_Y: f32 = 52.0
+pub const TILE_W: f32 = 174.0
+pub const TILE_H: f32 = 62.0
+pub const TILE_GAP: f32 = 12.0
+pub const TILE_ROW2_Y: f32 = 124.0
+pub const TIMER_Y: f32 = 196.0
+pub const TIMER_H: f32 = 50.0
+
+pub const VOL_Y: f32 = 256.0
+pub const VOL_H: f32 = 92.0
+pub const VOL_BTN: f32 = 32.0
+pub const VOL_BTN_Y: f32 = VOL_Y + 48.0
+pub const VOL_BTN_DOWN_X: f32 = PAD + 18.0
+pub const VOL_BTN_UP_X: f32 = W - PAD - 18.0 - 32.0
+pub const MUTE_X: f32 = W - PAD - 18.0 - 72.0
+pub const MUTE_Y: f32 = VOL_Y + 12.0
+pub const MUTE_W: f32 = 72.0
+pub const MUTE_H: f32 = 28.0
+pub const VOL_VALUE_X: f32 = MUTE_X - 8.0 - 120.0
+pub const VOL_VALUE_W: f32 = 120.0
+pub const VOL_TRACK_X: f32 = PAD + 18.0 + 32.0 + 14.0
+pub const VOL_TRACK_W: f32 = W - PAD * 2.0 - 36.0 - 64.0 - 28.0
+pub const VOL_TRACK_Y: f32 = VOL_Y + 64.0 - 3.0
+
+pub const POWER_Y: f32 = 358.0
+pub const BRIGHT_Y: f32 = 402.0
+pub const ROW_H: f32 = 36.0
+
+pub const BRI_BTN: f32 = 28.0
+pub const BRI_BTN_Y: f32 = BRIGHT_Y + 4.0
+pub const BRI_BTN_DOWN_X: f32 = PAD + 68.0
+pub const BRI_BTN_UP_X: f32 = W - PAD - 18.0 - 28.0
+pub const BRI_TRACK_X: f32 = PAD + 108.0
+pub const BRI_TRACK_W: f32 = 138.0
+pub const BRI_TRACK_Y: f32 = BRIGHT_Y + 15.0
+pub const BRI_VALUE_X: f32 = W - PAD - 18.0 - 28.0 - 8.0 - 48.0
+pub const BRI_VALUE_W: f32 = 48.0
+
+pub const FOOT_Y: f32 = 444.0
+pub const FOOT_H: f32 = 18.0
+
+pub const VOL_STEP: i32 = 5
+pub const BRI_STEP: i32 = 5
+
+// Element ids. Ids >= 900 are host actions (panel switches); click() returns 0 for them and the
+// host performs the action after hit() reports the id.
+pub const ID_VOL_DOWN: i32 = 10
+pub const ID_VOL_UP: i32 = 11
+pub const ID_MUTE: i32 = 12
+pub const ID_BT: i32 = 20
+pub const ID_POWER: i32 = 30
+pub const ID_BRI_DOWN: i32 = 40
+pub const ID_BRI_UP: i32 = 41
+pub const ID_CLIPBOARD: i32 = 900
+pub const ID_TIMER: i32 = 901
+pub const ID_SCREENSHOT: i32 = 902
+
+// ---------- pure helpers ----------
+
+pub fn clamp_pct(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v }
+}
+
+pub fn step_pct(cur: i32, delta: i32) -> i32 {
+    clamp_pct(clamp_pct(cur) + delta)
+}
+
+pub fn step_volume(cur: i32, up: bool) -> i32 {
+    step_pct(cur, if up { VOL_STEP } else { 0 - VOL_STEP })
+}
+
+pub fn step_brightness(cur: i32, up: bool) -> i32 {
+    step_pct(cur, if up { BRI_STEP } else { 0 - BRI_STEP })
+}
+
+pub fn brightness_visible(bri: i32) -> bool {
+    bri >= 0
+}
+
+pub fn bt_toggle_target(enabled: i32) -> i32 {
+    if enabled != 0 { 0 } else { 1 }
+}
+
+pub fn mute_toggle_target(muted: i32) -> i32 {
+    if muted != 0 { 0 } else { 1 }
+}
+
+// Next power plan index to activate, or -1 when there is nothing to cycle.
+pub fn next_plan(active: i32, count: i32) -> i32 {
+    if count <= 1 { return -1 }
+    if active < 0 || active >= count { return 0 }
+    (active + 1) % count
+}
+
+pub fn in_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+// Filled width of a horizontal track for a 0..100 value.
+pub fn track_fill_w(track_w: f32, pct: i32) -> f32 {
+    track_w * clamp_pct(pct).to_f32() / 100.0
+}
+
+pub fn footer_text(bat_present: i32, pct: i32, charging: i32) -> str {
+    if bat_present != 1 { return "最近空闲" }
+    if charging != 0 { return "电池 ${tidebar.draw.num(clamp_pct(pct))}% 充电中" }
+    "电池 ${tidebar.draw.num(clamp_pct(pct))}%"
+}
+
+pub fn wifi_status(state: i32, ssid: str) -> str {
+    if state == 1 {
+        if std.text.len(ssid) > 0 { return ssid.clone() }
+        return "已连接"
+    }
+    if state == 2 { return "正在连接…" }
+    "未连接"
+}
+
+pub fn signal_text(state: i32, signal: i32) -> str {
+    if state == 1 && signal >= 0 { return "${tidebar.draw.num(clamp_pct(signal))}%" }
+    "".clone()
+}
+
+pub fn bt_status(available: i32, enabled: i32) -> str {
+    if available == 0 { return "不可用" }
+    if enabled != 0 { "已开启" } else { "已关闭" }
+}
+
+pub fn plan_text(name: str, count: i32, active: i32) -> str {
+    if count <= 0 || active < 0 || active >= count { return "不可用" }
+    if std.text.len(name) == 0 { return "电源计划" }
+    name.clone()
+}
+
+pub fn plan_ok(count: i32, active: i32) -> bool {
+    count > 0 && active >= 0 && active < count
+}
+
+// ---------- native string reads (128-byte buffer) ----------
+
+priv fn read_ssid() -> str needs { tidebar.bridge_sysext.Native } {
+    let b = std.bytes.Bytes.zeroed(128)
+    let n = tidebar.bridge_sysext.Native.wifi_ssid(mut b)
+    if n <= 0 { return "".clone() }
+    let k = if n > 128 { 128 } else { n }
+    std.text.from_utf8_lossy(b.view_range(0, k.to_u64()))
+}
+
+priv fn read_plan_name(i: i32) -> str needs { tidebar.bridge_sysext.Native } {
+    let b = std.bytes.Bytes.zeroed(128)
+    let n = tidebar.bridge_sysext.Native.power_plan_name(i, mut b)
+    if n <= 0 { return "".clone() }
+    let k = if n > 128 { 128 } else { n }
+    std.text.from_utf8_lossy(b.view_range(0, k.to_u64()))
+}
+
+// ---------- hit testing ----------
+
+// Element id under a panel-local point, or -1. Pure geometry: the brightness row's buttons are
+// always reported; click() ignores them when brightness_get() < 0 (row not drawn).
+pub fn hit(x: f32, y: f32) -> i32 {
+    let col1 = PAD + TILE_W + TILE_GAP
+    if in_rect(x, y, col1, TILES_Y, TILE_W, TILE_H) { return ID_BT }
+    if in_rect(x, y, PAD, TILE_ROW2_Y, TILE_W, TILE_H) { return ID_SCREENSHOT }
+    if in_rect(x, y, col1, TILE_ROW2_Y, TILE_W, TILE_H) { return ID_CLIPBOARD }
+    if in_rect(x, y, PAD, TIMER_Y, W - PAD * 2.0, TIMER_H) { return ID_TIMER }
+    if in_rect(x, y, VOL_BTN_DOWN_X, VOL_BTN_Y, VOL_BTN, VOL_BTN) { return ID_VOL_DOWN }
+    if in_rect(x, y, VOL_BTN_UP_X, VOL_BTN_Y, VOL_BTN, VOL_BTN) { return ID_VOL_UP }
+    if in_rect(x, y, MUTE_X, MUTE_Y, MUTE_W, MUTE_H) { return ID_MUTE }
+    if in_rect(x, y, PAD, POWER_Y, W - PAD * 2.0, ROW_H) { return ID_POWER }
+    if in_rect(x, y, BRI_BTN_DOWN_X, BRI_BTN_Y, BRI_BTN, BRI_BTN) { return ID_BRI_DOWN }
+    if in_rect(x, y, BRI_BTN_UP_X, BRI_BTN_Y, BRI_BTN, BRI_BTN) { return ID_BRI_UP }
+    -1
+}
+
+// ---------- click actions ----------
+
+// Perform the action for an element id. Returns 1 when the OS state changed (repaint), 0 when
+// nothing changed / the action belongs to the host (900, 901, 902) / the hardware read failed.
+pub fn click(id: i32) -> i32 needs { tidebar.bridge_sysext.Native } {
+    if id >= 900 { return 0 }
+    if id == ID_BT {
+        if tidebar.bridge_sysext.Native.bt_available() == 0 { return 0 }
+        let target = bt_toggle_target(tidebar.bridge_sysext.Native.bt_enabled())
+        let ok = tidebar.bridge_sysext.Native.bt_set_enabled(target)
+        if ok != 0 { return 1 }
+        return 0
+    }
+    if id == ID_VOL_DOWN || id == ID_VOL_UP {
+        let cur = tidebar.bridge_sysext.Native.audio_volume()
+        if cur < 0 { return 0 }
+        let target = step_volume(cur, id == ID_VOL_UP)
+        let ok = tidebar.bridge_sysext.Native.audio_set_volume(target)
+        if ok != 0 { return 1 }
+        return 0
+    }
+    if id == ID_MUTE {
+        let m = tidebar.bridge_sysext.Native.audio_muted()
+        if m < 0 { return 0 }
+        let target = mute_toggle_target(m)
+        let ok = tidebar.bridge_sysext.Native.audio_set_muted(target)
+        if ok != 0 { return 1 }
+        return 0
+    }
+    if id == ID_POWER {
+        let cnt = tidebar.bridge_sysext.Native.power_plan_count()
+        if cnt <= 1 { return 0 }
+        let active = tidebar.bridge_sysext.Native.power_plan_active()
+        let target = next_plan(active, cnt)
+        if target < 0 { return 0 }
+        let ok = tidebar.bridge_sysext.Native.power_plan_set(target)
+        if ok != 0 { return 1 }
+        return 0
+    }
+    if id == ID_BRI_DOWN || id == ID_BRI_UP {
+        let cur = tidebar.bridge_sysext.Native.brightness_get()
+        if cur < 0 { return 0 }
+        let target = step_brightness(cur, id == ID_BRI_UP)
+        let ok = tidebar.bridge_sysext.Native.brightness_set(target)
+        if ok != 0 { return 1 }
+        return 0
+    }
+    0
+}
+
+// ---------- drawing ----------
+
+priv fn tile_box(tx: f32, ty: f32, tw: f32, th: f32, title: str, sub: str,
+                fill: u32, title_col: u32, sub_col: u32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    tidebar.draw.rr(tx, ty, tw, th, 16.0, fill)
+    tidebar.draw.label(title, tx + 16.0, ty + 10.0, tw - 32.0, 22.0, 14.5, title_col, 0, 1)
+    tidebar.draw.label(sub, tx + 16.0, ty + 33.0, tw - 32.0, 20.0, 11.5, sub_col, 0, 0)
+}
+
+// Paint the whole panel in window DIPs (px, py = panel top-left).
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette)
+    needs { tidebar.bridge.Win, std.mem.Arena, tidebar.bridge_sysext.Native } {
+    let col0 = px + PAD
+    let col1 = px + PAD + TILE_W + TILE_GAP
+    let inner_w = W - PAD * 2.0
+
+    // ---- title ----
+    tidebar.draw.label("快捷设置", col0 + 2.0, py + TITLE_Y, 240.0, TITLE_H, 16.0, p.text, 0, 1)
+
+    // ---- hardware reads (cheap, once per frame) ----
+    let wstate = tidebar.bridge_sysext.Native.wifi_state()
+    let wssid = if wstate == 1 { read_ssid() } else { "".clone() }
+    let wsig = tidebar.bridge_sysext.Native.wifi_signal()
+    let bta = tidebar.bridge_sysext.Native.bt_available()
+    let bte = if bta != 0 { tidebar.bridge_sysext.Native.bt_enabled() } else { 0 }
+    let vol = tidebar.bridge_sysext.Native.audio_volume()
+    let muted = tidebar.bridge_sysext.Native.audio_muted()
+    let pcount = tidebar.bridge_sysext.Native.power_plan_count()
+    let pactive = if pcount > 0 { tidebar.bridge_sysext.Native.power_plan_active() } else { 0 - 1 }
+    let pok = plan_ok(pcount, pactive)
+    let pname = if pok { read_plan_name(pactive) } else { "".clone() }
+    let bri = tidebar.bridge_sysext.Native.brightness_get()
+    let bat = tidebar.bridge.Win.bat_present()
+    let batp = if bat == 1 { tidebar.bridge.Win.bat_pct() } else { 0 }
+    let batc = if bat == 1 { tidebar.bridge.Win.bat_charging() } else { 0 }
+
+    // ---- tile: Wi-Fi (read-only, signal % right-aligned in the title row) ----
+    let wsub = wifi_status(wstate, wssid)
+    tile_box(col0, py + TILES_Y, TILE_W, TILE_H, "Wi-Fi", wsub, p.tile, p.text,
+             if wstate == 1 { p.dim } else { p.faint })
+    let sig_txt = signal_text(wstate, wsig)
+    if std.text.len(sig_txt) > 0 {
+        tidebar.draw.label(sig_txt, col0 + TILE_W - 16.0 - 48.0, py + TILES_Y + 10.0, 48.0,
+                           22.0, 11.5, p.dim, 2, 0)
+    }
+
+    // ---- tile: Bluetooth (toggle; accent ring + dot when on, faint dot otherwise) ----
+    let bx = col1
+    let by = py + TILES_Y
+    let bt_on = bta != 0 && bte != 0
+    tile_box(bx, by, TILE_W, TILE_H, "蓝牙", bt_status(bta, bte), p.tile, p.text,
+             if bta == 0 { p.faint } else { p.dim })
+    if bt_on {
+        tidebar.draw.rrs(bx + 0.75, by + 0.75, TILE_W - 1.5, TILE_H - 1.5, 15.25, 1.2, p.accent)
+        tidebar.draw.circle(bx + TILE_W - 22.0, by + 21.0, 4.5, p.accent)
+    } else {
+        tidebar.draw.circle(bx + TILE_W - 22.0, by + 21.0, 3.5, p.faint)
+    }
+
+    // ---- tiles: 截图 (902) / 剪贴板 (900), host actions ----
+    tile_box(col0, py + TILE_ROW2_Y, TILE_W, TILE_H, "截图", "截取屏幕区域", p.tile, p.text, p.dim)
+    tidebar.draw.label("›", col0 + TILE_W - 16.0 - 12.0, py + TILE_ROW2_Y + 10.0, 12.0, 22.0,
+                       14.0, p.faint, 2, 0)
+    tile_box(col1, py + TILE_ROW2_Y, TILE_W, TILE_H, "剪贴板", "历史记录", p.tile, p.text, p.dim)
+    tidebar.draw.label("›", col1 + TILE_W - 16.0 - 12.0, py + TILE_ROW2_Y + 10.0, 12.0, 22.0,
+                       14.0, p.faint, 2, 0)
+
+    // ---- tile: 计时器 (901, full width) ----
+    let tx = col0
+    let ty = py + TIMER_Y
+    tidebar.draw.rr(tx, ty, inner_w, TIMER_H, 16.0, p.tile)
+    tidebar.draw.label("计时器", tx + 16.0, ty + 5.0, inner_w - 110.0, 22.0, 14.5, p.text, 0, 1)
+    tidebar.draw.label("专注计时 · 倒计时", tx + 16.0, ty + 27.0, inner_w - 110.0, 18.0, 11.5,
+                       p.dim, 0, 0)
+    tidebar.draw.label("打开 ›", tx + inner_w - 16.0 - 64.0, ty, 64.0, TIMER_H, 12.0, p.dim, 2, 0)
+
+    // ---- 音量 card ----
+    let cvx = px + PAD
+    let cvy = py + VOL_Y
+    tidebar.draw.rr(cvx, cvy, inner_w, VOL_H, 16.0, p.tile)
+    tidebar.draw.label("音量", cvx + 18.0, cvy + 12.0, 80.0, 28.0, 15.0, p.text, 0, 1)
+
+    let vol_ok = vol >= 0
+    let vol_v = if vol_ok { clamp_pct(vol) } else { 0 }
+    let is_muted = vol_ok && muted > 0
+
+    // Big value: 22 semi-bold percent, or a soft state word.
+    if !vol_ok {
+        tidebar.draw.label("不可用", px + VOL_VALUE_X, cvy + 12.0, VOL_VALUE_W, 28.0, 13.0,
+                           p.faint, 2, 0)
+    } else if is_muted {
+        tidebar.draw.label("已静音", px + VOL_VALUE_X, cvy + 12.0, VOL_VALUE_W, 28.0, 13.0,
+                           p.dim, 2, 0)
+    } else {
+        tidebar.draw.label("${tidebar.draw.num(vol_v)}%", px + VOL_VALUE_X, cvy + 12.0,
+                           VOL_VALUE_W, 28.0, 22.0, p.text, 2, 1)
+    }
+
+    // Mute pill: soft ring when live, accent fill when muted.
+    if is_muted {
+        tidebar.draw.rr(px + MUTE_X, py + MUTE_Y, MUTE_W, MUTE_H, 14.0, p.accent)
+        tidebar.draw.label("取消静音", px + MUTE_X, py + MUTE_Y, MUTE_W, MUTE_H, 11.5,
+                           p.on_accent, 1, 1)
+    } else {
+        tidebar.draw.rrs(px + MUTE_X + 0.75, py + MUTE_Y + 0.75, MUTE_W - 1.5, MUTE_H - 1.5,
+                         13.25, 1.2, p.faint)
+        tidebar.draw.label("静音", px + MUTE_X, py + MUTE_Y, MUTE_W, MUTE_H, 11.5, p.dim, 1, 0)
+    }
+
+    // − / + step buttons (soft rings).
+    let btn_col = if vol_ok { p.text } else { p.faint }
+    tidebar.draw.rrs(px + VOL_BTN_DOWN_X + 0.75, py + VOL_BTN_Y + 0.75, VOL_BTN - 1.5,
+                     VOL_BTN - 1.5, 15.25, 1.2, p.faint)
+    tidebar.draw.label("−", px + VOL_BTN_DOWN_X, py + VOL_BTN_Y, VOL_BTN, VOL_BTN, 18.0,
+                       btn_col, 1, 1)
+    tidebar.draw.rrs(px + VOL_BTN_UP_X + 0.75, py + VOL_BTN_Y + 0.75, VOL_BTN - 1.5,
+                     VOL_BTN - 1.5, 15.25, 1.2, p.faint)
+    tidebar.draw.label("+", px + VOL_BTN_UP_X, py + VOL_BTN_Y, VOL_BTN, VOL_BTN, 18.0,
+                       btn_col, 1, 1)
+
+    // Thin bar + knob.
+    let vfill = track_fill_w(VOL_TRACK_W, vol_v)
+    tidebar.draw.rr(px + VOL_TRACK_X, py + VOL_TRACK_Y, VOL_TRACK_W, 6.0, 3.0, p.faint)
+    if vfill > 0.0 {
+        tidebar.draw.rr(px + VOL_TRACK_X, py + VOL_TRACK_Y, vfill, 6.0, 3.0,
+                        if is_muted { p.dim } else { p.accent })
+    }
+    let knob_col = if !vol_ok { p.faint } else if is_muted { p.dim } else { p.accent }
+    tidebar.draw.circle(px + VOL_TRACK_X + vfill, py + VOL_TRACK_Y + 3.0, 7.0, knob_col)
+
+    // ---- 电源模式 row ----
+    let pvy = py + POWER_Y
+    tidebar.draw.rr(px + PAD, pvy, inner_w, ROW_H, 14.0, p.tile)
+    tidebar.draw.label("电源模式", px + PAD + 18.0, pvy, 72.0, ROW_H, 12.5, p.dim, 0, 0)
+    let cycling = pcount > 1
+    let pval_w = inner_w - 96.0 - 18.0 - (if cycling { 24.0 } else { 0.0 })
+    tidebar.draw.label(plan_text(pname, pcount, pactive), px + PAD + 96.0, pvy, pval_w, ROW_H,
+                       13.5, if pok { p.text } else { p.faint }, 2, 0)
+    if cycling {
+        tidebar.draw.label("›", px + W - PAD - 18.0 - 16.0, pvy, 16.0, ROW_H, 15.0, p.dim, 2, 0)
+    }
+
+    // ---- 亮度 row (only when the monitor supports DDC/CI brightness) ----
+    if brightness_visible(bri) {
+        let bv = clamp_pct(bri)
+        let bry = py + BRIGHT_Y
+        tidebar.draw.rr(px + PAD, bry, inner_w, ROW_H, 14.0, p.tile)
+        tidebar.draw.label("亮度", px + PAD + 18.0, bry, 48.0, ROW_H, 12.5, p.dim, 0, 0)
+
+        tidebar.draw.rrs(px + BRI_BTN_DOWN_X + 0.75, py + BRI_BTN_Y + 0.75, BRI_BTN - 1.5,
+                         BRI_BTN - 1.5, 13.25, 1.1, p.faint)
+        tidebar.draw.label("−", px + BRI_BTN_DOWN_X, py + BRI_BTN_Y, BRI_BTN, BRI_BTN, 15.0,
+                           p.text, 1, 1)
+        tidebar.draw.rrs(px + BRI_BTN_UP_X + 0.75, py + BRI_BTN_Y + 0.75, BRI_BTN - 1.5,
+                         BRI_BTN - 1.5, 13.25, 1.1, p.faint)
+        tidebar.draw.label("+", px + BRI_BTN_UP_X, py + BRI_BTN_Y, BRI_BTN, BRI_BTN, 15.0,
+                           p.text, 1, 1)
+
+        let bfill = track_fill_w(BRI_TRACK_W, bv)
+        tidebar.draw.rr(px + BRI_TRACK_X, py + BRI_TRACK_Y, BRI_TRACK_W, 6.0, 3.0, p.faint)
+        if bfill > 0.0 {
+            tidebar.draw.rr(px + BRI_TRACK_X, py + BRI_TRACK_Y, bfill, 6.0, 3.0, p.accent)
+        }
+        tidebar.draw.circle(px + BRI_TRACK_X + bfill, py + BRI_TRACK_Y + 3.0, 6.0, p.accent)
+        tidebar.draw.label("${tidebar.draw.num(bv)}%", px + BRI_VALUE_X, bry, BRI_VALUE_W, ROW_H,
+                           12.0, p.dim, 2, 0)
+    }
+
+    // ---- footer: battery state, or idle text on desktops without a battery ----
+    tidebar.draw.label(footer_text(bat, batp, batc), px + PAD + 2.0, py + FOOT_Y, 300.0, FOOT_H,
+                       11.5, p.dim, 0, 0)
+}
+
+// ---------- tests ----------
+
+test "volume and brightness steps clamp to 0..100 in increments of 5" {
+    assert clamp_pct(-9) == 0 && clamp_pct(0) == 0 && clamp_pct(55) == 55 && clamp_pct(101) == 100
+    assert step_volume(50, true) == 55 && step_volume(50, false) == 45
+    assert step_volume(98, true) == 100 && step_volume(2, false) == 0
+    assert step_volume(0, false) == 0 && step_volume(100, true) == 100
+    assert step_brightness(47, true) == 52 && step_brightness(3, false) == 0
+    assert step_brightness(100, true) == 100
+}
+
+test "brightness row shows only when the monitor reports a value" {
+    assert brightness_visible(-1) == false
+    assert brightness_visible(0) == true
+    assert brightness_visible(80) == true
+}
+
+test "toggle targets and power plan cycling" {
+    assert bt_toggle_target(1) == 0 && bt_toggle_target(0) == 1
+    assert mute_toggle_target(1) == 0 && mute_toggle_target(0) == 1
+    assert next_plan(0, 3) == 1 && next_plan(1, 3) == 2 && next_plan(2, 3) == 0
+    assert next_plan(0, 1) == -1 && next_plan(0, 0) == -1 && next_plan(0, -1) == -1
+    assert next_plan(-1, 2) == 0 && next_plan(5, 3) == 0
+    assert plan_ok(3, 2) == true && plan_ok(3, -1) == false && plan_ok(0, 0) == false
+}
+
+test "hit geometry maps tiles, buttons and rows to element ids" {
+    // tiles row 1: Wi-Fi is read-only (-1), Bluetooth toggles
+    assert hit(PAD + TILE_W * 0.5, TILES_Y + TILE_H * 0.5) == -1
+    assert hit(PAD + TILE_W + TILE_GAP + TILE_W * 0.5, TILES_Y + TILE_H * 0.5) == ID_BT
+    // gap between columns
+    assert hit(PAD + TILE_W + TILE_GAP * 0.5, TILES_Y + 10.0) == -1
+    // tiles row 2: 截图 902, 剪贴板 900
+    assert hit(PAD + TILE_W * 0.5, TILE_ROW2_Y + TILE_H * 0.5) == ID_SCREENSHOT
+    assert hit(PAD + TILE_W + TILE_GAP + TILE_W * 0.5, TILE_ROW2_Y + TILE_H * 0.5) == ID_CLIPBOARD
+    // timer row
+    assert hit(W * 0.5, TIMER_Y + TIMER_H * 0.5) == ID_TIMER
+    // gap between rows
+    assert hit(PAD + 40.0, TILE_ROW2_Y - 2.0) == -1
+}
+
+test "hit geometry maps volume, power and brightness controls" {
+    assert hit(VOL_BTN_DOWN_X + 10.0, VOL_BTN_Y + 10.0) == ID_VOL_DOWN
+    assert hit(VOL_BTN_UP_X + 10.0, VOL_BTN_Y + 10.0) == ID_VOL_UP
+    assert hit(MUTE_X + 20.0, MUTE_Y + 10.0) == ID_MUTE
+    // volume card background and bar are inert
+    assert hit(PAD + 60.0, VOL_Y + 24.0) == -1
+    assert hit(PAD + 70.0, VOL_TRACK_Y + 3.0) == -1
+    // power row
+    assert hit(PAD + 60.0, POWER_Y + ROW_H * 0.5) == ID_POWER
+    // brightness row buttons
+    assert hit(BRI_BTN_DOWN_X + 10.0, BRI_BTN_Y + 10.0) == ID_BRI_DOWN
+    assert hit(BRI_BTN_UP_X + 10.0, BRI_BTN_Y + 10.0) == ID_BRI_UP
+    // footer / outside the panel
+    assert hit(PAD + 10.0, FOOT_Y + 6.0) == -1
+    assert hit(0.0 - 1.0, 0.0 - 1.0) == -1
+    assert hit(W + 2.0, TILES_Y + 10.0) == -1
+}
+
+test "layout stays inside the panel with no overlapping controls" {
+    // columns and tiles
+    assert PAD + TILE_W + TILE_GAP + TILE_W == W - PAD
+    assert TILES_Y + TILE_H < TILE_ROW2_Y
+    assert TILE_ROW2_Y + TILE_H < TIMER_Y
+    assert TIMER_Y + TIMER_H < VOL_Y
+    assert VOL_Y + VOL_H < POWER_Y
+    assert POWER_Y + ROW_H < BRIGHT_Y
+    assert BRIGHT_Y + ROW_H < FOOT_Y
+    assert FOOT_Y + FOOT_H <= H
+    // volume card controls stay inside the card with gaps between them
+    assert VOL_BTN_DOWN_X >= PAD + 14.0
+    assert VOL_BTN_DOWN_X + VOL_BTN < VOL_TRACK_X
+    assert VOL_TRACK_X + VOL_TRACK_W < VOL_BTN_UP_X
+    assert VOL_BTN_UP_X + VOL_BTN == W - PAD - 18.0
+    assert VOL_BTN_Y + VOL_BTN < VOL_Y + VOL_H
+    assert VOL_VALUE_X + VOL_VALUE_W < MUTE_X
+    assert MUTE_X + MUTE_W == W - PAD - 18.0
+    // brightness row controls
+    assert BRI_BTN_DOWN_X + BRI_BTN < BRI_TRACK_X
+    assert BRI_TRACK_X + BRI_TRACK_W < BRI_VALUE_X
+    assert BRI_VALUE_X + BRI_VALUE_W < BRI_BTN_UP_X
+    assert BRI_BTN_UP_X + BRI_BTN == W - PAD - 18.0
+    assert BRI_BTN_Y + BRI_BTN < BRIGHT_Y + ROW_H
+}
+
+test "track fill clamps to the track width" {
+    assert track_fill_w(200.0, 50) == 100.0
+    assert track_fill_w(200.0, 0) == 0.0
+    assert track_fill_w(200.0, -20) == 0.0
+    assert track_fill_w(200.0, 150) == 200.0
+    assert track_fill_w(VOL_TRACK_W, 100) == VOL_TRACK_W
+    assert track_fill_w(BRI_TRACK_W, 100) == BRI_TRACK_W
+}
+
+test "footer and status texts format hardware state" {
+    assert footer_text(1, 82, 1) == "电池 82% 充电中"
+    assert footer_text(1, 82, 0) == "电池 82%"
+    assert footer_text(1, 0, 0) == "电池 0%"
+    assert footer_text(0, 82, 1) == "最近空闲"
+
+    assert wifi_status(1, "HomeWiFi") == "HomeWiFi"
+    assert wifi_status(1, "") == "已连接"
+    assert wifi_status(2, "") == "正在连接…"
+    assert wifi_status(0, "ignored") == "未连接"
+    assert signal_text(1, 72) == "72%"
+    assert signal_text(1, 150) == "100%"
+    assert std.text.len(signal_text(0, 72)) == 0
+    assert std.text.len(signal_text(1, -1)) == 0
+
+    assert bt_status(0, 0) == "不可用"
+    assert bt_status(1, 1) == "已开启"
+    assert bt_status(1, 0) == "已关闭"
+
+    assert plan_text("平衡", 3, 0) == "平衡"
+    assert plan_text("", 3, 0) == "电源计划"
+    assert plan_text("平衡", 0, 0) == "不可用"
+    assert plan_text("平衡", 3, 7) == "不可用"
+}
