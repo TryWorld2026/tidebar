@@ -18,6 +18,9 @@
 | S6 | claude | ctx_a3aa5004f11b | `src/stash.blood` `src/panel_stash.blood` `src/shot_annotate.blood`（全为新文件） | C-09 Stash 暂存架 + E-04 涂鸦标注撤销模型 | status/s6-stash-shot.md |
 | S7 | claude | ctx_d8789992a475 | `src/panel_settings.blood` `src/settings_map.blood`（新） | F-05 设置面板就地编辑 + 设置映射 | status/s7-settings-edit.md |
 
+| B2 | claude | `ctx_dc40722aea35` | `src/verify_code.blood` `tools/probe_volume_osd.cpp` `tools/verify-volume-osd.py` `docs/verify/spikes/vol-osd.md`（全新） | C-05 验证码防误报模型 + X-04 M3 音量 OSD Spike | status/b2-code-spike.md |
+| B4 | claude | `ctx_43f37d50003f` | `tools/soak_stability.py` `tools/package_release.py` `tools/test_release_manifest.py`（全新） | M8 长稳压测脚本（支持 24h）+ M7 发布打包与更新回滚校验 | status/b4-soak-release.md |
+
 菜单/面板编号分配：`panel_id` 12=音频混音、13=日历月视图、14=Stash；菜单 `cmd`：Hub 292–309、310=音频混音、311=日历、312=Stash、313=中央胶囊开关。surface 13=Pill。
 
 ## 后续 Wave B（这些 worker 交完即滚动启动，不等所有人）
