@@ -455,6 +455,231 @@ pub fn press_glow_done(g: PressGlow) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Smooth motion tokens + durations (motion/src/lib.rs)
+// ---------------------------------------------------------------------------
+
+// Angular frequency (rad/s) and damping ratio pair, as used by Smooth's Motion tokens.
+@derive(Copy) pub struct OmegaZeta {
+    omega: f32
+    zeta: f32
+}
+
+// Speed multiplier applied to omega (and inverted for durations): Tidebar speed 0 = fast
+// (1.4x), 1 = normal (1.0x), 2 = slow (0.72x); any other value defaults to 1.0. Unlike
+// tidebar.physics.speed_scale (which scales the period 0.80/1.0/1.25 for the stepped
+// spring), Smooth tokens scale omega directly, which is 1/k on the period.
+pub fn motion_k(speed: i32) -> f32 {
+    if speed == 0 { 1.4 } else if speed == 1 { 1.0 } else if speed == 2 { 0.72 } else { 1.0 }
+}
+
+// Apply speed, calm style and reduced motion to a base (omega, zeta) pair. Reduced motion
+// is instant: omega 0 (check with is_instant) and critical damping. Calm forces zeta = 1.
+pub fn tok_apply(omega: f32, zeta: f32, speed: i32, calm: bool, reduced: bool) -> OmegaZeta {
+    if reduced {
+        return OmegaZeta { omega: 0.0, zeta: 1.0 }
+    }
+    let om = omega * motion_k(speed)
+    let z = if calm { 1.0 } else { zeta }
+    OmegaZeta { omega: om, zeta: z }
+}
+
+// True for a reduced-motion token: jump straight to the target instead of animating.
+pub fn is_instant(tok: OmegaZeta) -> bool {
+    tok.omega <= 0.0
+}
+
+// Scale a base token, e.g. tok_scaled(tok_panel(), speed, calm, reduced).
+pub fn tok_scaled(base: OmegaZeta, speed: i32, calm: bool, reduced: bool) -> OmegaZeta {
+    tok_apply(base.omega, base.zeta, speed, calm, reduced)
+}
+
+// Pill growing into a panel / island opening (~2% overshoot).
+pub fn tok_panel() -> OmegaZeta { OmegaZeta { omega: 15.0, zeta: 0.78 } }
+// Shrinking back never overshoots (a bounce on the way out reads as a glitch).
+pub fn tok_retreat() -> OmegaZeta { OmegaZeta { omega: 19.0, zeta: 1.0 } }
+// Selection rings, dragged things finding their place, icon magnification.
+pub fn tok_follow() -> OmegaZeta { OmegaZeta { omega: 22.0, zeta: 0.82 } }
+// Coming over the screen edge: near = 1 at the pointer (faster, less damped), 0 far away.
+pub fn tok_emerge(near: f32) -> OmegaZeta {
+    let n = clampf(near, 0.0, 1.0)
+    OmegaZeta { omega: 23.0 + 4.0 * n, zeta: 0.78 - 0.24 * n }
+}
+// Going back over the screen edge.
+pub fn tok_sink() -> OmegaZeta { OmegaZeta { omega: 24.0, zeta: 1.0 } }
+// Something small that was let go, or has just appeared.
+pub fn tok_bounce() -> OmegaZeta { OmegaZeta { omega: 25.0, zeta: 0.42 } }
+// What hangs on the pointer swings back.
+pub fn tok_swing() -> OmegaZeta { OmegaZeta { omega: 13.0, zeta: 0.5 } }
+// Hover and press feedback drawn by the app itself.
+pub fn tok_feedback() -> OmegaZeta { OmegaZeta { omega: 32.0, zeta: 1.0 } }
+
+// Physics bridge: tidebar.physics.step_zeta takes period_s where omega = 2*pi/period_s,
+// while Smooth tokens use the compositor convention period = 1/omega. Pass
+// step_period_for(tok.omega) to physics.step_zeta. omega is clamped at >= 1.
+pub fn step_period_for(omega: f32) -> f32 {
+    6.2831853 / maxf(omega, 1.0)
+}
+
+// Durations in milliseconds: base / k, rounded to the nearest millisecond; reduced = 0.
+pub fn dur_content_in_ms(speed: i32, reduced: bool) -> i32 {
+    if reduced { 0 } else { round_i(150.0 / motion_k(speed)) }
+}
+
+pub fn dur_content_out_ms(speed: i32, reduced: bool) -> i32 {
+    if reduced { 0 } else { round_i(80.0 / motion_k(speed)) }
+}
+
+pub fn dur_popover_ms(speed: i32, reduced: bool) -> i32 {
+    if reduced { 0 } else { round_i(140.0 / motion_k(speed)) }
+}
+
+pub fn dur_bloom_ms(speed: i32, reduced: bool) -> i32 {
+    if reduced { 0 } else { round_i(420.0 / motion_k(speed)) }
+}
+
+// Hop and flight are 0 under Calm style as well as reduced motion.
+pub fn dur_hop_ms(speed: i32, calm: bool, reduced: bool) -> i32 {
+    if reduced || calm { 0 } else { round_i(520.0 / motion_k(speed)) }
+}
+
+pub fn dur_flight_ms(speed: i32, calm: bool, reduced: bool) -> i32 {
+    if reduced || calm { 0 } else { round_i(560.0 / motion_k(speed)) }
+}
+
+// Stagger delay (ms) for something `far_dip` away from the pointer: 8 DIP per ms,
+// clamped to 0..120 ms, divided by k and rounded to the nearest millisecond; reduced = 0.
+pub fn wave_delay_ms(far_dip: f32, speed: i32, reduced: bool) -> i32 {
+    if reduced { return 0 }
+    let base = clampf(far_dip / 8.0, 0.0, 120.0)
+    round_i(base / motion_k(speed))
+}
+
+// ---------------------------------------------------------------------------
+// Smooth curve helpers: cubic-bezier easing, hop keyframes, bloom (compose/play.rs)
+// ---------------------------------------------------------------------------
+
+priv fn round_i(x: f32) -> i32 {
+    if x <= 0.0 { 0 } else { (x + 0.5).to_i32() }
+}
+
+// One axis of a cubic Bezier from 0 to 1 with controls c1 and c2.
+priv fn bezier_axis(c1: f32, c2: f32, u: f32) -> f32 {
+    let r = 1.0 - u
+    3.0 * r * r * u * c1 + 3.0 * r * u * u * c2 + u * u * u
+}
+
+// CSS-style cubic-bezier(p1x, p1y, p2x, p2y) evaluated at x = t (t clamped to 0..1):
+// solve x(u) = t by bisection, then return y(u). Monotone for the control points here.
+priv fn bezier_y(p1x: f32, p1y: f32, p2x: f32, p2y: f32, t: f32) -> f32 {
+    let tt = clampf(t, 0.0, 1.0)
+    if tt <= 0.0 { return 0.0 }
+    if tt >= 1.0 { return 1.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let i: i32 = 0
+    while i < 24 {
+        let mid = (lo + hi) * 0.5
+        if bezier_axis(p1x, p2x, mid) < tt { lo = mid } else { hi = mid }
+        i += 1
+    }
+    bezier_axis(p1y, p2y, (lo + hi) * 0.5)
+}
+
+// Hop easings from compose/play.rs hop(): rise (0.2, 0.75, 0.45, 1), fall (0.55, 0, 0.8, 0.25).
+priv fn hop_rise(t: f32) -> f32 {
+    bezier_y(0.2, 0.75, 0.45, 1.0, t)
+}
+
+priv fn hop_fall(t: f32) -> f32 {
+    bezier_y(0.55, 0.0, 0.8, 0.25, t)
+}
+
+// Upward hop height (positive; the caller negates it for the screen y offset) at
+// normalised time t in 0..1 for a jump of height `up`. Keyframes (t -> height):
+//   0 -> 0, 0.08 -> 0, 0.36 -> up, 0.64 -> 0, 0.80 -> 0.16 * up, 1 -> 0
+// with rise easing on 0.08..0.36 and 0.64..0.80, fall easing on 0.36..0.64 and 0.80..1.
+pub fn hop_y(t: f32, up: f32) -> f32 {
+    if t < 0.08 { return 0.0 }
+    if t < 0.36 {
+        let p = (t - 0.08) / 0.28
+        return up * hop_rise(p)
+    }
+    if t < 0.64 {
+        let p = (t - 0.36) / 0.28
+        return up * (1.0 - hop_fall(p))
+    }
+    if t < 0.8 {
+        let p = (t - 0.64) / 0.16
+        return up * 0.16 * hop_rise(p)
+    }
+    if t < 1.0 {
+        let p = (t - 0.8) / 0.2
+        return up * 0.16 * (1.0 - hop_fall(p))
+    }
+    0.0
+}
+
+// Shared scale keyframes for hop_sx / hop_sy: start 1, keys at t = 0.08, 0.24, 0.60,
+// 0.70, 1.0 with fall, rise, fall, rise, rise easings (as in play.rs).
+priv fn hop_scale(t: f32, k1: f32, k2: f32, k3: f32, k4: f32, k5: f32) -> f32 {
+    if t <= 0.0 { return 1.0 }
+    if t < 0.08 {
+        return 1.0 + (k1 - 1.0) * hop_fall(t / 0.08)
+    }
+    if t < 0.24 {
+        return k1 + (k2 - k1) * hop_rise((t - 0.08) / 0.16)
+    }
+    if t < 0.6 {
+        return k2 + (k3 - k2) * hop_fall((t - 0.24) / 0.36)
+    }
+    if t < 0.7 {
+        return k3 + (k4 - k3) * hop_rise((t - 0.6) / 0.1)
+    }
+    if t < 1.0 {
+        return k4 + (k5 - k4) * hop_rise((t - 0.7) / 0.3)
+    }
+    k5
+}
+
+// Horizontal scale during an icon hop: 1 -> 1.08 -> 0.95 -> 0.98 -> 1.10 -> 1.
+pub fn hop_sx(t: f32) -> f32 {
+    hop_scale(t, 1.08, 0.95, 0.98, 1.10, 1.0)
+}
+
+// Vertical scale during an icon hop: 1 -> 0.88 (squash) -> 1.07 (stretch) -> 1.02 -> 0.88 -> 1.
+pub fn hop_sy(t: f32) -> f32 {
+    hop_scale(t, 0.88, 1.07, 1.02, 0.88, 1.0)
+}
+
+// Radius the click bloom needs to reach the farthest corner from (x, y) inside a
+// w x h rounded rect, with Smooth's 1.35 overshoot factor. Always >= 0.
+pub fn bloom_reach(w: f32, h: f32, x: f32, y: f32) -> f32 {
+    let dx = maxf(x, w - x)
+    let dy = maxf(y, h - y)
+    (dx * dx + dy * dy).sqrt() * 1.35
+}
+
+// Bloom opacity keyframes (linear between keys): (0, 0.7), (0.15, 1.0), (0.4, 0.75), (1, 0).
+pub fn bloom_opacity(t: f32) -> f32 {
+    let u = clampf(t, 0.0, 1.0)
+    if u <= 0.0 { return 0.7 }
+    if u < 0.15 { return 0.7 + 0.3 * (u / 0.15) }
+    if u < 0.4 { return 1.0 - 0.25 * ((u - 0.15) / 0.25) }
+    if u < 1.0 { return 0.75 - 0.75 * ((u - 0.4) / 0.6) }
+    0.0
+}
+
+// Bloom radius scale over normalised time t: 0.12 -> 1.0 through Smooth's glass ease
+// cubic-bezier(0.16, 1.0, 0.3, 1.0) (fast start, slow settle). Endpoints are exact.
+pub fn bloom_scale(t: f32) -> f32 {
+    let u = clampf(t, 0.0, 1.0)
+    if u <= 0.0 { return 0.12 }
+    if u >= 1.0 { return 1.0 }
+    let e = bezier_y(0.16, 1.0, 0.3, 1.0, u)
+    0.12 + 0.88 * e
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -930,4 +1155,368 @@ test "motion press glow expands, fades and finishes on schedule" {
     assert press_glow_done(z) && press_glow_progress(z) == 1.0 && press_glow_alpha(z) == 0.0
     let nz = press_glow_new_life(1.0, 2.0, -0.5)
     assert z.life_s == 0.0 && nz.life_s == 0.0 && press_glow_done(nz)
+}
+
+test "motion token base springs match Smooth values" {
+    let p = tok_panel()
+    assert p.omega == 15.0 && absf(p.zeta - 0.78) < 0.00001
+    let r = tok_retreat()
+    assert r.omega == 19.0 && r.zeta == 1.0
+    let f = tok_follow()
+    assert f.omega == 22.0 && absf(f.zeta - 0.82) < 0.00001
+    let s = tok_sink()
+    assert s.omega == 24.0 && s.zeta == 1.0
+    let b = tok_bounce()
+    assert b.omega == 25.0 && absf(b.zeta - 0.42) < 0.00001
+    let w = tok_swing()
+    assert w.omega == 13.0 && absf(w.zeta - 0.5) < 0.00001
+    let fb = tok_feedback()
+    assert fb.omega == 32.0 && fb.zeta == 1.0
+    // emerge interpolates with near (clamped to 0..1)
+    let e0 = tok_emerge(0.0)
+    assert e0.omega == 23.0 && absf(e0.zeta - 0.78) < 0.00001
+    let eh = tok_emerge(0.5)
+    assert absf(eh.omega - 25.0) < 0.00001 && absf(eh.zeta - 0.66) < 0.00001
+    let e1 = tok_emerge(1.0)
+    assert absf(e1.omega - 27.0) < 0.00001 && absf(e1.zeta - 0.54) < 0.00001
+    let elo = tok_emerge(-1.0)
+    assert elo.omega == e0.omega && elo.zeta == e0.zeta
+    let ehi = tok_emerge(2.0)
+    assert absf(ehi.omega - e1.omega) < 0.00001 && absf(ehi.zeta - e1.zeta) < 0.00001
+    // closer to the pointer -> faster and less damped
+    assert e0.omega < eh.omega && eh.omega < e1.omega
+    assert e0.zeta > eh.zeta && eh.zeta > e1.zeta
+}
+
+test "motion token speed scaling maps fast normal slow" {
+    assert motion_k(0) == 1.4
+    assert motion_k(1) == 1.0
+    assert motion_k(2) == 0.72
+    assert motion_k(3) == 1.0
+    assert motion_k(-5) == 1.0
+    // k scales omega directly (not the period)
+    let n = tok_apply(15.0, 0.78, 1, false, false)
+    assert absf(n.omega - 15.0) < 0.00001 && absf(n.zeta - 0.78) < 0.00001
+    let fast = tok_apply(15.0, 0.78, 0, false, false)
+    assert absf(fast.omega - 21.0) < 0.001 && absf(fast.zeta - 0.78) < 0.00001
+    let slow = tok_apply(15.0, 0.78, 2, false, false)
+    assert absf(slow.omega - 10.8) < 0.001 && absf(slow.zeta - 0.78) < 0.00001
+    assert fast.omega > n.omega && n.omega > slow.omega
+    // tok_scaled applies tok_apply to a base token
+    let sc = tok_scaled(tok_emerge(1.0), 0, false, false)
+    assert absf(sc.omega - 27.0 * 1.4) < 0.01 && absf(sc.zeta - 0.54) < 0.00001
+    let pol = tok_scaled(tok_panel(), 2, false, false)
+    assert absf(pol.omega - 15.0 * 0.72) < 0.001 && absf(pol.zeta - 0.78) < 0.00001
+}
+
+test "motion token calm critical and reduced instant" {
+    // calm forces zeta = 1 and keeps omega scaled
+    let c = tok_apply(15.0, 0.42, 1, true, false)
+    assert c.omega == 15.0 && c.zeta == 1.0
+    let cfast = tok_apply(25.0, 0.42, 0, true, false)
+    assert absf(cfast.omega - 35.0) < 0.001 && cfast.zeta == 1.0
+    assert !is_instant(c) && !is_instant(cfast)
+    assert tok_scaled(tok_bounce(), 1, true, false).zeta == 1.0
+    assert tok_scaled(tok_swing(), 1, true, false).zeta == 1.0
+    assert tok_scaled(tok_emerge(1.0), 1, true, false).zeta == 1.0
+    assert absf(tok_scaled(tok_bounce(), 1, false, false).zeta - 0.42) < 0.00001
+    // reduced is instant regardless of style and speed
+    let r1 = tok_apply(15.0, 0.78, 1, false, true)
+    let r2 = tok_apply(15.0, 0.78, 0, true, true)
+    let r3 = tok_scaled(tok_feedback(), 2, false, true)
+    assert r1.omega == 0.0 && r1.zeta == 1.0
+    assert r2.omega == 0.0 && r2.zeta == 1.0
+    assert r3.omega == 0.0 && r3.zeta == 1.0
+    assert is_instant(r1) && is_instant(r2) && is_instant(r3)
+    assert !is_instant(tok_scaled(tok_panel(), 2, false, false))
+    assert is_instant(OmegaZeta { omega: 0.0, zeta: 0.5 })
+}
+
+test "motion token step_period_for bridges omega to physics period" {
+    // physics.step_zeta uses omega = 2*pi / period_s; Smooth tokens use omega directly
+    let p15 = step_period_for(15.0)
+    assert absf(p15 - 6.2831853 / 15.0) < 0.00001
+    assert absf(p15 - 0.418879) < 0.00001
+    assert absf(step_period_for(22.0) - 0.285599) < 0.00001
+    assert absf(step_period_for(32.0) - 0.196350) < 0.00001
+    assert absf(step_period_for(1.0) - 6.2831853) < 0.00001
+    // omega below 1 clamps so the period never exceeds 2*pi seconds
+    assert absf(step_period_for(0.5) - 6.2831853) < 0.00001
+    assert step_period_for(0.0) == step_period_for(1.0)
+    // larger omega -> shorter period
+    assert step_period_for(32.0) < step_period_for(22.0)
+    assert step_period_for(22.0) < step_period_for(15.0)
+    assert step_period_for(15.0) < step_period_for(1.0)
+}
+
+test "motion token durations scale with speed and vanish when reduced" {
+    assert dur_content_in_ms(1, false) == 150
+    assert dur_content_in_ms(0, false) == 107
+    assert dur_content_in_ms(2, false) == 208
+    assert dur_content_out_ms(1, false) == 80
+    assert dur_content_out_ms(0, false) == 57
+    assert dur_content_out_ms(2, false) == 111
+    assert dur_popover_ms(1, false) == 140
+    assert dur_popover_ms(0, false) == 100
+    assert dur_popover_ms(2, false) == 194
+    assert dur_bloom_ms(1, false) == 420
+    assert dur_bloom_ms(0, false) == 300
+    assert dur_bloom_ms(2, false) == 583
+    assert dur_hop_ms(1, false, false) == 520
+    assert dur_hop_ms(0, false, false) == 371
+    assert dur_hop_ms(2, false, false) == 722
+    assert dur_hop_ms(1, true, false) == 0
+    assert dur_hop_ms(1, false, true) == 0
+    assert dur_hop_ms(0, true, true) == 0
+    assert dur_flight_ms(1, false, false) == 560
+    assert dur_flight_ms(0, false, false) == 400
+    assert dur_flight_ms(2, false, false) == 778
+    assert dur_flight_ms(1, true, false) == 0
+    assert dur_flight_ms(2, false, true) == 0
+    let sp: i32 = 0
+    while sp < 3 {
+        assert dur_content_in_ms(sp, true) == 0
+        assert dur_content_out_ms(sp, true) == 0
+        assert dur_popover_ms(sp, true) == 0
+        assert dur_bloom_ms(sp, true) == 0
+        assert dur_hop_ms(sp, false, true) == 0
+        assert dur_flight_ms(sp, false, true) == 0
+        sp += 1
+    }
+    // slow speed always lasts longer than fast; normal sits between
+    assert dur_content_in_ms(2, false) > dur_content_in_ms(1, false)
+    assert dur_content_in_ms(1, false) > dur_content_in_ms(0, false)
+}
+
+test "motion token wave_delay_ms grows caps and clamps" {
+    assert wave_delay_ms(0.0, 1, false) == 0
+    assert wave_delay_ms(-100.0, 1, false) == 0
+    assert wave_delay_ms(8.0, 1, false) == 1
+    assert wave_delay_ms(100.0, 1, false) == 13
+    assert wave_delay_ms(400.0, 1, false) == 50
+    assert wave_delay_ms(960.0, 1, false) == 120
+    assert wave_delay_ms(100000.0, 1, false) == 120
+    // the 120 ms base cap is applied before speed scaling
+    assert wave_delay_ms(100000.0, 0, false) == 86
+    assert wave_delay_ms(100000.0, 2, false) == 167
+    assert wave_delay_ms(100000.0, 1, true) == 0
+    assert wave_delay_ms(400.0, 0, true) == 0
+    // monotonic with distance and bounded at normal speed
+    let prev: i32 = -1
+    let d: f32 = 0.0
+    while d <= 1200.0 {
+        let wv = wave_delay_ms(d, 1, false)
+        assert wv >= prev && wv >= 0 && wv <= 120
+        prev = wv
+        d += 20.0
+    }
+}
+
+test "motion bloom reach covers the farthest corner" {
+    let corner = bloom_reach(100.0, 60.0, 0.0, 0.0)
+    let plain: f32 = (100.0f32 * 100.0 + 60.0 * 60.0).sqrt()
+    assert absf(corner - plain * 1.35) < 0.01
+    assert absf(corner - 157.4357) < 0.01
+    assert absf(bloom_reach(100.0, 60.0, 100.0, 60.0) - corner) < 0.0001
+    assert absf(bloom_reach(100.0, 60.0, 20.0, 10.0) - bloom_reach(100.0, 60.0, 80.0, 50.0)) < 0.0001
+    let mid_plain: f32 = (50.0f32 * 50.0 + 30.0 * 30.0).sqrt()
+    assert absf(bloom_reach(100.0, 60.0, 50.0, 30.0) - mid_plain * 1.35) < 0.01
+    assert absf(bloom_reach(100.0, 0.0, 0.0, 0.0) - 135.0) < 0.01
+    assert bloom_reach(0.0, 0.0, 0.0, 0.0) == 0.0
+    assert absf(corner / plain - 1.35) < 0.001
+    assert bloom_reach(100.0, 60.0, -10.0, -10.0) > 0.0
+}
+
+test "motion bloom opacity follows keyframes" {
+    assert bloom_opacity(-1.0) == 0.7
+    assert bloom_opacity(0.0) == 0.7
+    assert absf(bloom_opacity(0.15) - 1.0) < 0.001
+    assert absf(bloom_opacity(0.4) - 0.75) < 0.001
+    assert bloom_opacity(1.0) == 0.0
+    assert bloom_opacity(2.0) == 0.0
+    assert absf(bloom_opacity(0.075) - 0.85) < 0.002
+    assert absf(bloom_opacity(0.2) - 0.95) < 0.002
+    assert absf(bloom_opacity(0.7) - 0.375) < 0.002
+    // rises to the peak then falls monotonically, always inside 0..1
+    let peak: f32 = 0.0
+    let prev: f32 = bloom_opacity(0.0)
+    let i: i32 = 0
+    while i <= 100 {
+        let t = i.to_f32() / 100.0
+        let a = bloom_opacity(t)
+        assert a >= 0.0 && a <= 1.0
+        if t <= 0.15 { assert a >= prev - 0.0001 } else { assert a <= prev + 0.0001 }
+        if a > peak { peak = a }
+        prev = a
+        i += 1
+    }
+    assert absf(peak - 1.0) < 0.001
+}
+
+test "motion bloom scale eases fast from 0.12 to 1" {
+    assert absf(bloom_scale(0.0) - 0.12) < 0.00001
+    assert absf(bloom_scale(-2.0) - 0.12) < 0.00001
+    assert bloom_scale(1.0) == 1.0
+    assert bloom_scale(2.0) == 1.0
+    // fast start / slow settle: well ahead of linear early on
+    assert bloom_scale(0.1) > 0.12 + 0.88 * 0.1 + 0.15
+    assert bloom_scale(0.3) > 0.12 + 0.88 * 0.3 + 0.2
+    assert bloom_scale(0.3) > 0.8 && bloom_scale(0.3) < 1.0
+    assert bloom_scale(0.75) > 0.99
+    let prev: f32 = 0.0
+    let i: i32 = 0
+    while i <= 100 {
+        let t = i.to_f32() / 100.0
+        let sc = bloom_scale(t)
+        assert sc >= prev - 0.000001 && sc >= 0.12 - 0.00001 && sc <= 1.0 + 0.00001
+        prev = sc
+        i += 1
+    }
+}
+
+test "motion hop y follows five keyframe segments" {
+    let up: f32 = 9.0
+    assert hop_y(0.0, up) == 0.0
+    assert hop_y(-0.1, up) == 0.0
+    assert hop_y(0.04, up) == 0.0
+    assert hop_y(0.08, up) == 0.0
+    assert absf(hop_y(0.36, up) - up) < 0.02
+    assert absf(hop_y(0.64, up)) < 0.02
+    assert absf(hop_y(0.80, up) - up * 0.16) < up * 0.16 * 0.1
+    assert hop_y(1.0, up) == 0.0
+    assert hop_y(1.5, up) == 0.0
+    // main arc peaks at up, second hop is smaller, everything stays non-negative
+    let peak: f32 = 0.0
+    let second: f32 = 0.0
+    let i: i32 = 0
+    while i <= 200 {
+        let t = i.to_f32() * 0.005
+        let y = hop_y(t, up)
+        assert y >= -0.0001 && y <= up + 0.0001
+        if t >= 0.08 && t <= 0.64 && y > peak { peak = y }
+        if t >= 0.64 && t <= 1.0 && y > second { second = y }
+        i += 1
+    }
+    assert absf(peak - up) <= up * 0.02
+    assert absf(second - up * 0.16) <= up * 0.16 * 0.1
+    assert second < peak * 0.25
+    // scales with up; up = 0 stays at 0
+    assert absf(hop_y(0.36, 10.0) - 10.0) < 0.05
+    assert absf(hop_y(0.80, 10.0) - 1.6) < 0.1
+    assert hop_y(0.36, 0.0) == 0.0 && hop_y(0.80, 0.0) == 0.0
+    // segment monotonicity: rise, fall, small rise, fall
+    let prev: f32 = 0.0
+    i = 0
+    while i <= 56 {
+        let y = hop_y(0.08 + i.to_f32() * 0.005, up)
+        assert y >= prev - 0.0001
+        prev = y
+        i += 1
+    }
+    prev = hop_y(0.36, up)
+    i = 1
+    while i <= 56 {
+        let y = hop_y(0.36 + i.to_f32() * 0.005, up)
+        assert y <= prev + 0.0001
+        prev = y
+        i += 1
+    }
+    prev = 0.0
+    i = 0
+    while i <= 32 {
+        let y = hop_y(0.64 + i.to_f32() * 0.005, up)
+        assert y >= prev - 0.0001
+        prev = y
+        i += 1
+    }
+    prev = hop_y(0.80, up)
+    i = 1
+    while i <= 40 {
+        let y = hop_y(0.80 + i.to_f32() * 0.005, up)
+        assert y <= prev + 0.0001
+        prev = y
+        i += 1
+    }
+}
+
+test "motion hop scale x and y hit their keyframes" {
+    assert hop_sx(0.0) == 1.0 && hop_sy(0.0) == 1.0
+    assert hop_sx(1.0) == 1.0 && hop_sy(1.0) == 1.0
+    assert hop_sx(-0.2) == 1.0 && hop_sy(2.0) == 1.0
+    assert absf(hop_sx(0.08) - 1.08) < 0.002
+    assert absf(hop_sy(0.08) - 0.88) < 0.002
+    assert absf(hop_sx(0.24) - 0.95) < 0.002
+    assert absf(hop_sy(0.24) - 1.07) < 0.002
+    assert absf(hop_sx(0.60) - 0.98) < 0.002
+    assert absf(hop_sy(0.60) - 1.02) < 0.002
+    assert absf(hop_sx(0.70) - 1.10) < 0.002
+    assert absf(hop_sy(0.70) - 0.88) < 0.002
+    // continuous across every keyframe join
+    let eps: f32 = 0.001
+    assert absf(hop_sx(0.08 - eps) - hop_sx(0.08 + eps)) < 0.01
+    assert absf(hop_sy(0.08 - eps) - hop_sy(0.08 + eps)) < 0.01
+    assert absf(hop_sx(0.24 - eps) - hop_sx(0.24 + eps)) < 0.01
+    assert absf(hop_sy(0.24 - eps) - hop_sy(0.24 + eps)) < 0.01
+    assert absf(hop_sx(0.60 - eps) - hop_sx(0.60 + eps)) < 0.01
+    assert absf(hop_sy(0.60 - eps) - hop_sy(0.60 + eps)) < 0.01
+    assert absf(hop_sx(0.70 - eps) - hop_sx(0.70 + eps)) < 0.01
+    assert absf(hop_sy(0.70 - eps) - hop_sy(0.70 + eps)) < 0.01
+}
+
+test "motion hop squash and stretch phases" {
+    // crouch: wider and shorter at t = 0.08
+    assert hop_sx(0.08) > 1.05
+    assert hop_sy(0.08) < 0.92
+    // airborne stretch: sy rises above 1.05 between 0.12 and 0.24
+    let peak_sy: f32 = 0.0
+    let i: i32 = 0
+    while i <= 120 {
+        let t = 0.12 + i.to_f32() * 0.001
+        let s = hop_sy(t)
+        if s > peak_sy { peak_sy = s }
+        i += 1
+    }
+    assert peak_sy > 1.05
+    assert hop_sy(0.24) > 1.05
+    // stays elongated through 0.24..0.60
+    let j: i32 = 0
+    while j <= 34 {
+        let t = 0.25 + j.to_f32() * 0.01
+        assert hop_sy(t) > 1.0
+        j += 1
+    }
+    // mid-air horizontal compression, then landing squash at t = 0.70
+    assert hop_sx(0.3) < 1.0 && hop_sx(0.6) < 1.0
+    assert hop_sx(0.70) > 1.08
+    assert hop_sy(0.70) < 0.92
+    // scale settles back to 1 after the landing
+    assert absf(hop_sx(0.999) - 1.0) < 0.01
+    assert absf(hop_sy(0.999) - 1.0) < 0.01
+}
+
+test "motion hop bezier solver matches linear and monotone curves" {
+    // cubic-bezier(1/3, 1/3, 2/3, 2/3) is the identity map
+    let a: f32 = 0.33333334
+    let b: f32 = 0.6666667
+    assert absf(bezier_y(a, a, b, b, 0.25) - 0.25) < 0.002
+    assert absf(bezier_y(a, a, b, b, 0.5) - 0.5) < 0.002
+    assert absf(bezier_y(a, a, b, b, 0.75) - 0.75) < 0.002
+    // endpoints and clamping
+    assert bezier_y(0.2, 0.75, 0.45, 1.0, 0.0) == 0.0
+    assert bezier_y(0.2, 0.75, 0.45, 1.0, 1.0) == 1.0
+    assert bezier_y(0.2, 0.75, 0.45, 1.0, -1.0) == 0.0
+    assert bezier_y(0.2, 0.75, 0.45, 1.0, 2.0) == 1.0
+    // rise ease is monotone, inside 0..1, and already high at x = 0.5
+    let prev: f32 = 0.0
+    let i: i32 = 0
+    while i <= 20 {
+        let t = i.to_f32() / 20.0
+        let y = bezier_y(0.2, 0.75, 0.45, 1.0, t)
+        assert y >= prev - 0.00001 && y >= 0.0 && y <= 1.0
+        prev = y
+        i += 1
+    }
+    assert bezier_y(0.2, 0.75, 0.45, 1.0, 0.5) > 0.8
+    // fall ease is slow at first
+    assert bezier_y(0.55, 0.0, 0.8, 0.25, 0.5) < 0.5
 }
