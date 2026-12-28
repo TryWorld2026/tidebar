@@ -3,6 +3,8 @@
 
 1. Runs tools/verify-taskbar.py (window groups, elastic width, pass-through, live glass backdrop,
    click/wheel/middle behavior, idle CPU, --middle=close).
+1b. Runs tools/verify-x01.py (X-01 app context menu: change/reset icon incl. PNG decode, hide app,
+   end-task confirm, properties sheet, launch bounce, HSHELL_FLASH amber highlight).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -187,6 +189,19 @@ def main() -> int:
         sp = ROOT / "design" / src_name
         if sp.is_file():
             shutil.copyfile(sp, VERIFY_DIR / dst_name)
+
+    # 1b. verify-x01.py
+    x01_rc, x01_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-x01.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        x01_rc = p.returncode
+        x01_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        x01_log = repr(exc)
+    (VERIFY_DIR / "verify-x01.log").write_text(x01_log, encoding="utf-8")
+    record_run("tools/verify-x01.py", x01_rc, "M0", "docs/verify/m0/verify-x01.log")
+    record("verify_x01_regression", x01_rc == 0, f"exit={x01_rc}")
 
     # 2. License check
     try:

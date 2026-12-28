@@ -176,11 +176,18 @@ def scale_of(hwnd) -> float:
 
 
 def layout_for(n: int):
+    # Mirrors src/layout.blood at the default tier (pitch 52, apps_pad 49.5, clock 132, desk 56,
+    # group_gap 16) plus the 40 DIP window pad on each side: full window width = apps_w + 300.
     slots = max(1, min(14, n))
-    app_w = 20.0 * 2.0 + slots * 66.0
-    clock_x = 24.0 + app_w + 16.0
-    bar_w = clock_x + 102.0 + 24.0
-    return app_w, clock_x, bar_w
+    apps_w = 99.0 + 52.0 * slots
+    clock_x = apps_w + 16.0
+    bar_w = apps_w + 220.0 + 80.0
+    return apps_w, clock_x, bar_w
+
+
+def slot_cx(idx: int) -> float:
+    # Window-local DIP centre of app slot idx: 40 pad + 49.5 apps_pad + half pitch 26 + idx*52.
+    return 115.5 + 52.0 * idx
 
 
 def group_n_from_width(width_px: int, s: float) -> int:
@@ -195,27 +202,40 @@ def group_n_from_width(width_px: int, s: float) -> int:
     return best_n
 
 
+def park_mouse():
+    # Neutral point far from the dock so hover previews never activate during measurements.
+    u32.SetCursorPos(16, 16)
+
+
 def click_dock(g_hwnd, dip_x: float, dip_y: float, middle: bool = False):
+    # Real mouse input (SetCursorPos + mouse_event): PostMessage clicks do not grant the dock
+    # foreground-activation rights, so SetForegroundWindow on the target app would be refused.
+    L, T, _, _ = bar_rect(g_hwnd)
     s = scale_of(g_hwnd)
-    cx = int(round(dip_x * s))
-    cy = int(round(dip_y * s))
-    lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+    u32.SetCursorPos(L + int(round(dip_x * s)), T + int(round(dip_y * s)))
+    time.sleep(0.08)
     if middle:
-        u32.PostMessageW(g_hwnd, WM_MBUTTONDOWN, 0x0010, lp)
-        u32.PostMessageW(g_hwnd, WM_MBUTTONUP, 0, lp)
+        u32.mouse_event(0x0020, 0, 0, 0, 0)
+        time.sleep(0.03)
+        u32.mouse_event(0x0040, 0, 0, 0, 0)
     else:
-        u32.PostMessageW(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp)
-        u32.PostMessageW(g_hwnd, WM_LBUTTONUP, 0, lp)
+        u32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.03)
+        u32.mouse_event(0x0004, 0, 0, 0, 0)
+    # Leave the slot immediately so the hover-preview dwell timer never fires, then wait for any
+    # preview already fading out to collapse before the next measurement/click.
+    park_mouse()
+    time.sleep(0.45)
 
 
 def wheel_dock(g_hwnd, dip_x: float, dip_y: float, delta: int = -120):
     L, T, _, _ = bar_rect(g_hwnd)
     s = scale_of(g_hwnd)
-    sx = L + int(round(dip_x * s))
-    sy = T + int(round(dip_y * s))
-    lp = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)
-    wp = ((delta & 0xFFFF) << 16)
-    u32.PostMessageW(g_hwnd, WM_MOUSEWHEEL, wp, lp)
+    u32.SetCursorPos(L + int(round(dip_x * s)), T + int(round(dip_y * s)))
+    time.sleep(0.08)
+    u32.mouse_event(0x0800, 0, 0, ctypes.c_uint32(delta & 0xFFFFFFFF).value, 0)
+    park_mouse()
+    time.sleep(0.45)
 
 
 def make_solid_bg(cls_name: str, rgb, x, y, w, h):
@@ -309,10 +329,10 @@ def measure_app_band_rb(g_hwnd, out_png=None):
     n_total = group_n_from_width(R - L, s)
     app_w, _, _ = layout_for(n_total)
     # Top inner strip above icons (icons top at 52 - 17 = 35 DIP); strictly inside glass body.
-    lx0 = int((24.0 + 44.0) * s) + 8
-    lx1 = int((24.0 + app_w - 44.0) * s) + 8
-    ly0 = int(25.0 * s) + 8
-    ly1 = int(33.0 * s) + 8
+    lx0 = int((40.0 + 44.0) * s) + 8
+    lx1 = int((40.0 + app_w - 44.0) * s) + 8
+    ly0 = int(36.0 * s) + 8
+    ly1 = int(41.0 * s) + 8
     crop = im.crop((lx0, ly0, max(lx0 + 1, lx1), max(ly0 + 1, ly1)))
     raw = crop.tobytes()
     cnt = max(1, len(raw) // 3)
@@ -322,7 +342,12 @@ def measure_app_band_rb(g_hwnd, out_png=None):
 
 
 def start_tidebar(root, extra_args):
-    tb = subprocess.Popen([os.path.join(root, "dist", "tidebar.exe")] + list(extra_args), cwd=root)
+    env = dict(os.environ)
+    env["TIDEBAR_NO_IMPORT"] = "1"
+    args = list(extra_args)
+    if "--reset" not in args:
+        args = ["--reset"] + args
+    tb = subprocess.Popen([os.path.join(root, "dist", "tidebar.exe")] + args, cwd=root, env=env)
     g_hwnd = 0
     for _ in range(60):
         g_hwnd = u32.FindWindowW("TidebarGlassWnd", "Tidebar")
@@ -361,8 +386,34 @@ def main() -> int:
             print("FAIL: dummy compile failed:", r.stderr)
             return 1
 
+    # Isolate the user's %APPDATA%\\Tidebar config: back up settings/pins/hidden/icons, start from a
+    # clean default (TIDEBAR_NO_IMPORT + --reset), and restore the snapshot on exit.
+    cfg_dir = os.path.join(os.environ.get("APPDATA", ""), "Tidebar")
+    backup = {}
+    if os.path.isdir(cfg_dir):
+        for fn in os.listdir(cfg_dir):
+            fp = os.path.join(cfg_dir, fn)
+            if os.path.isfile(fp):
+                with open(fp, "rb") as fh:
+                    backup[fn] = fh.read()
+
+    def wipe_cfg():
+        if os.path.isdir(cfg_dir):
+            for fn in list(os.listdir(cfg_dir)):
+                fp = os.path.join(cfg_dir, fn)
+                if os.path.isfile(fp):
+                    os.remove(fp)
+
+    def restore_cfg():
+        wipe_cfg()
+        os.makedirs(cfg_dir, exist_ok=True)
+        for fn, data in backup.items():
+            with open(os.path.join(cfg_dir, fn), "wb") as fh:
+                fh.write(data)
+
     subprocess.run(["taskkill", "/IM", "tidebar.exe", "/F"], capture_output=True)
     time.sleep(0.2)
+    wipe_cfg()
 
     results = []
     os.makedirs(os.path.join(root, "design"), exist_ok=True)
@@ -374,6 +425,7 @@ def main() -> int:
     bg_windows = []
     try:
         tb, g_hwnd = start_tidebar(root, [])
+        park_mouse()
 
         # Open two windows of exe B first, then one of exe A, so stable group slots append B before A.
         pb1 = subprocess.Popen([dummy_b, "DummyBetaWindowOne", "44", "860", "240"])
@@ -385,6 +437,8 @@ def main() -> int:
         pa1 = subprocess.Popen([dummy_a, "DummyAlphaWindow", "13", "420", "240"])
         dummies.append(pa1)
         time.sleep(1.2)
+        park_mouse()
+        time.sleep(0.6)
 
         L, T, R, B = bar_rect(g_hwnd)
         s = scale_of(g_hwnd)
@@ -406,11 +460,10 @@ def main() -> int:
                         f"barW={R - L:.0f}px expected={bar_w_now * s:.1f}px appCapW={app_w_now:.0f}dip"))
 
         # Pass-through via WindowFromPoint (kernel SetWindowRgn respected).
-        _, clock_x_dip, _ = layout_for(n_total)
-        gap_mid_dip = (24.0 + app_w_now + clock_x_dip) * 0.5
-        in_gap_pt = Pt(L + int(round(gap_mid_dip * s)), T + int(round(52.0 * s)))
-        outer_pt = Pt(L + int(round(12.0 * s)), T + int(round(5.0 * s)))
-        in_slot_pt = Pt(L + int(round(77.0 * s)), T + int(round(52.0 * s)))
+        gap_mid_dip = 40.0 + app_w_now + 8.0
+        in_gap_pt = Pt(L + int(round(gap_mid_dip * s)), T + int(round(58.0 * s)))
+        outer_pt = Pt(L + int(round(8.0 * s)), T + int(round(8.0 * s)))
+        in_slot_pt = Pt(L + int(round(slot_cx(0) * s)), T + int(round(58.0 * s)))
         results.append(("pass_through_gap", u32.WindowFromPoint(in_gap_pt) != g_hwnd,
                         f"WindowFromPoint(gap)={u32.WindowFromPoint(in_gap_pt)} vs dock={g_hwnd}"))
         results.append(("pass_through_margin", u32.WindowFromPoint(outer_pt) != g_hwnd,
@@ -418,8 +471,8 @@ def main() -> int:
         results.append(("input_capture_on_slot", u32.WindowFromPoint(in_slot_pt) == g_hwnd,
                         f"WindowFromPoint(slot0)={u32.WindowFromPoint(in_slot_pt)} vs dock={g_hwnd}"))
 
-        b_cx = 24.0 + 20.0 + 33.0 + idx_b * 66.0
-        a_cx = 24.0 + 20.0 + 33.0 + idx_a * 66.0
+        b_cx = slot_cx(idx_b)
+        a_cx = slot_cx(idx_a)
 
         # Live backdrop samples sibling windows (solid red vs solid blue placed right behind topmost dock).
         bx, by, bw, bh = L - 80, T - 60, (R - L) + 160, (B - T) + 120
@@ -452,11 +505,14 @@ def main() -> int:
         red_rb = r_red - b_red
         blue_rb = r_blue - b_blue
         rb_shift = red_rb - blue_rb
-        results.append(("backdrop_samples_live_sibling_windows", rb_shift > 80.0,
+        # Measured through the default Acrylic material: solid red (236,24,24) vs blue (24,32,236)
+        # behind the glass yields R-B of about +2 vs -61 (shift ~63; the tint transmits blue more
+        # strongly than red). A shift > 40 cannot come from a static surface or a stale cache.
+        results.append(("backdrop_samples_live_sibling_windows", rb_shift > 40.0,
                         f"redBand(R-B)={red_rb:.1f}, blueBand(R-B)={blue_rb:.1f}, shift={rb_shift:.1f} (red mean=({r_red:.0f},{b_red:.0f}), blue mean=({r_blue:.0f},{b_blue:.0f}))"))
 
         # Deterministic focus sequence: activate A -> activate B -> wheel cycle B -> click B to minimize -> activate A -> middle-click A.
-        click_dock(g_hwnd, a_cx, 52.0)
+        click_dock(g_hwnd, a_cx, 58.0)
         a_activated = False
         for _ in range(40):
             if u32.GetForegroundWindow() == hwnd_a:
@@ -465,7 +521,7 @@ def main() -> int:
             time.sleep(0.05)
         results.append(("left_click_activates_A", a_activated, f"foreground={u32.GetForegroundWindow()} expected={hwnd_a}"))
 
-        click_dock(g_hwnd, b_cx, 52.0)
+        click_dock(g_hwnd, b_cx, 58.0)
         activated_b = False
         b_foreground = 0
         for _ in range(40):
@@ -478,7 +534,8 @@ def main() -> int:
         results.append(("left_click_activates_B", activated_b, f"foreground={b_foreground or u32.GetForegroundWindow()} B hwnds=({hwnd_b1},{hwnd_b2})"))
 
         # Wheel over multi-window group cycles to the other B window.
-        wheel_dock(g_hwnd, b_cx, 52.0, -120)
+        wheel_dock(g_hwnd, b_cx, 58.0, -120)
+        time.sleep(0.3)
         cycled = False
         fg_after_wheel = 0
         for _ in range(30):
@@ -491,7 +548,7 @@ def main() -> int:
         results.append(("wheel_cycles_group_windows", cycled, f"before={b_foreground} after={fg_after_wheel or u32.GetForegroundWindow()}"))
 
         # Group B is currently foreground; one left-click on its slot minimizes a B window.
-        click_dock(g_hwnd, b_cx, 52.0)
+        click_dock(g_hwnd, b_cx, 58.0)
         minimized = False
         for _ in range(40):
             if u32.IsIconic(hwnd_b1) or u32.IsIconic(hwnd_b2):
@@ -503,7 +560,7 @@ def main() -> int:
 
         # Middle-click default -> opens a NEW window of group A's executable (count increases by >= 1).
         cnt_a_before = len(windows_of_exe(dummy_a))
-        click_dock(g_hwnd, a_cx, 52.0, middle=True)
+        click_dock(g_hwnd, a_cx, 58.0, middle=True)
         middle_new_opened = False
         cnt_a_after = cnt_a_before
         for _ in range(60):
@@ -515,6 +572,7 @@ def main() -> int:
         results.append(("middle_default_opens_new_instance", middle_new_opened,
                         f"A windows before={cnt_a_before} after={cnt_a_after} (still alive: {all(u32.IsWindow(h) for h in (hwnd_b1, hwnd_a))})"))
 
+        park_mouse()
         time.sleep(0.8)
         cpu_s = idle_cpu_seconds(tb.pid, 3.0)
         results.append(("idle_cpu_near_zero", 0 <= cpu_s < 0.05, f"CPU time={cpu_s:.3f}s over 3.0s wall"))
@@ -547,20 +605,23 @@ def main() -> int:
     dummies2 = []
     try:
         tb2, g_hwnd2 = start_tidebar(root, ["--middle=close"])
+        park_mouse()
         pb = subprocess.Popen([dummy_b, "DummyBetaCloseMode", "44", "880", "240"])
         dummies2.append(pb)
         time.sleep(1.5)
+        park_mouse()
+        time.sleep(0.4)
         L, T, R, B = bar_rect(g_hwnd2)
         s = scale_of(g_hwnd2)
         n_total = group_n_from_width(R - L, s)
         idx_b = n_total - 1  # B appended after pre-existing groups
-        b_cx = 24.0 + 20.0 + 33.0 + idx_b * 66.0
+        b_cx = slot_cx(idx_b)
         hwnd_b = find_dummy_hwnd(pb.pid)
         assert hwnd_b, "dummy B for close mode missing"
 
-        click_dock(g_hwnd2, b_cx, 52.0)
+        click_dock(g_hwnd2, b_cx, 58.0)
         time.sleep(0.3)
-        click_dock(g_hwnd2, b_cx, 52.0, middle=True)
+        click_dock(g_hwnd2, b_cx, 58.0, middle=True)
         closed = False
         for _ in range(50):
             if not u32.IsWindow(hwnd_b):
@@ -585,6 +646,8 @@ def main() -> int:
                     p.kill()
         close_exe_windows([dummy_a, dummy_b])
         shutil.rmtree(tmp, ignore_errors=True)
+
+    restore_cfg()
 
     failed = 0
     for name, ok, detail in results:

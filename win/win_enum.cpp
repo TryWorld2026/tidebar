@@ -937,15 +937,19 @@ int action(int index, int act) {
         return ok ? 1 : 0;
     }
     if (act == 10) {
-        // Shell properties dialog for the app executable (X-01 "属性").
+        // Shell properties dialog for the app executable (X-01 "属性"). The properties verb
+        // goes through IContextMenu, so COM must be initialized on this thread first.
         if (g.exe.empty()) return 0;
+        HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_INVOKEIDLIST;
         sei.lpVerb = L"properties";
         sei.lpFile = g.exe.c_str();
         sei.nShow = SW_SHOW;
-        return ShellExecuteExW(&sei) ? 1 : 0;
+        BOOL ok = ShellExecuteExW(&sei);
+        if (SUCCEEDED(ci)) CoUninitialize();
+        return ok ? 1 : 0;
     }
     if (act == 11) {
         for (int i = 0; i < g.count; ++i) PostMessageW(g.hwnds[i], WM_SYSCOMMAND, SC_CLOSE, 0);
