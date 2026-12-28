@@ -1,0 +1,611 @@
+namespace tidebar.tray
+
+// PRD-ID: D-03, X-09
+// Pure model for the tray popup (win/tray_host.cpp supplies the data; main.blood draws it):
+//   * Icon kinds mirror tb_tray_kind(): 0 overflow third-party icon, 1 visible taskbar system
+//     button, 2 visible pinned third-party icon.
+//   * Grid layout: cols = ceil(sqrt(n)) clamped to 1..4, cell 60 DIP (56 DIP above 16 icons),
+//     gap 8 DIP, pad 12 DIP, header 32 DIP, corner radius 14 DIP.
+//   * cell_rect / hit test, display grouping (pinned -> system -> overflow), keyboard grid
+//     navigation with row wrap, CJK-aware tooltip labels (trim to first line + ellipsis).
+
+pub const KIND_OVERFLOW: i32 = 0
+pub const KIND_SYSTEM: i32 = 1
+pub const KIND_PINNED: i32 = 2
+pub const KIND_UNKNOWN: i32 = 3
+
+pub const MAX_ICONS: i32 = 64
+pub const MAX_COLS: i32 = 4
+pub const PAD: f32 = 12.0
+pub const GAP: f32 = 8.0
+pub const HEADER_H: f32 = 32.0
+pub const RADIUS: f32 = 14.0
+pub const CELL: f32 = 60.0
+pub const CELL_DENSE: f32 = 56.0
+// Counts above this use the dense 56 DIP cell so a long overflow list stays compact.
+pub const DENSE_ABOVE: i32 = 16
+
+@derive(Copy) pub struct Rect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+@derive(Copy) pub struct Layout {
+    w: f32
+    h: f32
+    pad: f32
+    header_h: f32
+    cols: i32
+    rows: i32
+    cell: f32
+    gap: f32
+    radius: f32
+    grid_w: f32
+    grid_h: f32
+}
+
+fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---------- layout / geometry ----------
+
+// ceil(sqrt(n)) clamped to 1..4 (n is clamped to 1..MAX_ICONS first).
+pub fn cols_for(n: i32) -> i32 {
+    let nn = clamp_i(n, 1, MAX_ICONS)
+    if nn <= 1 { return 1 }
+    if nn <= 4 { return 2 }
+    if nn <= 9 { return 3 }
+    MAX_COLS
+}
+
+// Layout for n icons: w = grid_w + 2*pad, h = header_h + grid_h + 2*pad.
+// n <= 0 behaves like 1, n > MAX_ICONS is capped at 64.
+pub fn layout_for(n: i32) -> Layout {
+    let nn = clamp_i(n, 1, MAX_ICONS)
+    let cols = cols_for(nn)
+    let rows = (nn + cols - 1) / cols
+    let cell = if nn > DENSE_ABOVE { CELL_DENSE } else { CELL }
+    let grid_w = cell * cols.to_f32() + GAP * (cols - 1).to_f32()
+    let grid_h = cell * rows.to_f32() + GAP * (rows - 1).to_f32()
+    Layout {
+        w: grid_w + 2.0 * PAD,
+        h: HEADER_H + grid_h + 2.0 * PAD,
+        pad: PAD,
+        header_h: HEADER_H,
+        cols: cols,
+        rows: rows,
+        cell: cell,
+        gap: GAP,
+        radius: RADIUS,
+        grid_w: grid_w,
+        grid_h: grid_h,
+    }
+}
+
+fn zero_rect() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// Cell i in row-major order; zero rect when i is outside the grid.
+pub fn cell_rect(l: Layout, i: i32) -> Rect {
+    if i < 0 || i >= l.cols * l.rows { return zero_rect() }
+    let col = i % l.cols
+    let row = i / l.cols
+    Rect {
+        x: l.pad + col.to_f32() * (l.cell + l.gap),
+        y: l.pad + l.header_h + row.to_f32() * (l.cell + l.gap),
+        w: l.cell,
+        h: l.cell,
+    }
+}
+
+// Icon index under (x, y) inside the grid in [0, n), else -1. Gaps hit nothing.
+pub fn hit(l: Layout, n: i32, x: f32, y: f32) -> i32 {
+    let nn = clamp_i(n, 0, MAX_ICONS)
+    let cap = l.cols * l.rows
+    let i: i32 = 0
+    while i < nn && i < cap {
+        let r = cell_rect(l, i)
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return i }
+        i += 1
+    }
+    -1
+}
+
+// ---------- kinds / grouping ----------
+
+pub fn is_overflow_kind(kind: i32) -> bool { kind == KIND_OVERFLOW }
+
+pub fn is_system_kind(kind: i32) -> bool { kind == KIND_SYSTEM }
+
+pub fn is_pinned_kind(kind: i32) -> bool { kind == KIND_PINNED }
+
+// Display rank: pinned third-party (2) -> visible system (1) -> overflow third-party (0) ->
+// unknown kinds last.
+pub fn kind_rank(kind: i32) -> i32 {
+    if kind == KIND_PINNED { 0 } else if kind == KIND_SYSTEM { 1 } else if kind == KIND_OVERFLOW { 2 } else { KIND_UNKNOWN }
+}
+
+// Indices of `kinds` in display order (stable inside each rank). Host list order is
+// visible (left->right) then overflow (flyout order); this regroups it for drawing.
+pub fn group_order(kinds: Vec<i32>) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    let n = kinds.len()
+    let rank: i32 = 0
+    while rank <= KIND_UNKNOWN {
+        let i: u64 = 0
+        while i < n {
+            if kind_rank(kinds[i]) == rank { out.push(i.to_i32()) }
+            i += 1
+        }
+        rank += 1
+    }
+    out
+}
+
+// Number of entries whose kind equals `kind` (header summary e.g. "溢出 N").
+pub fn count_kind(kinds: Vec<i32>, kind: i32) -> i32 {
+    let c: i32 = 0
+    let n = kinds.len()
+    let i: u64 = 0
+    while i < n {
+        if kinds[i] == kind { c += 1 }
+        i += 1
+    }
+    c
+}
+
+// ---------- selection ----------
+
+// Clamp sel into [0, n); 0 when n <= 0.
+pub fn clamp_sel(sel: i32, n: i32) -> i32 {
+    if n <= 0 { return 0 }
+    if sel < 0 { return 0 }
+    if sel >= n { return n - 1 }
+    sel
+}
+
+fn wrap_index(i: i32, n: i32) -> i32 {
+    let r = i % n
+    if r < 0 { r + n } else { r }
+}
+
+// Sequential move by delta with full wrap (arrow left/right is grid_move; this is API for
+// tab-like stepping).
+pub fn step(sel: i32, delta: i32, n: i32) -> i32 {
+    if n <= 0 { return 0 }
+    wrap_index(clamp_sel(sel, n) + delta, n)
+}
+
+// Grid arrow move: dx wraps inside the current row (shorter last row included); dy clamps to
+// the first/last row and never wraps. cols <= 0 behaves like a single column.
+pub fn grid_move(sel: i32, dx: i32, dy: i32, cols: i32, n: i32) -> i32 {
+    if n <= 0 { return 0 }
+    let c = if cols < 1 { 1 } else { cols }
+    let s = clamp_sel(sel, n)
+    let rows = (n + c - 1) / c
+    let row = s / c
+    let col = s % c
+    let row_len = if n - row * c < c { n - row * c } else { c }
+    let new_col = wrap_index(col + dx, row_len)
+    let new_row = clamp_i(row + dy, 0, rows - 1)
+    let idx = new_row * c + new_col
+    if idx >= n { n - 1 } else { idx }
+}
+
+// grid_move using the layout's column count.
+pub fn move_sel(l: Layout, sel: i32, dx: i32, dy: i32, n: i32) -> i32 {
+    grid_move(sel, dx, dy, l.cols, n)
+}
+
+// ---------- labels (tooltip -> one-line, column-truncated) ----------
+
+fn cp_wide(ch: u32) -> bool {
+    if ch >= 0x1100 && ch <= 0x115F { return true } // Hangul Jamo
+    if ch >= 0x2E80 && ch <= 0xA4CF && ch != 0x303F { return true } // CJK radicals .. Yi
+    if ch >= 0xAC00 && ch <= 0xD7A3 { return true } // Hangul syllables
+    if ch >= 0xF900 && ch <= 0xFAFF { return true } // CJK compatibility ideographs
+    if ch >= 0xFE30 && ch <= 0xFE6F { return true } // CJK compatibility forms
+    if ch >= 0xFF00 && ch <= 0xFF60 { return true } // fullwidth forms
+    if ch >= 0xFFE0 && ch <= 0xFFE6 { return true } // fullwidth signs
+    if ch >= 0x1F300 && ch <= 0x1FAFF { return true } // emoji / pictographs
+    if ch >= 0x20000 && ch <= 0x3FFFD { return true } // CJK extension B+
+    false
+}
+
+// Display columns of one code point: control 0, ASCII/ambiguous 1, CJK/fullwidth/emoji 2.
+fn cp_width(ch: u32) -> i32 {
+    if ch < 0x20 || ch == 0x7F { return 0 }
+    if ch < 0x7F { return 1 }
+    if ch == 0x2026 { return 1 } // ellipsis is added by truncate_name itself
+    if cp_wide(ch) { return 2 }
+    1
+}
+
+// Total display columns of s (ASCII 1, CJK/fullwidth/emoji 2).
+pub fn text_width(s: str) -> i32 {
+    let w: i32 = 0
+    for ch in std.text.chars(s) { w += cp_width(ch) }
+    w
+}
+
+// Shorten to at most max_cols display columns, marking the cut with "…" (1 column).
+// Returns "" for max_cols <= 0 and the original text when it already fits.
+pub fn truncate_name(name: str, max_cols: i32) -> str {
+    if max_cols <= 0 { return "" }
+    let total: i32 = 0
+    for ch in std.text.chars(name) { total += cp_width(ch) }
+    if total <= max_cols { return name.clone() }
+    let b = std.text.Builder.new()
+    if max_cols <= 1 {
+        b.push_scalar(0x2026)
+        return b.finish()
+    }
+    let used: i32 = 0
+    let full = false
+    for ch in std.text.chars(name) {
+        if !full {
+            let cw = cp_width(ch)
+            if used + cw + 1 > max_cols {
+                full = true
+            } else {
+                used += cw
+                b.push_scalar(ch)
+            }
+        }
+    }
+    b.push_scalar(0x2026)
+    b.finish()
+}
+
+// First line of a (possibly multi-line) tooltip, trimmed; "?" when nothing is left.
+// E.g. " Clash Verge 2.6.0\n系统代理: on" -> "Clash Verge 2.6.0".
+pub fn display_name(name: str) -> str {
+    let n = std.text.len(name)
+    let end: u64 = n
+    let i: u64 = 0
+    let done = false
+    while i < n && !done {
+        let b = std.text.byte(name, i)
+        if b == 10 || b == 13 {
+            end = i
+            done = true
+        } else {
+            i += 1
+        }
+    }
+    let t = std.text.trim(name[0..end])
+    if std.text.len(t) == 0 { return "?" }
+    t
+}
+
+// Label column budget for the cell size: 8 columns for 60 and 56 DIP cells, clamped 3..10.
+pub fn label_cols(l: Layout) -> i32 {
+    let c = ((l.cell - 8.0) / 6.0).to_i32()
+    clamp_i(c, 3, 10)
+}
+
+// Cell label: first tooltip line, trimmed, truncated to the cell's column budget.
+pub fn label(name: str, l: Layout) -> str {
+    truncate_name(display_name(name), label_cols(l))
+}
+
+// ---------- tests ----------
+
+fn assert_rect_inside(inner: Rect, outer: Rect) {
+    assert inner.x >= outer.x - 0.01
+    assert inner.y >= outer.y - 0.01
+    assert inner.x + inner.w <= outer.x + outer.w + 0.01
+    assert inner.y + inner.h <= outer.y + outer.h + 0.01
+    assert inner.w > 0.0 && inner.h > 0.0
+}
+
+test "tray layout fits bounds and grid shapes for n 0..64" {
+    let counts = Vec.new<i32>()
+    counts.push(0)
+    counts.push(1)
+    counts.push(2)
+    counts.push(3)
+    counts.push(4)
+    counts.push(5)
+    counts.push(9)
+    counts.push(10)
+    counts.push(16)
+    counts.push(17)
+    counts.push(25)
+    counts.push(64)
+    let ci: u64 = 0
+    while ci < counts.len() {
+        let n = counts[ci]
+        let nn = clamp_i(n, 1, MAX_ICONS)
+        let l = layout_for(n)
+        let exp_cols = if nn <= 1 { 1 } else if nn <= 4 { 2 } else if nn <= 9 { 3 } else { MAX_COLS }
+        let exp_rows = (nn + exp_cols - 1) / exp_cols
+        let exp_cell = if nn > DENSE_ABOVE { CELL_DENSE } else { CELL }
+        assert l.cols == exp_cols
+        assert l.rows == exp_rows
+        assert l.cell == exp_cell
+        assert l.gap == GAP && l.pad == PAD && l.header_h == HEADER_H && l.radius == RADIUS
+        assert l.radius >= 12.0 && l.radius <= 14.0
+        assert l.cell >= 56.0 && l.cell <= 60.0
+        assert l.gap >= 8.0 && l.gap <= 12.0
+        assert l.grid_w == exp_cell * exp_cols.to_f32() + GAP * (exp_cols - 1).to_f32()
+        assert l.grid_h == exp_cell * exp_rows.to_f32() + GAP * (exp_rows - 1).to_f32()
+        assert l.w == l.grid_w + 2.0 * PAD
+        assert l.h == HEADER_H + l.grid_h + 2.0 * PAD
+        let box = Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }
+        let header = Rect { x: 0.0, y: 0.0, w: l.w, h: PAD + HEADER_H }
+        let i: i32 = 0
+        while i < nn {
+            let c = cell_rect(l, i)
+            assert_rect_inside(c, box)
+            assert c.y >= header.h - 0.01
+            // pairwise non-overlap
+            let j = i + 1
+            while j < nn {
+                let d = cell_rect(l, j)
+                let sep = c.x + c.w <= d.x + 0.001 || d.x + d.w <= c.x + 0.001 ||
+                    c.y + c.h <= d.y + 0.001 || d.y + d.h <= c.y + 0.001
+                assert sep
+                j += 1
+            }
+            i += 1
+        }
+        // out-of-range cells are empty
+        let bad = cell_rect(l, -1)
+        assert bad.w == 0.0 && bad.h == 0.0
+        let bad2 = cell_rect(l, l.cols * l.rows)
+        assert bad2.w == 0.0 && bad2.h == 0.0
+        ci += 1
+    }
+}
+
+test "tray layout_for clamps below 1 and above MAX_ICONS" {
+    let a = layout_for(1)
+    let lo = layout_for(0)
+    let neg = layout_for(-7)
+    assert lo.cols == a.cols && lo.rows == a.rows && lo.cell == a.cell
+    assert lo.w == a.w && lo.h == a.h
+    assert neg.cols == a.cols && neg.w == a.w && neg.h == a.h
+    let hi = layout_for(MAX_ICONS)
+    let over = layout_for(MAX_ICONS + 20)
+    assert over.cols == hi.cols && over.rows == hi.rows && over.cell == hi.cell
+    assert over.w == hi.w && over.h == hi.h
+    assert hi.cols == MAX_COLS && hi.rows == 16
+    assert cols_for(0) == 1 && cols_for(1) == 1 && cols_for(2) == 2
+    assert cols_for(4) == 2 && cols_for(5) == 3 && cols_for(9) == 3 && cols_for(10) == 4
+    assert cols_for(64) == 4 && cols_for(999) == 4
+}
+
+test "tray cell density switches at 16 icons" {
+    let l16 = layout_for(16)
+    let l17 = layout_for(17)
+    assert l16.cell == CELL && l16.cell == 60.0
+    assert l17.cell == CELL_DENSE && l17.cell == 56.0
+    assert l16.cols == 4 && l16.rows == 4
+    assert l17.cols == 4 && l17.rows == 5
+    // 4x4 of 60 + gaps + pad = 4*60 + 3*8 + 24 = 288 wide, 32 + 264 + 24 = 320 tall
+    assert l16.w == 288.0 && l16.h == 320.0
+    // 4x5 of 56: grid_h = 5*56 + 4*8 = 312 -> h = 32 + 312 + 24 = 368
+    assert l17.w == 272.0 && l17.h == 368.0
+    // Dense grid is more compact per cell but taller overall for 17 icons.
+    assert l17.h > l16.h
+}
+
+test "tray grid hit tests" {
+    let l = layout_for(9)
+    assert l.cols == 3 && l.rows == 3
+    let i: i32 = 0
+    while i < 9 {
+        let c = cell_rect(l, i)
+        assert hit(l, 9, c.x + c.w * 0.5, c.y + c.h * 0.5) == i
+        assert hit(l, 9, c.x, c.y) == i
+        assert hit(l, 9, c.x + c.w - 0.5, c.y + c.h - 0.5) == i
+        // just outside the cell's right/bottom edge is the gap -> nothing
+        assert hit(l, 9, c.x + c.w + 1.0, c.y + 5.0) == -1
+        assert hit(l, 9, c.x + 5.0, c.y + c.h + 1.0) == -1
+        i += 1
+    }
+    // header and padding hit nothing
+    assert hit(l, 9, 4.0, 4.0) == -1
+    assert hit(l, 9, l.w + 5.0, l.h + 5.0) == -1
+    assert hit(l, 9, -3.0, -3.0) == -1
+    // n <= 0 hits nothing even at a valid cell
+    let c0 = cell_rect(l, 0)
+    assert hit(l, 0, c0.x + 2.0, c0.y + 2.0) == -1
+    // n smaller than the grid ignores cells past n
+    let c8 = cell_rect(l, 8)
+    assert hit(l, 5, c8.x + 2.0, c8.y + 2.0) == -1
+    assert hit(l, 5, c8.x + 2.0, c8.y + 2.0) != 0
+    // dense 4x5 grid still hits every cell at its center
+    let d = layout_for(17)
+    let k: i32 = 0
+    while k < 17 {
+        let c = cell_rect(d, k)
+        assert hit(d, 17, c.x + c.w * 0.5, c.y + c.h * 0.5) == k
+        k += 1
+    }
+    // single icon layout: one cell in the top-left of the grid area
+    let l1 = layout_for(1)
+    let only = cell_rect(l1, 0)
+    assert only.x == PAD && only.y == PAD + HEADER_H && only.w == 60.0 && only.h == 60.0
+    assert hit(l1, 1, only.x + 30.0, only.y + 30.0) == 0
+}
+
+test "tray kind predicates and rank" {
+    assert is_overflow_kind(KIND_OVERFLOW) && !is_overflow_kind(KIND_SYSTEM) && !is_overflow_kind(KIND_PINNED)
+    assert is_system_kind(KIND_SYSTEM) && !is_system_kind(KIND_OVERFLOW) && !is_system_kind(KIND_PINNED)
+    assert is_pinned_kind(KIND_PINNED) && !is_pinned_kind(KIND_SYSTEM) && !is_pinned_kind(KIND_OVERFLOW)
+    assert kind_rank(KIND_PINNED) == 0
+    assert kind_rank(KIND_SYSTEM) == 1
+    assert kind_rank(KIND_OVERFLOW) == 2
+    assert kind_rank(KIND_UNKNOWN) == 3
+    assert kind_rank(99) == KIND_UNKNOWN
+}
+
+test "tray grouping order is stable and ranks pinned system overflow" {
+    // host order: [overflow, system, pinned, system, overflow, pinned, unknown]
+    let kinds = Vec.new<i32>()
+    kinds.push(KIND_OVERFLOW) // 0
+    kinds.push(KIND_SYSTEM)   // 1
+    kinds.push(KIND_PINNED)   // 2
+    kinds.push(KIND_SYSTEM)   // 3
+    kinds.push(KIND_OVERFLOW) // 4
+    kinds.push(KIND_PINNED)   // 5
+    kinds.push(7)             // 6 unknown
+    let order = group_order(kinds)
+    assert order.len().to_i32() == 7
+    // pinned (2, 5), system (1, 3), overflow (0, 4), unknown (6)
+    assert order[0] == 2 && order[1] == 5
+    assert order[2] == 1 && order[3] == 3
+    assert order[4] == 0 && order[5] == 4
+    assert order[6] == 6
+    // stable inside a single rank: visible system buttons keep left->right order
+    let sys = Vec.new<i32>()
+    sys.push(KIND_SYSTEM)
+    sys.push(KIND_SYSTEM)
+    sys.push(KIND_SYSTEM)
+    let so = group_order(sys)
+    assert so.len().to_i32() == 3
+    assert so[0] == 0 && so[1] == 1 && so[2] == 2
+    // empty input
+    let none = Vec.new<i32>()
+    let eo = group_order(none)
+    assert eo.len().to_i32() == 0
+    // counts used for the popup header
+    assert count_kind(kinds, KIND_OVERFLOW) == 2
+    assert count_kind(kinds, KIND_SYSTEM) == 2
+    assert count_kind(kinds, KIND_PINNED) == 2
+    assert count_kind(kinds, 7) == 1
+    assert count_kind(kinds, KIND_UNKNOWN) == 0
+}
+
+test "tray truncate_name ASCII and CJK column widths" {
+    assert text_width("") == 0
+    assert text_width("hello") == 5
+    assert text_width("设置") == 4
+    assert text_width("设置 ab") == 7
+    // fits exactly / shorter -> unchanged
+    assert truncate_name("Hello", 5) == "Hello"
+    assert truncate_name("Hello", 10) == "Hello"
+    assert truncate_name("设置", 4) == "设置"
+    assert truncate_name("", 5) == ""
+    // zero / negative budget -> empty
+    assert truncate_name("Hello", 0) == ""
+    assert truncate_name("Hello", -3) == ""
+    // one column can only hold the ellipsis
+    assert truncate_name("Hello", 1) == "…"
+    assert truncate_name("设置", 1) == "…"
+    // ASCII truncation reserves one column for the ellipsis
+    assert truncate_name("Hello World", 5) == "Hell…"
+    assert truncate_name("Hello World", 8) == "Hello W…"
+    assert truncate_name("Hello", 2) == "H…"
+    // CJK counts 2 columns per character
+    assert truncate_name("设置窗口", 5) == "设置…"
+    assert truncate_name("设置窗口", 4) == "设…"
+    assert truncate_name("设置", 3) == "设…"
+    assert truncate_name("a设置", 4) == "a设…"
+    // emoji is a 2-column scalar
+    assert truncate_name("a😀b", 3) == "a…"
+    assert truncate_name("a😀b", 4) == "a😀b"
+    // width of every truncated result stays within budget
+    let samples = Vec.new<str>()
+    samples.push("Hello World")
+    samples.push("设置窗口切换")
+    samples.push("a😀b今")
+    samples.push("")
+    let si: u64 = 0
+    while si < samples.len() {
+        let s = samples[si]
+        let budget: i32 = 1
+        while budget <= 12 {
+            let t = truncate_name(s, budget)
+            assert text_width(t) <= budget
+            budget += 1
+        }
+        si += 1
+    }
+}
+
+test "tray display_name first line trim and fallback" {
+    assert display_name("Clash Verge 2.6.0\n系统代理: on\nTUN: on") == "Clash Verge 2.6.0"
+    assert display_name(" Orca") == "Orca"
+    assert display_name("line1\r\nline2") == "line1"
+    assert display_name("网络 Meta\nInternet 访问") == "网络 Meta"
+    assert display_name("single") == "single"
+    assert display_name("") == "?"
+    assert display_name("   ") == "?"
+    assert display_name("\n") == "?"
+    assert display_name("  \nsecond") == "?"
+    assert display_name("\r\nsecond") == "?"
+}
+
+test "tray label fits the cell column budget" {
+    let l = layout_for(9)
+    assert label_cols(l) == 8
+    assert label_cols(layout_for(17)) == 8
+    assert label(" Clash Verge 2.6.0\n系统代理: on", l) == "Clash V…"
+    assert label("Hello", l) == "Hello"
+    assert label("", l) == "?"
+    assert label("设置窗口切换", l) == "设置窗…"
+    assert text_width(label("设置窗口切换", l)) <= label_cols(l)
+    // a long tooltip never leaks its second line into the label
+    let lbl = label("OpenCode Go: this key has no OpenCode Go subscription\nmore text", l)
+    assert lbl == "OpenCod…"
+    assert text_width(lbl) <= label_cols(l)
+}
+
+test "tray selection grid movement and wrap" {
+    // 3x3 grid (n=9, cols=3)
+    assert grid_move(4, 1, 0, 3, 9) == 5
+    assert grid_move(4, -1, 0, 3, 9) == 3
+    assert grid_move(4, 0, -1, 3, 9) == 1
+    assert grid_move(4, 0, 1, 3, 9) == 7
+    // horizontal wrap inside the row
+    assert grid_move(0, -1, 0, 3, 9) == 2
+    assert grid_move(2, 1, 0, 3, 9) == 0
+    // vertical clamps, never wraps
+    assert grid_move(1, 0, -1, 3, 9) == 1
+    assert grid_move(7, 0, 1, 3, 9) == 7
+    // no movement keeps the clamped selection
+    assert grid_move(4, 0, 0, 3, 9) == 4
+    assert grid_move(99, 0, 0, 3, 9) == 8
+    assert grid_move(0, 0, 1, 3, 0) == 0
+    // partial last row: n=10 on 4 cols (rows 4, 4, 2)
+    assert grid_move(5, 0, 1, 4, 10) == 9
+    assert grid_move(6, 0, 1, 4, 10) == 9
+    assert grid_move(8, 1, 0, 4, 10) == 9
+    assert grid_move(9, 1, 0, 4, 10) == 8
+    assert grid_move(8, 0, 1, 4, 10) == 8
+    assert grid_move(9, 0, -1, 4, 10) == 5
+    // 4x4 corners
+    assert grid_move(0, 0, 1, 4, 16) == 4
+    assert grid_move(15, 0, -1, 4, 16) == 11
+    assert grid_move(15, 1, 0, 4, 16) == 12
+    // single icon and degenerate cols
+    assert grid_move(0, 1, 1, 2, 1) == 0
+    assert grid_move(1, 1, 0, 0, 3) == 1
+    // move_sel uses the layout's column count
+    let l9 = layout_for(9)
+    assert move_sel(l9, 4, 1, 0, 9) == 5
+    assert move_sel(l9, 4, 0, 1, 9) == 7
+    let l5 = layout_for(5)
+    assert l5.cols == 3
+    assert move_sel(l5, 4, 1, 0, 5) == 3
+    // step wraps and clamps
+    assert step(2, 1, 5) == 3
+    assert step(4, 1, 5) == 0
+    assert step(0, -1, 5) == 4
+    assert step(7, 1, 5) == 0
+    assert step(0, 1, 1) == 0
+    assert step(0, 1, 0) == 0
+    assert step(3, -1, 0) == 0
+    assert clamp_sel(2, 5) == 2
+    assert clamp_sel(-3, 5) == 0
+    assert clamp_sel(9, 5) == 4
+    assert clamp_sel(5, 0) == 0
+    assert clamp_sel(-1, -2) == 0
+}

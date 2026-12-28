@@ -1,0 +1,713 @@
+namespace tidebar.panel_notify
+
+// PRD-ID: C-04
+// Notification center panel (surface, 460 x 500 DIP): header with title + count badge +
+// "清除全部" + close ×; a six-row list of Action Center toasts (app monogram badge, app name
+// and relative time, semibold title, one-line body snippet, per-row × clear); honest empty
+// and degradation states for Unspecified / Denied / Unavailable access, each with its own
+// buttons. Pure geometry/draw/click helpers; records come from win/notify_host.cpp via
+// tidebar.bridge_notify.Native (wiring lives in main.blood, not here).
+//
+// Element ids returned by hit()/click():
+//   100..105  per-row clear × (screen row 0..5; host maps to scroll + row)
+//   200       clear all (shown while Allowed and count > 0)
+//   210       close panel ×
+//   300       request notification access (Unspecified state, primary button)
+//   310       open Windows notification settings (Unspecified secondary / Denied primary /
+//             Unavailable secondary)
+//   400..405  row body click (screen row 0..5; host opens the app or no-ops)
+// Row ids carry the SCREEN row; absolute index = scroll + (id % 100).
+
+pub const W: f32 = 460.0
+pub const H: f32 = 500.0
+pub const PAD: f32 = 16.0
+
+pub const TITLE_Y: f32 = 14.0
+pub const TITLE_H: f32 = 30.0
+
+pub const CLOSE_X: f32 = 416.0
+pub const CLOSE_Y: f32 = 14.0
+pub const CLOSE_W: f32 = 28.0
+pub const CLOSE_H: f32 = 28.0
+
+pub const CLEAR_W: f32 = 84.0
+pub const CLEAR_H: f32 = 28.0
+pub const CLEAR_X: f32 = 324.0
+pub const CLEAR_Y: f32 = 14.0
+
+pub const LIST_Y: f32 = 96.0
+pub const ROW_H: f32 = 62.0
+pub const ROW_VIS_H: f32 = 58.0
+pub const ROWS: i32 = 6
+pub const ROW_RADIUS: f32 = 14.0
+pub const BADGE_R: f32 = 16.0
+pub const BADGE_INSET: f32 = 12.0
+pub const TEXT_X: f32 = 54.0
+pub const X_R: f32 = 14.0    // per-row clear hit radius (contract: >= 10 DIP)
+pub const X_INSET: f32 = 22.0
+pub const FOOT_H: f32 = 26.0
+
+pub const EMPTY_ICON_Y: f32 = 196.0
+pub const EMPTY_TITLE_Y: f32 = 232.0
+pub const EMPTY_HINT_Y: f32 = 264.0
+
+pub const BTN_W: f32 = 220.0
+pub const BTN_H: f32 = 42.0
+pub const BTN1_X: f32 = 120.0
+pub const BTN1_Y: f32 = 312.0
+pub const BTN2_W: f32 = 264.0
+pub const BTN2_H: f32 = 38.0
+pub const BTN2_X: f32 = 98.0
+pub const BTN2_Y: f32 = 362.0
+
+pub const ID_CLEAR_ALL: i32 = 200
+pub const ID_CLOSE: i32 = 210
+pub const ID_REQUEST: i32 = 300
+pub const ID_SETTINGS: i32 = 310
+pub const ID_ROW_X_BASE: i32 = 100
+pub const ID_ROW_BASE: i32 = 400
+
+// Keeps the RGB of an ARGB colour and clamps the alpha byte to 0..255.
+pub fn with_alpha(argb: u32, alpha: i32) -> u32 {
+    let a = if alpha < 0 { 0 } else if alpha > 255 { 255 } else { alpha }
+    (a.to_u32() << 24) | (argb & 0xFFFFFF)
+}
+
+// ---------- geometry ----------
+
+pub fn inner_w() -> f32 { W - PAD * 2.0 }
+
+// Top y (panel-local DIP) of screen row r; 0..ROWS-1 are the list rows.
+pub fn row_top(r: i32) -> f32 { LIST_Y + r.to_f32() * ROW_H }
+
+// Centre x of the per-row clear × (constant across rows).
+pub fn x_cx() -> f32 { PAD + (W - PAD * 2.0) - X_INSET }
+
+// Centre y of the per-row clear ×.
+pub fn x_cy(r: i32) -> f32 { row_top(r) + ROW_VIS_H * 0.5 }
+
+// Centre x of the app monogram badge circle.
+pub fn badge_cx() -> f32 { PAD + BADGE_INSET + BADGE_R }
+
+pub fn badge_cy(r: i32) -> f32 { row_top(r) + ROW_VIS_H * 0.5 }
+
+fn in_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+// True when (x, y) is inside the header close × target.
+pub fn close_hit(x: f32, y: f32) -> bool {
+    in_rect(x, y, CLOSE_X, CLOSE_Y, CLOSE_W, CLOSE_H)
+}
+
+// True when (x, y) is inside the header "清除全部" target.
+pub fn clear_all_hit(x: f32, y: f32) -> bool {
+    in_rect(x, y, CLEAR_X, CLEAR_Y, CLEAR_W, CLEAR_H)
+}
+
+// True when (x, y) is inside the per-row clear × circle of screen row r.
+pub fn row_x_hit(r: i32, x: f32, y: f32) -> bool {
+    if r < 0 || r >= ROWS { return false }
+    let dx = x - x_cx()
+    let dy = y - x_cy(r)
+    dx * dx + dy * dy <= X_R * X_R
+}
+
+// Id of the primary empty-state button (BTN1 rect): 300 for Unspecified, 310 for Denied,
+// -1 when no primary button is shown.
+pub fn btn1_id(status: i32, count: i32) -> i32 {
+    let es = tidebar.notify.empty_state(status, count)
+    if es == 2 { return ID_REQUEST }
+    if es == 3 { return ID_SETTINGS }
+    -1
+}
+
+// Id of the secondary empty-state button (BTN2 rect): 310 for Unspecified and Unavailable,
+// -1 otherwise.
+pub fn btn2_id(status: i32, count: i32) -> i32 {
+    let es = tidebar.notify.empty_state(status, count)
+    if es == 2 || es == 4 { return ID_SETTINGS }
+    -1
+}
+
+// True when the Unspecified state shows the "授权读取通知" primary button (id 300).
+pub fn shows_request(status: i32, count: i32) -> bool {
+    tidebar.notify.empty_state(status, count) == 2
+}
+
+// True when the state shows the "打开 Windows 通知设置" button (id 310): Unspecified
+// (secondary), Denied (primary) and Unavailable (secondary).
+pub fn shows_settings(status: i32, count: i32) -> bool {
+    tidebar.notify.empty_state(status, count) >= 2
+}
+
+// Count badge text for the header: "" at 0, decimal otherwise, capped at "99".
+pub fn badge_text(count: i32) -> str {
+    if count <= 0 { return "" }
+    if count > 99 { return "99".clone() }
+    tidebar.notify.int_str(count)
+}
+
+// ---------- hit / click ----------
+
+// Element id under panel-local (x, y), or -1. Header targets come first (close, then
+// clear-all), then rows (per-row × before the row body), then empty-state buttons.
+// `items` in display order; `scroll` is clamped internally.
+pub fn hit(x: f32, y: f32, status: i32, count: i32, scroll: i32) -> i32 {
+    if close_hit(x, y) { return ID_CLOSE }
+    if status == tidebar.notify.STATUS_ALLOWED && count > 0 && clear_all_hit(x, y) {
+        return ID_CLEAR_ALL
+    }
+    let es = tidebar.notify.empty_state(status, count)
+    if es == 0 {
+        let sc = tidebar.notify.clamp_scroll(scroll, count)
+        let r: i32 = 0
+        while r < ROWS {
+            let abs = sc + r
+            if abs >= count { break }
+            let top = row_top(r)
+            if in_rect(x, y, PAD, top, inner_w(), ROW_VIS_H) {
+                if row_x_hit(r, x, y) { return ID_ROW_X_BASE + r }
+                return ID_ROW_BASE + r
+            }
+            r += 1
+        }
+        return -1
+    }
+    let b1 = btn1_id(status, count)
+    if b1 >= 0 && in_rect(x, y, BTN1_X, BTN1_Y, BTN_W, BTN_H) { return b1 }
+    let b2 = btn2_id(status, count)
+    if b2 >= 0 && in_rect(x, y, BTN2_X, BTN2_Y, BTN2_W, BTN2_H) { return b2 }
+    -1
+}
+
+// Applies local state (selection / scroll) for element `id` and returns the host action id:
+//   0        nothing to do (invalid / out of range)
+//   100+r    clear that screen row (host: clear_one(scroll + r), then poll)
+//   400+r    open the app for that row (host: focus or no-op)
+//   200      clear all (host: clear_all(), then poll)
+//   300      request access (host: request_access() polling loop)
+//   310      open Windows notification settings
+//   210      close the panel
+pub fn click(id: i32, status: i32, count: i32, mut sel: i32, mut scroll: i32) -> i32 {
+    let _ = status
+    if id >= ID_ROW_BASE && id < ID_ROW_BASE + ROWS {
+        let r = id - ID_ROW_BASE
+        let abs = scroll + r
+        if abs < 0 || abs >= count { return 0 }
+        sel = abs
+        scroll = tidebar.notify.scroll_for(sel, scroll, count)
+        return id
+    }
+    if id >= ID_ROW_X_BASE && id < ID_ROW_X_BASE + ROWS {
+        let r = id - ID_ROW_X_BASE
+        let abs = scroll + r
+        if abs < 0 || abs >= count { return 0 }
+        // The host removes the row and re-polls; keep local selection/scroll coherent for the
+        // one-item-shorter list in the meantime.
+        if sel > abs { sel -= 1 }
+        let nt = if count > 1 { count - 1 } else { 0 }
+        if nt == 0 { sel = 0 } else if sel >= nt { sel = nt - 1 }
+        if sel < 0 { sel = 0 }
+        scroll = tidebar.notify.clamp_scroll(scroll, nt)
+        return id
+    }
+    if id == ID_CLEAR_ALL {
+        sel = 0
+        scroll = 0
+        return id
+    }
+    if id == ID_REQUEST || id == ID_SETTINGS || id == ID_CLOSE { return id }
+    0
+}
+
+// ---------- drawing ----------
+
+fn draw_round_button(px: f32, py: f32, p: tidebar.palette.Palette, x: f32, y: f32, w: f32, h: f32,
+                     primary: bool, text: str, size: f32, hovered: bool)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let r = h * 0.5
+    if primary {
+        let col = if hovered { with_alpha(p.accent, 235) } else { p.accent }
+        tidebar.draw.rr(px + x, py + y, w, h, r, col)
+        tidebar.draw.label(text, px + x, py + y, w, h, size, p.on_accent, 1, 1)
+    } else {
+        let fill = if hovered { with_alpha(p.text, 26) } else { p.tile }
+        tidebar.draw.rr(px + x, py + y, w, h, r, fill)
+        tidebar.draw.rrs(px + x + 0.75, py + y + 0.75, w - 1.5, h - 1.5, r - 0.75, 1.0,
+                         if hovered { p.accent } else { p.faint })
+        tidebar.draw.label(text, px + x, py + y, w, h, size, p.text, 1, 1)
+    }
+}
+
+fn draw_row(px: f32, py: f32, p: tidebar.palette.Palette, it: tidebar.notify.NotifyItem, r: i32,
+            abs: i32, sel: i32, hover: i32, now_ms: i64, tz_min: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let rx = px + PAD
+    let ry = py + row_top(r)
+    let rw = inner_w()
+    let active = abs == sel
+    let row_hover = hover == ID_ROW_BASE + r
+    if active {
+        tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, ROW_RADIUS, with_alpha(p.text, 24))
+        tidebar.draw.rrs(rx + 0.75, ry + 0.75, rw - 1.5, ROW_VIS_H - 1.5, ROW_RADIUS - 0.75, 1.0,
+                         p.accent)
+    } else if row_hover {
+        tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, ROW_RADIUS, with_alpha(p.text, 18))
+    } else {
+        tidebar.draw.rr(rx, ry, rw, ROW_VIS_H, ROW_RADIUS, with_alpha(p.text, 14))
+    }
+
+    // app monogram badge
+    let col = tidebar.notify.app_color(it.app)
+    let bcx = px + badge_cx()
+    let bcy = py + badge_cy(r)
+    tidebar.draw.circle(bcx, bcy, BADGE_R, with_alpha(col, 46))
+    tidebar.draw.label(tidebar.notify.app_monogram(it.app), bcx - BADGE_R, bcy - BADGE_R,
+                       BADGE_R * 2.0, BADGE_R * 2.0, 13.0, col, 1, 1)
+
+    // app name (left) + relative time (right, before the clear ×)
+    let tx = rx + TEXT_X
+    let time_w: f32 = 96.0
+    let name_w = rw - TEXT_X - X_INSET * 2.0 - time_w - 8.0
+    tidebar.draw.label(tidebar.notify.fit_text(tidebar.notify.item_app(it), name_w, 11.5), tx,
+                       ry + 5.0, name_w, 16.0, 11.5, p.dim, 0, 0)
+    let rel = tidebar.notify.relative_time_tz(now_ms, it.time_ms, tz_min)
+    if std.text.len(rel) > 0 {
+        tidebar.draw.label(rel, rx + rw - X_INSET * 2.0 - time_w, ry + 5.0, time_w, 16.0, 10.5,
+                           p.dim, 2, 0)
+    }
+
+    // title (semibold) + one-line body snippet
+    let title_w = rw - TEXT_X - 14.0
+    tidebar.draw.label(tidebar.notify.fit_text(tidebar.notify.item_title(it), title_w, 13.5), tx,
+                       ry + 20.0, title_w, 20.0, 13.5, p.text, 0, 1)
+    let snip = tidebar.notify.item_snippet(it)
+    if std.text.len(snip) > 0 {
+        tidebar.draw.label(tidebar.notify.fit_text(snip, title_w, 11.0), tx, ry + 39.0, title_w,
+                           15.0, 11.0, p.dim, 0, 0)
+    }
+
+    // per-row clear ×
+    let xhover = hover == ID_ROW_X_BASE + r
+    let xcx = px + x_cx()
+    let xcy = py + x_cy(r)
+    if xhover {
+        tidebar.draw.circle(xcx, xcy, 12.0, with_alpha(p.text, 34))
+    }
+    tidebar.draw.label("×", xcx - 12.0, xcy - 12.0, 24.0, 24.0, 13.0,
+                       if xhover { p.text } else { p.dim }, 1, 1)
+}
+
+// Paint the whole panel in window DIPs (px,py = panel top-left). `items` are in display order
+// (newest first; use tidebar.notify.newest_first). `hover` is the element id under the cursor
+// (or -1). Now/timezone for the relative labels come from the host clock.
+pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, status: i32,
+            items: Vec<tidebar.notify.NotifyItem>, sel: i32, scroll: i32, hover: i32)
+    needs { tidebar.bridge.Win, std.mem.Arena } {
+    let total = items.len().to_i32()
+
+    // ---- header: title + count badge + clear-all + close ----
+    tidebar.draw.label("通知", px + PAD + 2.0, py + TITLE_Y, 72.0, TITLE_H, 17.0, p.text, 0, 1)
+    let badge = badge_text(total)
+    if std.text.len(badge) > 0 {
+        let bw: f32 = if total > 9 { 30.0 } else { 24.0 }
+        let bx = px + PAD + 46.0
+        tidebar.draw.rr(bx, py + TITLE_Y + 3.0, bw, 22.0, 11.0, p.accent)
+        tidebar.draw.label(badge, bx, py + TITLE_Y + 3.0, bw, 22.0, 11.0, p.on_accent, 1, 1)
+    }
+    let close_hover = hover == ID_CLOSE
+    tidebar.draw.rr(px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 10.0,
+                    with_alpha(p.text, if close_hover { 34 } else { 16 }))
+    tidebar.draw.label("×", px + CLOSE_X, py + CLOSE_Y, CLOSE_W, CLOSE_H, 15.0,
+                       if close_hover { p.text } else { p.dim }, 1, 1)
+    if status == tidebar.notify.STATUS_ALLOWED && total > 0 {
+        let chov = hover == ID_CLEAR_ALL
+        let fill = if chov { with_alpha(p.accent, 46) } else { p.tile }
+        tidebar.draw.rr(px + CLEAR_X, py + CLEAR_Y, CLEAR_W, CLEAR_H, 14.0, fill)
+        tidebar.draw.rrs(px + CLEAR_X + 0.75, py + CLEAR_Y + 0.75, CLEAR_W - 1.5, CLEAR_H - 1.5,
+                         13.25, 1.0, if chov { p.accent } else { p.faint })
+        tidebar.draw.label("清除全部", px + CLEAR_X, py + CLEAR_Y, CLEAR_W, CLEAR_H, 11.5,
+                           if chov { p.accent } else { p.text }, 1, 1)
+    }
+
+    let es = tidebar.notify.empty_state(status, total)
+    if es == 0 {
+        // ---- list ----
+        let now_s = tidebar.bridge.Win.unix_now()
+        let now_ms = now_s * 1000
+        let tz = tidebar.notify.tz_offset_min(tidebar.bridge.Win.local_minutes(), now_s)
+        let sc = tidebar.notify.clamp_scroll(scroll, total)
+        let r: i32 = 0
+        while r < ROWS {
+            let abs = sc + r
+            if abs >= total { break }
+            let it = items[abs.to_u64()].clone()
+            draw_row(px, py, p, it, r, abs, sel, hover, now_ms, tz)
+            r += 1
+        }
+        // footer hint + count
+        let fy = py + H - FOOT_H - 4.0
+        tidebar.draw.label("点击行打开应用 · × 清除单条", px + PAD + 2.0, fy, inner_w() * 0.68,
+                           FOOT_H, 11.0, p.dim, 0, 0)
+        tidebar.draw.label("${tidebar.notify.int_str(total)} 条", px + PAD + inner_w() - 140.0, fy,
+                           138.0, FOOT_H, 11.0, p.dim, 2, 0)
+    } else {
+        // ---- honest empty / degradation state ----
+        let cx = px + W * 0.5
+        let gcol = if es == 1 || es == 2 { p.accent } else { p.dim }
+        tidebar.draw.circle(cx, py + EMPTY_ICON_Y, 24.0, with_alpha(gcol, 30))
+        let glyph = if es == 1 { "—" } else { "!" }
+        tidebar.draw.label(glyph, cx - 24.0, py + EMPTY_ICON_Y - 24.0, 48.0, 48.0, 18.0, gcol, 1, 1)
+        tidebar.draw.label(tidebar.notify.empty_title(status), px + PAD, py + EMPTY_TITLE_Y,
+                           inner_w(), 28.0, 16.0, p.text, 1, 1)
+        let hint = tidebar.notify.fit_text(tidebar.notify.empty_hint(status), inner_w() - 40.0, 11.5)
+        tidebar.draw.label(hint, px + PAD + 20.0, py + EMPTY_HINT_Y, inner_w() - 40.0, 36.0, 11.5,
+                           p.dim, 1, 0)
+        let b1 = btn1_id(status, total)
+        if b1 >= 0 {
+            let label = if b1 == ID_REQUEST { "授权读取通知" } else { "打开 Windows 通知设置" }
+            let sz = if b1 == ID_REQUEST { 13.0 } else { 12.5 }
+            draw_round_button(px, py, p, BTN1_X, BTN1_Y, BTN_W, BTN_H, true, label, sz, hover == b1)
+        }
+        let b2 = btn2_id(status, total)
+        if b2 >= 0 {
+            draw_round_button(px, py, p, BTN2_X, BTN2_Y, BTN2_W, BTN2_H, false, "打开 Windows 通知设置",
+                              12.0, hover == b2)
+        }
+    }
+}
+
+// ---------- tests ----------
+
+fn mk(app: str, title: str, body: str, t: i64) -> tidebar.notify.NotifyItem {
+    tidebar.notify.NotifyItem { app: app.clone(), title: title.clone(), body: body.clone(), time_ms: t }
+}
+
+test "panel_notify constants fit the 460x500 panel and id ranges" {
+    assert W == 460.0 && H == 500.0
+    assert ROWS == 6 && ROWS == tidebar.notify.LIST_ROWS
+    assert PAD == 16.0
+    // list ends above the footer
+    let last_bottom = row_top(ROWS - 1) + ROW_VIS_H
+    assert last_bottom <= H - FOOT_H
+    assert LIST_Y >= TITLE_Y + TITLE_H + 10.0
+    // header targets inside the panel and not overlapping each other
+    assert CLOSE_X + CLOSE_W <= W - PAD + 0.001
+    assert CLEAR_X + CLEAR_W <= CLOSE_X - 1.0
+    assert CLEAR_X >= PAD
+    // empty-state content inside the panel
+    assert EMPTY_ICON_Y - 24.0 > LIST_Y
+    assert EMPTY_HINT_Y + 36.0 < BTN1_Y
+    assert BTN1_Y + BTN_H <= H - FOOT_H
+    assert BTN2_Y + BTN2_H <= H - PAD
+    assert BTN1_X >= 0.0 && BTN1_X + BTN_W <= W
+    assert BTN2_X >= 0.0 && BTN2_X + BTN2_W <= W
+    assert BTN2_Y > BTN1_Y + BTN_H
+    // hit radius contract for the per-row clear ×
+    assert X_R >= 10.0
+    assert badge_cx() - BADGE_R >= PAD
+    assert x_cx() + X_R <= PAD + inner_w() + 0.001
+    // id bands do not collide
+    assert ID_ROW_X_BASE + ROWS < ID_CLEAR_ALL
+    assert ID_CLEAR_ALL < ID_CLOSE && ID_CLOSE < ID_REQUEST
+    assert ID_REQUEST < ID_SETTINGS && ID_SETTINGS < ID_ROW_BASE
+    assert ID_ROW_BASE + ROWS < 500
+}
+
+test "panel_notify header hit tests close and clear-all" {
+    // close × centre and corners
+    let ccx = CLOSE_X + CLOSE_W * 0.5
+    let ccy = CLOSE_Y + CLOSE_H * 0.5
+    assert hit(ccx, ccy, tidebar.notify.STATUS_ALLOWED, 5, 0) == ID_CLOSE
+    assert hit(CLOSE_X + 0.5, CLOSE_Y + 0.5, tidebar.notify.STATUS_ALLOWED, 5, 0) == ID_CLOSE
+    assert close_hit(CLOSE_X + CLOSE_W - 0.5, CLOSE_Y + CLOSE_H - 0.5)
+    assert !close_hit(CLOSE_X - 1.0, ccy)
+    assert !close_hit(ccx, CLOSE_Y + CLOSE_H + 1.0)
+    // clear-all only while Allowed with at least one item
+    let kcx = CLEAR_X + CLEAR_W * 0.5
+    let kcy = CLEAR_Y + CLEAR_H * 0.5
+    assert hit(kcx, kcy, tidebar.notify.STATUS_ALLOWED, 3, 0) == ID_CLEAR_ALL
+    assert hit(kcx, kcy, tidebar.notify.STATUS_ALLOWED, 0, 0) == -1
+    assert hit(kcx, kcy, tidebar.notify.STATUS_DENIED, 3, 0) == -1
+    assert hit(kcx, kcy, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == -1
+    assert clear_all_hit(CLEAR_X + 1.0, CLEAR_Y + 1.0)
+    assert !clear_all_hit(CLEAR_X - 1.0, kcy)
+    // title area / empty space hits nothing
+    assert hit(PAD + 6.0, TITLE_Y + 10.0, tidebar.notify.STATUS_ALLOWED, 3, 0) == -1
+    assert hit(W * 0.5, H * 0.5, tidebar.notify.STATUS_ALLOWED, 0, 0) == -1
+}
+
+test "panel_notify row hit maps row body and clear-x ids" {
+    let st = tidebar.notify.STATUS_ALLOWED
+    let r: i32 = 0
+    while r < ROWS {
+        let top = row_top(r)
+        // row body centre-left -> 400 + r
+        assert hit(PAD + 30.0, top + ROW_VIS_H * 0.5, st, 10, 0) == ID_ROW_BASE + r
+        // row body far from the × -> 400 + r
+        assert hit(PAD + inner_w() - 80.0, top + 10.0, st, 10, 0) == ID_ROW_BASE + r
+        // per-row clear × centre -> 100 + r
+        assert hit(x_cx(), x_cy(r), st, 10, 0) == ID_ROW_X_BASE + r
+        // 10 DIP to the left of the × centre is still the clear target
+        assert hit(x_cx() - 10.0, x_cy(r), st, 10, 0) == ID_ROW_X_BASE + r
+        // right at the row's left edge is body, not ×
+        assert row_x_hit(r, PAD + 1.0, top + 5.0) == false
+        // the inter-row gap hits nothing
+        assert hit(x_cx(), top + ROW_VIS_H + 2.0, st, 10, 0) == -1
+        r += 1
+    }
+    // scroll is clamped to count - ROWS: 8 items at scroll 3 behave like scroll 2, so all six
+    // screen rows exist (absolute 2..7).
+    assert hit(x_cx(), x_cy(0), st, 8, 3) == ID_ROW_X_BASE + 0
+    assert hit(x_cx(), x_cy(5), st, 8, 3) == ID_ROW_X_BASE + 5
+    assert hit(PAD + 40.0, row_top(0) + 10.0, st, 8, 3) == ID_ROW_BASE + 0
+    // fewer items than rows: only the first `count` rows exist (scroll stays 0).
+    assert hit(x_cx(), x_cy(3), st, 4, 3) == ID_ROW_X_BASE + 3
+    assert hit(x_cx(), x_cy(4), st, 4, 3) == -1
+    assert hit(PAD + 40.0, row_top(4) + 10.0, st, 4, 0) == -1
+    // 3 items at scroll 0: rows 0..2 valid, row 3 empty
+    assert hit(x_cx(), x_cy(2), st, 3, 0) == ID_ROW_X_BASE + 2
+    assert hit(x_cx(), x_cy(3), st, 3, 0) == -1
+    // status not Allowed has no rows
+    assert hit(PAD + 30.0, row_top(0) + 10.0, tidebar.notify.STATUS_DENIED, 3, 0) == -1
+    assert hit(PAD + 30.0, row_top(0) + 10.0, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == -1
+    // outside the panel
+    assert hit(-5.0, row_top(0) + 10.0, st, 10, 0) == -1
+    assert hit(W + 5.0, row_top(0) + 10.0, st, 10, 0) == -1
+    assert hit(x_cx(), H + 5.0, st, 10, 0) == -1
+}
+
+test "panel_notify empty state buttons and hit branches" {
+    // Unspecified: primary 300 (authorize) + secondary 310 (settings)
+    assert shows_request(tidebar.notify.STATUS_UNSPECIFIED, 0)
+    assert shows_settings(tidebar.notify.STATUS_UNSPECIFIED, 0)
+    assert btn1_id(tidebar.notify.STATUS_UNSPECIFIED, 0) == ID_REQUEST
+    assert btn2_id(tidebar.notify.STATUS_UNSPECIFIED, 0) == ID_SETTINGS
+    assert hit(BTN1_X + BTN_W * 0.5, BTN1_Y + BTN_H * 0.5, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == ID_REQUEST
+    assert hit(BTN2_X + BTN2_W * 0.5, BTN2_Y + BTN2_H * 0.5, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == ID_SETTINGS
+    // Denied: single primary 310 on the BTN1 rect, no 300 anywhere
+    assert !shows_request(tidebar.notify.STATUS_DENIED, 0)
+    assert shows_settings(tidebar.notify.STATUS_DENIED, 0)
+    assert btn1_id(tidebar.notify.STATUS_DENIED, 0) == ID_SETTINGS
+    assert btn2_id(tidebar.notify.STATUS_DENIED, 0) == -1
+    assert hit(BTN1_X + 5.0, BTN1_Y + 5.0, tidebar.notify.STATUS_DENIED, 0, 0) == ID_SETTINGS
+    assert hit(BTN2_X + 5.0, BTN2_Y + 5.0, tidebar.notify.STATUS_DENIED, 0, 0) == -1
+    assert hit(BTN1_X + BTN_W * 0.5, BTN1_Y + BTN_H * 0.5, tidebar.notify.STATUS_DENIED, 4, 0) == ID_SETTINGS
+    // Unavailable: secondary 310 on the BTN2 rect only
+    assert !shows_request(tidebar.notify.STATUS_UNAVAILABLE, 0)
+    assert shows_settings(tidebar.notify.STATUS_UNAVAILABLE, 0)
+    assert btn1_id(tidebar.notify.STATUS_UNAVAILABLE, 0) == -1
+    assert btn2_id(tidebar.notify.STATUS_UNAVAILABLE, 0) == ID_SETTINGS
+    assert hit(BTN1_X + 5.0, BTN1_Y + 5.0, tidebar.notify.STATUS_UNAVAILABLE, 0, 0) == -1
+    assert hit(BTN2_X + BTN2_W * 0.5, BTN2_Y + BTN2_H * 0.5, tidebar.notify.STATUS_UNAVAILABLE, 0, 0) == ID_SETTINGS
+    // Allowed + empty: no buttons at all
+    assert !shows_request(tidebar.notify.STATUS_ALLOWED, 0)
+    assert !shows_settings(tidebar.notify.STATUS_ALLOWED, 0)
+    assert btn1_id(tidebar.notify.STATUS_ALLOWED, 0) == -1
+    assert btn2_id(tidebar.notify.STATUS_ALLOWED, 0) == -1
+    assert hit(BTN1_X + BTN_W * 0.5, BTN1_Y + BTN_H * 0.5, tidebar.notify.STATUS_ALLOWED, 0, 0) == -1
+    assert hit(BTN2_X + BTN2_W * 0.5, BTN2_Y + BTN2_H * 0.5, tidebar.notify.STATUS_ALLOWED, 0, 0) == -1
+    // Allowed + items: the list replaces the empty state, buttons are not hit
+    assert tidebar.notify.empty_state(tidebar.notify.STATUS_ALLOWED, 2) == 0
+    assert hit(BTN1_X + BTN_W * 0.5, BTN1_Y + BTN_H * 0.5, tidebar.notify.STATUS_ALLOWED, 2, 0) == -1
+    // button rect edges
+    assert hit(BTN1_X + BTN_W - 0.5, BTN1_Y + BTN_H - 0.5, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == ID_REQUEST
+    assert hit(BTN1_X - 1.0, BTN1_Y + 5.0, tidebar.notify.STATUS_UNSPECIFIED, 0, 0) == -1
+}
+
+test "panel_notify click updates selection and scroll and returns host actions" {
+    let st = tidebar.notify.STATUS_ALLOWED
+    let sel: i32 = 0
+    let sc: i32 = 0
+    // row click selects the absolute index (scroll + row)
+    assert click(ID_ROW_BASE + 3, st, 10, mut sel, mut sc) == ID_ROW_BASE + 3
+    assert sel == 3 && sc == 0
+    // row 5 with scroll 2 -> absolute 7; selection keeps itself visible (scroll already ok)
+    sel = 0
+    sc = 2
+    assert click(ID_ROW_BASE + 5, st, 10, mut sel, mut sc) == ID_ROW_BASE + 5
+    assert sel == 7 && sc == 2
+    // clicking a row beyond count is ignored
+    let s2: i32 = 0
+    let c2: i32 = 0
+    assert click(ID_ROW_BASE + 4, st, 3, mut s2, mut c2) == 0
+    assert s2 == 0 && c2 == 0
+    // × on row 1 of 4: selection before it shifts down, count shrinks
+    let s3: i32 = 3
+    let c3: i32 = 0
+    assert click(ID_ROW_X_BASE + 1, st, 4, mut s3, mut c3) == ID_ROW_X_BASE + 1
+    assert s3 == 2 && c3 == 0
+    // × on the selected last row clamps selection into the shorter list
+    let s4: i32 = 3
+    let c4: i32 = 0
+    assert click(ID_ROW_X_BASE + 3, st, 4, mut s4, mut c4) == ID_ROW_X_BASE + 3
+    assert s4 == 2
+    // removing the only item resets selection
+    let s5: i32 = 0
+    let c5: i32 = 0
+    assert click(ID_ROW_X_BASE + 0, st, 1, mut s5, mut c5) == ID_ROW_X_BASE + 0
+    assert s5 == 0 && c5 == 0
+    // × with scroll adjusts the scroll for the shorter list
+    let s6: i32 = 8
+    let c6: i32 = 4
+    assert click(ID_ROW_X_BASE + 2, st, 10, mut s6, mut c6) == ID_ROW_X_BASE + 2
+    assert s6 == 7
+    assert c6 <= 3
+    // clear all resets selection and scroll
+    let s7: i32 = 4
+    let c7: i32 = 2
+    assert click(ID_CLEAR_ALL, st, 10, mut s7, mut c7) == ID_CLEAR_ALL
+    assert s7 == 0 && c7 == 0
+    // header / empty-state ids pass through unchanged
+    let s8: i32 = 1
+    let c8: i32 = 1
+    assert click(ID_REQUEST, tidebar.notify.STATUS_UNSPECIFIED, 0, mut s8, mut c8) == ID_REQUEST
+    assert click(ID_SETTINGS, tidebar.notify.STATUS_DENIED, 0, mut s8, mut c8) == ID_SETTINGS
+    assert click(ID_CLOSE, st, 2, mut s8, mut c8) == ID_CLOSE
+    assert s8 == 1 && c8 == 1
+    // unknown ids do nothing
+    assert click(0, st, 5, mut s8, mut c8) == 0
+    assert click(99, st, 5, mut s8, mut c8) == 0
+    assert click(106, st, 5, mut s8, mut c8) == 0
+    assert click(406, st, 5, mut s8, mut c8) == 0
+    assert click(-1, st, 5, mut s8, mut c8) == 0
+    assert s8 == 1 && c8 == 1
+}
+
+test "panel_notify click selection stays visible while walking down the list" {
+    let st = tidebar.notify.STATUS_ALLOWED
+    let sel: i32 = 0
+    let sc: i32 = 0
+    // walk every absolute row 0..9: scroll so it is on screen, then click its screen row
+    let abs: i32 = 0
+    while abs < 10 {
+        sc = tidebar.notify.scroll_for(abs, sc, 10)
+        let row = abs - sc
+        assert row >= 0 && row < ROWS
+        let act = click(ID_ROW_BASE + row, st, 10, mut sel, mut sc)
+        assert act == ID_ROW_BASE + row
+        assert sel == abs
+        assert sel >= sc && sel < sc + ROWS
+        abs += 1
+    }
+    assert sel == 9 && sc == 4
+    // the top visible row at scroll 4 selects absolute 4
+    let top = click(ID_ROW_BASE + 0, st, 10, mut sel, mut sc)
+    assert top == ID_ROW_BASE + 0
+    assert sel == 4 && sc == 4
+    // clicking a screen row past the list length is ignored
+    let s2: i32 = 4
+    let c2: i32 = 4
+    assert click(ID_ROW_BASE + 5, st, 5, mut s2, mut c2) == 0 // abs 9 >= count 5
+    assert s2 == 4 && c2 == 4
+}
+
+test "panel_notify hit and click agree on every element" {
+    let st = tidebar.notify.STATUS_ALLOWED
+    // header
+    let hc = hit(CLOSE_X + 4.0, CLOSE_Y + 4.0, st, 5, 0)
+    assert hc == ID_CLOSE
+    let hk = hit(CLEAR_X + 4.0, CLEAR_Y + 4.0, st, 5, 0)
+    assert hk == ID_CLEAR_ALL
+    // rows: hit at the × centre and row centre yield ids that click accepts
+    let r: i32 = 0
+    while r < ROWS {
+        let hx = hit(x_cx(), x_cy(r), st, 8, 0)
+        let hr = hit(PAD + 40.0, row_top(r) + ROW_VIS_H * 0.5, st, 8, 0)
+        assert hx == ID_ROW_X_BASE + r
+        assert hr == ID_ROW_BASE + r
+        let s1: i32 = 0
+        let c1: i32 = 0
+        assert click(hx, st, 8, mut s1, mut c1) == hx
+        let s2: i32 = 0
+        let c2: i32 = 0
+        assert click(hr, st, 8, mut s2, mut c2) == hr
+        assert s2 == r
+        r += 1
+    }
+    // empty-state buttons: hit ids match click ids
+    let a = hit(BTN1_X + 10.0, BTN1_Y + 10.0, tidebar.notify.STATUS_UNSPECIFIED, 0, 0)
+    let b = hit(BTN2_X + 10.0, BTN2_Y + 10.0, tidebar.notify.STATUS_UNSPECIFIED, 0, 0)
+    let s3: i32 = 0
+    let c3: i32 = 0
+    assert a == ID_REQUEST && click(a, tidebar.notify.STATUS_UNSPECIFIED, 0, mut s3, mut c3) == ID_REQUEST
+    assert b == ID_SETTINGS && click(b, tidebar.notify.STATUS_UNSPECIFIED, 0, mut s3, mut c3) == ID_SETTINGS
+}
+
+test "panel_notify badge and row label fitting" {
+    assert badge_text(0) == ""
+    assert badge_text(-1) == ""
+    assert badge_text(1) == "1"
+    assert badge_text(7) == "7"
+    assert badge_text(9) == "9"
+    assert badge_text(10) == "10"
+    assert badge_text(32) == "32"
+    assert badge_text(99) == "99"
+    assert badge_text(120) == "99"
+    // row name column width: rw - TEXT_X - X_INSET*2 - time_w - 8 = 226 DIP
+    let name_w = inner_w() - TEXT_X - X_INSET * 2.0 - 96.0 - 8.0
+    assert name_w > 100.0
+    // app names and titles fit their columns after fit_text
+    let it = mk("腾讯视频", "你正在追的《仙逆》更新至173集，点击立刻观看", "浪漫滤镜碎一地！", 1798417456000)
+    let name = tidebar.notify.fit_text(tidebar.notify.item_app(it), name_w, 11.5)
+    assert std.text.len(name) > 0
+    assert tidebar.notify.text_width(name, 11.5) <= name_w + 0.01
+    let title_w = inner_w() - TEXT_X - 14.0
+    let title = tidebar.notify.fit_text(tidebar.notify.item_title(it), title_w, 13.5)
+    assert std.text.len(title) > 0
+    assert tidebar.notify.text_width(title, 13.5) <= title_w + 0.01
+    // very long app name and title both truncate instead of overflowing
+    let long = mk("Very Long Application Display Name That Keeps Going", "A very long notification title that should be cut with an ellipsis", "", 0)
+    let ln = tidebar.notify.fit_text(tidebar.notify.item_app(long), name_w, 11.5)
+    let lt = tidebar.notify.fit_text(tidebar.notify.item_title(long), title_w, 13.5)
+    assert std.text.contains(ln, "…")
+    assert std.text.contains(lt, "…")
+    assert tidebar.notify.text_width(ln, 11.5) <= name_w + 0.01
+    assert tidebar.notify.text_width(lt, 13.5) <= title_w + 0.01
+}
+
+test "panel_notify row labels in newer-first display order" {
+    let items = Vec.new<tidebar.notify.NotifyItem>()
+    items.push(mk("Antigravity", "Agent finished", "", 1000))
+    items.push(mk("magpie", "OpenCode Go", "7 天窗口", 3000))
+    items.push(mk("腾讯视频", "更新至173集", "", 2000))
+    let ord = tidebar.notify.newest_first(items)
+    assert ord.len().to_i32() == 3
+    // newest item is magpie (index 1), then 腾讯视频 (2), then Antigravity (0)
+    assert ord[0] == 1 && ord[1] == 2 && ord[2] == 0
+    let top = items[ord[0].to_u64()].clone()
+    assert tidebar.notify.item_app(top) == "magpie"
+    assert tidebar.notify.app_monogram(tidebar.notify.item_app(top)) == "M"
+    let rel = tidebar.notify.relative_time(8000, top.time_ms) // 5 s later
+    assert rel == "刚刚"
+    // app colour is deterministic and tinted for the badge circle
+    let col = tidebar.notify.app_color(tidebar.notify.item_app(top))
+    assert with_alpha(col, 46) == ((46u32 << 24) | (col & 0xFFFFFF))
+    assert with_alpha(col, 999) == col
+    assert with_alpha(col, -5) == (col & 0xFFFFFF)
+}
+
+test "panel_notify relative labels and monograms for sample rows" {
+    let items = Vec.new<tidebar.notify.NotifyItem>()
+    items.push(mk("Windows Hello", "帮助 Windows 认出你。", "更好的光线…", 1798377828000))
+    items.push(mk("", "", "", 0))
+    items.push(mk("7-Zip", "已解压", "", 1798542000000))
+    let hello = items[0].clone()
+    let anon = items[1].clone()
+    let zippy = items[2].clone()
+    assert tidebar.notify.app_monogram(tidebar.notify.item_app(hello)) == "W"
+    assert tidebar.notify.app_monogram(tidebar.notify.item_app(anon)) == "通" // fallback app "通知"
+    assert tidebar.notify.app_monogram(tidebar.notify.item_app(zippy)) == "7"
+    assert tidebar.notify.app_monogram("") == "?"
+    assert tidebar.notify.item_title(anon) == "（无标题）"
+    assert tidebar.notify.item_app(anon) == "通知"
+    // relative labels against 2026-12-29 12:00 UTC: hello is ~2 days old, zippy 1 h old
+    let now: i64 = 1798545600000
+    assert tidebar.notify.relative_time(now, hello.time_ms) == "12月27日"
+    assert tidebar.notify.relative_time(now, zippy.time_ms) == "1 小时前"
+    assert tidebar.notify.relative_time(now, anon.time_ms) == ""
+    // footer / empty copy lengths stay sane
+    assert std.text.len(tidebar.notify.empty_hint(tidebar.notify.STATUS_UNSPECIFIED)) > 10
+    assert std.text.len(tidebar.notify.empty_title(tidebar.notify.STATUS_DENIED)) > 4
+}
