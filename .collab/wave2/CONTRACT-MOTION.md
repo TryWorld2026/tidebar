@@ -105,9 +105,10 @@ pub fn pill_click_intent(p: Pill) -> i32             // 例如 1=展开 Home（�
 
 ## 最终 API 契约（owner: claude-motion / worktree `motion-pill`, 2026-12-28）
 
-> 实现：`src/motion.blood`（namespace `tidebar.motion`，13 tests）+ `src/pill.blood`（namespace `tidebar.pill`，15 tests）。
-> 验证：`blood check` ok；`blood test -k motion` 15/15（13 新增 + 2 既有 physics 测试名含 "motion"）；`blood test -k pill` 22/22（15 新增 + 7 既有 layout/panel_shot/panel_timer 测试名含 "pill"）；`blood test` **373/373**（基线 345 + 28 新增）。
+> 实现：`src/motion.blood`（namespace `tidebar.motion`，14 tests）+ `src/pill.blood`（namespace `tidebar.pill`，17 tests）。
+> 验证：`blood check` ok；`blood test -k motion` 16/16（14 新增 + 2 既有 physics 测试名含 "motion"）；`blood test -k pill` 24/24（17 新增 + 7 既有 layout/panel_shot/panel_timer 测试名含 "pill"）；`blood test` **376/376**（基线 345 + 31 新增）。
 > 进度与设计取舍：`E:/CodingXM/Tidebar/.collab/wave2/status/claude-motion.md`。**未改** `src/physics.blood`、`main.blood` 或任何其它仓库文件；未接线（待集成阶段）。
+> 独立审查已执行：端点 1-ULP 精确性、`spring_settle` 已 settle 归零、近临界分支阈值、`start_next` 失败路径、测试缺口均已修复/补测（见 §C）。
 
 ### A. `src/motion.blood` — namespace `tidebar.motion`
 
@@ -147,7 +148,7 @@ pub fn omega_for_period(period_s: f32) -> f32                 // period <= MIN_P
 pub fn spring_new(x: f32, target: f32, period_s: f32, zeta: f32) -> Spring   // v=0
 pub fn spring_at(x: f32, v: f32, target: f32, period_s: f32, zeta: f32) -> Spring // 显式初速度（retarget 等价状态）
 pub fn spring_target(s: Spring) -> f32
-pub fn spring_sample(s: Spring, age_s: f32) -> f32           // 闭式位置；欠阻尼 / 临界(|ζ-1|<1e-3) / 过阻尼；age<=0 返回 s.x
+pub fn spring_sample(s: Spring, age_s: f32) -> f32           // 闭式位置；欠阻尼 / 临界(|ζ-1|<1e-4) / 过阻尼；age<=0 返回 s.x
 pub fn spring_velocity(s: Spring, age_s: f32) -> f32         // 闭式速度（sample 的导数）；age<=0 返回 s.v
 pub fn spring_retarget(s: Spring, age_s: f32, target: f32) -> Spring
 pub fn spring_overshoot(s: Spring) -> f32                    // ζ>=1 → 0；否则 exp(-πζ/√(1-ζ²))（只依赖 ζ，同 Smooth）
@@ -173,11 +174,14 @@ pub fn spring_settled(s: Spring, age_s: f32) -> bool         // 默认容差 SET
     ```
   - 与建议签名的差异：契约建议 `spring_retarget(s, t, now_s)`；最终为 `(s, age_s, target)`，参数顺序/命名更明确。
 - **`spring_settle`**：返回**从 `age_s` 起到「此后一直满足 |x−target|≤eps_pos 且 |v|≤eps_vel」还需的秒数**（`age_s=0` 即总 settle 时间；已 settle → 0）。
-  - 包络法：欠阻尼用位置/速度振幅闭式；临界/过阻尼用包络（临界解根，过阻尼慢模态）；目标 eps 乘 `0.998` 安全系数，保证返回时刻一定满足；`eps<1e-6` 夹到 `1e-6`；`zeta<=0` 返回 `1e9`（永不 settle）。
+  - 包络法：欠阻尼用位置/速度振幅闭式；临界/过阻尼用包络（临界解根，过阻尼慢模态）。
+  - 零值判定用原始 `eps_pos/eps_vel`：若包络从 launch 起就全程在容差内（如初始残差 ≤ eps 的临界/单调弹簧），直接返回 0；仅当确实需要正时间时，才对根使用 `eps * 0.998` 安全系数（返回时刻保证严格 settled）；`age_s >= plain_settle` 时返回 0。
+  - `eps<1e-6` 夹到 `1e-6`；`zeta<=0` 返回 `1e9`（永不 settle）。
   - 实测保守度：DIP 尺度（0→300, ω=15）比真实最后越界点晚 0–0.12 s（样本最大约 19%，绝对量很小）。
 - **`spring_settled`** 用闭式采样判定（非包络）；`spring_settled_eps` 可自定义容差。
 - **`spring_overshoot`** 只依赖 ζ，不依赖初始距离/速度（同 Smooth `Spring::overshoot`）。
-- 数值验收（`test "motion closed-form spring matches 240 Hz RK4 integration"`）：ζ=0.62、period=0.5s（ω=2）、0..2s，对比 RK4 h=1/240 位置误差实测 ~3e-11（<1e-3）；Smooth 尺度 period=1/15、ζ=0.78 同样 <1e-3；另以半隐式 Euler 子步 h=1/1920（仍 ≤1/240）对比慢弹簧误差 ~4e-4（<1e-3）。
+- 数值验收（`test "motion closed-form spring matches 240 Hz RK4 integration"`）：ζ=0.62、period=0.5s（ω=2）、0..2s，对比 RK4 h=1/240 位置误差实测 ~3e-11（<1e-3）；Smooth 尺度 period=1/15、ζ=0.78 同样 <1e-3；临界 ζ=1.0 与过阻尼 ζ=1.6 亦有 RK4 对照；另以半隐式 Euler 子步 h=1/1920（仍 ≤1/240）对比慢弹簧误差 ~4e-4（<1e-3）。
+  - 近临界缝（`test "motion closed-form stays accurate across the near-critical seam"`）：ζ=0.999 / 1.001 / 1.00005 / 0.99995 与 RK4 对照位置误差 <1e-3（实测 f32 最大 ~2.3e-5）。临界专支阈值由 1e-3 收紧到 `ZETA_EPS = 1e-4`：ζ=0.999 时误差从 ~0.135 DIP（幅度 300）降到 ~7e-3 DIP（幅度 300）。
   - 备注：若用半隐式 Euler h 恰为 1/240，ω=2 的慢弹簧误差 ~3.2e-3（步长相对周期过粗），所以单元测试用 RK4(1/240) + 细子步 Euler 两种数值积分验证。
 
 #### A.4 reduced-motion 映射（同 `physics.blood` 的 feel 语义）
@@ -199,8 +203,8 @@ pub fn growth_lerp(a: Growth, b: Growth, t: f32) -> Growth
 pub fn growth_put(a: Growth, b: Growth) -> Growth
 ```
 
-- 五参数用同一个 `t` 线性插值；`t=0/1` 精确回到 `a`/`b`。
-- `t` 可 >1（弹簧过冲外推）：x/y 不夹取；**w/h/r 下限 0**（绝不出现负尺寸/负圆角）。
+- 五参数用同一个 `t` 线性插值；`t=0/1` 精确回到 `a`/`b`（代码对 `t == 0.0 / 1.0` 短路返回端点，避免 `a + (b-a)` 的 1-ULP 舍入）。
+- `t` 可取其它值（弹簧过冲外推）：x/y 不夹取；**w/h/r 下限 0**（绝不出现负尺寸/负圆角）。
 - `growth_put(a,b)` 等价 Smooth 的 `put`（立即到位）：返回 `b`。
 
 #### A.6 Carrier 错峰
@@ -336,7 +340,7 @@ pub fn pill_show_ms(p: Pill) -> i32          // 当前事件有效总时长（Id
 ```
 
 - **`pill_expanded`**：表示「是否应以富内容卡片呈现」= 当前有事件 **或** hover。hover 空闲胶囊时也展开 idle 详情卡（PRD：悬停胶囊展开详情）；离开 hover 后下一次 tick 起 `expand_t` 收回。收起动画期间（已回 Idle、hover=false）`pill_expanded` 立即为 false，但 `pill_expand`/`pill_geom` 仍在回落，宿主可据此做过渡。
-- **`pill_geom`**：`t = clamp(expand_t,0,1)`；返回 `(base_w + (card_w-base_w)*t, base_h + (card_h-base_h)*t)`；Idle 且无 hover 时精确等于 `(base_w, base_h)`，完全展开时精确等于 `(card_w, card_h)`。
+- **`pill_geom`**：`t = clamp(expand_t,0,1)`；`t<=0` 直接返回 `(base_w, base_h)`、`t>=1` 直接返回 `(card_w, card_h)`（任意 f32 尺寸精确相等，无 1-ULP 偏差）；中间值线性插值。Idle 且无 hover 时精确等于 `(base_w, base_h)`，完全展开时精确等于 `(card_w, card_h)`。
 - **`pill_dismiss`**：当前 Idle → 返回 `KIND_IDLE`（无变化）；否则结束当前并从队列取最高优先（同级先到）→ 返回新 kind；队列空 → 当前 Idle、返回 `KIND_IDLE`，几何在后续 tick 中按 `EXPAND_MS` 收回到 base。dismiss 不改变 hover/dnd；hover 仍开着时 idle 详情卡保持展开。
 - **hover**：`pill_set_hover(true)` 暂停倒计时（`left_ms` 不变，事件不会到期）；空闲时使展开目标变 1；`false` 后恢复倒计时/收回。
 - **`show_ms`**：`<=0` 一律按 `DEFAULT_SHOW_MS=3000`；自定义值按值生效；队列中事件各自的 `show_ms` 保留到其成为当前时生效。
@@ -392,10 +396,12 @@ Active --hover on------> countdown paused (expand stays 1)
 ### C. 已知取舍与遗留
 
 - `motion.blood` 与 `physics.blood` 并存（契约要求）：`motion` 是解析解/新效果内核，`physics` 继续服务既有 G3/hover/ripple；集成时按属性二选一，不要同时驱动同一玻璃参数。
-- `spring_settle` 为包络估算（保守、保证不早于真实 settle；DIP 尺度样本最多晚 ~0.12 s / ~19%），不是逐点精确 last-exceedance。
+- `spring_settle` 为包络估算（保守、保证不早于真实 settle；DIP 尺度样本最多晚 ~0.12 s / ~19%），不是逐点精确 last-exceedance；已满足容差（包络从 launch 起全程在 eps 内）返回 0。
 - `spring_retarget` 同目标返回原 `s`：宿主**只在目标变化时**将 age 归 0（见 A.3 范式），否则会回到旧初值。
+- 近临界 `ZETA_EPS = 1e-4`：临界专支在 ζ∈[0.9999,1.0001] 使用临界公式，f32 实测误差 ≤2.3e-5（归一化幅度）；再收紧收益极小且增加 f32 舍入风险。`spring_overshoot` 仍按 ζ>=1 → 0 / 公式（近临界过冲趋近 0）。
+- 独立审查（15 条发现归并为 5 项，全部处理）：① `growth_lerp`/`pill_geom` 端点短路保证精确（补非二进制可表示尺寸测试）；② `spring_settle` 先按原始 eps 判零、仅正时间根乘 0.998（补已 settle/负方向/非零初速度测试）；③ `ZETA_EPS` 1e-3→1e-4 并补 0.999/1.001/临界带内 RK4 对照；④ `start_next` 的 `NotFound` 分支改为 `return false`（不再伪造 Idle 成功态）；⑤ 补临界/过阻尼 RK4、长字符串队列生命周期测试。
 - `pill_expanded` 含 hover（空闲 hover 也展开详情卡）；`CHG_COLLAPSE` 在「最后事件到期/无队列」的 tick 报出，geometry 回落由 `CHG_GEOM` 描述至 `pill_expand==0`；DND 只做准入拦截；队列无上限。以上均可用一行调整，测试已钉死当前语义。
 - `icon_open_hop` 含 0.22 幅度小回弹（Smooth hop 形状）；reduced/calm 时由宿主跳过。
-- lint：两个新模块未接线，`blood lint` 的 `unwired_export` 警告与仓库既有未接线模块一致，非门禁；其余 lint 0 警告（已消除 `silent_catch`）。
+- lint：两个新模块未接线，`blood lint` 的 `unwired_export` 警告与仓库既有未接线模块一致，非门禁；其余 lint 0 警告（测试/内部 helper 已用 `priv fn`，消除 `silent_catch`）。
 - 未做：2D 向量弹簧（宿主用两个 `Spring` 即可）、pill 队列容量上限/清理策略、`pill_click_intent` 的按 kind 扩展（Copied/OpenMedia）、motion→main.blood 实际接线与实机验证（属集成阶段）。
 
