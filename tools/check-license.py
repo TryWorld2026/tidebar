@@ -27,6 +27,9 @@ SYSTEM_LIBS = {
     "setupapi", "iphlpapi", "mfplat", "mfuuid", "wmcodecdspuuid", "runtimeobject",
     "windowscodecs", # WIC imaging factory (wallpaper sampling)
     "comdlg32", # system open/save dialog (custom dock icon picker)
+    "wlanapi", # Windows WLAN API: Wi-Fi status / SSID / signal readouts (D-02 quick settings)
+    "dxva2", # DDC/CI monitor brightness via physical-monitor API (D-02 quick settings)
+    "imm32", # IMM32: detach the IME while a panel captures raw keyboard input
 
 }
 # Windows system token/security library and statically-linked MSVC vcruntime import lib

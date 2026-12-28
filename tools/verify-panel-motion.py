@@ -214,6 +214,17 @@ def read_cfg_preset():
         return 0
 
 
+def frame_intervals(tr):
+    """Intervals (ms) between successive window-height changes — a proxy for the repaint cadence."""
+    times = []
+    prev = None
+    for t, w, h, left, top, bottom in tr:
+        if prev is not None and abs(h - prev) > 0.5:
+            times.append(t)
+        prev = h
+    return [b - a for a, b in zip(times, times[1:]) if b - a > 0.5]
+
+
 def analyze_trace(tr, bar_h, final_h, growth):
     """Classify a window-height trace: motion start, intermediate samples, overshoot, settle time.
 
@@ -293,10 +304,10 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     # ---------------- 1/2: open 快捷设置, trace + screenshots ----------------
     quick_w, quick_h, quick_ok = panel_dims("src/panel_quick.blood", 400.0, 468.0)
     exp = [expected_win(quick_w, quick_h, bar_w)]
-    # NOTE: panel_quick.draw() reads WiFi / Bluetooth / audio / power / brightness hardware state
-    # on every call (win/sys_ext.cpp), which costs ~60-90 ms per redraw in this environment. The
-    # spring itself is identical to the other panels (home runs at 16 ms frames below); quick's
-    # trace is therefore given up to ~1.5 s and judged on geometry, not on frame cadence.
+    # NOTE: panel_quick.draw()'s hardware reads (Wi-Fi / Bluetooth / Core Audio / power plans /
+    # DDC/CI brightness in win/sys_ext.cpp) are cached for ~1 s, so quick now runs at the same
+    # 16 ms frame cadence as the other panels; its open/close move span is asserted below
+    # (< 0.6 s open, < 0.5 s close; before the read cache it took ~0.8-1.0 s at ~11 fps).
     t0 = trigger_open(g_hwnd, n, "快捷设置")
     check("quick: dock menu click reached the panel command", t0 is not None)
     tr = trace_win(g_hwnd, t0 or time.perf_counter(), 1500)
@@ -305,12 +316,20 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     log(f"  quick open trace: start={a['t_start']} end={a['t_end']} ms, overshoot={a['overshoot']:.2f} DIP, "
         f"intermediate={a['inter'][:6]}{'...' if len(a['inter']) > 6 else ''} ({len(a['inter'])} samples), "
         f"samples={len(tr)}, last=({tr[-1][1]:.1f}x{tr[-1][2]:.1f} @ {a['t_last']:.0f}ms)")
+    qf_int = frame_intervals(tr)
+    qf_med = sorted(qf_int)[len(qf_int) // 2] if qf_int else 0.0
+    log(f"  quick open frame intervals: median={qf_med:.1f} ms, n={len(qf_int)}, "
+        f"first={[round(x, 1) for x in qf_int[:8]]}")
     check("quick: opens with intermediate geometry (not instantaneous)", len(a["inter"]) >= 2, a["inter"][:8])
     check("quick: spring overshoots slightly (Springy)", a["overshoot"] > 1.0, f"{a['overshoot']:.2f} DIP")
     check("quick: settles at the static panel_frame geometry",
           abs(a["h_end"] - fin_h) <= 1.0 and abs(tr[-1][1] - fin_w) <= 1.5, f"({tr[-1][1]:.1f}x{a['h_end']:.1f}) vs ({fin_w:.1f}x{fin_h:.1f})")
     check("quick: window width stays at the bar width (panel narrower than bar)", abs(tr[-1][1] - max(bar_w, quick_w) - 80.0) <= 1.5,
           f"{tr[-1][1]:.1f}")
+    q_span = 0.0 if a["t_start"] is None or a["t_end"] is None else (a["t_end"] - a["t_start"])
+    check("quick: cached hardware reads keep the open spring under 0.6 s",
+          a["t_start"] is not None and a["t_end"] is not None and 80.0 < q_span < 600.0,
+          f"move span={q_span:.0f} ms, frame median={qf_med:.1f} ms")
 
     preset_before = read_cfg_preset()
     # ---------------- 2: close by clicking the bar's clock pill ----------------
@@ -323,6 +342,8 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     check("quick: closes with a retract (intermediate geometry)", len(ac["inter"]) >= 2, ac["inter"][:8])
     check("quick: retract lands back on the bar window",
           abs(trc[-1][1] - (bar_w + 80.0)) <= 1.5 and abs(ac["h_end"] - bar_win_h) <= 1.5, f"({trc[-1][1]:.1f}x{ac['h_end']:.1f})")
+    c_span = 0.0 if ac["t_start"] is None or ac["t_end"] is None else (ac["t_end"] - ac["t_start"])
+    check("quick: cached hardware reads keep the close retract under 0.5 s", c_span < 500.0, f"move span={c_span:.0f} ms")
     check("quick: closing click does not cycle the clock preset", read_cfg_preset() == preset_before,
           f"{preset_before} -> {read_cfg_preset()}")
 
@@ -352,16 +373,22 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
     t0 = trigger_open(g_hwnd, n, "快捷设置")
     clicked = False
     if t0 is not None:
-        # Wait until the glass is ~60% grown — the panel is clearly still moving. Panel content
-        # is drawn at the final panel-local coordinates inside the (still smaller) glass, so the
-        # tile's visible position is current window top-left + its final panel-local offset.
+        # Wait until the glass is ~60% grown — the panel is clearly still moving. The window
+        # grows upward while its bottom stays anchored, so the screen position of a panel-local
+        # point drifts up as the panel grows. With the cached hardware reads the spring is fast
+        # (~16 ms frames), so track the clipboard tile with the pointer during the wait and press
+        # the button immediately once the threshold is reached: WM_LBUTTONDOWN carries the press
+        # coordinates, and a stale pre-computed point would drift off the tile within ~30 ms.
         deadline = time.time() + 2.0
         while time.time() < deadline:
-            w, h, rc, s = win_dip(g_hwnd)
-            if h >= bar_win_h + 0.60 * (fin_h - bar_win_h):
+            fw, fh, frc, fs = win_dip(g_hwnd)
+            if fh >= 200.0:
+                ox = (fw - bar_w) * 0.5
+                X.mmove(int(frc.left + (ox + QUICK_CLIP_X) * fs), int(frc.top + (PAD_Y + QUICK_CLIP_Y) * fs))
+            if fh >= bar_win_h + 0.60 * (fin_h - bar_win_h):
                 clicked = True
                 break
-            time.sleep(0.004)
+            time.sleep(0.002)
         if clicked:
             fw, fh, frc, fs = win_dip(g_hwnd)
             ox = (fw - bar_w) * 0.5
@@ -369,7 +396,6 @@ def run_spring_phase(tb, g_hwnd, n, bar_w, bar_win_h):
             py = frc.top + (PAD_Y + QUICK_CLIP_Y) * fs
             h_at_click = fh
             X.mmove(int(px), int(py))
-            time.sleep(0.03)
             u.mouse_event(0x0002, 0, 0, 0, 0)
             t0k = time.perf_counter()
             time.sleep(0.03)

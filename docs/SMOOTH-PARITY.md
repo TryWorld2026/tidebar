@@ -94,3 +94,29 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 - **无重叠边界（2026-12-28 澄清）**：① G4 Home（`src/panel_home.blood`）= Claude Code 独占，pi 不碰；② 弹簧两套分工：`src/physics.blood`（已有步进引擎）供 pi 的 G3 与现有 hover/ripple 继续用；`src/motion.blood`（chiton）只做 Smooth 专属的解析解可打断弹簧 + carrier 错峰 + 图标两层 + 按压光 + 五参数成长，交付后由 omp 接入/替换增强，二者不互相重写；③ `src/pill.blood`（chiton）只做纯状态机与几何目标，不重画/改动 `panel_*.blood`；④ 未认领池 = X-07 剩余（选中框弹簧滑动、拖出窗口）、C-04、D-03/X-09、B-04、G7 i18n 接线、G8 生存闭环、E-01 磁盘/AI 环（omp）。
 - omp：M1 收尾（圆环/折线接入其它环：磁盘、AI 用量）；随后 **G7 i18n 接线 / G8 生存闭环接线（--guard/--trial/--restore，参考 blood-bar 默认全关）**。
 - 2026-12-28 · **Claude Code**（Orca 受监督 worker，`dispatch ctx_c6615a43f33d` / 工作树 `C:/Users/18225/orca/workspaces/Tidebar/home-redesign`）：认领 **G4 Home 面板 Smooth 对标重排**，独占 `src/panel_home.blood`（规格书 `E:/tmp/claude-home-spec.md`：问候+大时钟、音乐卡+进度+播控、计时芯片行、剪贴板/待办/日程分段标签、月历条、底部提示；API 可扩展并交集成契约，由 omp 接线 main.blood）。注意其基线需 `git reset --hard 505cbd44`（Orca 新 worktree 默认取旧 origin/main）。
+
+## 7. Wave 2 集成记录（2026-12-28/29，integrator / Claude Code，子工作树 `wave2-integrate`）
+
+**基线**：`0ccf88a`（merge G3）= `e3f69ce`（motion + pill 模型）+ `efe92a9`（托盘 UIA 宿主 `da3edb1` + C-04 通知宿主/面板 `e9cacfd`）+ `86f8862`（G4 Home 新 API 600×560）+ `52da197`（G3 面板弹簧开合 + bar 岛 hover 抬升，经 `0ccf88a` 合入）。
+
+**接线点**
+- `src/main.blood`：provide/needs 链新增 `tidebar.bridge_tray.Native` 与 `tidebar.bridge_notify.Native`；`home_state`（`panel_home.state_new()`）+ 新 `home_timer_label` / `clamp_len` / `notify_fetch` / `notify_display` / `notify_reload` 辅助；`panel_id == 8` 点击切到 `home_hit/home_click`（300..302 媒体 `control`、400 切计时器面板、401/402 `panel_timer.click_preset(1/2)`、403 `timer.pomo_start`、450 设置面板、600..603 剪贴板 `write_text`），绘制切到 `home_draw`（`pf_vis.rect`、`mins`、`cl_hist` 4 条 clips、空 events；按 G3 在 `pf_vis.active` 下按 `pan_vis` 分发）；新增托盘（cmd 290 / `panel_id 10`：打开同步 `avail()+refresh()` 一次、组 names/kinds/`group_order`、固定 288×344 面板；cell 点击先 `panel_id=0` 再 `bridge_tray.Native.invoke(idx)`；方向键/Esc/Enter；hover 经 `ev.kind == 3`）与通知中心（cmd 291 / `panel_id 11`：打开读 `status()` + `notify_reload()` 一次；`nt_order` slot→host 索引、清除/全部清除后重 poll + clamp、300 走非阻塞三态授权并在事件循环 ≥250 ms 轮询、310 `open_settings`、210 关闭、键盘 ↑↓/Delete/Esc）；面板进入/绘制在 G3 的 `pan_vis` 分发（10/11）内，用 `pf_vis.rect.x/y`；面板 rim 改为 Smooth 克制高光（`draw_round_stroke(pr + 0.5, w-1, r 18, 1.0, dark ? 8.6% : 18% 白)`）；修 G3 交互竞态：从高面板点击切到矮面板（Home 齿轮 → 设置）时底锚窗口收缩使同一 click 的 mouse-up 落在新面板外触发 `sm_close`——记录按下时 `pan_press_id/w/h`，仅同面板的释放才按「点外面」关闭。
+- `src/panel_tray.blood`（新，6 条单测）：固定 288×344 DIP 4×4 网格（复用 `tidebar.tray.layout_for(16)`）+ 头部标题/计数/关闭 ×（210）+ 圆标（系统按钮 accent、第三方名哈希色）/8 列截断标签/悬停与选中环 + 页脚提示与「还有 N 个未显示」+ 不可用/无图标诚实空态。
+- `win/comp_host.cpp`：`面板与工具` 子菜单追加 `290 系统托盘`、`291 通知中心`（位于 289 之后）。
+- `win/sys_ext.cpp`：读接口 ~1 s TTL 进程内缓存（Wi-Fi、蓝牙 available/enabled、音量+静音、电源计划 count/active/names、亮度）；写接口成功即更新或失效对应缓存，点击后下一次读取立刻反映新状态；单线程 UI 调用。
+- 工具：`tools/verify-panels.py`（Home 600×560、新增系统托盘/通知中心、11 项菜单、托盘/通知等待超时）、`tools/verify-panel-motion.py`（quick 读缓存断言：open span <0.6 s / close <0.5 s；重定向点击改为跟随移动中的 tile 后立即按下以适配快速动画）、`tools/verify-startmenu.py`（11 项菜单）、`tools/check-license.py`（允许 wlanapi / dxva2 / imm32 系统库）、`tools/verify-wave2-panels.py`（新，23 项：Home 尺寸/标签切换与复制回剪贴板/计时器/设置跳转 + 托盘 + 通知中心 + 截图 + 干净退出）。
+
+**门禁数字（最终构建 `blood build -o dist/tidebar.exe`）**
+- `blood check` ok；`blood test` **430/430**（基线 424 + 6 `panel_tray`）；PE 无 VCRUNTIME/MSVCP。
+- `verify-panels.py` **43/43**；`verify-panel-motion.py` **51/51**（quick open span 380–418 ms、frame median ~13 ms、close 235–256 ms；home 600×560 解析、388 ms）；`verify-wave2-panels.py` **23/23**；`verify-taskbar.py` 14/14（一次 13/14 为 idle CPU 0.062–0.109 s 抖动，重跑 0.016 s 通过）；`verify-switcher.py` 18/18；`verify-a06.py` 22/22；`verify-x02.py` 36/36；`verify-sysinfo.py` 15/15；`verify-startmenu.py` 15/15（先清掉此前测试残留的 Alt 按下态）；`verify-tray.py` 20/20；`verify-notify.py` 15/15；`check-license.py` PASS（75 文件 / 24 系统库白名单）；`check-prd-coverage.py` PASS。
+- `tools/tests/m0_gate.py`：**19/19**（基线 `0ccf88a` 时 14/19：a05/x02/motion/accent/calm 挂）。关键环境结论：本机 **Orca 主窗口最大化 (-11,37,2571,1611) 覆盖整屏**，其被激活置顶时会盖住非 topmost 的测试条纹/哑窗 → `verify-accent` 吸管采到白色/青色、`verify-motion --no-anim click` 合成点击被挡；用临时包装器（不入库）最小化 Orca 主窗口后跑 m0_gate 得 19/19，跑完已恢复窗口。
+- 实机验证脚本子项全部单独通过：`verify-motion.py` 31/31、`verify-accent.py` 59/59、`verify-strength.py` 26/26、`verify-palette.py` 30/30。
+
+**截图（`docs/verify/m2/`）**：`home-todos.png`、`home-clips.png`（含剪贴板条目 + 600×560 新 Home）、`tray-panel.png`（11 个托盘图标）、`notify-panel.png`（7 条真实通知）、`panel-spring-open-*`/`panel-spring-closed.png` 等 G3 组图（按新 Home 600×560 与缓存后的 quick 帧率刷新）、`docs/verify/m0/liquid-rest.png` 等 M0 门禁截图最新版。`.log` 按 `.gitignore` 不入库。
+
+**遗留 / 已知限制**
+- G3 面板弹簧与岛抬升已并入 main；`src/motion.blood` / `src/pill.blood` 已单测待 UI 接线（C-01）。
+- 托盘：UIA 冷刷新 ~0.8–1.0 s（仅打开面板时一次）、无真实图标位图（首字母/首字符圆标）、无右键菜单（左键 Invoke）、可见 pinned 分组本机未验证、多显示器副栏未支持；点击图标后宿主会短暂开关资源管理器溢出 flyout。
+- 通知：`clear_one`/`clear_all` 为避免删除用户真实通知未实机点击；`Unspecified` 首次授权弹窗未实机（三态机已单测/实现）；行点击打开应用为 no-op；无 `NotificationChanged` 实时订阅（仅打开/清除后 `poll()`）；打开面板同步 `poll()` ~0.18–0.4 s。
+- `win/sys_ext.cpp` 读缓存 TTL ~1 s：外部（非面板）改音量/亮度等最多有 ~1 s 滞后；面板内点击立即可见。
+- 外部环境：若最大化应用窗口在验证期间被激活置顶，屏幕采样类验证会受影响（m0_gate 需安静桌面/最小化其它窗口）；测试残留的 Alt 按下态会影响后续键盘类验证，重跑前应释放修饰键。
