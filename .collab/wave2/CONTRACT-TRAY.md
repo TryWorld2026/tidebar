@@ -75,3 +75,80 @@ int32_t tb_tray_overflow_close(void);
 - `tools/probe_notify.cpp` 编译运行 → `docs/verify/spikes/notify.md`。
 - `CONTRACT-TRAY.md` 末尾补「最终 API 契约」：`tb_tray_*` 精确签名/语义/单位、Blood bridge 服务名、`src/tray.blood` API、接入 main.blood 的建议（tray island/popup 的 draw/hit/click 契约、节流、Com 线程注意、Explorer 重启）；`status/codex-tray.md` 记录进度/决定/问题；子工作树分支提交。
 - 注意：本机 GUI 被 omp 用于面板动画实机验证，你的探针是独立 exe（不启动 Tidebar 单实例、不读写 `%APPDATA%\Tidebar`），可安全并行；避免启动真实的 `dist/tidebar.exe`（除非 clang 探针需要，尽量不用）。
+
+---
+
+## 5. 最终 API 契约（G6 托盘宿主 + C-04 Spike 交付，2026-12-28）
+
+> 交付验证：`blood check` ok；`blood test -k tray` 11/11；`blood test` 全绿；`blood build -o dist/tidebar.exe` OK（导出 10 个 `tb_tray_*`，无 MSVCP/VCRUNTIME 导入）；`python tools/verify-tray.py` 20/20 PASS → `docs/verify/m2/verify-tray.log`；`docs/verify/spikes/notify.md`。
+> `package.blood` 只改一行：`c_sources` 追加 `win/tray_host.cpp`；`libs` 无需追加（`ole32`/`oleaut32`/`user32` 已有；`CUIAutomation`/`IUIAutomation` GUID 在 MSVC/clang-cl 下由 `__uuidof` 头文件属性生成，不依赖 `uuid.lib`）。
+
+### 5.1 C ABI — `win/tray_host.cpp`（独立 TU，`extern "C"`，无 C++ stdlib）
+
+路径/结构：UIA 镜像 Explorer 的托盘；`Shell_TrayWnd` 树中 `AutomationId="SystemTrayIcon"` 的 `Button`（`ClassName="SystemTray.AccentButton"` 为系统按钮，最左一个是溢出 chevron 被排除；`SystemTray.ShowDesktopButton` 也列为系统按钮）+ `AutomationId="NotifyItemIcon"`（pinned 第三方）；溢出窗口 `TopLevelWindowForOverflowXamlIsland`（fallback `NotifyIconOverflowWindow`）里 `AutomationId="NotifyItemIcon"` / `ClassName="SystemTray.NormalButton"` 的 `Button`（`Name` = tooltip）。不按本地化名称匹配。不注入、不挂钩、不移动光标。
+
+```c
+int32_t tb_tray_avail(void);
+int32_t tb_tray_refresh(void);
+int32_t tb_tray_count(void);
+int32_t tb_tray_kind(int32_t i);
+int32_t tb_tray_name(int32_t i, uint8_t* out, size_t cap);
+int32_t tb_tray_rect(int32_t i, float* x, float* y, float* w, float* h);
+int32_t tb_tray_rect4(int32_t i, uint8_t* out, size_t cap);
+int32_t tb_tray_invoke(int32_t i);
+int32_t tb_tray_overflow_open(void);
+int32_t tb_tray_overflow_close(void);
+```
+
+| 导出 | 语义 / 返回值 / 单位 |
+|---|---|
+| `tb_tray_avail()` | `1` = `Shell_TrayWnd` 存在且 `IUIAutomation::ElementFromHandle` 成功；`0` = Explorer/任务栏/UIA 不可用。约 15–20 ms。 |
+| `tb_tray_refresh()` | 重新枚举并重建进程内缓存，返回图标数 `0..=64`（UIA/Explorer 不可用 → `0`，缓存清空）。缓存顺序：**可见区按钮按 `rect.left` 升序（同 x 按 top）**（不含 chevron），**随后溢出图标按 flyout 网格顺序**。溢出窗口存在且当前隐藏时：UIA Invoke chevron → 等窗口可见（≤320 ms）→ 等首图标 rect 连续两次采样一致（≤450 ms，等打开动画结束；动画期间 rect 被裁剪，如 y=48/h=41）→ `FindAll` 读全部按钮 → Invoke chevron 关闭（≤320 ms，失败 30 ms 后重试一次）。**若 flyout 原本已打开则保持打开**。实测冷刷新 ≈0.78–0.9 s（打开动画 ~250 ms + 关闭动画 ~250 ms 为 Explorer 固有延迟）；flyout 已开时仅扫描 ≈0.15–0.2 s；Explorer UIA provider 繁忙时偶发数秒（新图标刚注册时观测到一次 5.5 s）。 |
+| `tb_tray_count()` | 上次 `refresh()` 的缓存数量（新进程为 0）。 |
+| `tb_tray_kind(i)` | `0` 溢出第三方图标；`1` 可见任务栏系统按钮（AccentButton 非 chevron、ShowDesktop）；`2` 可见第三方 pinned（`autoid=NotifyItemIcon` 或 `class=SystemTray.NormalButton`）；`-1` 越界。 |
+| `tb_tray_name(i, out, cap)` | 返回 tooltip/`Name` 的**完整 UTF-8 字节长度**（可能 > `cap-1`）；当 `out != null && cap > 0` 时写 `min(len, cap-1)` 字节 + NUL；`-1` 越界。名称可能多行（如 `" Clash Verge 2.6.0\n系统代理: on\nTUN: on..."`），取首行/截断由 `src/tray.blood` 负责。建议 buffer 1024 字节。 |
+| `tb_tray_rect(i, x, y, w, h)` | 写**物理像素屏幕坐标**（UIA `BoundingRectangle`；调用进程需 DPI-aware，与 `tray_fixture` 一致）。`1` ok；`0` 越界或四指针全 null；单个指针可为 null（跳过）。溢出图标为 Explorer 的 60×60 物理像素 cell（如 `2131,73,60,60`）；可见系统按钮约 36×48 / 81×48。 |
+| `tb_tray_rect4(i, out, cap)` | 同 `rect`，以 4 个小端 `f32`（x,y,w,h）写入 ≥16 字节 buffer（Blood `mut out: [u8]` 友好）。`1` ok；`0` 越界/`cap<16`/`out=null`。 |
+| `tb_tray_invoke(i)` | 左键激活（`IUIAutomationInvokePattern::Invoke`，向所有者发送真实 `WM_LBUTTONDOWN`/`WM_LBUTTONUP`/`NIN_SELECT`，坐标 = 图标中心）。`1` Invoke 成功，`0` 越界/元素缺失/失败。可见按钮：按缓存 rect（±1 px）重新定位，失败按左→右位置 fallback（~0.15 s）。溢出图标：如 flyout 关闭则打开并等打开动画结束（保证点击坐标为最终图标中心）、按溢出位置+tooltip 名定位、Invoke、等 40 ms 再关闭 flyout（关闭失败重试一次）；flyout 原本已开则不动它（~0.6–0.65 s）。**不要在 flyout 打开动画未结束时 Invoke**：元素存在但坐标/命中在动画中间态，可能丢点击。 |
+| `tb_tray_overflow_open()` | 已开 → no-op `1`；隐藏 → Invoke chevron，窗口可见即 `1`（约 50–200 ms，不等动画结束）；无溢出窗口/Invoke 失败 → `0`。 |
+| `tb_tray_overflow_close()` | 无溢出窗口或已隐藏 → `1`；可见 → Invoke chevron 并等 `IsWindowVisible == false`（≤320 ms）→ `1`；否则 `0`（约 250–400 ms，等关闭动画）。 |
+
+- **线程/COM**：仅单线程（Tidebar UI/STA 线程）调用。首次调用 `CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)`（`S_OK`/`S_FALSE`/`RPC_E_CHANGED_MODE` 均接受，不改变调用方已有 apartment，不 `CoUninitialize`），再 `CoCreateInstance(CLSID_CUIAutomation)` 并静态缓存 `IUIAutomation*`。无窗口、无 UIA 事件订阅、无钩子。缓存为每进程静态（跨进程不共享）。
+- **稳健性**：每次调用重新 `FindWindow`/`ElementFromHandle`，不跨调用缓存 UIA 元素 → Explorer 重启/Taskbar 重建后下次 `refresh` 自动恢复；Explorer 不在 → `avail=0`/`refresh=0`，不崩；所有空指针/越界安全。
+- 构建说明：MSVC / clang-cl 用 `__uuidof(CUIAutomation)`/`__uuidof(IUIAutomation)`；MinGW-w64（standalone probe）用 `libuuid` 的 `CLSID_CUIAutomation`/`IID_IUIAutomation`（`#if defined(_MSC_VER)` 分支）。
+
+### 5.2 Blood bridge — `src/tray_host_bridge.blood`
+
+`namespace tidebar.bridge_tray`，`extern service Native`（服务名 `tidebar.bridge_tray.Native`，**未接线**，main.blood 不调用）：`avail()`, `refresh()`, `count()`, `kind(i)`, `name(i, mut out: [u8])`, `rect4(i, mut out: [u8])`, `invoke(i)`, `overflow_open()`, `overflow_close()` — 映射到上表同名 `tb_tray_*`（`mut out: [u8]` → `(uint8_t*, size_t)`）。语义/返回值/单位与 5.1 完全一致；`tb_tray_rect`（4 个 `float*`）不经 Blood FFI，Blood 侧用 `rect4`（16 字节 buffer，f32×4 小端）。
+
+### 5.3 `src/tray.blood`（`namespace tidebar.tray`，纯模型，单位 DIP）
+
+- 常量：`KIND_OVERFLOW=0`, `KIND_SYSTEM=1`, `KIND_PINNED=2`, `KIND_UNKNOWN=3`；`MAX_ICONS=64`, `MAX_COLS=4`, `PAD=12.0`, `GAP=8.0`, `HEADER_H=32.0`, `RADIUS=14.0`, `CELL=60.0`, `CELL_DENSE=56.0`, `DENSE_ABOVE=16`。
+- 值类型：`Rect { x, y, w, h }`、`Layout { w, h, pad, header_h, cols, rows, cell, gap, radius, grid_w, grid_h }`（均 `@derive(Copy)`）。
+- `cols_for(n) -> i32`：`ceil(sqrt(n))` clamp 1..4（0/1→1，2..4→2，5..9→3，≥10→4）。
+- `layout_for(n) -> Layout`：`nn = clamp(n,1,64)`；`rows = ceil(nn/cols)`；`cell = 60`（`nn<=16`）否则 `56`；`grid_w = cols*cell + (cols-1)*gap`，`grid_h = rows*cell + (rows-1)*gap`；`w = grid_w + 2*pad`，`h = header_h + grid_h + 2*pad`（header 在最上，网格自 `(pad, pad+header_h)` 起 row-major）。16 图标：288×320；17 图标：272×368。
+- `cell_rect(l, i) -> Rect`：row-major cell；`i < 0` 或 `>= cols*rows` 返回零矩形。
+- `hit(l, n, x, y) -> i32`：`[0, min(n, cols*rows))` 内命中的 cell 索引，间隙/外部/`n<=0` → `-1`。
+- 分组：`is_overflow_kind/is_system_kind/is_pinned_kind(kind) -> bool`；`kind_rank(kind)`（pinned 0, system 1, overflow 2, 其它 3）；`group_order(kinds: Vec<i32>) -> Vec<i32>`（稳定分组：pinned → system → overflow → unknown，返回原列表索引）；`count_kind(kinds, kind) -> i32`。
+- 选择：`clamp_sel(sel, n)`；`step(sel, delta, n)`（全回绕）；`grid_move(sel, dx, dy, cols, n)`（dx 行内回绕含短尾行，dy 首/尾行 clamp 不回绕，`cols<=0` 视为 1 列）；`move_sel(l, sel, dx, dy, n) = grid_move(..., l.cols, ...)`。
+- 文本：`text_width(s)`（列宽：ASCII/歧义 1，CJK/全角/emoji 2，控制字符 0，`…` 1）；`truncate_name(name, max_cols)`（超宽时保留 `…` 1 列，按码点边界截断；`max_cols<=0`→`""`；`max_cols==1`→`"…"`）；`display_name(name)`（tooltip 首行 + trim，空 → `"?"`）；`label_cols(l)`；`label(name, l) = truncate_name(display_name(name), label_cols(l))`（60/56 DIP cell → 8 列）。
+- 测试：11 条 `test "tray ..."`（布局边界/不重叠、n=0/1/2/5/16/17/64、hit、密度切换、分组顺序、截断、首行、标签、导航）。`blood test -k tray` 11/11。
+
+### 5.4 接入 `main.blood` 的建议（Wave 2.5）
+
+1. **数据流**：打开托盘弹层（或 hover 停留 ≥120 ms）时调用 `bridge_tray.Native.refresh()` → `n`；对 `i in 0..n`：`kind(i)`、`name(i, buf1024)`（按返回长度切 `str`）、`rect4(i, buf16)`（解析 4×f32 物理像素，可选，仅用于锚点/截图裁剪）→ `names: Vec<str>` + `kinds: Vec<i32>` → `order = tidebar.tray.group_order(kinds)`；显示槽位 `s` 对应原索引 `order[s]`，绘制用 `layout_for(n)` + `cell_rect(l, s)` + `label(names[idx], l)`；点击时 `s = hit(l, n, lx, ly)` → `idx = order[s]` → `invoke(idx)`。
+2. **节流/线程**：冷 `refresh()` ≈0.8 s、溢出 invoke ≈0.6 s，绝不可在 `draw_frame`/动画帧内调用；用弹层打开事件触发一次并显示上次缓存/占位，最小刷新间隔 ≥1.5 s。Explorer UIA provider 繁忙时单次 UIA 调用可能阻塞数秒（宿主侧无法取消跨进程 COM 调用）→ 若不能接受 UI 线程一次性卡顿，Wave 2.5 可把 `refresh`/`invoke` 放到 worker 线程（宿主内部不依赖 UI 线程，但需保证同线程调用；`g_uia` 非线程安全，需加锁或限定单线程）并加异步结果回传。UI 线程直接调用时，期间冻结输入/动画是预期行为。
+3. **COM 线程**：在 Tidebar UI 线程（STA，comp_host 已初始化 COM）调用即可，宿主复用该 apartment；不要从 MTA worker 调用 UIA。
+4. **交互时序**：点击溢出图标时，建议先隐藏 Tidebar 自己的弹层再调 `invoke(idx)`，避免 Explorer 的 overflow flyout 与 Tidebar popup 抢焦点（flyout 失焦会自动关闭）；`invoke` 返回时 flyout 已关闭。键盘：方向键 `move_sel(l, sel, dx, dy, n)`，Enter=`invoke`，Esc=关闭。
+5. **Explorer 重启 / 任务栏隐藏**：`avail()==0` 或 `refresh()==0` 时在弹层显示诚实降级（“系统托盘暂不可用”），不要显示陈旧列表；Explorer 恢复后下一次 `refresh` 自动恢复（宿主无跨调用元素缓存）。若未来要 Tidebar 自有图标用 `NIM_ADD`（spike §5.1 的 `tb_tray_init/add/poll/own_rect` 设计，本次未实现）。
+6. **通知（C-04）**：见 `docs/verify/spikes/notify.md`：本机 `GetAccessStatus()=Allowed`，`GetNotificationsAsync(Toast)` 可读（7 条，~180 ms，app/title/body/time），`wpndatabase.db` 只读可打开（不推荐直接读）。建议实现 `win/notify_host.cpp`（`tb_notify_avail/status/request_access/poll/count/app/title/body/time_ms/open_settings`），沿用 `win/media.cpp` 的 C++/WinRT + 静态 CRT 写法；`Unspecified` 首次授权弹窗路径未实机验证（探针 `--request` 可测）。
+
+### 5.5 已知限制（诚实声明）
+
+- UIA 取不到第三方图标位图/`HICON`：v1 用首字母/默认 glyph 占位 + tooltip 名称（可选后续：对 `tb_tray_rect` 的屏幕矩形截图裁剪，仅当 tray/flyout 可见时）。
+- 第三方图标只能左键 `Invoke`；右键菜单（`WM_CONTEXTMENU`）不可用。可见系统按钮（网络/音量/时钟等）的 Invoke 会触发系统 UI（flyout/设置），本轮只验证了结构与 chevron/fixture；未逐一验证系统按钮点击后果。
+- 可见区 pinned 第三方图标（kind 2）本机不存在，归类基于 UIA 属性结构，未实机验证。
+- 仅主任务栏 `Shell_TrayWnd`（不含 `Shell_SecondaryTrayWnd` 多显示器副栏）；旧式 `NotifyIconOverflowWindow` 仅做窗口查找 fallback（Win11 26300 不存在该窗口，其 UIA 结构未验证）。
+- 冷 `refresh()` ≈0.78–0.9 s，溢出 `invoke` ≈0.6–0.65 s，`open-overflow` ≈50–200 ms，`close-overflow` ≈250–400 ms；UIA provider 繁忙时偶发数秒阻塞（无超时机制）。
+- 单线程/每进程缓存；`tb_tray_refresh()` 期间会短暂闪现一次 Explorer 溢出 flyout（≤每次调用一次）。
+- 名称取 `Name`（tooltip），可能是多行/动态更新（如 Clash Verge 代理状态），模型层只显示首行、8 列截断。

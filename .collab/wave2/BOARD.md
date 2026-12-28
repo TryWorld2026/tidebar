@@ -59,3 +59,7 @@ Run: `run_45aa24034b3b` · Task IDs: g3 `task_dadb2623ad30` · home `task_b03ff0
 ## 协作日志（协调者维护；worker 在 status 里记录细节）
 
 - 2026-12-28 · lead：深度分析完成（docs/SMOOTH-PARITY.md、docs/PRD-STATUS.md、E:/tmp/smooth-repo/docs/DESIGN.md、blood-bar FEATURES.md、代码核对）。划定无重叠四包：omp=G3、claude=G4、opencode2=motion+pill、codex=tray+notify。建立本板与四份契约，并行拉起 4 个子工作树（基于 main@37268a0）。
+
+## Wave 2 追加：C-04 通知中心（follow-up，2026-12-28 23:00）
+
+- 托盘 worker（omp，`ctx_c9bbdddcbe27`，工作树 `g6-tray-host`）交付托盘后继续承接 **C-04 通知中心**：`win/notify_host.cpp` + `src/notify.blood` + `src/notify_bridge.blood` + `src/panel_notify.blood` + 探针验证（Spike 已证实本机 `UserNotificationListener` 状态 Allowed、可读 7 条 toast、~180ms/poll）。规格：`specs/omp-notify.md`；契约：`CONTRACT-NOTIFY.md`；状态：`status/omp-notify.md`。同一分支新增独立 commit（不 amend da3edb1），集成阶段按需 cherry-pick。
