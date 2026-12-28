@@ -32,6 +32,7 @@ constexpr int32_t K_WIN_V = 5;     // Win+V clipboard (no Ctrl held)
 constexpr int32_t K_ESC = 6;       // Esc down (never suppressed, observer only)
 constexpr int32_t K_ALT_UP = 7;    // Alt fully released (Alt+Tab switcher commits)
 constexpr int32_t K_SW_KEY = 8;    // keydown while Alt+Tab switcher open (vk + MOD_* flags)
+constexpr int32_t K_RESTORE = 9;   // Ctrl+Alt+Shift+R emergency restore (always live)
 
 // ---- tb_hotkeys_config bit groups ----
 constexpr int32_t CFG_WIN_TAP = 1;      // bit0: consume single Win tap (suppress Win keyup)
@@ -209,9 +210,6 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     }
     if (!injected_ok && (k->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0) return CallNextHookEx(nullptr, code, wp, lp);
 
-    const int32_t cfg = static_cast<int32_t>(InterlockedCompareExchange(&g_cfg, 0, 0));
-    if (cfg == 0) return CallNextHookEx(nullptr, code, wp, lp);
-
     const bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
     const bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
     if (!is_down && !is_up) return CallNextHookEx(nullptr, code, wp, lp);
@@ -223,6 +221,20 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     const int mods = cur_mods(); // modifiers held before this event
     const bool was_down = g_down[vk];
     g_down[vk] = is_down;
+
+    // Emergency restore chord (Ctrl+Alt+Shift+R): always live, even when every hotkey
+    // group is switched off, and never handed to the foreground application.
+    if (vk == 'R' && (mods & (TB_MOD_CTRL | TB_MOD_ALT | TB_MOD_SHIFT)) ==
+                          (TB_MOD_CTRL | TB_MOD_ALT | TB_MOD_SHIFT)) {
+        if (is_down) {
+            if (!was_down) { push_event(K_RESTORE, vk, mods, ts_ms); g_swallowed[vk] = true; }
+            return 1;
+        }
+        if (g_swallowed[vk]) { g_swallowed[vk] = false; return 1; }
+    }
+
+    const int32_t cfg = static_cast<int32_t>(InterlockedCompareExchange(&g_cfg, 0, 0));
+    if (cfg == 0) return CallNextHookEx(nullptr, code, wp, lp);
     // Keep modifier aliases in sync: Windows may report e.g. VK_MENU on the way down
     // and VK_LMENU/VK_RMENU on the way up (keybd_event/SendInput does this), which
     // would otherwise leave the generic alias stuck down and break Alt-up commit.

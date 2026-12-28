@@ -73,6 +73,98 @@ priv fn arg_after(args: [str], flag: str) -> str {
     ""
 }
 
+// ---- A-03 / X-11: survival CLI + safe taskbar-mode helpers ----
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    env_text(name) == "1"
+}
+
+priv fn parse_i64_str(v: str) -> i64 {
+    let n: i64 = 0
+    let ok = true
+    let i: u64 = 0
+    while i < std.text.len(v) && ok {
+        let c = std.text.byte(v, i).to_i32()
+        if c < 48 || c > 57 { ok = false } else { n = n * 10 + (c - 48).to_i64() }
+        i += 1
+    }
+    if ok { n } else { 0 }
+}
+
+// Keep only the survival CLI flags so UI flags (--reset/--accent=.../...) stay valid.
+priv fn surv_args(args: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let take = a == "--restore" || a == "--quit" || a == "--guard" || a == "--minimized" || a == "--keep-data" || a == "--uninstall"
+            || std.text.starts_with(a, "--trial") || std.text.starts_with(a, "--try") || std.text.starts_with(a, "--mode")
+        if take {
+            out.push(a.clone())
+            if (a == "--trial" || a == "--try" || a == "--mode") && i + 1 < n {
+                let b = args[i + 1]
+                if !std.text.starts_with(b, "-") {
+                    out.push(b.clone())
+                    i += 1
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Restore the native taskbar + clear recovery/taskbar/heartbeat markers (all restore paths).
+priv fn surv_restore_all() needs { tidebar.bridge_surv.Native } {
+    let _ = tidebar.bridge_surv.Native.taskbar_restore()
+    let _ = tidebar.bridge_surv.Native.remove_recovery()
+}
+
+priv fn surv_markers_present() -> bool needs { tidebar.bridge_surv.Native } {
+    let rb = std.bytes.Bytes.zeroed(128)
+    tidebar.bridge_surv.Native.read_recovery(mut rb) > 0
+}
+
+// Safe replace-mode entry: spawn guard -> recovery.json (verified on disk) -> taskbar.txt ->
+// hide. Returns the guard pid on success, 0 when aborting (nothing is hidden on failure).
+priv fn surv_begin_hide(mode: i32, with_guard: bool, mock: bool) -> i32
+    needs { tidebar.bridge_surv.Native, tidebar.bridge.Win, std.mem.Arena } {
+    let gpid: i32 = 0
+    if with_guard {
+        gpid = tidebar.bridge_surv.Native.spawn_guard(0, 0, 0, 0)
+        if gpid <= 0 { return 0 }
+    }
+    let self_pid = tidebar.bridge_surv.Native.self_pid()
+    let now = tidebar.bridge.Win.unix_now()
+    let rec = tidebar.survival.record_new(mode, self_pid, gpid, now, false)
+    let txt = tidebar.survival.encode_record(rec)
+    let cs = std.ffi.CStr.from_str(txt) catch { std.Malformed {} => c"" }
+    if tidebar.bridge_surv.Native.write_recovery(cs.as_ptr(), cs.len()) != 1 {
+        if gpid > 0 { let _ = tidebar.bridge_surv.Native.kill_pid(gpid) }
+        return 0
+    }
+    if tidebar.bridge_surv.Native.taskbar_hide(if mock { 1 } else { 0 }) != 1 {
+        surv_restore_all()
+        if gpid > 0 { let _ = tidebar.bridge_surv.Native.kill_pid(gpid) }
+        return 0
+    }
+    let rec2 = tidebar.survival.record_new(mode, self_pid, gpid, now, true)
+    let txt2 = tidebar.survival.encode_record(rec2)
+    let cs2 = std.ffi.CStr.from_str(txt2) catch { std.Malformed {} => c"" }
+    let _ = tidebar.bridge_surv.Native.write_recovery(cs2.as_ptr(), cs2.len())
+    let _ = tidebar.bridge_surv.Native.heartbeat()
+    // Start the TaskbarCreated listener early and drop any pre-hide notification.
+    let _ = tidebar.bridge_surv.Native.taskbar_created_pending()
+    gpid
+}
+
 priv fn period_of(preset: i32) -> f32 {
     if preset == 2 { return 0.46 }
     if preset == 1 { return 0.40 }
@@ -318,12 +410,20 @@ priv fn draw_switcher(l: tidebar.switcher.Layout, titles: Vec<str>, filtered: Ve
         draw_label("×", ccx - 10.0, cy - 10.0, 20.0, 20.0, 13.0, if close_hover == i { p.text } else { p.dim }, 1, 1)
         i += 1
     }
-    // Gliding selection frame (X-07): spring-interpolated accent outline around the chosen card.
+    // Gliding selection frame (X-07): spring-interpolated accent ring + soft tint/glow around the
+    // chosen card. It never changes the card layout rects (DWM thumbnails stay on thumb_rect).
     if fw > 2.0 && fh > 2.0 {
         let hw = fw * 0.5
         let hh = fh * 0.5
+        let acc_col = tidebar.palette.from_argb(p.accent)
+        let sel_fill = tidebar.palette.to_argb(tidebar.palette.with_alpha(acc_col, 0.09))
+        let sel_glow = tidebar.palette.to_argb(tidebar.palette.with_alpha(acc_col, 0.08))
+        tidebar.draw.glow(fx, fy, hw * 1.12, sel_glow)
+        tidebar.draw.rr(fx - hw + 1.0, fy - hh + 1.0, fw - 2.0, fh - 2.0, rad - 0.75, sel_fill)
         tidebar.draw.rrs(fx - hw + 1.0, fy - hh + 1.0, fw - 2.0, fh - 2.0, rad - 0.75, 2.0, p.accent)
-        tidebar.draw.glow(fx, fy, hw * 1.05, tidebar.palette.to_argb(tidebar.palette.with_alpha(tidebar.palette.from_argb(p.accent), 0.06)))
+        // Inner hairline keeps the ring crisp on bright thumbnails.
+        tidebar.draw.rrs(fx - hw + 2.5, fy - hh + 2.5, fw - 5.0, fh - 5.0, rad - 2.0, 1.0,
+            tidebar.palette.to_argb(tidebar.palette.with_alpha(acc_col, 0.42)))
     }
     // Footer key hints in the bottom padding (below the card grid).
     draw_label("方向键 / 数字 选择 · Enter / 松开 Alt 切换 · Del 关闭 · Esc 取消", l.pad, foot_y, l.w - l.pad * 2.0, foot_h, 11.0, p.dim, 1, 0)
@@ -331,10 +431,12 @@ priv fn draw_switcher(l: tidebar.switcher.Layout, titles: Vec<str>, filtered: Ve
 
 // Modal Alt+Tab loop: owns the overlay, keyboard capture, mouse selection, DWM thumbnails and
 // rendering until Alt is released (commit), Enter (commit) or Esc (cancel).
-priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, cur_period: f32)
+priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32, sel_zeta: f32)
     needs { tidebar.bridge.Win, tidebar.bridge_sw.Native, tidebar.bridge_keys.Native, std.mem.Arena } {
     let ww = tidebar.bridge.Win.work_w()
     let wh = tidebar.bridge.Win.work_h()
+    // X-07: remember the pre-switcher foreground HWND so Esc cancel can return focus to it.
+    tidebar.bridge_sw.Native.record_foreground()
     let n = tidebar.bridge_sw.Native.scan()
     let titles = sw_read_titles(n)
     let query = ""
@@ -350,6 +452,7 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, cur_period: f32)
     let fs = tidebar.physics.spring2(init_r.w, init_r.h)
     let done = false
     let commit = false
+    let cancel = false
 
     tidebar.bridge_sw.Native.set_overlay(layout.w, layout.h, 1)
     let _ = tidebar.bridge_keys.Native.config(75) // win tap 1 | win v 8 | alt+tab 2 | switcher keys 64
@@ -380,10 +483,12 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, cur_period: f32)
                     commit = true
                     done = true
                 } else if he.kind == tidebar.hotkeys.EV_ESC {
+                    cancel = true
                     done = true
                 } else if he.kind == tidebar.hotkeys.EV_SW_KEY {
                     let vk = he.vk
                     if vk == 0x1B {
+                        cancel = true
                         done = true
                     } else if vk == 0x0D {
                         commit = true
@@ -498,8 +603,9 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, cur_period: f32)
             fx = tidebar.physics.spring2(tcx, tcy)
             fs = tidebar.physics.spring2(tr.w, tr.h)
         } else {
-            fx = tidebar.physics.step2_zeta(fx, tcx, tcy, dt_c, cur_period * 0.70, 0.82)
-            fs = tidebar.physics.step2_zeta(fs, tr.w, tr.h, dt_c, cur_period * 0.70, 0.82)
+            // X-07 follow token (omega 22, zeta 0.82; Calm => zeta 1.0; speed scales omega).
+            fx = tidebar.physics.step2_zeta(fx, tcx, tcy, dt_c, sel_period, sel_zeta)
+            fs = tidebar.physics.step2_zeta(fs, tr.w, tr.h, dt_c, sel_period, sel_zeta)
         }
 
         // ---- overlay surfaces (hide the bar, show the switcher glass on surface 12) ----
@@ -540,6 +646,9 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, cur_period: f32)
     if commit && sel >= 0 && sel < filtered.len().to_i32() {
         let entry = filtered[sel.to_u64()]
         let _ = tidebar.bridge_sw.Native.activate(entry)
+    } else if cancel {
+        // X-07 / D-01: Esc cancel hands the foreground back to the pre-switcher window.
+        let _ = tidebar.bridge_sw.Native.restore_foreground()
     }
 }
 
@@ -1073,6 +1182,27 @@ priv fn notify_reload(mut sel: i32, mut scroll: i32) -> (Vec<tidebar.notify.Noti
 priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native } {
     let args = std.os.args()
 
+    // ---- A-03 / X-11: survival CLI runs BEFORE the single-instance mutex (tb_init) ----
+    // --restore / --quit must work even while another Tidebar owns the mutex.
+    let scli = tidebar.survival.parse_args(surv_args(args))
+    let scli_act = tidebar.survival.action_code(scli.action)
+    if scli_act == "restore" {
+        surv_restore_all()
+        return 0
+    }
+    if scli_act == "quit" {
+        let _ = tidebar.bridge_surv.Native.quit_running()
+        surv_restore_all()
+        return 0
+    }
+    if scli_act == "guard" {
+        let _ = tidebar.bridge_surv.Native.guard_run()
+        return 0
+    }
+    if scli_act == "invalid" {
+        return 2
+    }
+
     // ---- settings: load file first, then let CLI flags override (E-02) ----
     let reset_flag = arg_has(args, "--reset")
     if reset_flag { tidebar.bridge.Win.suppress_ghosts() }
@@ -1154,6 +1284,33 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     // the switcher adds bit 64 while open. Screenshot combos (4) stay with Windows for now.
     let _ = tidebar.bridge_keys.Native.install()
     let _ = tidebar.bridge_keys.Native.config(11)
+
+    // ---- A-03 / X-11: taskbar relation mode (coexist default) + trial countdown ----
+    // Never persisted: every normal launch starts in coexist. Replace mode is entered only
+    // via explicit --mode=replace or the confirmed Dock menu item; --trial runs coexist-only.
+    let surv_mock = env_flag("TIDEBAR_SURVIV_MOCK")
+    let task_mode: i32 = 0
+    let task_guard_pid: i32 = 0
+    let hb_ms: i32 = 0
+    let trial_active = false
+    let trial_ms: i64 = 0
+    let trial_limit_ms: i64 = 0
+    let trial_exit = false
+    if scli_act == "trial" {
+        trial_active = true
+        let env_ms = parse_i64_str(env_text("TIDEBAR_SURVIV_TRIAL_MS"))
+        if env_ms > 0 {
+            trial_limit_ms = env_ms
+        } else {
+            trial_limit_ms = tidebar.survival.trial_seconds(scli.trial_minutes) * 1000
+        }
+    } else if scli.mode == tidebar.survival.MODE_REPLACE {
+        let gp = surv_begin_hide(tidebar.survival.MODE_REPLACE, true, surv_mock)
+        if gp > 0 {
+            task_mode = 1
+            task_guard_pid = gp
+        }
+    }
     // C-08: in-memory clipboard history (PRD §7.8 memory-only default).
     let cl_hist = tidebar.clipboard.new_history()
     let cl_seq: i64 = tidebar.bridge_clip.Native.seq()
@@ -1197,6 +1354,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let applied_key: i32 = -1
     let menu_key: i64 = -1
     let menu_spct: i32 = -1
+    let menu_task_mode: i32 = -1
 
     // E-01 system-info telemetry: polled once a second while the capsule is visible.
     let sys_cpu_v: i32 = 0
@@ -1467,7 +1625,9 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         // and no drag is in progress.
                         if panel_id == 0 && !drag_active {
                             let swp = tidebar.palette.make(preset_id, dark, accent, strength)
-                            switcher_run(swp, reduced, cur_period)
+                            let sw_p = tidebar.switcher.follow_period(speed_mode, reduced)
+                            let sw_z = tidebar.switcher.follow_zeta(motion_mode, reduced)
+                            switcher_run(swp, reduced, sw_p, sw_z)
                             prev_on = false
                             ov_on = false
                             repaint = true
@@ -1484,6 +1644,24 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         cl_sel = 0
                         cl_scroll = 0
                         tidebar.bridge.Win.set_key_mode(1)
+                        repaint = true
+                    }
+                    tidebar.hotkeys.Intent.EmergencyRestore => {
+                        // X-11 / A-03: Ctrl+Alt+Shift+R always restores the taskbar and closes panels.
+                        if task_mode != 0 || task_guard_pid > 0 || surv_markers_present() {
+                            surv_restore_all()
+                            if task_guard_pid > 0 {
+                                let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+                                task_guard_pid = 0
+                            }
+                        }
+                        task_mode = 0
+                        panel_id = 0
+                        pan_vis = 0
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(0)
+                        if trial_active { trial_exit = true }
                         repaint = true
                     }
                     _ => {}
@@ -1970,6 +2148,39 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         // A-01: glass strength presets written straight to settings.json.
                         strength = if cmd == 260 { 0.35 } else if cmd == 261 { 0.48 } else if cmd == 262 { 0.64 } else if cmd == 263 { 0.80 } else { 0.92 }
                         persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                    } else if cmd == 300 {
+                        // A-03: coexist mode (default). Restores if currently hidden.
+                        if task_mode != 0 || task_guard_pid > 0 {
+                            surv_restore_all()
+                            if task_guard_pid > 0 {
+                                let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+                                task_guard_pid = 0
+                            }
+                            task_mode = 0
+                        }
+                        repaint = true
+                    } else if cmd == 301 {
+                        // A-03/X-11: hide the native taskbar only after confirmation, a verified
+                        // recovery.json, a detached guard and a flushed taskbar.txt snapshot.
+                        if tidebar.bridge_surv.Native.confirm_replace() != 0 && task_mode == 0 {
+                            let gp = surv_begin_hide(tidebar.survival.MODE_REPLACE, true, surv_mock)
+                            if gp > 0 {
+                                task_mode = 1
+                                task_guard_pid = gp
+                            }
+                        }
+                        repaint = true
+                    } else if cmd == 302 {
+                        // A-03: restore now (also clears stale markers from a crash).
+                        if task_mode != 0 || task_guard_pid > 0 || surv_markers_present() {
+                            surv_restore_all()
+                            if task_guard_pid > 0 {
+                                let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+                                task_guard_pid = 0
+                            }
+                        }
+                        task_mode = 0
+                        repaint = true
                     } else if cmd == 280 {
                         panel_id = 1
                         panel_w = tidebar.panel_start.W
@@ -2938,6 +3149,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         // Menu checkmarks mirror the live state (packed key is unit-tested for i64 bounds).
         let spct: i32 = (strength * 100.0 + 0.5).to_i32()
         let mk: i64 = tidebar.settings.menu_key(preset_id, dark_ov, material, tier, pos_flag, auto_hide, show_clock, use_24h, show_apps, show_desk, show_sys, radius_dip, gap_dip, motion_mode, speed_mode, accent_mode, accent_hex)
+        if task_mode != menu_task_mode {
+            menu_task_mode = task_mode
+            tidebar.bridge.Win.set_taskbar_mode(if task_mode == 1 { 1 } else { 0 })
+        }
         if mk != menu_key || spct != menu_spct || pal_dirty == 1 {
             menu_key = mk
             menu_spct = spct
@@ -3319,11 +3534,36 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         } else if panel_id == 4 {
             if tm.state == tidebar.timer.ST_RUNNING || pm.running { repaint = true }
         }
+        // ---- A-03 / X-11: heartbeat, Explorer-restart re-hide and trial deadline ----
+        if task_mode != 0 {
+            hb_ms += dt_ms
+            if hb_ms >= 500 {
+                hb_ms = 0
+                let _ = tidebar.bridge_surv.Native.heartbeat()
+            }
+            if tidebar.bridge_surv.Native.taskbar_created_pending() != 0 {
+                let _ = tidebar.bridge_surv.Native.taskbar_hide(if surv_mock { 1 } else { 0 })
+            }
+        }
+        if trial_active {
+            trial_ms += dt_ms.to_i64()
+            if trial_ms >= trial_limit_ms { trial_exit = true }
+        }
+        if trial_exit { break }
+
         let idle_ms: i32 = if animating || repaint || lift_moving { 16 } else if prev_on || ov_on || panel_id != 0 { 50 } else if auto_hide != 0 { if shown { 90 } else { 60 } } else if rnear { 120 } else { 250 }
         tidebar.bridge.Win.wait_event(idle_ms)
     }
 
     tidebar.bridge_keys.Native.uninstall()
+    // Restore on every exit path (WM_CLOSE, --quit, trial expiry, emergency chord).
+    if task_mode != 0 || task_guard_pid > 0 || trial_active || surv_markers_present() {
+        surv_restore_all()
+        if task_guard_pid > 0 {
+            let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+            task_guard_pid = 0
+        }
+    }
     tidebar.bridge.Win.close()
     0
 }

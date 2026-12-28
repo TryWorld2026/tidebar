@@ -1752,6 +1752,24 @@ int sw_remove(int i) {
     return static_cast<int>(g_sw.size());
 }
 
+// X-07 / D-01: remember the window that owned focus before the switcher opened. Esc cancel
+// calls sw_restore_foreground() to hand focus back (never on commit: commit activates the target).
+HWND g_sw_prev_fg = nullptr;
+
+void sw_record_foreground() {
+    HWND fg = GetForegroundWindow();
+    if (fg && IsWindow(fg) && fg != tbhost::hwnd()) g_sw_prev_fg = fg;
+}
+
+int sw_restore_foreground() {
+    HWND h = g_sw_prev_fg;
+    g_sw_prev_fg = nullptr;
+    if (!h || !IsWindow(h)) return 0;
+    bring_to_front(h);
+    ++g_epoch;
+    return 1;
+}
+
 } // namespace tbenum
 
 int tb_enum_middle_click(int index) {
