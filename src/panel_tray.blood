@@ -126,6 +126,73 @@ pub fn name_color(name: str) -> u32 {
     0xFFB49CFAu32
 }
 
+// ---------- B5: real icon layer + right-click routing (pure decisions) ----------
+
+// Host input event kind for WM_RBUTTONUP (main.blood: ev.kind == 7).
+pub const EV_RIGHT_CLICK: i32 = 7
+
+// right_action() results for a right-click on a hit() element id.
+pub const ACT_NONE: i32 = 0
+pub const ACT_CLOSE: i32 = 1
+pub const ACT_INVOKE_RIGHT: i32 = 2
+
+// Host cache index for display slot s (order[s]), or -1 when the slot is out of range or
+// the host index is negative.
+pub fn slot_cache_index(order: Vec<i32>, slot: i32) -> i32 {
+    if slot < 0 || slot.to_u64() >= order.len() { return -1 }
+    let idx = order[slot.to_u64()]
+    if idx < 0 { -1 } else { idx }
+}
+
+// 1 = draw the real host icon for display slot s, 0 = fall back to the monogram badge, -1 =
+// no cell at s. `hicon` is the non-zero HICON address reported by
+// tidebar.bridge_tray.Native.hicon() for that slot's host index (0 = no pixels).
+pub fn slot_icon_intent(order: Vec<i32>, kinds: Vec<i32>, slot: i32, hicon: i64) -> i32 {
+    if slot < 0 || slot.to_u64() >= order.len() { return -1 }
+    let idx = order[slot.to_u64()]
+    if idx < 0 { return 0 }
+    if hicon == 0 { return 0 }
+    if idx.to_u64() >= kinds.len() { return 0 }
+    if !tidebar.tray.kind_supports_icon(kinds[idx.to_u64()]) { return 0 }
+    1
+}
+
+// Real icon square drawn inside a cell: 30 DIP for the 60 DIP cell, 28 DIP for the dense
+// 56 DIP cell; the soft circular backing is 2 DIP larger so a 1 DIP halo shows around it.
+pub fn icon_draw_size(l: tidebar.tray.Layout) -> f32 {
+    if l.cell >= tidebar.tray.CELL { 30.0 } else { 28.0 }
+}
+
+pub fn icon_base_radius(l: tidebar.tray.Layout) -> f32 {
+    icon_draw_size(l) * 0.5 + 1.0
+}
+
+// Panel-local rect of the real icon square for slot s; zero rect for an out-of-grid slot.
+// Centred at y = 23 like the monogram badge, so it ends above the 40 DIP label row.
+pub fn cell_icon_rect(l: tidebar.tray.Layout, s: i32) -> tidebar.tray.Rect {
+    let c = tidebar.tray.cell_rect(l, s)
+    if c.w <= 0.0 || c.h <= 0.0 {
+        return tidebar.tray.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let sz = icon_draw_size(l)
+    tidebar.tray.Rect { x: c.x + (c.w - sz) * 0.5, y: c.y + 23.0 - sz * 0.5, w: sz, h: sz }
+}
+
+// Right-click routing for panel_id == 10: close button -> ACT_CLOSE, cell slot -> right
+// click the host icon (ACT_INVOKE_RIGHT), anything else (chrome / gap / outside) -> no-op.
+pub fn right_action(hit_id: i32) -> i32 {
+    if hit_id == ID_CLOSE { return ACT_CLOSE }
+    if hit_id >= 0 && hit_id < MAX_SLOTS { return ACT_INVOKE_RIGHT }
+    ACT_NONE
+}
+
+// Host cache index to pass to tidebar.bridge_tray.Native.invoke_right() for a right-click on
+// element id `hit_id`, or -1 when nothing should be sent. Display slots map through `order`.
+pub fn right_icon_index(order: Vec<i32>, hit_id: i32) -> i32 {
+    if right_action(hit_id) != ACT_INVOKE_RIGHT { return -1 }
+    slot_cache_index(order, hit_id)
+}
+
 // ---------- drawing ----------
 
 priv fn draw_cell(px: f32, py: f32, p: tidebar.palette.Palette, l: tidebar.tray.Layout,
@@ -196,6 +263,108 @@ pub fn draw(px: f32, py: f32, p: tidebar.palette.Palette, names: Vec<str>, kinds
         }
         // ---- footer: hint + overflow summary ----
         tidebar.draw.label("点击图标激活 · Esc 关闭", px + tidebar.tray.PAD + 2.0, py + FOOT_Y,
+                           W * 0.58, FOOT_H, 10.5, p.dim, 0, 0)
+        let ov = overflow_label(total)
+        if std.text.len(ov) > 0 {
+            tidebar.draw.label(ov, px + W * 0.58, py + FOOT_Y, W * 0.42 - tidebar.tray.PAD - 2.0,
+                               FOOT_H, 10.5, p.dim, 2, 0)
+        }
+    } else {
+        // ---- honest empty / unavailable state ----
+        let cx = px + W * 0.5
+        let gcol = if st == ST_EMPTY { p.accent } else { p.dim }
+        tidebar.draw.circle(cx, py + 140.0, 24.0, with_alpha(gcol, 30))
+        let glyph = if st == ST_EMPTY { "—" } else { "!" }
+        tidebar.draw.label(glyph, cx - 24.0, py + 116.0, 48.0, 48.0, 18.0, gcol, 1, 1)
+        tidebar.draw.label(empty_title(st), px + tidebar.tray.PAD, py + 178.0,
+                           W - tidebar.tray.PAD * 2.0, 28.0, 16.0, p.text, 1, 1)
+        tidebar.draw.label(empty_hint(st), px + tidebar.tray.PAD + 16.0, py + 210.0,
+                           W - tidebar.tray.PAD * 2.0 - 32.0, 36.0, 11.5, p.dim, 1, 0)
+        tidebar.draw.label("重新打开面板以刷新 · Esc 关闭", px + tidebar.tray.PAD + 2.0, py + FOOT_Y,
+                           W - tidebar.tray.PAD * 2.0 - 4.0, FOOT_H, 10.5, p.dim, 0, 0)
+    }
+}
+
+// ---------- B5: drawing with real host icons ----------
+
+priv fn draw_cell_icon(px: f32, py: f32, p: tidebar.palette.Palette, l: tidebar.tray.Layout,
+                       s: i32, idx: i32, name: str, kind: i32, real_icon: bool, is_sel: bool,
+                       is_hover: bool)
+    needs { tidebar.bridge_tray.Native, tidebar.bridge.Win, std.mem.Arena } {
+    let r = tidebar.tray.cell_rect(l, s)
+    let rx = px + r.x
+    let ry = py + r.y
+    if is_hover {
+        tidebar.draw.rr(rx, ry, r.w, r.h, l.radius, with_alpha(p.text, 22))
+        tidebar.draw.rrs(rx + 0.75, ry + 0.75, r.w - 1.5, r.h - 1.5, l.radius - 0.75, 1.2, p.accent)
+    } else if is_sel {
+        tidebar.draw.rr(rx, ry, r.w, r.h, l.radius, with_alpha(p.text, 16))
+        tidebar.draw.rrs(rx + 0.75, ry + 0.75, r.w - 1.5, r.h - 1.5, l.radius - 0.75, 1.0,
+                         with_alpha(p.accent, 150))
+    } else {
+        tidebar.draw.rr(rx, ry, r.w, r.h, l.radius, with_alpha(p.text, 12))
+    }
+
+    let col = if kind == tidebar.tray.KIND_SYSTEM { p.accent } else { name_color(name) }
+    let cx = rx + r.w * 0.5
+    let cy = ry + 23.0
+    if real_icon {
+        // Real screen-extracted icon over a soft circular backing (same tint as the badge).
+        tidebar.draw.circle(cx, cy, icon_base_radius(l), with_alpha(col, 40))
+        tidebar.bridge_tray.Native.icon(idx, cx, cy, icon_draw_size(l))
+    } else {
+        tidebar.draw.circle(cx, cy, 14.0, with_alpha(col, 48))
+        tidebar.draw.label(monogram(name), cx - 14.0, cy - 14.0, 28.0, 28.0, 13.0, col, 1, 1)
+    }
+
+    let lab = tidebar.tray.label(name, l)
+    tidebar.draw.label(lab, rx + 2.0, ry + 40.0, r.w - 4.0, 15.0, 9.5,
+                       if is_hover { p.text } else { p.dim }, 1, 0)
+}
+
+// Same panel as draw(), but each cell whose host cache index has a real HICON
+// (tb_tray_hicon -> tb_tray_icon) paints the extracted icon pixels over a soft circular
+// backing; cells without pixels keep the monogram badge. Kept as a separate entry point so
+// the legacy draw() keeps its narrow needs (no tidebar.bridge_tray.Native) for callers that
+// do not provide it. Callers of draw2() must need tidebar.bridge_tray.Native.
+pub fn draw2(px: f32, py: f32, p: tidebar.palette.Palette, names: Vec<str>, kinds: Vec<i32>,
+             order: Vec<i32>, sel: i32, hover: i32, avail: bool)
+    needs { tidebar.bridge_tray.Native, tidebar.bridge.Win, std.mem.Arena } {
+    let l = grid_layout()
+    let total = order.len().to_i32()
+    let st = panel_state(avail, total)
+
+    // ---- header: title + count + close x ----
+    tidebar.draw.label("系统托盘", px + tidebar.tray.PAD + 2.0, py + tidebar.tray.PAD, 140.0,
+                       tidebar.tray.HEADER_H, 16.0, p.text, 0, 1)
+    if st == ST_LIST {
+        tidebar.draw.label(count_label(total), px + 150.0, py + tidebar.tray.PAD,
+                           CLOSE_X - 150.0 - 8.0, tidebar.tray.HEADER_H, 11.0, p.dim, 2, 0)
+    }
+    let close_hover = hover == ID_CLOSE
+    tidebar.draw.rr(px + CLOSE_X, py + CLOSE_Y, CLOSE_SIZE, CLOSE_SIZE, 10.0,
+                    with_alpha(p.text, if close_hover { 34 } else { 16 }))
+    tidebar.draw.label("×", px + CLOSE_X, py + CLOSE_Y, CLOSE_SIZE, CLOSE_SIZE, 15.0,
+                       if close_hover { p.text } else { p.dim }, 1, 1)
+
+    if st == ST_LIST {
+        // ---- icon grid (up to 16 slots, display order) ----
+        let vis = visible_slots(total)
+        let s_sel = tidebar.tray.clamp_sel(sel, vis)
+        let s: i32 = 0
+        while s < vis {
+            let idx = order[s.to_u64()]
+            if idx >= 0 && idx.to_u64() < names.len() {
+                let nm = names[idx.to_u64()].clone()
+                let kd: i32 = if idx.to_u64() < kinds.len() { kinds[idx.to_u64()] } else { tidebar.tray.KIND_UNKNOWN }
+                let hicon = tidebar.bridge_tray.Native.hicon(idx)
+                let real_icon = slot_icon_intent(order, kinds, s, hicon) == 1
+                draw_cell_icon(px, py, p, l, s, idx, nm, kd, real_icon, s == s_sel, hover == s)
+            }
+            s += 1
+        }
+        // ---- footer: hint + overflow summary ----
+        tidebar.draw.label("点击图标激活 · 右键菜单 · Esc 关闭", px + tidebar.tray.PAD + 2.0, py + FOOT_Y,
                            W * 0.58, FOOT_H, 10.5, p.dim, 0, 0)
         let ov = overflow_label(total)
         if std.text.len(ov) > 0 {
@@ -342,4 +511,134 @@ test "panel_tray navigation stays inside the visible slots" {
     assert tidebar.tray.move_sel(l, 4, 1, 0, 5) == 4
     // horizontal moves wrap inside the current row: 3 -> 0 on a 4-column row 0
     assert tidebar.tray.move_sel(l, 3, 1, 0, 5) == 0
+}
+
+test "panel_tray slot cache mapping drives real icon calls" {
+    // display slot -> host cache index, as draw2 passes to Native.hicon / Native.icon
+    let order = Vec.new<i32>()
+    order.push(1)
+    order.push(0)
+    order.push(-1)
+    assert slot_cache_index(order, 0) == 1
+    assert slot_cache_index(order, 1) == 0
+    assert slot_cache_index(order, 2) == -1
+    assert slot_cache_index(order, 3) == -1
+    assert slot_cache_index(order, -1) == -1
+    let kinds = Vec.new<i32>()
+    kinds.push(tidebar.tray.KIND_SYSTEM)
+    kinds.push(tidebar.tray.KIND_OVERFLOW)
+    // real icon only when the slot maps to a known kind with a non-zero HICON address
+    assert slot_icon_intent(order, kinds, 0, 12345) == 1
+    assert slot_icon_intent(order, kinds, 1, 99) == 1
+    assert slot_icon_intent(order, kinds, 0, 0) == 0
+    assert slot_icon_intent(order, kinds, 1, 0) == 0
+    assert slot_icon_intent(order, kinds, 2, 99) == 0
+    assert slot_icon_intent(order, kinds, 9, 99) == -1
+    assert slot_icon_intent(order, kinds, -2, 99) == -1
+    // empty order / empty kinds never request an icon
+    let none = Vec.new<i32>()
+    assert slot_icon_intent(none, none, 0, 99) == -1
+    assert slot_icon_intent(order, none, 0, 99) == 0
+}
+
+test "panel_tray icon intent respects kind eligibility" {
+    let order = Vec.new<i32>()
+    order.push(0)
+    let kinds = Vec.new<i32>()
+    kinds.push(tidebar.tray.KIND_OVERFLOW)
+    kinds.push(tidebar.tray.KIND_SYSTEM)
+    kinds.push(tidebar.tray.KIND_PINNED)
+    assert slot_icon_intent(order, kinds, 0, 7) == 1
+    // unknown / out-of-range kinds always fall back to the monogram badge
+    let odd = Vec.new<i32>()
+    odd.push(tidebar.tray.KIND_UNKNOWN)
+    assert slot_icon_intent(order, odd, 0, 7) == 0
+    let weird = Vec.new<i32>()
+    weird.push(42)
+    assert slot_icon_intent(order, weird, 0, 7) == 0
+    assert tidebar.tray.kind_supports_icon(tidebar.tray.KIND_PINNED)
+    assert !tidebar.tray.kind_supports_icon(tidebar.tray.KIND_UNKNOWN)
+}
+
+test "panel_tray icon geometry stays inside the cell and above the label" {
+    let l = grid_layout()
+    assert icon_draw_size(l) == 30.0
+    assert icon_base_radius(l) == 16.0
+    let ld = tidebar.tray.layout_for(17)
+    assert icon_draw_size(ld) == 28.0
+    assert icon_base_radius(ld) == 15.0
+    // 60 DIP grid: every slot's icon square is centred in the cell, above the 40 DIP label row
+    let s: i32 = 0
+    while s < MAX_SLOTS {
+        let c = tidebar.tray.cell_rect(l, s)
+        let ir = cell_icon_rect(l, s)
+        assert ir.w == 30.0 && ir.h == 30.0
+        assert ir.x >= c.x - 0.001 && ir.x + ir.w <= c.x + c.w + 0.001
+        assert ir.y >= c.y - 0.001 && ir.y + ir.h <= c.y + 40.0
+        let cy = c.y + 23.0
+        assert cy - icon_base_radius(l) >= c.y - 0.001
+        assert cy + icon_base_radius(l) <= c.y + 40.0
+        s += 1
+    }
+    // dense 56 DIP grid keeps the same badge centre and label clearance
+    let dc = tidebar.tray.cell_rect(ld, 0)
+    let dr = cell_icon_rect(ld, 0)
+    assert dr.w == 28.0 && dr.h == 28.0
+    assert dr.x >= dc.x - 0.001 && dr.x + dr.w <= dc.x + dc.w + 0.001
+    assert dr.y >= dc.y - 0.001 && dr.y + dr.h <= dc.y + 40.0
+    let bad = cell_icon_rect(l, 99)
+    assert bad.w == 0.0 && bad.h == 0.0
+}
+
+test "panel_tray right-click encoding maps hit ids to host indices" {
+    assert EV_RIGHT_CLICK == 7
+    assert right_action(ID_CLOSE) == ACT_CLOSE
+    assert right_action(-1) == ACT_NONE
+    assert right_action(999) == ACT_NONE
+    assert right_action(MAX_SLOTS) == ACT_NONE
+    let s: i32 = 0
+    while s < MAX_SLOTS {
+        assert right_action(s) == ACT_INVOKE_RIGHT
+        s += 1
+    }
+    let order = Vec.new<i32>()
+    order.push(9)
+    order.push(2)
+    order.push(7)
+    assert right_icon_index(order, 0) == 9
+    assert right_icon_index(order, 2) == 7
+    assert right_icon_index(order, 3) == -1 // beyond the display order list
+    assert right_icon_index(order, ID_CLOSE) == -1
+    assert right_icon_index(order, -1) == -1
+    assert right_icon_index(order, 20) == -1
+    let bad = Vec.new<i32>()
+    bad.push(-4)
+    assert right_icon_index(bad, 0) == -1
+}
+
+test "panel_tray right-click routing skips gaps and chrome" {
+    let total = 16
+    let l = grid_layout()
+    let c0 = tidebar.tray.cell_rect(l, 0)
+    let h_gap = hit(total, c0.x + c0.w + 4.0, c0.y + 10.0)
+    assert h_gap == -1
+    assert right_action(h_gap) == ACT_NONE
+    let h_foot = hit(total, W * 0.5, FOOT_Y + 8.0)
+    assert right_action(h_foot) == ACT_NONE
+    let h_head = hit(total, tidebar.tray.PAD + 4.0, tidebar.tray.PAD + 8.0)
+    assert right_action(h_head) == ACT_NONE
+    let h_close = hit(total, CLOSE_X + 4.0, CLOSE_Y + 4.0)
+    assert right_action(h_close) == ACT_CLOSE
+    assert right_icon_index(Vec.new<i32>(), h_close) == -1
+    // a cell hit maps display slot -> host index through the kind-grouped display order
+    let h_cell = hit(total, c0.x + 10.0, c0.y + 10.0)
+    assert right_action(h_cell) == ACT_INVOKE_RIGHT
+    assert right_icon_index(Vec.new<i32>(), h_cell) == -1
+    let kinds = Vec.new<i32>()
+    kinds.push(tidebar.tray.KIND_SYSTEM)   // host 0, drawn first (system rank 1)
+    kinds.push(tidebar.tray.KIND_OVERFLOW) // host 1, drawn second (overflow rank 2)
+    let ord = tidebar.tray.group_order(kinds)
+    assert ord[0] == 0 && ord[1] == 1
+    assert right_icon_index(ord, 0) == 0
+    assert right_icon_index(ord, 1) == 1
 }

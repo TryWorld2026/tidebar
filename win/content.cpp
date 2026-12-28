@@ -420,3 +420,65 @@ __declspec(dllexport) void tb_draw_text(uint64_t ptr_addr, uint64_t byte_len, fl
 }
 
 } // extern "C"
+
+// ---------- B5: real tray icons (screen-extracted HICONs from win/tray_host.cpp) ----------
+// Appended for the tray panel: one D2D bitmap per host cache slot, rebuilt whenever the
+// HICON address or the tray host's icon generation changes (refresh() destroys and rebuilds
+// every HICON, so addresses can be reused).
+extern "C" int64_t tb_tray_hicon(int32_t index);
+extern "C" int32_t tb_tray_icon_gen(void);
+
+namespace {
+
+constexpr int TB_MAX_TRAY_ICONS = 64;
+ID2D1Bitmap1* g_trayIconBitmap[TB_MAX_TRAY_ICONS]{};
+HICON g_trayIconHandle[TB_MAX_TRAY_ICONS]{};
+ID2D1DeviceContext* g_trayIconDc = nullptr;
+int32_t g_trayIconGen = -1;
+
+void reset_tray_icons() {
+    for (int i = 0; i < TB_MAX_TRAY_ICONS; ++i) {
+        if (g_trayIconBitmap[i]) { g_trayIconBitmap[i]->Release(); g_trayIconBitmap[i] = nullptr; }
+        g_trayIconHandle[i] = nullptr;
+    }
+    g_trayIconDc = nullptr;
+}
+
+} // namespace
+
+namespace tbcontent {
+
+// Draw the real tray icon `index` (HICON address from tb_tray_hicon) centred at (cx, cy),
+// `size` DIPs square. Returns 1 when a bitmap was drawn, 0 when the host has no icon / the
+// index is out of range / the point is off-surface (the caller keeps its monogram badge).
+int32_t draw_tray_icon(int32_t index, float cx, float cy, float size) {
+    if (index < 0 || index >= TB_MAX_TRAY_ICONS || size <= 0.0f) return 0;
+    SurfaceMap m(cx, cy);
+    if (!m.dc) return 0;
+    const int32_t gen = tb_tray_icon_gen();
+    if (gen != g_trayIconGen || m.dc != g_trayIconDc) {
+        reset_tray_icons();
+        g_trayIconGen = gen;
+        g_trayIconDc = m.dc;
+    }
+    HICON hicon = reinterpret_cast<HICON>(static_cast<INT_PTR>(tb_tray_hicon(index)));
+    if (!hicon) return 0;
+    ID2D1Bitmap1* bmp = g_trayIconBitmap[index];
+    if (!bmp || g_trayIconHandle[index] != hicon) {
+        if (g_trayIconBitmap[index]) { g_trayIconBitmap[index]->Release(); g_trayIconBitmap[index] = nullptr; }
+        g_trayIconHandle[index] = nullptr;
+        bmp = create_icon_bitmap(m.dc, hicon);
+        if (bmp) { g_trayIconBitmap[index] = bmp; g_trayIconHandle[index] = hicon; }
+    }
+    if (!bmp) return 0;
+    const float px = m.x(cx), py = m.y(cy), half = size * m.s * 0.5f;
+    auto dst = D2D1::RectF(px - half, py - half, px + half, py + half);
+    m.dc->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+    return 1;
+}
+
+} // namespace tbcontent
+
+extern "C" __declspec(dllexport) void tb_tray_icon(int32_t index, float cx, float cy, float size) {
+    tbcontent::draw_tray_icon(index, cx, cy, size);
+}
