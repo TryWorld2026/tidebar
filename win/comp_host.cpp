@@ -2075,6 +2075,15 @@ __declspec(dllexport) void tb_set_key_mode(int32_t on) {
     }
 }
 
+// Absolute path of the running executable (UTF-8), used for autostart registration.
+__declspec(dllexport) int32_t tb_exe_path(uint8_t* out, size_t cap) {
+    wchar_t wbuf[1024];
+    DWORD n = GetModuleFileNameW(nullptr, wbuf, 1024);
+    if (n == 0 || n >= 1024 || !out || cap == 0) return -1;
+    int m = WideCharToMultiByte(CP_UTF8, 0, wbuf, static_cast<int>(n), reinterpret_cast<char*>(out), static_cast<int>(cap), nullptr, nullptr);
+    return m > 0 ? m : -1;
+}
+
 // Primary monitor work area in logical DIPs (panels clamp their height to fit above the bar).
 __declspec(dllexport) float tb_work_w() {
     MONITORINFO mi{};
