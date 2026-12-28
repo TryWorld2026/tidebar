@@ -13,6 +13,8 @@
 #include "native.h"
 
 #include <tlhelp32.h>
+#include <shellapi.h>
+#include <ctime>
 #include <string>
 
 namespace {
@@ -199,6 +201,153 @@ LONG reg_set_dw(HKEY key, const wchar_t* name, DWORD value) {
 
 bool reg_ok(LONG rc) { return rc == ERROR_SUCCESS; }
 
+
+// ---- Survival state directory, atomic writes, mock logging (X-11 / A-03) ----
+// State dir: TIDEBAR_SURVIV_DIR override (tests) or %LOCALAPPDATA%\Tidebar.
+std::wstring env_wide(const wchar_t* name) {
+    wchar_t buf[1024];
+    DWORD n = GetEnvironmentVariableW(name, buf, 1024);
+    if (n == 0 || n >= 1024) return std::wstring();
+    return std::wstring(buf, n);
+}
+
+bool surv_mock() {
+    std::wstring v = env_wide(L"TIDEBAR_SURVIV_MOCK");
+    return !v.empty() && v != L"0";
+}
+
+std::wstring surv_dir() {
+    std::wstring d = env_wide(L"TIDEBAR_SURVIV_DIR");
+    if (d.empty()) {
+        std::wstring base = env_wide(L"LOCALAPPDATA");
+        if (base.empty()) base = L".";
+        d = base + L"\\Tidebar";
+    }
+    while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    return d;
+}
+
+std::wstring surv_path(const wchar_t* name) {
+    return surv_dir() + L"\\" + name;
+}
+
+void ensure_dir_tree(const std::wstring& d) {
+    if (d.empty()) return;
+    std::wstring cur;
+    for (size_t i = 0; i < d.size(); ++i) {
+        cur.push_back(d[i]);
+        if (d[i] == L'\\' && cur.size() > 3) CreateDirectoryW(cur.c_str(), nullptr);
+    }
+    CreateDirectoryW(d.c_str(), nullptr);
+}
+
+std::string read_all_utf8(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::string();
+    std::string out;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        out.append(buf, got);
+        if (out.size() > 65536) break;
+    }
+    CloseHandle(h);
+    return out;
+}
+
+// Temp file + flush + replace + size readback: callers treat 1 as "safe to hide".
+bool write_atomic_utf8(const std::wstring& path, const std::string& data) {
+    ensure_dir_tree(surv_dir());
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    if (ok && written != data.size()) ok = FALSE;
+    if (ok) ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    return fad.nFileSizeLow == data.size();
+}
+
+void surv_log(const char* line) {
+    ensure_dir_tree(surv_dir());
+    std::wstring p = surv_path(L"mock.log");
+    HANDLE h = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    std::string rec = std::string(line) + "\n";
+    WriteFile(h, rec.data(), static_cast<DWORD>(rec.size()), &written, nullptr);
+    CloseHandle(h);
+}
+
+HWND shell_tray_main() { return FindWindowW(L"Shell_TrayWnd", nullptr); }
+
+void shell_trays_show(int cmd) {
+    HWND t = shell_tray_main();
+    if (t) ShowWindow(t, cmd);
+    HWND s = nullptr;
+    while ((s = FindWindowExW(nullptr, s, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        ShowWindow(s, cmd);
+    }
+}
+
+unsigned long long ft_to_ms(const FILETIME& ft) {
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return static_cast<unsigned long long>(u.QuadPart / 10000ULL);
+}
+
+unsigned long long now_ms_utc() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return ft_to_ms(ft);
+}
+
+int json_int_field(const std::string& s, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t at = s.find(needle);
+    if (at == std::string::npos) return 0;
+    at = s.find(':', at + needle.size());
+    if (at == std::string::npos) return 0;
+    ++at;
+    while (at < s.size() && (s[at] == ' ' || s[at] == '\t')) ++at;
+    int v = 0;
+    bool any = false;
+    while (at < s.size() && s[at] >= '0' && s[at] <= '9') {
+        v = v * 10 + (s[at] - '0');
+        any = true;
+        ++at;
+        if (v > 2000000000) return 0;
+    }
+    return any ? v : 0;
+}
+
+bool pid_is_alive(int32_t pid) {
+    if (pid <= 0) return false;
+    if (static_cast<DWORD>(pid) == GetCurrentProcessId()) return true;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    if (alive) alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return alive;
+}
+
+void delete_state_file(const wchar_t* name) {
+    DeleteFileW(surv_path(name).c_str());
+}
 } // namespace
 
 extern "C" {
@@ -423,6 +572,213 @@ __declspec(dllexport) int32_t tb_surv_restart_explorer(int32_t confirmed) {
             if (spawn_detached(full, quote_arg(full))) return 1;
         }
         return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+
+// ---- A-03 / X-11 survival loop wiring (plain C ABI) ----
+
+// Current process id (recovery record owner).
+__declspec(dllexport) int32_t tb_surv_self_pid() {
+    return static_cast<int32_t>(GetCurrentProcessId());
+}
+
+// 1 when pid is alive (STILL_ACTIVE and not signaled).
+__declspec(dllexport) int32_t tb_surv_pid_alive(int32_t pid) {
+    try {
+        return pid_is_alive(pid) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Writes recovery.json atomically (UTF-8 JSON bytes) and verifies the on-disk size.
+// The caller MUST get 1 back before touching Shell_TrayWnd.
+__declspec(dllexport) int32_t tb_surv_write_recovery(const uint8_t* data, size_t len) {
+    try {
+        if (!data || len == 0 || len > 65536) return 0;
+        std::string s(reinterpret_cast<const char*>(data), len);
+        return write_atomic_utf8(surv_path(L"recovery.json"), s) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Reads recovery.json into out (UTF-8); returns bytes written, 0 when absent.
+__declspec(dllexport) int32_t tb_surv_read_recovery(uint8_t* out, size_t cap) {
+    try {
+        if (!out || cap == 0) return 0;
+        std::string s = read_all_utf8(surv_path(L"recovery.json"));
+        if (s.empty()) return 0;
+        size_t n = s.size() < cap ? s.size() : cap;
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(s[i]);
+        return static_cast<int32_t>(n);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Removes recovery.json + heartbeat.txt markers (taskbar.txt is removed by taskbar_restore).
+__declspec(dllexport) int32_t tb_surv_remove_recovery() {
+    try {
+        delete_state_file(L"recovery.json");
+        delete_state_file(L"recovery.json.tmp");
+        delete_state_file(L"heartbeat.txt");
+        return (GetFileAttributesW(surv_path(L"recovery.json").c_str()) == INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Hides the native taskbar ONLY after recovery.json exists and taskbar.txt was flushed+verified.
+// mock != 0 (or TIDEBAR_SURVIV_MOCK=1) never calls ShowWindow on Shell_TrayWnd; it records the
+// same state files and appends "hide(mock)" to mock.log instead.
+__declspec(dllexport) int32_t tb_surv_taskbar_hide(int32_t mock) {
+    try {
+        const bool mk = mock != 0 || surv_mock();
+        // Iron law: the recovery record must already be on disk before anything is hidden.
+        if (read_all_utf8(surv_path(L"recovery.json")).empty()) return 0;
+        HWND t = shell_tray_main();
+        const bool visible = t && IsWindowVisible(t);
+        DWORD abm = 0;
+        if (t) {
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            abd.hWnd = t;
+            abm = static_cast<DWORD>(SHAppBarMessage(ABM_GETSTATE, &abd));
+        }
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const long long ts = static_cast<long long>(time(nullptr));
+        std::string txt = "hidden=1\nmode=";
+        txt += mk ? "mock" : "real";
+        txt += "\npid=" + std::to_string(GetCurrentProcessId());
+        txt += "\ntray_visible=" + std::to_string(visible ? 1 : 0);
+        txt += "\nabm_state=" + std::to_string(abm);
+        txt += "\nwork=" + std::to_string(work.left) + "," + std::to_string(work.top) + "," +
+               std::to_string(work.right) + "," + std::to_string(work.bottom);
+        txt += "\nts=" + std::to_string(ts) + "\n";
+        if (!write_atomic_utf8(surv_path(L"taskbar.txt"), txt)) return 0;
+        if (mk) {
+            surv_log("hide(mock)");
+            return 1;
+        }
+        if (!t) return 0;
+        shell_trays_show(SW_HIDE);
+        if (IsWindowVisible(t)) return 0;
+        surv_log("hide(real)");
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Restores Shell_TrayWnd (all monitors), deletes the taskbar.txt marker and logs in mock mode.
+__declspec(dllexport) int32_t tb_surv_taskbar_restore() {
+    try {
+        if (surv_mock()) {
+            surv_log("restore(mock)");
+        } else {
+            HWND t = shell_tray_main();
+            if (t) {
+                shell_trays_show(SW_SHOW);
+                if (!IsWindowVisible(t)) ShowWindow(t, SW_SHOWNOACTIVATE);
+            }
+            surv_log("restore(real)");
+        }
+        delete_state_file(L"taskbar.txt");
+        delete_state_file(L"taskbar.txt.tmp");
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Heartbeat for the --guard watchdog (touches heartbeat.txt; guard checks its mtime).
+__declspec(dllexport) int32_t tb_surv_heartbeat() {
+    try {
+        ensure_dir_tree(surv_dir());
+        std::wstring p = surv_path(L"heartbeat.txt");
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        DWORD written = 0;
+        const ULONGLONG tick = GetTickCount64();
+        std::string s = std::to_string(tick);
+        WriteFile(h, s.data(), static_cast<DWORD>(s.size()), &written, nullptr);
+        CloseHandle(h);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Posts WM_CLOSE to a running Tidebar main window (--quit). Returns 1 when found.
+__declspec(dllexport) int32_t tb_surv_quit_running() {
+    try {
+        HWND h = FindWindowW(L"TidebarGlassWnd", nullptr);
+        if (!h || !IsWindow(h)) return 0;
+        PostMessageW(h, WM_CLOSE, 0, 0);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Confirmation gate for entering replace mode from the Dock menu (default button = No).
+__declspec(dllexport) int32_t tb_surv_confirm_replace() {
+    try {
+        int r = MessageBoxW(nullptr,
+                            L"隐藏系统任务栏后，Tidebar 将接管任务栏区域。\n\n"
+                            L"恢复方式：Ctrl+Alt+Shift+R、菜单「立即恢复系统任务栏」、--restore 或正常退出。\n\n"
+                            L"确定要隐藏系统任务栏吗？",
+                            L"Tidebar · 任务栏替代（安全确认）",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+        return r == IDYES ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Detached watchdog (`tidebar.exe --guard`, no UI): exits when recovery.json disappears
+// (normal restore/quit), or restores the taskbar + clears markers when the owner pid dies
+// or its heartbeat goes stale (> ~4 s). Mock env never touches the real taskbar.
+__declspec(dllexport) int32_t tb_surv_guard_run() {
+    try {
+        const ULONGLONG started = GetTickCount64();
+        for (;;) {
+            Sleep(150);
+            std::string rec = read_all_utf8(surv_path(L"recovery.json"));
+            if (rec.empty()) return 0;
+            const int pid = json_int_field(rec, "pid");
+            if (pid <= 0) return 0;
+            bool stale = !pid_is_alive(pid);
+            if (!stale) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                std::wstring hb = surv_path(L"heartbeat.txt");
+                if (GetFileAttributesExW(hb.c_str(), GetFileExInfoStandard, &fad)) {
+                    const unsigned long long age = now_ms_utc() - ft_to_ms(fad.ftLastWriteTime);
+                    if (age > 4000ULL) stale = true;
+                } else if (GetTickCount64() - started > 6000ULL) {
+                    stale = true;
+                }
+            }
+            if (stale) {
+                if (!surv_mock()) {
+                    shell_trays_show(SW_SHOW);
+                    surv_log("restore(guard-real)");
+                } else {
+                    surv_log("restore(guard-mock)");
+                }
+                delete_state_file(L"taskbar.txt");
+                delete_state_file(L"recovery.json");
+                delete_state_file(L"heartbeat.txt");
+                return 1;
+            }
+            if (GetTickCount64() - started > 86400000ULL) return 0;
+        }
     } catch (...) {
         return 0;
     }

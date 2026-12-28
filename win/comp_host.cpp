@@ -242,6 +242,9 @@ bool g_bar_visible = true;
 // 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow),
 // 21 glass strength percent, 22 E-01 system-info island toggle.
 int g_menu_state[23] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0, 64, 1};
+// A-03/X-11: taskbar relation mode shown as a checkmark in the 安全与任务栏 submenu
+// (0 coexist default, 1 replace/hidden). Never persisted: every launch starts in coexist.
+int g_task_mode = 0;
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1589,6 +1592,13 @@ __declspec(dllexport) int32_t tb_sw_close(int32_t i) {
     return r;
 }
 __declspec(dllexport) int32_t tb_sw_remove(int32_t i) { return tbenum::sw_remove(i); }
+// X-07 / D-01: foreground HWND bookkeeping for Esc-cancel focus restore.
+__declspec(dllexport) void tb_sw_record_foreground() { tbenum::sw_record_foreground(); }
+__declspec(dllexport) int32_t tb_sw_restore_foreground() {
+    int r = tbenum::sw_restore_foreground();
+    g_dirty_flag = true;
+    return r;
+}
 
 // Registers / updates / releases one DWM live thumbnail for switcher card `slot` (0..15).
 __declspec(dllexport) int32_t tb_sw_thumb(int32_t slot, uint64_t hwnd_addr, float x, float y, float w, float h) {
@@ -2039,6 +2049,11 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[22] = show_sys;
 }
 
+// A-03/X-11: checkmark state for the 安全与任务栏 submenu (0 coexist, 1 replace).
+__declspec(dllexport) void tb_set_taskbar_mode(int32_t mode) {
+    g_task_mode = mode == 1 ? 1 : 0;
+}
+
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
 // Returns the chosen command id (0 when dismissed). See bridge.blood / main.blood for ids.
 __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
@@ -2134,6 +2149,13 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpn, MF_STRING, 290, L"系统托盘");
         AppendMenuW(mpn, MF_STRING, 291, L"通知中心");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
+        // A-03/X-11: safety & taskbar replacement submenu (cmd 300..302). Default coexist;
+        // hiding requires an explicit in-app confirmation and writes recovery.json first.
+        HMENU mtb = CreatePopupMenu();
+        AppendMenuW(mtb, MF_STRING | (g_task_mode == 0 ? MF_CHECKED : MF_UNCHECKED), 300, L"共存模式（默认·推荐）");
+        AppendMenuW(mtb, MF_STRING | (g_task_mode == 1 ? MF_CHECKED : MF_UNCHECKED), 301, L"隐藏系统任务栏（需确认）");
+        AppendMenuW(mtb, MF_STRING, 302, L"立即恢复系统任务栏");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mtb), L"安全与任务栏");
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
         AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());

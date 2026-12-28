@@ -104,6 +104,9 @@ HICON sw_icon(int i);
 int sw_activate(int i);
 int sw_close(int i);
 int sw_remove(int i);
+// X-07 / D-01: record the pre-switcher foreground HWND and restore it on Esc cancel.
+void sw_record_foreground();
+int sw_restore_foreground();
 // F-04 accent sources: DWM colorization colour, screen eyedropper, hex input dialog.
 int win_accent_color();
 int pick_screen_color();
