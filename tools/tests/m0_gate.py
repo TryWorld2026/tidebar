@@ -22,6 +22,8 @@
 1i. Runs tools/verify-palette.py (F-04 wallpaper palette: five 壁纸主色 swatches ordered by
    population and matching an independent Python port, pick persists accent=5 + raw hex, badge hue
    follows vivid(swatch), restart + preset + hot-reload switching).
+1j. Runs tools/verify-strength.py (A-01 glass strength presets: dock 玻璃强度 submenu with five
+   levels, radio check sync, visible tint opacity change, persistence, hot reload, CLI override).
 2. Runs tools/check-license.py.
 3. PE import-directory check on dist/tidebar.exe: zero VCRUNTIME140*/MSVCP140*/MSVCR* DLL imports.
 4. Per-user single-instance mutex: second instance exits non-zero quickly, first stays alive;
@@ -310,6 +312,19 @@ def main() -> int:
     (VERIFY_DIR / "verify-palette.log").write_text(pal_log, encoding="utf-8")
     record_run("tools/verify-palette.py", pal_rc, "M0", "docs/verify/m0/verify-palette.log")
     record("verify_palette_regression", pal_rc == 0, f"exit={pal_rc}")
+
+    # 1j. verify-strength.py
+    str_rc, str_log = 1, ""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(ROOT_STR, "tools", "verify-strength.py")],
+                           cwd=ROOT_STR, capture_output=True, text=True, timeout=300)
+        str_rc = p.returncode
+        str_log = (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:
+        str_log = repr(exc)
+    (VERIFY_DIR / "verify-strength.log").write_text(str_log, encoding="utf-8")
+    record_run("tools/verify-strength.py", str_rc, "M0", "docs/verify/m0/verify-strength.log")
+    record("verify_strength_regression", str_rc == 0, f"exit={str_rc}")
 
     # 2. License check
     try:

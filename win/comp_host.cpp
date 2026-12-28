@@ -181,7 +181,7 @@ bool g_bar_visible = true;
 // 0 preset, 1 dark, 2 material, 3 tier, 4 pos, 5 autohide, 6 clock, 7 h24, 8 apps,
 // 9 show_desk, 10 radius override DIP (0 = automatic), 11 extra icon gap DIP (F-05),
 // 12 motion feel (0 springy, 1 calm), 13 speed tier (0 fast, 1 normal, 2 slow).
-int g_menu_state[21] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0};
+int g_menu_state[22] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0, 0, 0, 0, 0, 64};
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -1760,7 +1760,8 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
                                              int32_t pos, int32_t autohide, int32_t show_clock, int32_t h24,
                                              int32_t show_apps, int32_t show_desk, int32_t radius, int32_t gap,
                                              int32_t motion, int32_t speed, int32_t accent, int32_t accent_hex,
-                                             int32_t pal0, int32_t pal1, int32_t pal2, int32_t pal3, int32_t pal4) {
+                                             int32_t pal0, int32_t pal1, int32_t pal2, int32_t pal3, int32_t pal4,
+                                             int32_t strength_pct) {
     g_menu_state[0] = preset;
     g_menu_state[1] = dark;
     g_menu_state[2] = material;
@@ -1782,6 +1783,7 @@ __declspec(dllexport) void tb_set_menu_state(int32_t preset, int32_t dark, int32
     g_menu_state[18] = pal2;
     g_menu_state[19] = pal3;
     g_menu_state[20] = pal4;
+    g_menu_state[21] = strength_pct;
 }
 
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
@@ -1877,6 +1879,16 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 14 ? MF_CHECKED : MF_UNCHECKED), 172, L"中圆角 14");
         AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 20 ? MF_CHECKED : MF_UNCHECKED), 173, L"大圆角 20");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mr), L"圆角");
+        // A-01: glass strength (tint opacity) presets, 35..92 %.
+        HMENU msr = CreatePopupMenu();
+        int spct = g_menu_state[21];
+        auto schk = [spct](int v) { return spct == v ? MF_CHECKED : MF_UNCHECKED; };
+        AppendMenuW(msr, MF_STRING | schk(35), 260, L"轻薄 35%");
+        AppendMenuW(msr, MF_STRING | schk(48), 261, L"清透 48%");
+        AppendMenuW(msr, MF_STRING | schk(64), 262, L"标准 64%");
+        AppendMenuW(msr, MF_STRING | schk(80), 263, L"醇厚 80%");
+        AppendMenuW(msr, MF_STRING | schk(92), 264, L"浓墨 92%");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msr), L"玻璃强度");
         HMENU mg = CreatePopupMenu();
         AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 0 ? MF_CHECKED : MF_UNCHECKED), 175, L"紧凑 0");
         AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 4 ? MF_CHECKED : MF_UNCHECKED), 176, L"标准 4");

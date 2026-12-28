@@ -344,6 +344,7 @@ def measure_app_band_rb(g_hwnd, out_png=None):
 def start_tidebar(root, extra_args):
     env = dict(os.environ)
     env["TIDEBAR_NO_IMPORT"] = "1"
+    env["TIDEBAR_TEST_CLASS"] = "DockProbeWindowClass"
     args = list(extra_args)
     if "--reset" not in args:
         args = ["--reset"] + args
@@ -512,6 +513,11 @@ def main() -> int:
                         f"redBand(R-B)={red_rb:.1f}, blueBand(R-B)={blue_rb:.1f}, shift={rb_shift:.1f} (red mean=({r_red:.0f},{b_red:.0f}), blue mean=({r_blue:.0f},{b_blue:.0f}))"))
 
         # Deterministic focus sequence: activate A -> activate B -> wheel cycle B -> click B to minimize -> activate A -> middle-click A.
+        # Clicking the already-foreground app's slot minimizes it instead of activating, and dummy A
+        # is launched last so it often stole foreground: make sure A is not foreground beforehand.
+        if u32.GetForegroundWindow() == hwnd_a:
+            u32.ShowWindow(hwnd_a, 6)  # SW_MINIMIZE
+            time.sleep(0.25)
         click_dock(g_hwnd, a_cx, 58.0)
         a_activated = False
         for _ in range(40):

@@ -70,6 +70,14 @@ bool is_taskbar_candidate(HWND hwnd) {
 
     wchar_t cls[128]{};
     GetClassNameW(hwnd, cls, 128);
+    // Test isolation: when TIDEBAR_TEST_CLASS is set, only windows of that class are grouped,
+    // so regression suites never pick up unrelated desktop windows as extra dock slots.
+    static const std::wstring only_class = [] {
+        wchar_t b[128]{};
+        DWORD n = GetEnvironmentVariableW(L"TIDEBAR_TEST_CLASS", b, 128);
+        return (n > 0 && n < 128) ? std::wstring(b, n) : std::wstring();
+    }();
+    if (!only_class.empty() && only_class != cls) return false;
     if (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
         wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
         wcsncmp(cls, L"Xaml_", 5) == 0) {

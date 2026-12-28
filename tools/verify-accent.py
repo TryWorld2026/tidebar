@@ -288,7 +288,13 @@ def pick_accent(label_substr, wait=0.8):
     """Open dock menu -> 强调色 -> click the item whose label contains label_substr."""
     X.V.park_mouse()
     time.sleep(0.2)
-    ms, sm, items = accent_submenu()
+    sm, items = None, []
+    for _attempt in range(3):
+        ms, sm, items = accent_submenu()
+        if sm is not None:
+            break
+        dock_menu_idle()
+        time.sleep(0.3)
     if sm is None:
         return False, []
     hm = hmenu_of(sm[0])
@@ -345,6 +351,7 @@ def write_cfg_patch(**kv):
 def start_tidebar(extra):
     env = dict(os.environ)
     env["TIDEBAR_NO_IMPORT"] = "1"
+    env["TIDEBAR_TEST_CLASS"] = "DockProbeWindowClass"
     tb = subprocess.Popen([EXE] + list(extra), cwd=ROOT, env=env)
     hwnd = 0
     for _ in range(140):
@@ -734,11 +741,11 @@ def main():
                     p.kill()
             except Exception:
                 pass
-        for w in stripes:
-            try:
-                u.PostMessageW(w, 0x0010, 0, 0)
-            except Exception:
-                pass
+        for hw, br in stripes:
+            if u.IsWindow(hw):
+                u.DestroyWindow(hw)
+            if br:
+                ctypes.windll.gdi32.DeleteObject(br)
         time.sleep(0.3)
         for f in (CFG_FILE, PINS_FILE, HIDDEN_FILE):
             if f in backup:

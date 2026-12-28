@@ -209,6 +209,7 @@ def dock_menu_idle():
 def start_tidebar_noreset():
     env = dict(os.environ)
     env["TIDEBAR_NO_IMPORT"] = "1"
+    env["TIDEBAR_TEST_CLASS"] = "DockProbeWindowClass"
     tb = subprocess.Popen([EXE], cwd=ROOT, env=env)
     g_hwnd = 0
     for _ in range(120):

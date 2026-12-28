@@ -259,6 +259,7 @@ def write_cfg_patch(**kv):
 def start_tidebar_args(extra):
     env = dict(os.environ)
     env["TIDEBAR_NO_IMPORT"] = "1"
+    env["TIDEBAR_TEST_CLASS"] = "DockProbeWindowClass"
     tb = subprocess.Popen([EXE] + list(extra), cwd=ROOT, env=env)
     hwnd = 0
     for _ in range(140):

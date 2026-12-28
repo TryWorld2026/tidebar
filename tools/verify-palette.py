@@ -61,12 +61,19 @@ def check(name, ok, detail=""):
 
 def palette_submenu():
     """Open dock menu -> 强调色; returns (items [(label, checked, grayed)], accent items)."""
-    ms = A.open_dock_menu()
-    if not ms:
-        return [], []
-    sm, labs = A.hover_submenu(ms, A.ACCENT_SUB, A.ACCENT_NEEDLE)
-    if sm is None:
+    sm, labs = None, []
+    for _attempt in range(3):
+        ms = A.open_dock_menu()
+        if not ms:
+            A.dock_menu_idle()
+            time.sleep(0.3)
+            continue
+        sm, labs = A.hover_submenu(ms, A.ACCENT_SUB, A.ACCENT_NEEDLE)
+        if sm is not None:
+            break
         A.dock_menu_idle()
+        time.sleep(0.3)
+    if sm is None:
         return [], []
     hm = A.hmenu_of(sm[0])
     items = []
