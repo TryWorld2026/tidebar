@@ -2,7 +2,7 @@
 
 更新时间：2026-12-29 03:18（Worker：S6 / Claude Code，task `task_c42f689e893d`，dispatch `ctx_6c865fc5c068`）
 
-## 状态：代码/探针/契约完成；shot_annotate 测试重跑中，随后 commit + worker_done
+## 状态：完成（已 commit，待 integrator 合入；未 push）
 
 基线：已 `git merge main` 对齐 `a054aa8`（含 S6 的 3 个模块）；未 push、未 merge main。
 
@@ -23,14 +23,13 @@
 - `python tools/verify-shot-burn.py` → **PASS 25/25**：红线中心 `(50,10)`=(255,0,0,255)、绿框四边+角 (0,200,0,255)、框内 `(50,50)` 与远角 `(115,85)`/`(2,2)` 保持 (30,40,50)、`(50,14)` 背景（线宽有界）、返回段数 5、连续二次烧录 5、CJK+空格文件名蓝线、零长段白点、空数据 0 且字节不变、缺失路径 `-2` 且无 `.tmp`、坏颜色 `-4` 且 PNG 字节不变无 `.tmp`、无残留 `.tmp`。
 - `blood check` → ok
 - `blood test -k stash` → **15/15**（stash 8 + panel_stash 7）
-- `blood test -k shot_annotate` → 首次 15/16（`fmt_f2(999999.0)` f32 精度测试值过大 → 改 99999.0/16384.0 后重跑中）
+- `blood test -k shot_annotate` → **16/16**（首次 15/16：`fmt_f2(999999.0)` 超出 f32 百分位精确范围，测试值改为 99999.0/16384.0 后全绿；f32 百分位精确到 167772 px，远超 16384 抓屏上限）
 - 仓库外临时副本 `D:/18225/Temp/s6b-check`（复制 src/win/package.blood/tools 后应用 §2-§4 全补丁）：`blood check` → **ok: check**
 
-### 待办
-- [ ] 等待 `blood test -k shot_annotate` 16/16 重跑结果
-- [ ] `git add` 5 个文件并 commit（不 push），记录 commit hash
-- [ ] 清理临时副本 `D:/18225/Temp/s6b-check`（保留 patch 脚本在 Temp）
-- [ ] `worker_done`
+### 提交与清理
+- commit：`677d411` on `TryWorld2026/s6-stash-shot`（基线 `a054aa8`；只含 5 个文件：新增 `win/shot_burn.cpp`、`src/shot_burn_bridge.blood`、`tools/verify-shot-burn.py`；修改 `src/shot_annotate.blood`、`src/stash.blood`）
+- 临时验证副本 `D:/18225/Temp/s6b-check` 已清理（patch 脚本 `D:/18225/Temp/s6b_apply_patch.py` 保留在 Temp 供复核）
+- 未运行全量 `blood test` / `blood build` / 任何 GUI verify。
 
 ### 走查提醒（写进契约）
 - 当前 `main.blood` 尚未接入 S6 涂鸦（只有原框选/保存），所以 S6b 契约 §4 给的是「涂鸦接入 + 烧录」完整补丁；若 integrator 先贴了 S6 契约 §2，只需用 §4.4 的 save hunk + §4.5 的 `ann_k` 缩放版预览。

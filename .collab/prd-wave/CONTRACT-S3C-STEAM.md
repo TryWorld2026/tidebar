@@ -1,6 +1,6 @@
 # CONTRACT — S3c：PRD A-08 Steam 库 Dock 集成 + 全屏游戏避让 + Steam 卸载链接（`src/steam_dock.blood`）
 
-> 工作树：`C:/Users/18225/orca/workspaces/Tidebar/s3-shortcuts`（分支 `TryWorld2026/s3-shortcuts`，已 `git merge main` 到 `89444bb`，含 S3/S3b 与 B6 `win/uninstall.cpp`）
+> 工作树：`C:/Users/18225/orca/workspaces/Tidebar/s3-shortcuts`（分支 `TryWorld2026/s3-shortcuts`，已 `git merge main` 到 `89444bb`，含 S3/S3b 与 B6 `win/uninstall.cpp`；**commit `e074c7f7dc00a4a1f3c7dd962a8e37fadf460f9c`** 仅 1 文件 `src/steam_dock.blood`，936 行，未 push/未 merge）
 > 单写者新文件：**仅 `src/steam_dock.blood`**（`namespace tidebar.steam_dock`，纯模型；只有一个磁盘扫描函数 `needs { std.sys.Fs }`，测试不碰盘）
 > 复用：`tidebar.steam`（VDF/acf 解析、`SteamGame`、候选 exe/icon、`is_fullscreen_game`、`read_games`、`default_candidates`、`find_root`）与 `tidebar.shortcuts`（`InstalledApp` / `SteamApp` / `UninstallPlan` / `plan_uninstall` / `UN_STEAM`）
 > 预留编号：**Dock 菜单「游戏」子菜单 `cmd = 360–459`（`360 + game_index`，最多 100 个游戏）**——避开 Hub `292–309`、S1/S5/S6 `310–312`、S4 `313`、S3 电源 `350–354`、以及应用菜单窗口切换 `300–331`；不改「面板与工具」子菜单，无数量断言风险。
@@ -10,7 +10,7 @@
 
 - `blood check` → `ok: check`
 - `blood test -k steam_dock` → **18/18 全绿**（`picked=18 executed=18 passed=18 failed=0`；全为纯字符串/纯结构测试，不读真实用户盘）
-- 仓库外干跑副本 `D:/18225/Temp/s3c-dry/repo`（当前 main + 本契约全套 `main.blood` / `bridge.blood` / `comp_host.cpp` 补丁）：`blood check` → `ok: check`；`blood build`（只构建不启动 exe）结果见 `status/s3c-steam.md`
+- 仓库外干跑副本 `D:/18225/Temp/s3c-dry/repo`（当前 main + 本契约全套 `main.blood` / `bridge.blood` / `comp_host.cpp` 补丁）：`blood check` → `ok: check`；`blood build -o dist/tidebar.exe` → **`ok: built tidebar.main.main -> dist/tidebar.exe`**（exit 0，1,376,256 字节，只构建未启动；PE 导出表含 `tb_set_steam_games`）——补丁可直接合入。
 
 ## 1. `src/steam_dock.blood` 公共 API（`namespace tidebar.steam_dock`）
 

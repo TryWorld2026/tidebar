@@ -27,9 +27,10 @@
 - `git merge main`：已对齐（HEAD 含 `2a81400 merge(b6)` 等主线提交，工作树干净起步）
 - `blood check`（本工作树）→ `ok: check`
 - `blood test -k hotkey_table` → `23 picked / 23 passed`
-- 全量 `blood test` → 待协调者安静窗口（约 03:06 后）补跑；结果补记于本文件末尾
+- 全量 `blood test`（最终文件状态）→ `609 picked / 609 passed / 0 failed / 0 skipped / 0 refused`（含 `hotkey_table` 23 条）
 
 ### 备注 / 留给 integrator
+- 提交：`7488a20`（分支 `TryWorld2026/b6-start-plus`，仅新增 `src/hotkey_table.blood`；未改任何共享文件，未 push / 未 merge main）。
 - 仅新增 `src/hotkey_table.blood`，未改任何共享文件（`hotkeys.blood` / `main.blood` / `win/*` 均未动）。
 - 若只接 Blood 过滤而不接 §1 的 C++ allow mask，会出现「面板不开但系统键被吞」；契约 §1 给出最小正确 C++ 补丁与 main 同步函数。
 - 设置页 5 截图/改键：模型已完整支持 `rebind`；契约先给逐项开关 + 3 页表格，改键捕获作为可选二阶段（`hk_rebind_act`）。

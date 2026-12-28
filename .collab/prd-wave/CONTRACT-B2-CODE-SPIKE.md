@@ -192,7 +192,7 @@ let _ = tidebar.pill.pill_push(mut pill, tidebar.pill.event_new(tidebar.pill.KIN
 
 - `blood check` → `ok: check`
 - `blood test -k verify_code` → `picked=31 executed=31 passed=31 failed=0`
-- 全量 `blood test` → 交付前跑一次（见 status / worker_done 回报）
+- 全量 `blood test` → `picked=513 executed=513 passed=513 failed=0`（2026-12-29 03:21，exit 0）
 - `python tools/verify-volume-osd.py` → exit 0，10/10 checks passed，`docs/verify/spikes/vol-osd.md` 非空
   （实测输出：`baseline_osd=0 suppressed_osd=0 our_audio_changed=1 restored=1`）
 - 探针运行前后系统音量：`0.140, mute=0` → 测试中 `0.140→0.120/0.160` → `0.140, mute=0`。

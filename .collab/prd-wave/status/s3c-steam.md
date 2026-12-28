@@ -4,7 +4,9 @@
 单写者新文件：`src/steam_dock.blood`（`namespace tidebar.steam_dock`，纯模型 + 1 个 `needs { std.sys.Fs }` 扫描包装；测试不碰盘）
 契约：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-S3C-STEAM.md`
 
-## 状态：实现与验证完成（2026-12-29 03:2x）
+## 状态：实现与验证全部完成（2026-12-29 03:21）— commit `e074c7f7dc00a4a1f3c7dd962a8e37fadf460f9c`
+
+提交：`e074c7f`（分支 `TryWorld2026/s3-shortcuts`，基于已 `git merge main` 的 `89444bb`；仅 1 文件 `src/steam_dock.blood`，936 行；未 push、未 merge main）。干跑副本 `D:/18225/Temp/s3c-dry/` 未提交。
 
 ### 交付 API 摘要
 - `Game { appid, name, install_dir, size_gb, size_mb, library_index }`
@@ -19,7 +21,7 @@
 - [x] 仓库 `blood check` → `ok: check`
 - [x] 仓库 `blood test -k steam_dock` → `listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0`
 - [x] 仓库外干跑副本 `D:/18225/Temp/s3c-dry/repo`（当前 main + 全套 `bridge.blood`/`main.blood`/`comp_host.cpp` 补丁）：`blood check` → `ok: check`
-- [ ] 干跑副本 `blood build -o dist/tidebar.exe`（只构建不启动；验证 `tb_set_steam_games` C++ 与 bridge 符号链接）
+- [x] 干跑副本 `blood build -o dist/tidebar.exe` → **`ok: built tidebar.main.main -> dist/tidebar.exe`**（03:20，exit 0，1,376,256 字节；只构建，未启动 exe）；PE 导出表含 `tb_set_steam_games` —— 证明 `comp_host.cpp` 补丁 + `bridge.blood` 新增声明 + `main.blood` 补丁整体可编译链接
 
 ### 备注
 - `cmd 360–459` 独占（避开 Hub 292–313、S3 电源 350–354、窗口切换 300–331）；「面板与工具」子菜单不变，无数量断言风险。

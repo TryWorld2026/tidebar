@@ -6,7 +6,8 @@
 - `blood check` → `ok: check`
 - `blood test -k i18n` → **22/22**（含既有 i18n 测试 + `i18n_menu` 12 条 + `i18n_store` 5 条）
 - `blood test -k settings` → **36/36**（`settings` 9 条含新增 3 条 + `settings_map` 12 + `panel_settings` 15）
-- 临时目录 `D:/18225/Temp/s7b-patchcheck`：复制本工作树源码 → 套用本契约 §2/§3/§4 的全部补丁 → `blood check` → **`ok: check`**；`cl /Zs`（MSVC 14.44, `/std:c++20 /utf-8`）编译打过补丁的 `win/comp_host.cpp` → **EXIT=0**
+- 临时目录 `D:/18225/Temp/s7b-patchcheck`：复制本工作树源码 → 套用本契约 §3/§4 的全部补丁 → `blood check` → **`ok: check`**；`cl /Zs`（MSVC 14.44, `/std:c++20 /utf-8`）编译打过补丁的 `win/comp_host.cpp` → **EXIT=0**
+- 临时目录 `D:/18225/Temp/s7b-combined`：先套用 `CONTRACT-S7-SETTINGS.md` §3 的全部 `main.blood` 补丁，再套用本契约 §3（含 S7 语言分支变体与 persist 追加 `cur_lang`）→ `blood check` → **`ok: check`**（S7 + B7 同时集成无编译冲突）
 - 全量 `blood test`：交付前跑一次（结果见状态文件）
 
 ---
@@ -394,4 +395,5 @@ __declspec(dllexport) int32_t tb_user_locale(uint8_t* out, size_t cap) {
 ## 7. 本次交付 commit
 
 - 文件：`src/i18n_menu.blood`（新）、`src/i18n_store.blood`（新）、`src/settings.blood`（改）
-- 分支：`TryWorld2026/s7-settings-edit`；commit：`（见状态文件 / worker_done）`
+- 分支：`TryWorld2026/s7-settings-edit`；commit：**`57528cd`**（未 push、未 merge main）
+- 全量 `blood test` → **552/552 passed**（failed=0 skipped=0 refused=0）

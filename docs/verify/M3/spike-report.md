@@ -13,10 +13,10 @@
 
 | 项目 | 源文件 | 是否存在 | 行数 | SHA-256[:16] | 采用路径 |
 |---|---|---|---|---|---|
-| D-03 托盘托管 | `tray.md` | 是 | 311 | `ec237dd14378d522` | `C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\tray.md` |
-| D-02 / X-08 快捷设置硬件接口 | `sys-ext.md` | 是 | 133 | `2cc2b821837e3f5a` | `C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\sys-ext.md` |
-| C-04 UserNotificationListener | `notify.md` | 是 | 147 | `2d22f36ec82ad79c` | `C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\notify.md` |
-| X-04 硬件音量键 / 原生 OSD 抑制 | `vol-osd.md` | **否** | 0 | `-` | — |
+| D-03 托盘托管 | `tray.md` | 是 | 311 | `ec237dd14378d522` | `C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\tray.md` |
+| D-02 / X-08 快捷设置硬件接口 | `sys-ext.md` | 是 | 133 | `2cc2b821837e3f5a` | `C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\sys-ext.md` |
+| C-04 UserNotificationListener | `notify.md` | 是 | 147 | `2d22f36ec82ad79c` | `C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\notify.md` |
+| X-04 硬件音量键 / 原生 OSD 抑制 | `vol-osd.md` | 是 | 78 | `3093165167b42d0d` | `E:\CodingXM\Tidebar\docs\verify\spikes\vol-osd.md` |
 
 - 查找顺序：`--spikes-dir`（若指定）→ 主工作树 `E:/CodingXM/Tidebar/docs/verify/spikes/` → 本仓库 `docs/verify/spikes/` → B2 工作树 `.../b2-code-spike/docs/verify/spikes/`；多个副本取最新 mtime。
 - B2 的 `vol-osd.md` 落地后，只需重新运行 `python tools/make_m3_report.py`，§1 表与 §3 会自动纳入实测结论与日志摘录。
@@ -26,13 +26,13 @@
 | 项目 | 结论分类 | 关键实测证据 | 当前 Tidebar 实现状态 | 限制与降级方案 | 待用户确认的替代口径 |
 |---|---|---|---|---|---|
 | **D-03 托盘托管** | 受限可用（附限制） | `tray_fixture.exe` 实测：本进程 `NIM_ADD`/`NIM_SETVERSION(4)`/`NIM_DELETE` 全部 ok；不注入 Explorer 时可通过 UIA `InvokePattern` 打开/关闭 Win11 溢出窗，枚举全部溢出第三方图标（`NotifyItemIcon`、tooltip Name、60×60 rect），`Invoke()` 会向属主送达真实 `WM_LBUTTONDOWN`/`WM_LBUTTONUP`/`NIN_SELECT`（实测坐标 2162,104）。 | 已落地文件：`win/tray_host.cpp`、`src/tray_host_bridge.blood`、`src/tray.blood`、`src/panel_tray.blood`、`tools/tray_fixture.cpp`、`tools/verify-tray.py` | 无法无注入枚举/拦截其它进程的 `Shell_NotifyIcon` 注册与回调；UIA 只能读 Name+rect，无第三方图标像素（可截屏或首字母圆标）；第三方图标右键/悬停/双击未暴露；WinRT 无托盘枚举 API；`Shell_NotifyIconGetRect` 对溢出图标只返回溢出箭头矩形；任务栏隐藏或 Explorer 退出时第三方托盘不可用（未实测）。 方案 (a) 自家图标走真实 `NIM_ADD` + v4 回调；(b) UIA 镜像 Explorer 托盘/溢出并左键转发；(c) UIA 不可用/任务栏隐藏时退回 Tidebar 自己的系统功能图标与诚实空态；另提供「打开系统完整托盘」入口（待确认）。 | 请确认 D-03 验收口径：第三方托盘以 UIA 镜像 + 左键转发交付（右键/悬浮/像素按限制如实标注，不画假图标）；`Pin icons` 按可见托盘/溢出分组；UIA 失败时显示诚实空态与系统托盘入口。（未确认（待用户确认）） |
-| **X-04 音量键 / 原生 OSD 抑制** | 待实测（vol-osd.md 尚未生成） | `vol-osd.md` 尚未生成（B2 正在实测）；当前无 X-04 实测日志可引用，本报告不预判结果。 | 已落地文件：`win/hotkeys.cpp`、`src/panel_pill.blood`；未见：`tools/probe_volume_osd.cpp`、`tools/verify-volume-osd.py`；vol-osd.md 尚未生成；探针 X-04 接线尚未合入 | 待实测：若零注入抑制不可行，PRD §7.2 允许「双显示可接受 / 仅弹胶囊时跳变」二选一，不承诺未验证效果；不得静默降级为仅打开设置页。 | 待 `docs/verify/spikes/vol-osd.md` 落地后由 B2 报告给出结论；请用户确认采用哪种替代交互（生成脚本已支持自动纳入）。（未确认（待用户确认）） |
+| **X-04 音量键 / 原生 OSD 抑制** | 不可行（附替代交互方案，待用户确认） | X-04 Spike — 硬件音量键接管与 Windows 11 原生音量 OSD 抑制（M3）；baseline_osd=0；suppressed_osd=0；our_audio_changed=1 | 已落地文件：`tools/probe_volume_osd.cpp`、`tools/verify-volume-osd.py`、`win/hotkeys.cpp`、`src/panel_pill.blood`；vol-osd.md 已读取（`E:\CodingXM\Tidebar\docs\verify\spikes\vol-osd.md`） | 详见 §3 自动提取的实测结论与日志摘录（B2 报告）。 | 请按 §3 实测结论确认：若原生 OSD 可被零注入抑制则锁定「原生可用」；否则在「接受双显示」与「仅胶囊跳变/保留系统 OSD」之间明确选择（PRD §7.2，绝不承诺未验证效果）。（未确认（待用户确认）） |
 | **D-02 / X-08 快捷设置硬件接口** | 原生可用（部分受限：亮度不可用、IPolicyConfig 仅同设备回读验证） | `probe-sysext.exe` 实测：Wi-Fi state/SSID/信号原生可用（`ssid="星级家庭-5G"`、signal=99）；蓝牙 WinRT `Radio::SetStateAsync` 本机 On→Off round-trip 成功；默认输出音量/静音 Core Audio 20→20 / mute 0→0 round-trip 成功；渲染端点枚举 1 个「扬声器 (Realtek(R) Audio)」；`IPolicyConfig` 对当前默认设备 `SetDefaultEndpoint`+回读成功（仅 1 个端点）；电源计划 `PowerEnumerate` 1 项「平衡」set/active 成功；DDC/CI 亮度 `tb_brightness_get()=-1`（本机不可用）。 | 已落地文件：`win/sys_ext.cpp`、`src/sys_ext_bridge.blood`、`tools/probe-sysext.cpp`、`win/net_audio.cpp`、`tools/probe_audio.cpp`、`tools/verify-audio.py`、`src/panel_audio.blood` | 本机无第二端点，切换默认输出到其它设备未实测；`IPolicyConfig` 是未公开 COM 接口（跨大版本有 IID 变更风险）；本机仅暴露 1 个电源方案、无电池、无可用 DDC/CI 亮度；Wi-Fi 连接/断开与蓝牙配对列表不在该模块；企业 802.1X 仍走系统弹窗。 `audio_set_default_device` 失败返回 0，UI 回退提示或打开 `ms-settings:sound`；亮度 `get()<0` 时隐藏滑条并显示「此显示器不支持 DDC/CI 亮度」；电源方案 count<=1 时优雅隐藏；Wi-Fi 连接走系统弹窗/`ms-settings:network-wifi`；IPolicyConfig 带版本探测与失败回退，绝不写坏音频端点。 | 请确认 D-02/X-08 口径：亮度不可用时隐藏滑条 + 明确提示（不是静默打开设置页）；IPolicyConfig 失败时回退「声音设置→输出设备」并明示；单电源方案/无电池环境下对应控件隐藏或只读。（未确认（待用户确认）） |
 | **C-04 通知中心** | 受限可用（附限制：首次未授权流程未实测；仅当前 Action Center Toast） | `probe_notify.exe` 实测：未打包桌面进程 `UserNotificationListener::Current()` 可用，`GetAccessStatus()=1 (Allowed)`（无需 MSIX 清单）；`GetNotificationsAsync(Toast)` 172 ms 返回 count=7（app/title/body/CreationTime 可读）；`wpndatabase.db` 只读可打开（SQLite，1 MiB + ~3 MB WAL）。 | 已落地文件：`win/notify_host.cpp`、`src/notify_bridge.blood`、`src/notify.blood`、`src/panel_notify.blood`、`tools/probe_notify.cpp`、`tools/verify-notify.py` | 本机 `access_status` 已是 Allowed，`RequestAccessAsync` 授权弹窗/拒绝/Esc 流程未实测；仅能看到当前保留在 Action Center 的 Toast（约 20 条）；仅提取 ToastGeneric 文本元素（图片/按钮/进度条未提取）；`NotificationChanged` 推送与清除/移除 API 未验证；wpndatabase.db 直读不稳定，不采用；通知正文必须纯内存零落盘零日志。 状态 `Unspecified`：一次性 `RequestAccessAsync` + 明确授权引导；`Denied`/不可用：通知面板显示明确「打开通知设置」引导行调用 `ms-settings:notifications`（诚实入口，非空白）；空列表显示空态；隐私：正文只驻内存、不写日志/文件。 | 请确认 C-04 口径：主路径为真实 UserNotificationListener 读取；仅未授权/被拒时以明确的授权引导（打开系统通知设置）作为诚实兜底；通知正文纯内存零落盘；首次授权弹窗需在未授权机器上再验证一次。（未确认（待用户确认）） |
 
 ## 2. D-03 托盘托管 Spike（`tray.md`）
 
-- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\tray.md` · 311 行 · sha256[:16]=`ec237dd14378d522`
+- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\tray.md` · 311 行 · sha256[:16]=`ec237dd14378d522`
 - **结论分类**：受限可用（附限制）
 - **证据摘要**：`tray_fixture.exe` 实测：本进程 `NIM_ADD`/`NIM_SETVERSION(4)`/`NIM_DELETE` 全部 ok；不注入 Explorer 时可通过 UIA `InvokePattern` 打开/关闭 Win11 溢出窗，枚举全部溢出第三方图标（`NotifyItemIcon`、tooltip Name、60×60 rect），`Invoke()` 会向属主送达真实 `WM_LBUTTONDOWN`/`WM_LBUTTONUP`/`NIN_SELECT`（实测坐标 2162,104）。
 - **当前实现状态**：已落地文件：`win/tray_host.cpp`、`src/tray_host_bridge.blood`、`src/tray.blood`、`src/panel_tray.blood`、`tools/tray_fixture.cpp`、`tools/verify-tray.py`
@@ -125,22 +125,57 @@ Pane name="系统托盘溢出窗口。" class="TopLevelWindowForOverflowXamlIsla
 
 ## 3. X-04 硬件音量键接管与原生 OSD 抑制 Spike（`vol-osd.md`）
 
-### 3.1 状态：待 `vol-osd.md` 实测数据更新
+- 采用源：`E:\CodingXM\Tidebar\docs\verify\spikes\vol-osd.md` · 78 行 · sha256[:16]=`3093165167b42d0d`
+- **自动提取的结论分类**：不可行（附替代交互方案，待用户确认）
+- **当前实现状态**：已落地文件：`tools/probe_volume_osd.cpp`、`tools/verify-volume-osd.py`、`win/hotkeys.cpp`、`src/panel_pill.blood`；vol-osd.md 已读取（`E:\CodingXM\Tidebar\docs\verify\spikes\vol-osd.md`）
+- **待用户确认**：请逐项确认最终验收口径与替代交互（PRD §7.2）；未确认前不将 X-04 降级为仅打开设置页。（状态：未确认（待用户确认））
 
-- 源文件 `docs/verify/spikes/vol-osd.md` **尚未生成**（B2 正在实测；本脚本运行时同时搜索主工作树、本仓库与 B2 工作树）。
-- 本报告**不预判** X-04 结论，也不把 X-04 静默降级为「仅打开设置页」。
-- B2 交付 `vol-osd.md` 后，重新运行一条命令即可自动纳入实测结论与日志摘录：
+自动提取的结论/判定行：
 
-```powershell
-python tools/make_m3_report.py
+- X-04 Spike — 硬件音量键接管与 Windows 11 原生音量 OSD 抑制（M3）
+- baseline_osd=0
+- suppressed_osd=0
+- our_audio_changed=1
+- restored=1 orig_scalar=0.140 final_scalar=0.140 orig_mute=0 final_mute=0
+- | `baseline_osd` | `0` | A 组（未吞键）是否观测到原生 OSD 窗口 |
+- | `suppressed_osd` | `0` | B 组（钩子吞键 + 自调 Core Audio）是否仍观测到 OSD 窗口 |
+- | `our_audio_changed` | `1` | B 组系统音量是否只按探针的 ±0.02 增量变化（`groupB_actual_delta=0.020`，`native_extra=-0.000`） |
+- | `restored` | `1` | 退出前音量/静音是否恢复成功（`0.140` → `0.140`，mute `0` → `0`） |
+- 5. 结论
+- **结论：观测受干扰 / 无法判定原生 OSD 抑制（音量键接管 + Core Audio 自调已验证：受限可用）**
+- 基线组送入了 VK_VOLUME_DOWN，系统音量确实变化（groupA_delta=-0.020），证明注入的硬件音量键被系统处理；但 800 ms（及额外诊断 1.5 s）内没有观测到任何新的可见顶层 OSD 窗口（本机 ShellExperienceHost 无顶层窗口、无新窗口属主），因此无法判定原生 OSD 是否出现，也就无法判定 LL 钩子能否抑制它。B 组钩子成功吞掉音量键（swallowed_down=1 / swa…
+- M3 判定口径（原生可用 / 受限可用 / 不可行）
+- 本轮为 **观测受干扰 / 无法判定 OSD 抑制**；其中「硬件音量键被 LL 钩子吞掉 + 探针自调 Core Audio」已实测可用（受限可用），但「原生 OSD 抑制」未得到有效验证。
+
+原始日志关键摘录：
+
+`vol-osd.md` L8-L10
+```
+  cl /nologo /std:c++20 /O2 /EHsc /utf-8 "C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\tools\probe_volume_osd.cpp" /Fe:"D:\18225\Temp\tidebar-volosd-uj1farzj\probe_volume_osd.exe" /Fo:"D:\18225\Temp\tidebar-volosd-uj1farzj\\" /link ole32.lib user32.lib uuid.lib
 ```
 
-- 待确认的替代交互（PRD §7.2）：若零注入抑制不可行，提供「双显示可接受」或「仅弹 Tidebar 胶囊 OSD 时系统 OSD 仍弹出」两种方案由用户选择，不承诺未验证效果。
-- 当前实现状态：已落地文件：`win/hotkeys.cpp`、`src/panel_pill.blood`；未见：`tools/probe_volume_osd.cpp`、`tools/verify-volume-osd.py`；vol-osd.md 尚未生成；探针 X-04 接线尚未合入
+`vol-osd.md` L21-L37
+```
+probe_volume_osd: X-04 M3 spike (WH_KEYBOARD_LL swallow vs Windows 11 volume OSD)
+orig_scalar=0.140 orig_mute=0
+hook_ok=1
+group=A swallow=0 vk=VK_VOLUME_DOWN duration_ms=800 send_ok=1
+groupA_vol_before=0.140 groupA_vol_after=0.120 groupA_delta=-0.020 groupA_osd_windows=0
+baseline_osd=0
+groupA_restore=1
+group=B swallow=1 vk=VK_VOLUME_UP duration_ms=1500 send_ok=1
+our_adjust vk=0xAF delta=0.020 from=0.140 to=0.160 ok=1
+groupB_vol_before=0.140 groupB_vol_after=0.160 groupB_expected_delta=0.020 groupB_actual_delta=0.020 groupB_native_extra=-0.000 groupB_osd_windows=0
+swallowed_down=1 swallowed_up=1 our_adjust_count=1
+suppressed_osd=0
+our_audio_changed=1
+restored=1 orig_scalar=0.140 final_scalar=0.140 orig_mute=0 final_mute=0
+elapsed_ms=4938
+```
 
 ## 4. D-02 / X-08 快捷设置硬件与接口 Spike（`sys-ext.md`）
 
-- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\sys-ext.md` · 133 行 · sha256[:16]=`2cc2b821837e3f5a`
+- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\sys-ext.md` · 133 行 · sha256[:16]=`2cc2b821837e3f5a`
 - **结论分类**：原生可用（部分受限：亮度不可用、IPolicyConfig 仅同设备回读验证）
 - **证据摘要**：`probe-sysext.exe` 实测：Wi-Fi state/SSID/信号原生可用（`ssid="星级家庭-5G"`、signal=99）；蓝牙 WinRT `Radio::SetStateAsync` 本机 On→Off round-trip 成功；默认输出音量/静音 Core Audio 20→20 / mute 0→0 round-trip 成功；渲染端点枚举 1 个「扬声器 (Realtek(R) Audio)」；`IPolicyConfig` 对当前默认设备 `SetDefaultEndpoint`+回读成功（仅 1 个端点）；电源计划 `PowerEnumerate` 1 项「平衡」set/active 成功；DDC/CI 亮度 `tb_brightness_get()=-1`（本机不可用）。
 - **当前实现状态**：已落地文件：`win/sys_ext.cpp`、`src/sys_ext_bridge.blood`、`tools/probe-sysext.cpp`、`win/net_audio.cpp`、`tools/probe_audio.cpp`、`tools/verify-audio.py`、`src/panel_audio.blood`
@@ -224,7 +259,7 @@ Tidebar sys_ext probe
 
 ## 5. C-04 通知读取 Spike（`notify.md`）
 
-- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b4-soak-release\docs\verify\spikes\notify.md` · 147 行 · sha256[:16]=`2d22f36ec82ad79c`
+- 采用源：`C:\Users\18225\orca\workspaces\Tidebar\b2-code-spike\docs\verify\spikes\notify.md` · 147 行 · sha256[:16]=`2d22f36ec82ad79c`
 - **结论分类**：受限可用（附限制：首次未授权流程未实测；仅当前 Action Center Toast）
 - **证据摘要**：`probe_notify.exe` 实测：未打包桌面进程 `UserNotificationListener::Current()` 可用，`GetAccessStatus()=1 (Allowed)`（无需 MSIX 清单）；`GetNotificationsAsync(Toast)` 172 ms 返回 count=7（app/title/body/CreationTime 可读）；`wpndatabase.db` 只读可打开（SQLite，1 MiB + ~3 MB WAL）。
 - **当前实现状态**：已落地文件：`win/notify_host.cpp`、`src/notify_bridge.blood`、`src/notify.blood`、`src/panel_notify.blood`、`tools/probe_notify.cpp`、`tools/verify-notify.py`
@@ -286,14 +321,20 @@ probe_notify done
 
 | 代码位置 | 代码行（裁剪） | 当前性质 | 用户确认状态 |
 |---|---|---|---|
-| `src/main.blood:2128` | `tidebar.bridge.Win.open_settings_folder()` | 打开本机配置文件夹（不是跳系统设置页，不属于降级） | 无需确认（如实说明） |
-| `src/main.blood:2488` | `let _ = tidebar.bridge_notify.Native.open_settings()` | C-04 诚实降级入口：未授权/被拒时打开系统通知设置（主路径仍为真实 UserNotificationListener） | 未确认（待用户确认） |
+| `src/main.blood:2339` | `tidebar.bridge.Win.open_settings_folder()` | 打开本机配置文件夹（不是跳系统设置页，不属于降级） | 无需确认（如实说明） |
+| `src/main.blood:2699` | `let _ = tidebar.bridge_notify.Native.open_settings()` | C-04 诚实降级入口：未授权/被拒时打开系统通知设置（主路径仍为真实 UserNotificationListener） | 未确认（待用户确认） |
 | `src/notify_bridge.blood:50` | `fn open_settings() -> i32 = "tb_notify_open_settings";` | C-04 诚实降级入口：未授权/被拒时打开系统通知设置（主路径仍为真实 UserNotificationListener） | 未确认（待用户确认） |
 | `src/panel_settings.blood:471` | `tidebar.bridge.Win.open_settings_folder()` | 打开本机配置文件夹（不是跳系统设置页，不属于降级） | 无需确认（如实说明） |
+| `src/quick_ext.blood:101` | `if id == QE_WIFI_SETTINGS { return "ms-settings:network-wifi" }` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
+| `src/quick_ext.blood:102` | `if id == QE_BT_SETTINGS { return "ms-settings:bluetooth" }` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
+| `src/quick_ext.blood:103` | `if id == QE_NIGHT_LIGHT { return "ms-settings:nightlight" }` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
+| `src/quick_ext.blood:104` | `if id == QE_ACCESS_SETTINGS { return "ms-settings:easeofaccess" }` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
+| `src/quick_ext.blood:105` | `if id == QE_OUTPUT_SWITCH { return "ms-settings:sound" }` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
 | `src/shortcuts.blood:54` | `pub const SETTINGS_APPS_URI: str = "ms-settings:appsfeatures"` | 卸载兜底：无匹配卸载项时打开「安装的应用」设置页（B4b 安装器的 Uninstall 注册表为主路径） | 待用户确认（A-10/S3 卸载口径） |
-| `src/shortcuts.blood:601` | `un_plan(UN_SETTINGS, SETTINGS_APPS_URI.clone(), display.clone(), false, ambiguous, -1, 0)` | 卸载兜底：无匹配卸载项时打开「安装的应用」设置页（B4b 安装器的 Uninstall 注册表为主路径） | 待用户确认（A-10/S3 卸载口径） |
-| `win/comp_host.cpp:1959` | `__declspec(dllexport) int32_t tb_open_settings_folder() {` | 打开本机配置文件夹（不是跳系统设置页，不属于降级） | 无需确认（如实说明） |
+| `src/shortcuts.blood:613` | `un_plan(UN_SETTINGS, SETTINGS_APPS_URI.clone(), display.clone(), false, ambiguous, -1, 0)` | 卸载兜底：无匹配卸载项时打开「安装的应用」设置页（B4b 安装器的 Uninstall 注册表为主路径） | 待用户确认（A-10/S3 卸载口径） |
+| `win/comp_host.cpp:1969` | `__declspec(dllexport) int32_t tb_open_settings_folder() {` | 打开本机配置文件夹（不是跳系统设置页，不属于降级） | 无需确认（如实说明） |
 | `win/notify_host.cpp:567` | `HINSTANCE r = ShellExecuteW(nullptr, L"open", L"ms-settings:notifications", nullptr,` | C-04 诚实降级入口：未授权/被拒时打开系统通知设置（主路径仍为真实 UserNotificationListener） | 未确认（待用户确认） |
+| `win/procs.cpp:254` | `const HINSTANCE r = ShellExecuteW(nullptr, L"open", L"ms-settings:storagesense", nullptr, nullptr, SW_SHOWNORMAL);` | 系统设置/深链引用（需逐条确认是否作为降级兜底） | 待用户确认 |
 
 > 扫描已过滤：`src/i18n.blood` 的翻译键、`src/search.blood` 的用户主动输入深链（`ms-settings:` 搜索是交互功能而非降级）、`src/panel_start.blood` 测试夹具行与 assert 行；`open_settings_folder` 仅打开本机配置文件夹，不是系统设置页。
 
@@ -319,7 +360,7 @@ probe_notify done
 > 以下每项都需要用户明确表态；确认后请把用户原话与时间记录到 `docs/verify/decisions.md`（例如追加小节 `## M3 Spike 结论确认（用户原话，YYYY-MM-DD）`，并写明「已确认 D-03 / D-02 / C-04 / X-04」），然后重跑本脚本。
 
 - [ ] **D-03 托盘托管** — 建议口径：受限可用（附限制）；请确认 D-03 验收口径：第三方托盘以 UIA 镜像 + 左键转发交付（右键/悬浮/像素按限制如实标注，不画假图标）；`Pin icons` 按可见托盘/溢出分组；UIA 失败时显示诚实空态与系统托盘入口。　状态：未确认（待用户确认）
-- [ ] **X-04 音量键 / 原生 OSD** — 当前结论：待实测（vol-osd.md 尚未生成）；待 `docs/verify/spikes/vol-osd.md` 落地后由 B2 报告给出结论；请用户确认采用哪种替代交互（生成脚本已支持自动纳入）。　状态：未确认（待用户确认）
+- [ ] **X-04 音量键 / 原生 OSD** — 当前结论：不可行（附替代交互方案，待用户确认）；请按 §3 实测结论确认：若原生 OSD 可被零注入抑制则锁定「原生可用」；否则在「接受双显示」与「仅胶囊跳变/保留系统 OSD」之间明确选择（PRD §7.2，绝不承诺未验证效果）。　状态：未确认（待用户确认）
 - [ ] **D-02 / X-08 硬件接口** — 建议口径：原生可用（部分受限：亮度不可用、IPolicyConfig 仅同设备回读验证）；请确认 D-02/X-08 口径：亮度不可用时隐藏滑条 + 明确提示（不是静默打开设置页）；IPolicyConfig 失败时回退「声音设置→输出设备」并明示；单电源方案/无电池环境下对应控件隐藏或只读。　状态：未确认（待用户确认）
 - [ ] **C-04 通知中心** — 建议口径：受限可用（附限制：首次未授权流程未实测；仅当前 Action Center Toast）；请确认 C-04 口径：主路径为真实 UserNotificationListener 读取；仅未授权/被拒时以明确的授权引导（打开系统通知设置）作为诚实兜底；通知正文纯内存零落盘；首次授权弹窗需在未授权机器上再验证一次。　状态：未确认（待用户确认）
 
