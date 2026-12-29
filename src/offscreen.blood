@@ -26,6 +26,11 @@ priv const GUID_CONTAINER_FORMAT_PNG: (u64, u64) = (0x473c713f1b7cfaf4, 0xafae5f
 // Slot indices verified against Windows SDK 10.0.26100.0 d2d1.h / wincodec.h.
 priv const RT_BEGIN_DRAW: u64 = 48
 priv const RT_END_DRAW: u64 = 49
+priv const RT_CREATE_GRADIENT_STOPS: u64 = 9
+priv const RT_CREATE_LINEAR_GRADIENT: u64 = 10
+priv const RT_DRAW_ROUNDED_RECT: u64 = 18
+priv const RT_FILL_ROUNDED_RECT: u64 = 19
+priv const RT_SET_TRANSFORM: u64 = 30
 priv const FACTORY_CREATE_WIC_RT: u64 = 13
 priv const WIC_FACTORY_CREATE_ENCODER: u64 = 8
 priv const WIC_FACTORY_CREATE_STREAM: u64 = 14
@@ -72,10 +77,19 @@ priv fn offscreen(mut s: Scope, g: Gfx, scale: f32, w: f32, h: f32, palette: tid
     if !(pwf > 0.0) || !(phf > 0.0) || pwf > MAX_OFFSCREEN_DIM || phf > MAX_OFFSCREEN_DIM {
         fail NativeError { call: "offscreen pixel size", code: E_INVALIDARG }
     }
-    let mark = s.refs.len()
-    errdefer { s.rewind(mark) }
     let pw = std.f32.ceil(pwf).to_u64()
     let ph = std.f32.ceil(phf).to_u64()
+    offscreen_px(mut s, g, scale, pw, ph, w, h, palette)?
+}
+
+/// Smooth `gfx.offscreen(pw, ph, scale)` for static composite frames, where
+/// `(w * scale) as u32` truncates fractional physical pixels instead of rounding up.
+priv fn offscreen_px(mut s: Scope, g: Gfx, scale: f32, pw: u64, ph: u64, w: f32, h: f32, palette: tidebar.shapes.Palette) -> Sheet needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+    if !(scale > 0.0) || !(w > 0.0) || !(h > 0.0) || pw == 0 || ph == 0 || pw.to_f32() > MAX_OFFSCREEN_DIM || ph.to_f32() > MAX_OFFSCREEN_DIM {
+        fail NativeError { call: "offscreen pixel size", code: E_INVALIDARG }
+    }
+    let mark = s.refs.len()
+    errdefer { s.rewind(mark) }
     let m = s.m
     let out = m + 32
 
@@ -104,6 +118,55 @@ priv fn offscreen(mut s: Scope, g: Gfx, scale: f32, w: f32, h: f32, palette: tid
     let _ = pair(m + 8, 1.0, 1.0)
     let ink = s.take(Win.call3(slot(rt, 8), rt, m, 0, out), "CreateSolidColorBrush")?
     Sheet { p: Canvas { m, dc: rt, ink, images: g.images, writer: g.writer, c: palette, w, h }, bmp }
+}
+
+/// Move the D2D world transform to `(dx, dy)` DIPs at `scale` physical pixels per DIP.
+priv fn set_canvas_transform(p: Canvas, scale: f32, dx: f32, dy: f32) needs { Win, std.Unsafe } {
+    let _ = pair(p.m + 80, scale, 0.0)
+    let _ = pair(p.m + 88, 0.0, scale)
+    let _ = pair(p.m + 96, dx * scale, dy * scale)
+    Win.clear(slot(p.dc, RT_SET_TRANSFORM), p.dc, p.m + 80)
+}
+
+/// Smooth `Painter.fill_gradient` on `p`'s current D2D render target. Gradient
+/// stops and brush properties live past `m+128` so `m` and `m+32` stay free for
+/// the rounded rect and `Scope.take`'s result slot.
+pub fn Canvas.gradient_fill(p: Canvas, mut s: Scope, r: tidebar.shapes.Rect, radius: f32, from: tidebar.shapes.Color, to: tidebar.shapes.Color, horizontal: bool) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let m = p.m
+    let stops_at = m + 128
+    real(stops_at, 0.0)
+    let _ = pair(stops_at + 4, from.r, from.g)
+    let _ = pair(stops_at + 12, from.b, from.a)
+    real(stops_at + 20, 1.0)
+    let _ = pair(stops_at + 24, to.r, to.g)
+    let _ = pair(stops_at + 32, to.b, to.a)
+    let props = stops_at + 48
+    let ex = if horizontal { r.right() } else { r.x }
+    let ey = if horizontal { r.y } else { r.bottom() }
+    let _ = pair(props, r.x, r.y)
+    let _ = pair(props + 8, ex, ey)
+    let stops_hr = Offscreen.call5(slot(p.dc, RT_CREATE_GRADIENT_STOPS), p.dc, stops_at, 2, 0, 0, m + 32)
+    let stops = s.take(stops_hr, "CreateGradientStopCollection")?
+    let brush = s.take(Win.call4(slot(p.dc, RT_CREATE_LINEAR_GRADIENT), p.dc, props, 0, stops, m + 32), "CreateLinearGradientBrush")?
+    let q = std.f32.min(radius, std.f32.min(r.w / 2.0, r.h / 2.0))
+    let _ = rect_arg(m, r.x, r.y, r.w, r.h)
+    let _ = pair(m + 16, q, q)
+    Win.draw(slot(p.dc, RT_FILL_ROUNDED_RECT), p.dc, m, brush)
+}
+
+/// Smooth `Painter.stroke` (inset by half the stroke width) on a rounded rect.
+pub fn Canvas.stroke_round(p: Canvas, r: tidebar.shapes.Rect, radius: f32, width: f32, col: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if width <= 0.0 || r.w <= width || r.h <= width { return }
+    color(p, col)
+    let x = r.x + width * 0.5
+    let y = r.y + width * 0.5
+    let w = r.w - width
+    let h = r.h - width
+    let q = std.f32.min(std.f32.max(0.0, radius - width * 0.5), std.f32.min(w / 2.0, h / 2.0))
+    let _ = rect_arg(p.m, x, y, w, h)
+    let _ = pair(p.m + 16, q, q)
+    Win.stroke(slot(p.dc, RT_DRAW_ROUNDED_RECT), p.dc, p.m, p.ink, width, 0)
 }
 
 /// Finish `sheet` (EndDraw) and encode its pixels as a transparent PNG via WIC.
