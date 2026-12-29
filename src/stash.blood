@@ -1,0 +1,336 @@
+namespace tidebar.stash
+
+// Local, opt-in, session-only text clipboard stash. Off by default (see `tidebar.prefs.Prefs.stash`),
+// kept only in caller-owned memory: nothing is written to disk or sent over the network.
+// UI polls `sequence()` / `read(hwnd)` at most once per second only after the user opts in;
+// there are no keyboard hooks, clipboard listeners, or background threads here.
+//
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/platform/src/clipboard.rs` (GPL-3.0-only): `Open`, `text_in`, `read_changed`,
+//   `secret`, `from_passwords`, `has`, `put`, `write_as`.
+// - `crates/core/src/stash.rs` and `crates/shell/src/clips.rs` (`Stash.push`/`trim`, `keep_as`)
+//   and `crates/shell/src/jobs.rs` (self-owned clipboard check), `crates/shell/src/acts.rs`
+//   (`StashPin`, `StashDelete`), `crates/platform/src/util.rs` (`text`).
+// Original authors: fursonek and contributors. Smooth core/platform and Tidebar are GPL-3.0-only.
+
+pub shareable extern service Clipboard {
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(format: u32, data: u64) -> u64 = "SetClipboardData"
+    fn is_clipboard_format_available(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn register_clipboard_format_w(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn get_clipboard_sequence_number() -> u32 = "GetClipboardSequenceNumber"
+    fn get_clipboard_owner() -> u64 = "GetClipboardOwner"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(h: u64) -> u64 = "GlobalLock"
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    fn global_size(h: u64) -> u64 = "GlobalSize"
+    fn global_free(h: u64) -> u64 = "GlobalFree"
+}
+
+pub struct Item {
+    pub text: str
+    pub pinned: bool = false
+    pub when: i64
+}
+
+pub struct Shelf {
+    pub items: Vec<Item> = []
+}
+
+/// Most text items kept on the shelf.
+pub const MAX_ITEMS: u64 = 30
+/// Individual text cap in UTF-8 bytes (64 kB).
+pub const MAX_TEXT_BYTES: u64 = 65_536
+
+// `CF_UNICODETEXT` and `GMEM_MOVEABLE` from Win32; upstream `LONGEST` text bound.
+priv const CF_UNICODETEXT: u32 = 13
+priv const GMEM_MOVEABLE: u32 = 2
+priv const LONGEST: u64 = 200_000
+
+/// Inserts or moves a copy to the front, deduplicating by exact text and keeping `pinned`
+/// on a re-copy (Smooth `Stash.push`). Text is capped at `MAX_TEXT_BYTES` on a UTF-8
+/// character boundary, and the shelf never holds more than `MAX_ITEMS` items. Empty or
+/// whitespace-only text is ignored, as in Smooth `text_in`.
+pub fn insert(mut shelf: Shelf, text: str, now: i64) {
+    if text.trim().is_empty() {
+        return
+    }
+    let capped = if text.len() > MAX_TEXT_BYTES {
+        text[0..std.text.floor_char_boundary(text, MAX_TEXT_BYTES)].clone()
+    } else {
+        text.clone()
+    }
+    let pinned = false
+    for item in shelf.items {
+        if item.text == capped {
+            pinned = item.pinned
+            break
+        }
+    }
+    let next: Vec<Item> = Vec.with_capacity(MAX_ITEMS)
+    next.push(Item { text: capped.clone(), pinned, when: now })
+    for item in shelf.items {
+        if item.text != capped {
+            next.push(item.clone())
+        }
+    }
+    trim(mut next)
+    shelf.items = next
+}
+
+priv fn trim(mut items: Vec<Item>) {
+    while items.len() > MAX_ITEMS {
+        let victim = items.len() - 1
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            if !items[i].pinned {
+                victim = i
+                break
+            }
+        }
+        let _ = items.try_remove(victim)
+    }
+}
+
+/// Removes the item at index `i` (Smooth `Stash.remove` / `StashDelete`); out-of-range is a no-op.
+pub fn remove(mut shelf: Shelf, i: u64) {
+    let _ = shelf.items.try_remove(i)
+}
+
+/// Toggles `pinned` on the item at index `i` (Smooth `Act::StashPin` `i.pinned ^= true`).
+pub fn pin(mut shelf: Shelf, i: u64) {
+    if i < shelf.items.len() {
+        shelf.items[i].pinned = !shelf.items[i].pinned
+    }
+}
+
+/// Current Win32 clipboard sequence number (`GetClipboardSequenceNumber`).
+pub fn sequence() -> u32 needs { Clipboard } {
+    Clipboard.get_clipboard_sequence_number()
+}
+
+/// Reads CF_UNICODETEXT for a stash capture, unlike an explicit paste. Skips items marked
+/// secret/history-disabled/excluded by their source format (Smooth `secret`) and items last
+/// copied by our own `hwnd` (Smooth `jobs.rs` `owner() == link.host`).
+pub fn read(hwnd: u64) -> Option<str> needs { Clipboard, std.Unsafe } {
+    if !open_clipboard(hwnd) {
+        return .None
+    }
+    defer close_clipboard()
+    let owner = Clipboard.get_clipboard_owner()
+    if owner != 0 && owner == hwnd {
+        return .None
+    }
+    if marked_private() {
+        return .None
+    }
+    if Clipboard.is_clipboard_format_available(CF_UNICODETEXT) == 0 {
+        return .None
+    }
+    let h = Clipboard.get_clipboard_data(CF_UNICODETEXT)
+    if h == 0 {
+        return .None
+    }
+    let units = Clipboard.global_size(h) / 2
+    let count = if units < LONGEST { units } else { LONGEST }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        return .None
+    }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    let buf: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        buf.push(p.read_at(i))
+        if buf[buf.len() - 1] == 0 {
+            break
+        }
+    }
+    let _ = Clipboard.global_unlock(h)
+    let text = from_utf16_units(buf.view_of())
+    if text.trim().is_empty() || text.len() >= LONGEST {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Writes UTF-8 `text` to CF_UNICODETEXT (Smooth `put`/`write_as` for `Clip::Text`).
+/// Clipboard takes ownership of the global memory block only when `SetClipboardData` succeeds.
+pub fn copy(hwnd: u64, text: str) -> bool needs { Clipboard, std.Unsafe } {
+    if !open_clipboard(hwnd) {
+        return false
+    }
+    defer close_clipboard()
+    let units = to_utf16_units(text)
+    let h = Clipboard.global_alloc(GMEM_MOVEABLE, units.len() * 2)
+    if h == 0 {
+        return false
+    }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    for i in 0..units.len() {
+        p.write_at(i, units[i])
+    }
+    let _ = Clipboard.global_unlock(h)
+    let _ = Clipboard.empty_clipboard()
+    if Clipboard.set_clipboard_data(CF_UNICODETEXT, h) == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    true
+}
+
+priv fn open_clipboard(hwnd: u64) -> bool needs { Clipboard } {
+    let tries: u64 = 0
+    while tries < 8 {
+        if Clipboard.open_clipboard(hwnd) != 0 {
+            return true
+        }
+        tries += 1
+    }
+    false
+}
+
+priv fn close_clipboard() needs { Clipboard } {
+    let _ = Clipboard.close_clipboard()
+}
+
+priv fn has_format(format: u32) -> bool needs { Clipboard } {
+    Clipboard.is_clipboard_format_available(format) != 0
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for c in s.chars() {
+        out.push(c.to_u16())
+    }
+    out.push(0)
+    out
+}
+
+priv fn named_format(name: str) -> u32 needs { Clipboard } {
+    let w = wide(name)
+    Clipboard.register_clipboard_format_w(w.view_of())
+}
+
+priv fn named_has(name: str) -> bool needs { Clipboard } {
+    let f = named_format(name)
+    f != 0 && has_format(f)
+}
+
+priv fn format_prefix(name: str, limit: u64) -> Option<Vec<u8>> needs { Clipboard, std.Unsafe } {
+    let f = named_format(name)
+    if f == 0 || !has_format(f) {
+        return .None
+    }
+    let h = Clipboard.get_clipboard_data(f)
+    if h == 0 {
+        return .None
+    }
+    let size = Clipboard.global_size(h)
+    let want = if size < limit { size } else { limit }
+    if want == 0 {
+        return .Some([])
+    }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        return .None
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    let out: Vec<u8> = Vec.with_capacity(want)
+    for i in 0..want {
+        out.push(p.read_at(i))
+    }
+    let _ = Clipboard.global_unlock(h)
+    .Some(out)
+}
+
+priv fn from_passwords(url: [u8]) -> bool {
+    let prefix = "https://passwords.google.com/"
+    if url.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if url[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Smooth `clipboard.rs` `secret()`: password managers and history opt-outs are never stashed.
+priv fn marked_private() -> bool needs { Clipboard, std.Unsafe } {
+    if named_has("ExcludeClipboardContentFromMonitorProcessing") {
+        return true
+    }
+    if named_has("Clipboard Viewer Ignore") {
+        return true
+    }
+    let hist = format_prefix("CanIncludeInClipboardHistory", 1)
+    if hist is .Some(b) {
+        if b.len() > 0 && b[0] == 0 {
+            return true
+        }
+    }
+    let url = format_prefix("Chromium internal source URL", 64)
+    if url is .Some(u) {
+        if from_passwords(u.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// UTF-16LE code units (up to NUL, lossy on unpaired surrogates) to UTF-8 `str` (Smooth `text` + `from_utf16_lossy`).
+priv fn from_utf16_units(units: [u16]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1
+        if u == 0 {
+            break
+        }
+        if u >= 0xd800 && u <= 0xdbff {
+            if i < units.len() {
+                let lo = units[i].to_u32()
+                if lo >= 0xdc00 && lo <= 0xdfff {
+                    i += 1
+                    let _ = bytes.push_scalar(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00))
+                    continue
+                }
+            }
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        if u >= 0xdc00 && u <= 0xdfff {
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        let _ = bytes.push_scalar(u)
+    }
+    bytes.into_str_lossy()
+}
+
+/// UTF-8 `str` to NUL-terminated UTF-16LE code units (Smooth `encode_utf16().chain([0])`).
+priv fn to_utf16_units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    for c in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xd800 + (v >> 10)).to_u16())
+            out.push((0xdc00 + (v & 0x3ff)).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}

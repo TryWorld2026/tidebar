@@ -1,0 +1,125 @@
+namespace tidebar.stash
+
+// Synthetic tests for the local opt-in text stash model and UTF-16 conversion.
+// Purely in-memory: no test opens, reads, or writes the real Windows clipboard, disk, or network.
+// Ported/adapted from Smooth `crates/platform/src/clipboard.rs` and `crates/core/src/stash.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only,
+// fursonek and contributors).
+
+test "stash: insert puts newest first, dedups to front, preserves pinned on re-copy" {
+    let s = Shelf {}
+    assert s.items.len() == 0
+    insert(mut s, "alpha", 100)
+    insert(mut s, "beta", 200)
+    insert(mut s, "gamma", 300)
+    assert s.items.len() == 3
+    assert s.items[0].text == "gamma" && s.items[0].when == 300
+    assert s.items[2].text == "alpha"
+
+    pin(mut s, 2)
+    assert s.items[2].pinned
+    assert !s.items[0].pinned
+
+    insert(mut s, "alpha", 400)
+    assert s.items.len() == 3
+    assert s.items[0].text == "alpha" && s.items[0].when == 400
+    assert s.items[0].pinned
+
+    pin(mut s, 0)
+    assert !s.items[0].pinned
+
+    // Out-of-range indices are no-ops.
+    pin(mut s, 99)
+    remove(mut s, 99)
+    assert s.items.len() == 3
+
+    remove(mut s, 1)
+    assert s.items.len() == 2
+    assert s.items[0].text == "alpha"
+    assert s.items[1].text == "beta"
+}
+
+test "stash: whitespace and empty input ignored, max 30 items with pinned preference" {
+    let s = Shelf {}
+    insert(mut s, "", 1)
+    insert(mut s, "   \n\t ", 2)
+    assert s.items.len() == 0
+
+    for i in 0..35 {
+        insert(mut s, "item-${i}", i.to_i64())
+    }
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "item-34"
+    assert s.items[29].text == "item-5"
+
+    pin(mut s, 29)
+    insert(mut s, "newest", 1000)
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "newest"
+    let kept_pinned = false
+    for item in s.items {
+        if item.text == "item-5" {
+            assert item.pinned
+            kept_pinned = true
+        }
+    }
+    assert kept_pinned
+
+    // Even when every slot is pinned, the shelf never exceeds 30 items.
+    for i in 0..MAX_ITEMS {
+        pin(mut s, i)
+    }
+    insert(mut s, "another", 2000)
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "another"
+}
+
+test "stash: individual text capped at 64 kB on UTF-8 character boundary" {
+    let s = Shelf {}
+    // Multi-byte 4-byte emoji plus padding: 64 KiB lands inside the emoji.
+    let pad = ""
+    for i in 0..65_533 {
+        pad.push("a")
+    }
+    let long = "${pad}🦀tail"
+    assert long.len() > MAX_TEXT_BYTES
+    insert(mut s, long, 42)
+    assert s.items.len() == 1
+    assert s.items[0].text.len() <= MAX_TEXT_BYTES
+    assert s.items[0].text == pad
+    assert s.items[0].text.is_char_boundary(s.items[0].text.len())
+
+    // Dedup still works after capping.
+    insert(mut s, long, 99)
+    assert s.items.len() == 1
+    assert s.items[0].when == 99
+}
+
+test "stash: utf16 conversion handles BMP, surrogate pairs, unpaired surrogates and NUL" {
+    let s = "Hi 中文 🦀"
+    let units = to_utf16_units(s)
+    assert units[units.len() - 1] == 0
+    assert from_utf16_units(units.view_of()) == s
+
+    // Unpaired high and low surrogates become U+FFFD, and NUL terminates.
+    let broken: [u16] = [65, 0xd800, 66, 0xdc00, 0, 67]
+    assert from_utf16_units(broken) == "A\u{fffd}B\u{fffd}"
+
+    // High surrogate followed by a normal character is replaced and next char kept.
+    let bad_hi: [u16] = [0xd83d, 50, 0]
+    assert from_utf16_units(bad_hi) == "\u{fffd}2"
+}
+
+test "stash: Google Passwords URL prefix matches upstream secret rule" {
+    let good = std.bytes.of_str("https://passwords.google.com/entry/1?x=2")
+    assert from_passwords(good.view_of())
+    for url in [
+        "https://www.google.com/search?q=passwords.google.com",
+        "https://passwords.google.com.example.com/",
+        "https://example.com/https://passwords.google.com/",
+        ""
+    ] {
+        let bytes = std.bytes.of_str(url)
+        assert !from_passwords(bytes.view_of())
+    }
+}
