@@ -32,10 +32,21 @@ pub shareable extern service Clipboard {
     fn global_free(h: u64) -> u64 = "GlobalFree"
 }
 
+/// What a shelf entry holds (Smooth `StashKind`: text, files or picture).
+@derive(Copy, std.Eq)
+pub enum ItemKind { Text, Files, Image }
+
 pub struct Item {
     pub text: str
     pub pinned: bool = false
     pub when: i64
+    pub kind: ItemKind = .Text
+    pub files: Vec<str> = []
+    /// Original retained DIB/DIBV5 payload bytes, re-emitted verbatim on copy.
+    pub image: Vec<u8> = []
+    pub image_format: u32 = 8
+    pub width: u64 = 0
+    pub height: u64 = 0
 }
 
 pub struct Shelf {
@@ -46,6 +57,20 @@ pub struct Shelf {
 pub const MAX_ITEMS: u64 = 30
 /// Individual text cap in UTF-8 bytes (64 kB).
 pub const MAX_TEXT_BYTES: u64 = 65_536
+/// Most paths carried by one CF_HDROP item (upstream `MOST_FILES`).
+pub const MOST_FILES: u64 = 2_000
+/// Longest path in UTF-16 code units (Windows NT path limit).
+pub const MAX_PATH_UNITS: u64 = 32_767
+/// Cap on a retained CF_HDROP memory block (4 MiB).
+pub const MAX_HDROP_BYTES: u64 = 4_194_304
+/// Cap on retained DIB/DIBV5 payload bytes (64 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 67_108_864
+/// Cap on decoded pixels per image (32M pixels; upstream bounds 20k a side and 128M pixels).
+pub const MAX_IMAGE_PIXELS: u64 = 33_554_432
+
+pub const CF_DIB: u32 = 8
+pub const CF_DIBV5: u32 = 17
+pub const CF_HDROP: u32 = 15
 
 // `CF_UNICODETEXT` and `GMEM_MOVEABLE` from Win32; upstream `LONGEST` text bound.
 priv const CF_UNICODETEXT: u32 = 13
@@ -57,26 +82,81 @@ priv const LONGEST: u64 = 200_000
 /// character boundary, and the shelf never holds more than `MAX_ITEMS` items. Empty or
 /// whitespace-only text is ignored, as in Smooth `text_in`.
 pub fn insert(mut shelf: Shelf, text: str, now: i64) {
-    if text.trim().is_empty() {
-        return
+    insert_item(mut shelf, Item { text: text.clone(), when: now })
+}
+
+priv fn same_item(a: Item, b: Item) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Text => a.text == b.text
+        .Files => {
+            if a.files.len() != b.files.len() { return false }
+            for i in 0..a.files.len() {
+                if a.files[i] != b.files[i] { return false }
+            }
+            true
+        }
+        .Image => bytes_equal(a.image.view_of(), b.image.view_of())
     }
-    let capped = if text.len() > MAX_TEXT_BYTES {
-        text[0..std.text.floor_char_boundary(text, MAX_TEXT_BYTES)].clone()
-    } else {
-        text.clone()
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
     }
-    let pinned = false
-    for item in shelf.items {
-        if item.text == capped {
-            pinned = item.pinned
+    true
+}
+
+/// Inserts or moves any clipboard item to the front (Smooth `Stash.push`): deduplicates by
+/// content identity, keeps `pinned` on re-copy, enforces format/size caps and `MAX_ITEMS`
+/// with pinned preference during trim.
+pub fn insert_item(mut shelf: Shelf, item: Item) {
+    let ready = Item {
+        text: "",
+        pinned: item.pinned,
+        when: item.when,
+        kind: item.kind,
+        files: item.files.clone(),
+        image: item.image.clone(),
+        image_format: item.image_format,
+        width: item.width,
+        height: item.height,
+    }
+    match item.kind {
+        .Text => {
+            if item.text.trim().is_empty() { return }
+            let end = std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), MAX_TEXT_BYTES))
+            ready.text = item.text[0..end].clone()
+            if ready.text.trim().is_empty() { return }
+        }
+        .Files => {
+            if item.files.is_empty() || item.files.len() > MOST_FILES { return }
+            for f in item.files {
+                if f.is_empty() || f.contains("\0") { return }
+            }
+        }
+        .Image => {
+            if item.image.is_empty() || item.image.len() > MAX_IMAGE_BYTES { return }
+            if item.image_format != CF_DIB && item.image_format != CF_DIBV5 { return }
+            let .Some((w, h)) = dib_dimensions(item.image.view_of()) else { return }
+            ready.width = w
+            ready.height = h
+        }
+    }
+    let pinned = ready.pinned
+    for old in shelf.items {
+        if same_item(old, ready) {
+            pinned = old.pinned
             break
         }
     }
+    ready.pinned = pinned
     let next: Vec<Item> = Vec.with_capacity(MAX_ITEMS)
-    next.push(Item { text: capped.clone(), pinned, when: now })
-    for item in shelf.items {
-        if item.text != capped {
-            next.push(item.clone())
+    next.push(ready.clone())
+    for old in shelf.items {
+        if !same_item(old, ready) {
+            next.push(old.clone())
         }
     }
     trim(mut next)
@@ -326,4 +406,351 @@ priv fn to_utf16_units(text: str) -> Vec<u16> {
     }
     out.push(0)
     out
+}
+// ---------------------------------------------------------------------------
+// Pure DROPFILES (CF_HDROP) and DIB/DIBV5 codecs: no Win32 handles or FFI needed.
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+/// Parses a Unicode `DROPFILES` block (double-NUL-terminated UTF-16LE paths after `pFiles`).
+/// Rejects truncated/unaligned headers, missing final double NUL, non-Unicode (`fWide != 1`),
+/// empty lists, more than `MOST_FILES` entries and overlong paths.
+priv fn parse_dropfiles(b: [u8]) -> Option<Vec<str>> {
+    if b.len() < 20 || b.len() > MAX_HDROP_BYTES { return .None }
+    let p_files = le32(b, 0).to_u64()
+    if p_files < 20 || p_files >= b.len() || p_files % 2 != 0 { return .None }
+    if le32(b, 16) != 1 { return .None }
+    let out: Vec<str> = []
+    let units: Vec<u16> = []
+    let pos = p_files
+    loop {
+        if pos + 2 > b.len() { return .None }
+        let u = le16(b, pos)
+        pos += 2
+        if u != 0 {
+            if units.len() >= MAX_PATH_UNITS { return .None }
+            units.push(u.to_u16())
+        } else {
+            if units.is_empty() {
+                if out.is_empty() { return .None }
+                return .Some(out)
+            }
+            let path = from_utf16_units(units.view_of())
+            if path.is_empty() { return .None }
+            out.push(path)
+            if out.len() > MOST_FILES { return .None }
+            units.clear()
+        }
+    }
+    .None
+}
+
+/// Serializes paths into a Unicode `DROPFILES` block (offset 20, `fWide = 1`, double NUL end).
+priv fn build_dropfiles(files: [str]) -> Option<Vec<u8>> {
+    if files.is_empty() || files.len() > MOST_FILES { return .None }
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 20)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 1)
+    for f in files {
+        if f.is_empty() || f.contains("\0") { return .None }
+        let units = to_utf16_units(f)
+        for u in units {
+            out.push((u.to_u32() & 255).to_u8())
+            out.push(((u.to_u32() >> 8) & 255).to_u8())
+        }
+    }
+    out.push(0)
+    out.push(0)
+    .Some(out)
+}
+
+/// Validated layout of a `BITMAPINFOHEADER` (or V4/V5) DIB block (`crates/platform/src/clipboard.rs` `dib`).
+priv struct DibMeta {
+    w: u64
+    h: u64
+    top_down: bool
+    bpp: u32
+    start: u64
+    stride: u64
+    pal_at: u64
+    colors: u64
+    rm: u32
+    gm: u32
+    bm: u32
+    am: u32
+}
+
+/// Pure validation of a CF_DIB / CF_DIBV5 payload (Smooth `dib` header/format/pixel-bounds rules).
+/// Supports uncompressed `BI_RGB` and `BI_BITFIELDS` at 8/16/24/32 bpp; returns pixel dimensions.
+pub fn dib_dimensions(b: [u8]) -> Option<(u64, u64)> {
+    let .Some(m) = parse_dib(b) else { return .None }
+    .Some((m.w, m.h))
+}
+
+priv fn parse_dib(b: [u8]) -> Option<DibMeta> {
+    if b.len() < 40 { return .None }
+    let bi_size = le32(b, 0).to_u64()
+    if bi_size < 40 || bi_size > b.len() { return .None }
+    let w_raw = le32(b, 4)
+    let h_raw = le32(b, 8)
+    if w_raw == 0 || w_raw >= 2_147_483_648u32 || h_raw == 0 { return .None }
+    let top_down = h_raw >= 2_147_483_648u32
+    let h = if top_down { 4_294_967_296u64 - h_raw.to_u64() } else { h_raw.to_u64() }
+    let w = w_raw.to_u64()
+    if w > 20_000 || h > 20_000 || w * h > MAX_IMAGE_PIXELS { return .None }
+    if le16(b, 12) != 1 { return .None }
+    let bpp = le16(b, 14)
+    if bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 { return .None }
+    let comp = le32(b, 16)
+    if comp != 0 && comp != 3 { return .None }
+    if comp == 3 && bpp != 16 && bpp != 32 { return .None }
+
+    let clr_used = le32(b, 32).to_u64()
+    let colors = if bpp == 8 {
+        if clr_used > 0 { std.num.min(clr_used, 256u64) } else { 256u64 }
+    } else {
+        std.num.min(clr_used, 256u64)
+    }
+    let masks = if comp == 3 && bi_size == 40 { 12u64 } else { 0u64 }
+    let pal_at = bi_size + masks
+    let start = pal_at + colors * 4
+    let stride = ((w * bpp.to_u64() + 31) / 32) * 4
+    if start > b.len() || stride * h > b.len() - start { return .None }
+
+    let rm = 0u32
+    let gm = 0u32
+    let bm = 0u32
+    let am = 0u32
+    if bpp == 16 || bpp == 32 {
+        if comp == 3 {
+            if b.len() < 52 { return .None }
+            rm = le32(b, 40)
+            gm = le32(b, 44)
+            bm = le32(b, 48)
+            if bi_size >= 56 { am = le32(b, 52) }
+            let allowed = if bpp == 16 { 0xFFFFu32 } else { 0xFFFFFFFFu32 }
+            if rm == 0 || gm == 0 || bm == 0 { return .None }
+            if (rm & gm) != 0 || (rm & bm) != 0 || (gm & bm) != 0 { return .None }
+            if (rm & allowed) != rm || (gm & allowed) != gm || (bm & allowed) != bm || (am & allowed) != am { return .None }
+            if (am & rm) != 0 || (am & gm) != 0 || (am & bm) != 0 { return .None }
+        } else if bpp == 16 {
+            rm = 0x7C00u32
+            gm = 0x03E0u32
+            bm = 0x001Fu32
+        } else {
+            rm = 0x00FF0000u32
+            gm = 0x0000FF00u32
+            bm = 0x000000FFu32
+        }
+    }
+    .Some(DibMeta { w, h, top_down, bpp, start, stride, pal_at, colors, rm, gm, bm, am })
+}
+
+priv fn mask_shift(mask: u32) -> u32 {
+    let s: u32 = 0
+    while s < 32 && ((mask >> s) & 1) == 0 { s += 1 }
+    s
+}
+
+priv fn channel(v: u32, mask: u32) -> u32 {
+    if mask == 0 { return 255 }
+    let s = mask_shift(mask)
+    let maxv = mask >> s
+    if maxv == 0 { return 0 }
+    let c = ((v & mask) >> s) * 255 / maxv
+    if c > 255 { 255 } else { c }
+}
+
+/// Scaled preview of a DIB in premultiplied top-down 32bpp BGRA (like Smooth `image.rs` `Pixels`),
+/// bounded to `max_side` on its longer side (0: original size).
+pub struct DibPreview {
+    pub width: u64
+    pub height: u64
+    pub bgra: Vec<u8>
+}
+
+pub fn dib_preview(b: [u8], max_side: u64) -> Option<DibPreview> {
+    let .Some(m) = parse_dib(b) else { return .None }
+    let side = if max_side == 0 { m.w } else { max_side }
+    let longest = std.num.max(m.w, m.h)
+    let (ow, oh) = if longest <= side { (m.w, m.h) } else {
+        (std.num.max(1u64, m.w * side / longest), std.num.max(1u64, m.h * side / longest))
+    }
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    for dy in 0..oh {
+        let iy = dy * m.h / oh
+        let file_row = if m.top_down { iy } else { m.h - 1 - iy }
+        let row = m.start + file_row * m.stride
+        for dx in 0..ow {
+            let sx = dx * m.w / ow
+            let (r, g, bl, a) = if m.bpp == 8 {
+                let idx = b[row + sx].to_u64()
+                if idx < m.colors && m.pal_at + idx * 4 + 4 <= b.len() {
+                    let p = m.pal_at + idx * 4
+                    (b[p + 2].to_u32(), b[p + 1].to_u32(), b[p].to_u32(), 255u32)
+                } else {
+                    (0u32, 0u32, 0u32, 255u32)
+                }
+            } else if m.bpp == 24 {
+                let p = row + sx * 3
+                (b[p + 2].to_u32(), b[p + 1].to_u32(), b[p].to_u32(), 255u32)
+            } else {
+                let v = if m.bpp == 16 { le16(b, row + sx * 2) } else { le32(b, row + sx * 4) }
+                let a = if m.am != 0 { channel(v, m.am) } else { 255u32 }
+                (channel(v, m.rm), channel(v, m.gm), channel(v, m.bm), a)
+            }
+            if a < 255 {
+                out.push((bl * a / 255).to_u8())
+                out.push((g * a / 255).to_u8())
+                out.push((r * a / 255).to_u8())
+                out.push(a.to_u8())
+            } else {
+                out.push(bl.to_u8())
+                out.push(g.to_u8())
+                out.push(r.to_u8())
+                out.push(255)
+            }
+        }
+    }
+    .Some(DibPreview { width: ow, height: oh, bgra: out })
+}
+
+// ---------------------------------------------------------------------------
+// Win32 clipboard read/write for `Item` (Smooth `read_changed`, `read_open`, `write_as`).
+
+priv fn read_global_bytes(format: u32, max_bytes: u64) -> Option<Vec<u8>> needs { Clipboard, std.Unsafe } {
+    let h = Clipboard.get_clipboard_data(format)
+    if h == 0 { return .None }
+    let size = Clipboard.global_size(h)
+    if size == 0 || size > max_bytes { return .None }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 { return .None }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        out.push(p.read_at(i))
+    }
+    let _ = Clipboard.global_unlock(h)
+    .Some(out)
+}
+
+priv fn read_text_open() -> Option<str> needs { Clipboard, std.Unsafe } {
+    let h = Clipboard.get_clipboard_data(CF_UNICODETEXT)
+    if h == 0 { return .None }
+    let units = Clipboard.global_size(h) / 2
+    let count = if units < LONGEST { units } else { LONGEST }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 { return .None }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    let buf: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        buf.push(p.read_at(i))
+        if buf[buf.len() - 1] == 0 { break }
+    }
+    let _ = Clipboard.global_unlock(h)
+    let text = from_utf16_units(buf.view_of())
+    if text.trim().is_empty() || text.len() >= LONGEST { return .None }
+    .Some(text)
+}
+
+/// Reads CF_HDROP (files), CF_UNICODETEXT (text) or CF_DIB / CF_DIBV5 (image) from an open
+/// clipboard, or None when sequence unchanged, owned by `hwnd` or marked private. Priorities
+/// follow Smooth `read_open` (files first, then text, then picture); `previous` is advanced.
+pub fn read_item(hwnd: u64, mut previous: u32, now: i64) -> Option<Item> needs { Clipboard, std.Unsafe } {
+    if Clipboard.open_clipboard(hwnd) == 0 { return .None }
+    defer close_clipboard()
+    let current = sequence()
+    if current == previous { return .None }
+    previous = current
+    let owner = Clipboard.get_clipboard_owner()
+    if owner != 0 && owner == hwnd { return .None }
+    if marked_private() { return .None }
+
+    if Clipboard.is_clipboard_format_available(CF_HDROP) != 0 {
+        let .Some(raw) = read_global_bytes(CF_HDROP, MAX_HDROP_BYTES) else { return .None }
+        let .Some(files) = parse_dropfiles(raw.view_of()) else { return .None }
+        if files.is_empty() { return .None }
+        return .Some(Item { text: "", when: now, kind: .Files, files })
+    }
+    if Clipboard.is_clipboard_format_available(CF_UNICODETEXT) != 0 {
+        let .Some(text) = read_text_open() else { return .None }
+        return .Some(Item { text, when: now })
+    }
+    for format in [CF_DIB, CF_DIBV5] {
+        if Clipboard.is_clipboard_format_available(format) == 0 { continue }
+        let .Some(raw) = read_global_bytes(format, MAX_IMAGE_BYTES) else { continue }
+        let .Some((w, h)) = dib_dimensions(raw.view_of()) else { continue }
+        return .Some(Item { text: "", when: now, kind: .Image, image: raw, image_format: format, width: w, height: h })
+    }
+    .None
+}
+
+priv fn put_global(format: u32, data: [u8]) -> bool needs { Clipboard, std.Unsafe } {
+    if data.is_empty() { return false }
+    let h = Clipboard.global_alloc(GMEM_MOVEABLE, data.len())
+    if h == 0 { return false }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    for i in 0..data.len() {
+        p.write_at(i, data[i])
+    }
+    let _ = Clipboard.global_unlock(h)
+    if Clipboard.set_clipboard_data(format, h) == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    true
+}
+
+priv fn encode_item_payload(item: Item) -> Option<(u32, Vec<u8>)> {
+    match item.kind {
+        .Text => {
+            let data: Vec<u8> = []
+            for u in to_utf16_units(item.text) {
+                data.push((u.to_u32() & 255).to_u8())
+                data.push(((u.to_u32() >> 8) & 255).to_u8())
+            }
+            .Some((CF_UNICODETEXT, data))
+        }
+        .Files => {
+            let .Some(b) = build_dropfiles(item.files.view_of()) else { return .None }
+            .Some((CF_HDROP, b))
+        }
+        .Image => {
+            if item.image.is_empty() || item.image.len() > MAX_IMAGE_BYTES { return .None }
+            if item.image_format != CF_DIB && item.image_format != CF_DIBV5 { return .None }
+            if dib_dimensions(item.image.view_of()).is_none() { return .None }
+            .Some((item.image_format, item.image.clone()))
+        }
+    }
+}
+
+/// Copies an item back to the clipboard in its original format: UTF-16 text, Unicode
+/// CF_HDROP `DROPFILES`, or the original CF_DIB / CF_DIBV5 bytes (Smooth `write_as`).
+pub fn copy_item(hwnd: u64, item: Item) -> bool needs { Clipboard, std.Unsafe } {
+    let .Some((fmt, data)) = encode_item_payload(item) else { return false }
+    if Clipboard.open_clipboard(hwnd) == 0 { return false }
+    defer close_clipboard()
+    if Clipboard.empty_clipboard() == 0 { return false }
+    put_global(fmt, data.view_of())
 }

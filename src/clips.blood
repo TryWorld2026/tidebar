@@ -4,7 +4,7 @@
 // and crates/shell/src/views/home.rs (`ago` tiers).
 // Ported from Smooth commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only;
 // original authors fursonek and contributors, see LICENSE-Smooth-MIT and LICENSE).
-// Text-only shelf (`tidebar.stash`): no paste-back into target windows, no pictures or QR.
+// Shelf (`tidebar.stash`) holds text, files (CF_HDROP) and pictures (CF_DIB/CF_DIBV5).
 // Row click picks (`.SelectClip(original_index)`); copy is only `.CopyClip(original_index)`.
 namespace tidebar.main
 
@@ -51,8 +51,24 @@ priv fn clip_indices(st: State) -> Vec<u64> {
             let item = st.shelf.items[i]
             if item.pinned != pinned { continue }
             if !words.is_empty() {
-                let end = std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), CLIP_SEARCH_CAP))
-                if !clip_matches(item.text[0..end].lower(), words) { continue }
+                match item.kind {
+                    .Text => {
+                        let end = std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), CLIP_SEARCH_CAP))
+                        if !clip_matches(item.text[0..end].lower(), words) { continue }
+                    }
+                    .Files => {
+                        let joined = ""
+                        for f in item.files {
+                            if joined.len() >= CLIP_SEARCH_CAP { break }
+                            let room = CLIP_SEARCH_CAP - joined.len()
+                            let fend = std.text.floor_char_boundary(f, std.num.min(f.len(), room))
+                            joined.push(f[0..fend])
+                            joined.push("\n")
+                        }
+                        if !clip_matches(joined.lower(), words) { continue }
+                    }
+                    .Image => { continue }
+                }
             }
             out.push(i)
         }
@@ -149,6 +165,96 @@ priv fn clip_about(text: str) -> str {
     if non_space > 60 { "${non_space} 字符" } else { "" }
 }
 
+priv fn clip_base(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == 92 || path.byte(end - 1) == 47) { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 92 && path.byte(start - 1) != 47 { start -= 1 }
+    path[start..end]
+}
+
+priv fn clip_parent_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == 92 || path.byte(end - 1) == 47) { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 92 && path.byte(start - 1) != 47 { start -= 1 }
+    let dir_end = start
+    while dir_end > 0 && (path.byte(dir_end - 1) == 92 || path.byte(dir_end - 1) == 47) { dir_end -= 1 }
+    clip_base(path[0..dir_end])
+}
+
+/// Smooth `views/clips.rs` `title` for any shelf item (file name + `+N`, "图片" or text title).
+priv fn clip_item_title(item: tidebar.stash.Item) -> str {
+    match item.kind {
+        .Text => clip_title(item.text)
+        .Files => {
+            if item.files.is_empty() { return "文件" }
+            let first = clip_base(item.files[0])
+            if item.files.len() > 1 { "${first} +${item.files.len() - 1}" } else { first.clone() }
+        }
+        .Image => "图片"
+    }
+}
+
+/// Smooth `views/clips.rs` `about` for any shelf item (parent folder for files, `w × h` for images).
+priv fn clip_item_about(item: tidebar.stash.Item) -> str {
+    match item.kind {
+        .Text => clip_about(item.text)
+        .Files => {
+            if item.files.is_empty() { return "" }
+            let dir = clip_parent_name(item.files[0])
+            if dir.is_empty() { "${item.files.len()} 个文件" } else { dir.clone() }
+        }
+        .Image => {
+            if item.width > 0 && item.height > 0 { "${item.width} × ${item.height}" } else { "" }
+        }
+    }
+}
+
+/// Renders a DIB item through a Direct2D `ID2D1Bitmap` on `p.dc`, aspect-fitted inside `(x, y, w, h)`
+/// (Smooth `framed`: as large as fits, small pictures not blown up more than 2x). Pure pixel
+/// decode happens in `tidebar.stash.dib_preview`; bitmap is freed after drawing this frame.
+priv fn clip_draw_image(p: Canvas, item: tidebar.stash.Item, x: f32, y: f32, w: f32, h: f32) -> bool needs { Win, std.Unsafe } {
+    if w <= 2.0 || h <= 2.0 { return false }
+    let .Some(pv) = tidebar.stash.dib_preview(item.image.view_of(), 384) else { return false }
+    if pv.width == 0 || pv.height == 0 { return false }
+    let pw = pv.width.to_f32()
+    let ph = pv.height.to_f32()
+    let k = std.f32.max(0.01, std.f32.min(std.f32.min(w / pw, h / ph), 2.0))
+    let dw = std.f32.round(pw * k)
+    let dh = std.f32.round(ph * k)
+    let dx = x + (w - dw) * 0.5
+    let dy = y + (h - dh) * 0.5
+
+    let n = pv.bgra.len()
+    let buf = Win.alloc(n)
+    if buf == 0 { return false }
+    defer { Win.free(buf) }
+    let dst = std.ffi.MutPtr<u8>.from_raw(buf)
+    for i in 0..n {
+        dst.write_at(i, pv.bgra[i])
+    }
+    // D2D1_BITMAP_PROPERTIES: DXGI_FORMAT_B8G8R8A8_UNORM (87), PREMULTIPLIED (1), 96 dpi.
+    set32(p.m, 87)
+    set32(p.m + 4, 1)
+    let _ = pair(p.m + 8, 96.0, 96.0)
+    let packed = pv.width | (pv.height << 32)
+    let hr = Win.pixels(slot(p.dc, 4), p.dc, packed, buf, (pv.width * 4).to_u32(), p.m, p.m + 32)
+    if hr < 0 { return false }
+    let img = load(p.m + 32)
+    if img == 0 { return false }
+    let _ = pair(p.m, dx, dy)
+    let _ = pair(p.m + 8, dx + dw, dy + dh)
+    Win.bitmap(slot(p.dc, 26), p.dc, img, p.m, 1.0, 1, 0)
+    release(img)
+
+    p.fill(dx - 1.0, dy - 1.0, dw + 2.0, 1.0, 0.0, p.c.line)
+    p.fill(dx - 1.0, dy + dh, dw + 2.0, 1.0, 0.0, p.c.line)
+    p.fill(dx - 1.0, dy, 1.0, dh, 0.0, p.c.line)
+    p.fill(dx + dw, dy, 1.0, dh, 0.0, p.c.line)
+    true
+}
+
 /// Smooth `ago` time tiers (`st.now`/`item.when` are GetTickCount64 milliseconds in Tidebar).
 priv fn clip_ago(now: i64, when: i64) -> str {
     let age = std.num.max(0, now - when)
@@ -210,7 +316,7 @@ priv fn clips_empty(mut ui: Ui, st: State, x: f32, y: f32, w: f32, h: f32, filte
         return
     }
     p.text("这里还没有内容", x, cy + 4.0, w, 26.0, 16.0, 600, CENTER, c.text)
-    p.text("你复制的文本会出现在这里，按 Enter 仅复制到剪贴板", x, cy + 36.0, w, 22.0, 12.5, 400, CENTER, c.faint)
+    p.text("你复制的文本、文件和图片会出现在这里，按 Enter 仅复制到剪贴板", x, cy + 36.0, w, 22.0, 12.5, 400, CENTER, c.faint)
 }
 
 /// Smooth `closer`: right-hand detail card for the chosen text item with explicit copy/pin/delete actions.
@@ -236,17 +342,56 @@ priv fn clip_detail(mut ui: Ui, st: State, shelf_index: u64, x: f32, y: f32, w: 
     // Facts line above the buttons.
     let fy = by - 26.0
     let age = clip_ago(st.now, item.when)
-    let extra = clip_about(item.text)
+    let base_extra = clip_item_about(item)
+    let extra = if item.kind == .Image && item.image.len() > 0 {
+        let kb = item.image.len() / 1024
+        if base_extra.is_empty() { "${kb} KB" } else { "${base_extra} · ${kb} KB" }
+    } else {
+        base_extra
+    }
     let facts = if item.pinned {
         if extra.is_empty() { "已固定 · $age" } else { "已固定 · $age · $extra" }
     } else if extra.is_empty() { age } else { "$age · $extra" }
     p.text(facts, ix, fy, iw, 20.0, 11.5, 400, CENTER, c.faint)
 
-    // Content area: colour swatch for #rrggbb, link card for URLs, or bounded text body.
+    // Content area: bitmap preview for pictures, file metadata list for files,
+    // colour swatch for #rrggbb, link card for URLs, or bounded text body.
     let cy = y + pad
     let ch = std.f32.max(0.0, fy - 8.0 - cy)
     if ch <= 24.0 { return }
     p.fill(ix, cy, iw, ch, 12.0, c.well)
+    if item.kind == .Image {
+        if !clip_draw_image(p, item, ix + 10.0, cy + 10.0, iw - 20.0, ch - 20.0) {
+            p.glyph("\u{e8b9}", ix + iw * 0.5, cy + ch * 0.45, 28.0, c.faint)
+            p.text("无法预览此图像", ix + 8.0, cy + ch * 0.62, iw - 16.0, 22.0, 12.0, 400, CENTER, c.dim)
+        }
+        return
+    }
+    if item.kind == .Files {
+        p.glyph("\u{e8b7}", ix + 22.0, cy + 24.0, 14.0, c.accent)
+        p.text("${item.files.len()} 个文件", ix + 38.0, cy + 12.0, iw - 48.0, 24.0, 12.5, 600, LEFT, c.accent)
+        if !item.files.is_empty() {
+            let parent = clip_parent_name(item.files[0])
+            if !parent.is_empty() {
+                p.text("来自 $parent", ix + 12.0, cy + 38.0, iw - 24.0, 20.0, 11.5, 400, LEFT, c.faint)
+            }
+        }
+        let list_y = cy + 64.0
+        let avail = std.f32.max(0.0, cy + ch - list_y - 8.0)
+        let rows = std.num.min(std.num.min(item.files.len(), avail.to_u64() / 25), 30u64)
+        for r in 0..rows {
+            let ry = list_y + r.to_f32() * 25.0
+            p.glyph("\u{e8a5}", ix + 20.0, ry + 11.0, 10.0, c.dim)
+            let path = item.files[r]
+            let end = std.text.floor_char_boundary(path, std.num.min(path.len(), 2048))
+            p.text(path[0..end], ix + 34.0, ry, iw - 44.0, 22.0, 11.5, 400, LEFT, c.text)
+        }
+        let next_y = list_y + rows.to_f32() * 25.0
+        if item.files.len() > rows && next_y + 22.0 <= cy + ch {
+            p.text("… 其余 ${item.files.len() - rows} 个文件", ix + 34.0, next_y, iw - 44.0, 22.0, 11.0, 400, LEFT, c.faint)
+        }
+        return
+    }
     if clip_hex_color(item.text) is .Some(col) {
         let sw = std.f32.min(64.0, std.f32.max(24.0, ch - 64.0))
         let sx = ix + (iw - sw) * 0.5
@@ -332,17 +477,26 @@ priv fn clips_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         let row_w = std.f32.max(40.0, list_w - reserve)
         ui.button(body_x, top, row_w, rh, 13.0, .SelectClip(i))
 
-        let link = clip_is_link(item.text)
-        if clip_hex_color(item.text) is .Some(col) {
-            p.fill(body_x + 10.0, top + 10.0, 32.0, 32.0, 9.0, col)
-        } else {
+        if item.kind == .Files {
             p.fill(body_x + 8.0, top + 6.0, 36.0, 36.0, 10.0, c.track)
-            p.glyph(if link { "\u{e71b}" } else { "\u{e8d2}" }, body_x + 26.0, top + 24.0, 14.0, c.dim)
+            p.glyph("\u{e8b7}", body_x + 26.0, top + 24.0, 14.0, c.dim)
+        } else if item.kind == .Image {
+            p.fill(body_x + 8.0, top + 6.0, 36.0, 36.0, 10.0, c.track)
+            p.glyph("\u{e8b9}", body_x + 26.0, top + 24.0, 14.0, c.dim)
+        } else {
+            let link = clip_is_link(item.text)
+            if clip_hex_color(item.text) is .Some(col) {
+                p.fill(body_x + 10.0, top + 10.0, 32.0, 32.0, 9.0, col)
+            } else {
+                p.fill(body_x + 8.0, top + 6.0, 36.0, 36.0, 10.0, c.track)
+                p.glyph(if link { "\u{e71b}" } else { "\u{e8d2}" }, body_x + 26.0, top + 24.0, 14.0, c.dim)
+            }
         }
         let tx = body_x + 54.0
         let tw = std.f32.max(20.0, row_w - 58.0)
-        p.text(clip_title(item.text), tx, top + 6.0, tw, 20.0, 13.0, 400, LEFT, c.text)
-        let extra = clip_about(item.text)
+        let weight: u32 = if item.kind == .Text { 400 } else { 600 }
+        p.text(clip_item_title(item), tx, top + 6.0, tw, 20.0, 13.0, weight, LEFT, c.text)
+        let extra = clip_item_about(item)
         let sub = if extra.is_empty() { clip_ago(st.now, item.when) } else { "${clip_ago(st.now, item.when)} · $extra" }
         p.text(sub, tx, top + 28.0, tw, 17.0, 11.5, 400, LEFT, c.dim)
 
