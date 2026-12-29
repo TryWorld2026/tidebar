@@ -255,6 +255,12 @@ int g_start_custom_mask = 7;
 // Pass 2B (U-09): Stash cross-restart persistence toggle (default 0 = session-only),
 // pushed via tb_set_stash_persist; drives the cmd 511 checkmark in 安全与任务栏.
 int g_stash_persist = 0;
+// Pass 2C (C-01): central capsule menu checkmark (cmd 313; default on = event-driven mode),
+// pushed via tb_set_pill_menu_checked. Kept separate from g_menu_state[23] on purpose:
+// set_menu_state keeps its original 23-argument signature.
+int g_pill_menu_checked = 1;
+// Pass 2C (C-03/B6c): timer-finished chime menu checkmark (cmd 319; default on).
+int g_sound_menu_checked = 1;
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -2079,23 +2085,124 @@ __declspec(dllexport) void tb_set_stash_persist(int32_t on) {
     g_stash_persist = on ? 1 : 0;
 }
 
+// Pass 2C (C-01): checkmark for the cmd 313 central capsule toggle.
+__declspec(dllexport) void tb_set_pill_menu_checked(int32_t on) {
+    g_pill_menu_checked = on ? 1 : 0;
+}
+
+// Pass 2C (C-03/B6c): checkmark for the cmd 319 timer-finished chime toggle.
+__declspec(dllexport) void tb_set_sound_menu_checked(int32_t on) {
+    g_sound_menu_checked = on ? 1 : 0;
+}
+
+// Pass 2C (G-03): localized menu labels pushed from Blood by tb_set_menu_labels. Rows are
+// "<id>\t<label>\n" (real cmds 100..309 + pseudo ids 900..920 from src/i18n_menu.blood).
+// All calls happen on the UI thread (Blood event loop -> tb_menu), so no lock is needed.
+static constexpr int32_t TB_LOC_MAX = 256;
+int32_t g_loc_ids[TB_LOC_MAX]{};
+std::wstring g_loc_labels[TB_LOC_MAX];
+int32_t g_loc_count = 0;
+
+const std::wstring* tb_loc_find(int32_t id) {
+    for (int32_t i = 0; i < g_loc_count; ++i) {
+        if (g_loc_ids[i] == id) return &g_loc_labels[i];
+    }
+    return nullptr;
+}
+
+__declspec(dllexport) void tb_set_menu_labels(const uint8_t* data, size_t len) {
+    g_loc_count = 0;
+    if (!data || len == 0) return;
+    size_t p = 0;
+    while (p < len && g_loc_count < TB_LOC_MAX) {
+        size_t eol = p;
+        while (eol < len && data[eol] != '\n') ++eol;
+        size_t e = eol;
+        if (e > p && data[e - 1] == '\r') --e;
+        size_t tab = p;
+        while (tab < e && data[tab] != '\t') ++tab;
+        if (tab < e && tab > p && tab + 1 < e) {
+            int32_t id = 0;
+            bool ok = true;
+            for (size_t q = p; q < tab; ++q) {
+                if (data[q] < '0' || data[q] > '9') { ok = false; break; }
+                id = id * 10 + static_cast<int32_t>(data[q] - '0');
+            }
+            if (ok && id >= 100 && id < 4096) {
+                int src_len = static_cast<int>(e - tab - 1);
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data + tab + 1), src_len, nullptr, 0);
+                if (wlen > 0) {
+                    std::wstring w(static_cast<size_t>(wlen), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data + tab + 1), src_len, w.data(), wlen);
+                    g_loc_ids[g_loc_count] = id;
+                    g_loc_labels[g_loc_count] = w;
+                    ++g_loc_count;
+                }
+            }
+        }
+        p = (eol < len) ? eol + 1 : len;
+    }
+}
+
+// Pass 2C (G-03): preferred Windows UI languages as ';'-joined BCP-47 tags (UTF-8), most
+// preferred first. Falls back to the regional locale when the UI-language list is absent.
+__declspec(dllexport) int32_t tb_user_locale(uint8_t* out, size_t cap) {
+    if (!out || cap < 2) return -1;
+    std::wstring joined;
+    wchar_t wbuf[256]{};
+    ULONG nlang = 0;
+    ULONG chars = 256;
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &nlang, wbuf, &chars)) {
+        ULONG i = 0;
+        while (i < chars && wbuf[i] != L'\0') {
+            if (!joined.empty()) joined.push_back(L';');
+            while (i < chars && wbuf[i] != L'\0') {
+                joined.push_back(wbuf[i]);
+                ++i;
+            }
+            ++i; // skip the NUL after this tag
+        }
+    }
+    if (joined.empty()) {
+        wchar_t loc[LOCALE_NAME_MAX_LENGTH]{};
+        if (GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH) > 0) joined = loc;
+    }
+    if (joined.empty()) return -1;
+    int m = WideCharToMultiByte(CP_UTF8, 0, joined.c_str(), static_cast<int>(joined.size()),
+                                reinterpret_cast<char*>(out), static_cast<int>(cap), nullptr, nullptr);
+    return m > 0 ? m : -1;
+}
+
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
 // Returns the chosen command id (0 when dismissed). See bridge.blood / main.blood for ids.
 __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
     HMENU m = CreatePopupMenu();
     if (!m) return 0;
+    // Pass 2C (G-03): menu label lookups against the table pushed by Blood. Unmapped
+    // commands and popup titles keep their built-in Chinese defaults (zh-CN clears the table).
+    auto loc_str = [](int32_t id, const wchar_t* def) -> const wchar_t* {
+        const std::wstring* s = tb_loc_find(id);
+        return (s && !s->empty()) ? s->c_str() : def;
+    };
+    auto loc_append = [](HMENU menu, UINT flags, UINT_PTR id, const wchar_t* def) -> BOOL {
+        if ((flags & MF_POPUP) == 0 && id >= 100 && id < 4096) {
+            const std::wstring* s = tb_loc_find(static_cast<int32_t>(id));
+            if (s && !s->empty()) return AppendMenuW(menu, flags, id, s->c_str());
+        }
+        return AppendMenuW(menu, flags, id, def);
+    };
     if (kind == 1) {
         // Full app menu (A-07 / X-01): every entry maps to a real group/window action.
         bool pin = tbenum::pinned(index) != 0;
-        AppendMenuW(m, MF_STRING, 200, L"打开（激活 / 还原）");
-        AppendMenuW(m, MF_STRING, 201, L"新窗口");
-        AppendMenuW(m, MF_STRING, 203, L"以管理员身份运行");
-        AppendMenuW(m, MF_STRING, 211, L"打开文件所在位置");
+        loc_append(m, MF_STRING, 200, L"打开（激活 / 还原）");
+        loc_append(m, MF_STRING, 201, L"新窗口");
+        loc_append(m, MF_STRING, 203, L"以管理员身份运行");
+        loc_append(m, MF_STRING, 211, L"打开文件所在位置");
         bool custom_ico = tbenum::has_custom_icon(index) != 0;
-        AppendMenuW(m, MF_STRING, 217, L"更改图标…");
-        AppendMenuW(m, MF_STRING | (custom_ico ? 0 : MF_GRAYED), 218, L"重置图标");
-        AppendMenuW(m, MF_STRING, 212, L"在 Bar 上隐藏此应用");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        loc_append(m, MF_STRING, 217, L"更改图标…");
+        loc_append(m, MF_STRING | (custom_ico ? 0 : MF_GRAYED), 218, L"重置图标");
+        loc_append(m, MF_STRING, 212, L"在 Bar 上隐藏此应用");
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
         int wc = tbenum::window_count(index);
         HMENU mw = CreatePopupMenu();
         HWND fg_now = GetForegroundWindow();
@@ -2104,98 +2211,101 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
             if (title.size() > 40) title = title.substr(0, 39) + L"…";
             HWND wh = tbenum::window_hwnd(index, i);
             UINT f = MF_STRING | ((wh && wh == fg_now) ? MF_DEFAULT : 0);
-            std::wstring label = L"切换到 — " + title;
-            AppendMenuW(mw, f, 300 + i, label.c_str());
+            std::wstring label = std::wstring(loc_str(920, L"切换到 — ")) + title;
+            loc_append(mw, f, 300 + i, label.c_str());
         }
         if (mw) {
-            if (wc > 0) AppendMenuW(mw, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(mw, MF_STRING, 206, L"最小化全部窗口");
-            AppendMenuW(mw, MF_STRING, 207, L"关闭全部窗口");
-            AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mw), L"所有窗口");
+            if (wc > 0) loc_append(mw, MF_SEPARATOR, 0, nullptr);
+            loc_append(mw, MF_STRING, 206, L"最小化全部窗口");
+            loc_append(mw, MF_STRING, 207, L"关闭全部窗口");
+            loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mw), loc_str(900, L"所有窗口"));
         }
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (pin ? MF_CHECKED : MF_UNCHECKED), 210, pin ? L"取消固定" : L"固定到 Bar");
-        AppendMenuW(m, MF_STRING, 204, L"最小化");
-        AppendMenuW(m, MF_STRING, 202, L"关闭窗口");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, 215, L"结束任务…");
-        AppendMenuW(m, MF_STRING, 216, L"属性");
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
+        loc_append(m, MF_STRING | (pin ? MF_CHECKED : MF_UNCHECKED), 210, pin ? loc_str(915, L"取消固定") : loc_str(914, L"固定到 Bar"));
+        loc_append(m, MF_STRING, 204, L"最小化");
+        loc_append(m, MF_STRING, 202, L"关闭窗口");
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
+        loc_append(m, MF_STRING, 215, L"结束任务…");
+        loc_append(m, MF_STRING, 216, L"属性");
     } else {
         HMENU mp = CreatePopupMenu();
-        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 0 ? MF_CHECKED : MF_UNCHECKED), 100, L"Liquid Glass（实时模糊）");
-        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 1 ? MF_CHECKED : MF_UNCHECKED), 101, L"Calm Glass（低饱和）");
-        AppendMenuW(mp, MF_STRING | (g_menu_state[0] == 2 ? MF_CHECKED : MF_UNCHECKED), 102, L"Blood（暗红脉冲）");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mp), L"预设");
+        loc_append(mp, MF_STRING | (g_menu_state[0] == 0 ? MF_CHECKED : MF_UNCHECKED), 100, L"Liquid Glass（实时模糊）");
+        loc_append(mp, MF_STRING | (g_menu_state[0] == 1 ? MF_CHECKED : MF_UNCHECKED), 101, L"Calm Glass（低饱和）");
+        loc_append(mp, MF_STRING | (g_menu_state[0] == 2 ? MF_CHECKED : MF_UNCHECKED), 102, L"Blood（暗红脉冲）");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mp), loc_str(901, L"预设"));
         HMENU mm = CreatePopupMenu();
-        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 0 ? MF_CHECKED : MF_UNCHECKED), 110, L"Live 实时模糊");
-        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 1 ? MF_CHECKED : MF_UNCHECKED), 111, L"Wallpaper 壁纸采样");
-        AppendMenuW(mm, MF_STRING | (g_menu_state[2] == 2 ? MF_CHECKED : MF_UNCHECKED), 112, L"Solid 纯色");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mm), L"材质");
+        loc_append(mm, MF_STRING | (g_menu_state[2] == 0 ? MF_CHECKED : MF_UNCHECKED), 110, L"Live 实时模糊");
+        loc_append(mm, MF_STRING | (g_menu_state[2] == 1 ? MF_CHECKED : MF_UNCHECKED), 111, L"Wallpaper 壁纸采样");
+        loc_append(mm, MF_STRING | (g_menu_state[2] == 2 ? MF_CHECKED : MF_UNCHECKED), 112, L"Solid 纯色");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mm), loc_str(902, L"材质"));
         HMENU md = CreatePopupMenu();
-        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 0 ? MF_CHECKED : MF_UNCHECKED), 125, L"跟随系统");
-        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 1 ? MF_CHECKED : MF_UNCHECKED), 126, L"深色");
-        AppendMenuW(md, MF_STRING | (g_menu_state[1] == 2 ? MF_CHECKED : MF_UNCHECKED), 127, L"浅色");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(md), L"外观");
+        loc_append(md, MF_STRING | (g_menu_state[1] == 0 ? MF_CHECKED : MF_UNCHECKED), 125, L"跟随系统");
+        loc_append(md, MF_STRING | (g_menu_state[1] == 1 ? MF_CHECKED : MF_UNCHECKED), 126, L"深色");
+        loc_append(md, MF_STRING | (g_menu_state[1] == 2 ? MF_CHECKED : MF_UNCHECKED), 127, L"浅色");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(md), loc_str(903, L"外观"));
         HMENU mah = CreatePopupMenu();
-        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 0 ? MF_CHECKED : MF_UNCHECKED), 121, L"从不");
-        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 1 ? MF_CHECKED : MF_UNCHECKED), 122, L"智能（最大化时隐藏）");
-        AppendMenuW(mah, MF_STRING | (g_menu_state[5] == 2 ? MF_CHECKED : MF_UNCHECKED), 123, L"始终");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mah), L"自动隐藏");
+        loc_append(mah, MF_STRING | (g_menu_state[5] == 0 ? MF_CHECKED : MF_UNCHECKED), 121, L"从不");
+        loc_append(mah, MF_STRING | (g_menu_state[5] == 1 ? MF_CHECKED : MF_UNCHECKED), 122, L"智能（最大化时隐藏）");
+        loc_append(mah, MF_STRING | (g_menu_state[5] == 2 ? MF_CHECKED : MF_UNCHECKED), 123, L"始终");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mah), loc_str(904, L"自动隐藏"));
         HMENU ms = CreatePopupMenu();
-        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 0 ? MF_CHECKED : MF_UNCHECKED), 130, L"紧凑");
-        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 1 ? MF_CHECKED : MF_UNCHECKED), 131, L"标准");
-        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 2 ? MF_CHECKED : MF_UNCHECKED), 132, L"舒展");
-        AppendMenuW(ms, MF_STRING | (g_menu_state[3] == 3 ? MF_CHECKED : MF_UNCHECKED), 133, L"大号");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(ms), L"尺寸");
+        loc_append(ms, MF_STRING | (g_menu_state[3] == 0 ? MF_CHECKED : MF_UNCHECKED), 130, L"紧凑");
+        loc_append(ms, MF_STRING | (g_menu_state[3] == 1 ? MF_CHECKED : MF_UNCHECKED), 131, L"标准");
+        loc_append(ms, MF_STRING | (g_menu_state[3] == 2 ? MF_CHECKED : MF_UNCHECKED), 132, L"舒展");
+        loc_append(ms, MF_STRING | (g_menu_state[3] == 3 ? MF_CHECKED : MF_UNCHECKED), 133, L"大号");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(ms), loc_str(905, L"尺寸"));
         HMENU mpos = CreatePopupMenu();
-        AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 0 ? MF_CHECKED : MF_UNCHECKED), 140, L"底部");
-        AppendMenuW(mpos, MF_STRING | (g_menu_state[4] == 1 ? MF_CHECKED : MF_UNCHECKED), 141, L"顶部");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpos), L"位置");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        loc_append(mpos, MF_STRING | (g_menu_state[4] == 0 ? MF_CHECKED : MF_UNCHECKED), 140, L"底部");
+        loc_append(mpos, MF_STRING | (g_menu_state[4] == 1 ? MF_CHECKED : MF_UNCHECKED), 141, L"顶部");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpos), loc_str(906, L"位置"));
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
         // X-02/E-01: the bar-content switches live in one submenu instead of top-level rows.
         HMENU mbar = CreatePopupMenu();
-        AppendMenuW(mbar, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
-        AppendMenuW(mbar, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
-        AppendMenuW(mbar, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
-        AppendMenuW(mbar, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
-        AppendMenuW(mbar, MF_STRING | (g_menu_state[22] ? MF_CHECKED : MF_UNCHECKED), 154, L"显示系统信息");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mbar), L"Bar 上显示的内容");
+        loc_append(mbar, MF_STRING | (g_menu_state[6] ? MF_CHECKED : MF_UNCHECKED), 150, L"显示时钟");
+        loc_append(mbar, MF_STRING | (g_menu_state[7] ? MF_CHECKED : MF_UNCHECKED), 151, L"24 小时制");
+        loc_append(mbar, MF_STRING | (g_menu_state[8] ? MF_CHECKED : MF_UNCHECKED), 152, L"显示应用岛");
+        loc_append(mbar, MF_STRING | (g_menu_state[9] ? MF_CHECKED : MF_UNCHECKED), 153, L"显示桌面按钮");
+        loc_append(mbar, MF_STRING | (g_menu_state[22] ? MF_CHECKED : MF_UNCHECKED), 154, L"显示系统信息");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mbar), loc_str(907, L"Bar 上显示的内容"));
         // Panels: start menu, quick settings, clipboard, timer, settings window, screenshot.
         HMENU mpn = CreatePopupMenu();
-        AppendMenuW(mpn, MF_STRING, 280, L"开始菜单");
-        AppendMenuW(mpn, MF_STRING, 281, L"快捷设置");
-        AppendMenuW(mpn, MF_STRING, 282, L"剪贴板历史");
-        AppendMenuW(mpn, MF_STRING, 283, L"计时器 / 番茄钟");
-        AppendMenuW(mpn, MF_STRING, 284, L"设置");
-        AppendMenuW(mpn, MF_STRING, 285, L"截图");
-        AppendMenuW(mpn, MF_STRING, 287, L"媒体控制");
-        AppendMenuW(mpn, MF_STRING, 288, L"主页 / 待办与便签");
-        AppendMenuW(mpn, MF_STRING, 289, L"AI 用量");
-        AppendMenuW(mpn, MF_STRING, 290, L"系统托盘");
-        AppendMenuW(mpn, MF_STRING, 291, L"通知中心");
-        AppendMenuW(mpn, MF_STRING, 310, L"音频混音器");
-        AppendMenuW(mpn, MF_STRING, 311, L"日历月视图");
-        AppendMenuW(mpn, MF_STRING, 312, L"Stash 暂存架");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
+        loc_append(mpn, MF_STRING, 280, L"开始菜单");
+        loc_append(mpn, MF_STRING, 281, L"快捷设置");
+        loc_append(mpn, MF_STRING, 282, L"剪贴板历史");
+        loc_append(mpn, MF_STRING, 283, L"计时器 / 番茄钟");
+        loc_append(mpn, MF_STRING, 284, L"设置");
+        loc_append(mpn, MF_STRING, 285, L"截图");
+        loc_append(mpn, MF_STRING, 287, L"媒体控制");
+        loc_append(mpn, MF_STRING, 288, L"主页 / 待办与便签");
+        loc_append(mpn, MF_STRING, 289, L"AI 用量");
+        loc_append(mpn, MF_STRING, 290, L"系统托盘");
+        loc_append(mpn, MF_STRING, 291, L"通知中心");
+        loc_append(mpn, MF_STRING, 310, L"音频混音器");
+        loc_append(mpn, MF_STRING, 311, L"日历月视图");
+        loc_append(mpn, MF_STRING, 312, L"Stash 暂存架");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
         // Pass 2B: top-level panel entries (NOT inside 面板与工具, keeping it at 14 items).
-        AppendMenuW(m, MF_STRING, 314, L"系统详情");
-        AppendMenuW(m, MF_STRING, 316, L"屏幕使用时间…");
-        AppendMenuW(m, MF_STRING, 317, L"Wi-Fi 网络…");
+        loc_append(m, MF_STRING, 314, L"系统详情");
+        loc_append(m, MF_STRING, 316, L"屏幕使用时间…");
+        loc_append(m, MF_STRING, 317, L"Wi-Fi 网络…");
+        // Pass 2C (C-01 / C-03): top-level toggles (NEVER inside 面板与工具, keeping it 14).
+        loc_append(m, MF_STRING | (g_pill_menu_checked ? MF_CHECKED : MF_UNCHECKED), 313, L"中央液态胶囊");
+        loc_append(m, MF_STRING | (g_sound_menu_checked ? MF_CHECKED : MF_UNCHECKED), 319, L"到时提示音");
         // Pass 2B (B-04): Start-menu custom display switches submenu (cmd 541..543).
         HMENU msc = CreatePopupMenu();
-        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 1) ? MF_CHECKED : MF_UNCHECKED), 541, L"显示「最近添加」");
-        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 2) ? MF_CHECKED : MF_UNCHECKED), 542, L"显示「最常用」");
-        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 4) ? MF_CHECKED : MF_UNCHECKED), 543, L"显示「推荐文件」");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msc), L"开始菜单自定义");
+        loc_append(msc, MF_STRING | ((g_start_custom_mask & 1) ? MF_CHECKED : MF_UNCHECKED), 541, L"显示「最近添加」");
+        loc_append(msc, MF_STRING | ((g_start_custom_mask & 2) ? MF_CHECKED : MF_UNCHECKED), 542, L"显示「最常用」");
+        loc_append(msc, MF_STRING | ((g_start_custom_mask & 4) ? MF_CHECKED : MF_UNCHECKED), 543, L"显示「推荐文件」");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msc), L"开始菜单自定义");
         // A-03/X-11: safety & taskbar replacement submenu (cmd 300..302). Default coexist;
         // hiding requires an explicit in-app confirmation and writes recovery.json first.
         HMENU mtb = CreatePopupMenu();
-        AppendMenuW(mtb, MF_STRING | (g_task_mode == 0 ? MF_CHECKED : MF_UNCHECKED), 300, L"共存模式（默认·推荐）");
-        AppendMenuW(mtb, MF_STRING | (g_task_mode == 1 ? MF_CHECKED : MF_UNCHECKED), 301, L"隐藏系统任务栏（需确认）");
-        AppendMenuW(mtb, MF_STRING, 302, L"立即恢复系统任务栏");
-        AppendMenuW(mtb, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(mtb, MF_STRING | (g_stash_persist ? MF_CHECKED : MF_UNCHECKED), 511, L"Stash 跨重启持久化");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mtb), L"安全与任务栏");
+        loc_append(mtb, MF_STRING | (g_task_mode == 0 ? MF_CHECKED : MF_UNCHECKED), 300, L"共存模式（默认·推荐）");
+        loc_append(mtb, MF_STRING | (g_task_mode == 1 ? MF_CHECKED : MF_UNCHECKED), 301, L"隐藏系统任务栏（需确认）");
+        loc_append(mtb, MF_STRING, 302, L"立即恢复系统任务栏");
+        loc_append(mtb, MF_SEPARATOR, 0, nullptr);
+        loc_append(mtb, MF_STRING | (g_stash_persist ? MF_CHECKED : MF_UNCHECKED), 511, L"Stash 跨重启持久化");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mtb), L"安全与任务栏");
         // C-06 / S6e: Home card visibility toggles (cmd = 325 + card_id -> 326..333). Top-level
         // submenu (NOT inside 面板与工具); checked state mirrors g_home_cards_mask (bits match
         // tidebar.home_cards_cfg.card_mask: 326 week/8, 327 agenda/16, 328 list/4, 329 music/1,
@@ -2213,70 +2323,70 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
             };
             HMENU mhc = CreatePopupMenu();
             for (const auto& h : hc) {
-                AppendMenuW(mhc, MF_STRING | ((g_home_cards_mask & h.bit) ? MF_CHECKED : MF_UNCHECKED), h.id, h.name);
+                loc_append(mhc, MF_STRING | ((g_home_cards_mask & h.bit) ? MF_CHECKED : MF_UNCHECKED), h.id, h.name);
             }
-            AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mhc), L"Home 卡片显示开关");
+            loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mhc), L"Home 卡片显示开关");
         }
         int hidden_n = tbenum::hidden_count();
-        std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
-        AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        std::wstring hidden_label = std::wstring(loc_str(916, L"恢复隐藏的应用")) + L" (" + std::to_wstring(hidden_n) + L")";
+        loc_append(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
         // S3: power submenu (top-level next to settings folder / quit, NOT inside 面板与工具).
         // cmd 350..354: avoids 292–309 (Hub), 310–313 (audio/calendar/stash/pill) and the
         // 300–331 window-switch ids.
         HMENU mpw = CreatePopupMenu();
-        AppendMenuW(mpw, MF_STRING, 350, L"锁定屏幕");
-        AppendMenuW(mpw, MF_STRING, 351, L"睡眠");
-        AppendMenuW(mpw, MF_STRING, 352, L"重启");
-        AppendMenuW(mpw, MF_STRING, 353, L"关机");
-        AppendMenuW(mpw, MF_STRING, 354, L"注销");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpw), L"电源");
-        AppendMenuW(m, MF_STRING, 160, L"打开设置文件夹");
-        AppendMenuW(m, MF_STRING, 161, L"退出 Tidebar");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        loc_append(mpw, MF_STRING, 350, L"锁定屏幕");
+        loc_append(mpw, MF_STRING, 351, L"睡眠");
+        loc_append(mpw, MF_STRING, 352, L"重启");
+        loc_append(mpw, MF_STRING, 353, L"关机");
+        loc_append(mpw, MF_STRING, 354, L"注销");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpw), L"电源");
+        loc_append(m, MF_STRING, 160, L"打开设置文件夹");
+        loc_append(m, MF_STRING, 161, L"退出 Tidebar");
+        loc_append(m, MF_SEPARATOR, 0, nullptr);
         HMENU mr = CreatePopupMenu();
-        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 0 ? MF_CHECKED : MF_UNCHECKED), 170, L"自动（整颗胶囊）");
-        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 8 ? MF_CHECKED : MF_UNCHECKED), 171, L"小圆角 8");
-        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 14 ? MF_CHECKED : MF_UNCHECKED), 172, L"中圆角 14");
-        AppendMenuW(mr, MF_STRING | (g_menu_state[10] == 20 ? MF_CHECKED : MF_UNCHECKED), 173, L"大圆角 20");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mr), L"圆角");
+        loc_append(mr, MF_STRING | (g_menu_state[10] == 0 ? MF_CHECKED : MF_UNCHECKED), 170, L"自动（整颗胶囊）");
+        loc_append(mr, MF_STRING | (g_menu_state[10] == 8 ? MF_CHECKED : MF_UNCHECKED), 171, L"小圆角 8");
+        loc_append(mr, MF_STRING | (g_menu_state[10] == 14 ? MF_CHECKED : MF_UNCHECKED), 172, L"中圆角 14");
+        loc_append(mr, MF_STRING | (g_menu_state[10] == 20 ? MF_CHECKED : MF_UNCHECKED), 173, L"大圆角 20");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mr), loc_str(908, L"圆角"));
         // A-01: glass strength (tint opacity) presets, 35..92 %.
         HMENU msr = CreatePopupMenu();
         int spct = g_menu_state[21];
         auto schk = [spct](int v) { return spct == v ? MF_CHECKED : MF_UNCHECKED; };
-        AppendMenuW(msr, MF_STRING | schk(35), 260, L"轻薄 35%");
-        AppendMenuW(msr, MF_STRING | schk(48), 261, L"清透 48%");
-        AppendMenuW(msr, MF_STRING | schk(64), 262, L"标准 64%");
-        AppendMenuW(msr, MF_STRING | schk(80), 263, L"醇厚 80%");
-        AppendMenuW(msr, MF_STRING | schk(92), 264, L"浓墨 92%");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msr), L"玻璃强度");
+        loc_append(msr, MF_STRING | schk(35), 260, L"轻薄 35%");
+        loc_append(msr, MF_STRING | schk(48), 261, L"清透 48%");
+        loc_append(msr, MF_STRING | schk(64), 262, L"标准 64%");
+        loc_append(msr, MF_STRING | schk(80), 263, L"醇厚 80%");
+        loc_append(msr, MF_STRING | schk(92), 264, L"浓墨 92%");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msr), loc_str(909, L"玻璃强度"));
         HMENU mg = CreatePopupMenu();
-        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 0 ? MF_CHECKED : MF_UNCHECKED), 175, L"紧凑 0");
-        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 4 ? MF_CHECKED : MF_UNCHECKED), 176, L"标准 4");
-        AppendMenuW(mg, MF_STRING | (g_menu_state[11] == 8 ? MF_CHECKED : MF_UNCHECKED), 177, L"宽松 8");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mg), L"图标间距");
+        loc_append(mg, MF_STRING | (g_menu_state[11] == 0 ? MF_CHECKED : MF_UNCHECKED), 175, L"紧凑 0");
+        loc_append(mg, MF_STRING | (g_menu_state[11] == 4 ? MF_CHECKED : MF_UNCHECKED), 176, L"标准 4");
+        loc_append(mg, MF_STRING | (g_menu_state[11] == 8 ? MF_CHECKED : MF_UNCHECKED), 177, L"宽松 8");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mg), loc_str(910, L"图标间距"));
         // F-04: motion feel (Springy / Calm) and speed tier (fast / normal / slow).
         HMENU mmo = CreatePopupMenu();
-        AppendMenuW(mmo, MF_STRING | (g_menu_state[12] == 0 ? MF_CHECKED : MF_UNCHECKED), 190, L"弹跳 Springy");
-        AppendMenuW(mmo, MF_STRING | (g_menu_state[12] == 1 ? MF_CHECKED : MF_UNCHECKED), 191, L"平静 Calm");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mmo), L"动效手感");
+        loc_append(mmo, MF_STRING | (g_menu_state[12] == 0 ? MF_CHECKED : MF_UNCHECKED), 190, L"弹跳 Springy");
+        loc_append(mmo, MF_STRING | (g_menu_state[12] == 1 ? MF_CHECKED : MF_UNCHECKED), 191, L"平静 Calm");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mmo), loc_str(911, L"动效手感"));
         HMENU msp = CreatePopupMenu();
-        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 0 ? MF_CHECKED : MF_UNCHECKED), 195, L"快");
-        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 1 ? MF_CHECKED : MF_UNCHECKED), 196, L"标准");
-        AppendMenuW(msp, MF_STRING | (g_menu_state[13] == 2 ? MF_CHECKED : MF_UNCHECKED), 197, L"慢");
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msp), L"速度");
+        loc_append(msp, MF_STRING | (g_menu_state[13] == 0 ? MF_CHECKED : MF_UNCHECKED), 195, L"快");
+        loc_append(msp, MF_STRING | (g_menu_state[13] == 1 ? MF_CHECKED : MF_UNCHECKED), 196, L"标准");
+        loc_append(msp, MF_STRING | (g_menu_state[13] == 2 ? MF_CHECKED : MF_UNCHECKED), 197, L"慢");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msp), loc_str(912, L"速度"));
         // F-04: accent colour sources (wallpaper / Windows / screen picker / custom hex / palette).
         HMENU mac = CreatePopupMenu();
         int amode = g_menu_state[14];
         int ahex = g_menu_state[15] & 0xFFFFFF;
-        AppendMenuW(mac, MF_STRING | (amode == 0 ? MF_CHECKED : MF_UNCHECKED), 230, L"壁纸取色（自动）");
-        AppendMenuW(mac, MF_STRING | (amode == 2 ? MF_CHECKED : MF_UNCHECKED), 231, L"跟随 Windows");
-        AppendMenuW(mac, MF_STRING | (amode == 3 ? MF_CHECKED : MF_UNCHECKED), 232, L"从屏幕取色…");
+        loc_append(mac, MF_STRING | (amode == 0 ? MF_CHECKED : MF_UNCHECKED), 230, L"壁纸取色（自动）");
+        loc_append(mac, MF_STRING | (amode == 2 ? MF_CHECKED : MF_UNCHECKED), 231, L"跟随 Windows");
+        loc_append(mac, MF_STRING | (amode == 3 ? MF_CHECKED : MF_UNCHECKED), 232, L"从屏幕取色…");
         wchar_t hexbuf[24]{};
         swprintf(hexbuf, 24, L"#%06X", static_cast<unsigned>(ahex));
-        std::wstring custom_label = std::wstring(L"自定义色值…（") + hexbuf + L"）";
-        AppendMenuW(mac, MF_STRING | (amode == 4 ? MF_CHECKED : MF_UNCHECKED), 233, custom_label.c_str());
-        AppendMenuW(mac, MF_SEPARATOR, 0, nullptr);
+        std::wstring custom_label = std::wstring(loc_str(917, L"自定义色值…")) + L"（" + hexbuf + L"）";
+        loc_append(mac, MF_STRING | (amode == 4 ? MF_CHECKED : MF_UNCHECKED), 233, custom_label.c_str());
+        loc_append(mac, MF_SEPARATOR, 0, nullptr);
         struct { int id; unsigned rgb; const wchar_t* name; } pals[] = {
             {240, 0x6366F1, L"靛蓝 Indigo"},
             {241, 0x14B8A6, L"青绿 Teal"},
@@ -2287,22 +2397,24 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         };
         for (const auto& pl : pals) {
             bool on = pl.id == 240 ? (amode == 1 || (amode == 4 && ahex == 0x6366F1)) : (amode == 4 && ahex == static_cast<int>(pl.rgb));
-            AppendMenuW(mac, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), pl.id, pl.name);
+            loc_append(mac, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), pl.id, pl.name);
         }
         // F-04 ⑧: up to five dominant wallpaper colours (0 = no sample available).
-        AppendMenuW(mac, MF_SEPARATOR, 0, nullptr);
+        loc_append(mac, MF_SEPARATOR, 0, nullptr);
         for (int i = 0; i < 5; ++i) {
             int col = g_menu_state[16 + i] & 0xFFFFFF;
             wchar_t lb[64]{};
             if (col != 0) {
-                swprintf(lb, 64, L"壁纸主色 %d（#%06X）", i + 1, static_cast<unsigned>(col));
+                wchar_t hx[16]{};
+                swprintf(hx, 16, L"#%06X", static_cast<unsigned>(col));
+                swprintf(lb, 64, loc_str(918, L"壁纸主色 %d（%s）"), i + 1, hx);
             } else {
-                swprintf(lb, 64, L"壁纸主色 %d（无采样）", i + 1);
+                swprintf(lb, 64, loc_str(919, L"壁纸主色 %d（无采样）"), i + 1);
             }
             bool won = amode == 5 && col != 0 && ahex == col;
-            AppendMenuW(mac, MF_STRING | (won ? MF_CHECKED : MF_UNCHECKED) | (col == 0 ? MF_GRAYED : 0), 250 + i, lb);
+            loc_append(mac, MF_STRING | (won ? MF_CHECKED : MF_UNCHECKED) | (col == 0 ? MF_GRAYED : 0), 250 + i, lb);
         }
-        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mac), L"强调色");
+        loc_append(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mac), loc_str(913, L"强调色"));
     }
     HWND owner = g_hwnd;
     if (owner) {
