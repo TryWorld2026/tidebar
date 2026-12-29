@@ -1,0 +1,204 @@
+namespace tidebar.agenda
+
+// Tests for Home task/event semantics (`store.rs`, `acts.rs`) and versioned atomic
+// persistence, ported/adapted at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Upstream license: MIT OR Apache-2.0
+// (see LICENSE-Smooth-MIT). This Blood port is part of Tidebar (GPL-3.0-only).
+
+test "agenda: todos add, toggle, delete and out-of-range safety" {
+    let b = Book.new()
+    assert b.todos.is_empty() && b.events.is_empty()
+    assert b.add_todo("  Send the invoice  ")
+    assert b.add_todo("Water the plants")
+    assert !b.add_todo("")
+    assert !b.add_todo("   \n\t  ")
+    assert b.todos.len() == 2
+    assert b.todos[0].text == "Send the invoice" && !b.todos[0].done
+
+    b.toggle(0)
+    assert b.todos[0].done && !b.todos[1].done
+    b.toggle(0)
+    assert !b.todos[0].done
+    b.toggle(2)
+    b.toggle(std.u64.MAX)
+    b.delete_todo(99)
+    assert b.todos.len() == 2
+
+    b.delete_todo(0)
+    assert b.todos.len() == 1 && b.todos[0].text == "Water the plants"
+    b.delete_todo(std.u64.MAX)
+    b.delete_todo(1)
+    assert b.todos.len() == 1
+}
+
+test "agenda: events on days and event deletion" {
+    let b = Book.new()
+    let d: i64 = tidebar.date.Date.new(2026, 12, 24).days()
+    assert b.add_event(d, "  Lunch  ")
+    assert b.add_event(d + 1, "Dentist")
+    assert b.add_event(d, "Call bank")
+    assert b.add_event_at(d, 17 * 60 + 30, "Call the bank")
+    assert !b.add_event(d, "   ")
+    assert !b.add_event(std.i64.MAX, "too far")
+    assert !b.add_event(std.i64.MIN, "too early")
+    assert !b.add_event_at(d, -1, "bad minutes")
+    assert !b.add_event_at(d, 1440, "bad minutes")
+
+    assert b.events.len() == 4
+    assert b.events[3].minutes == .Some(1050)
+    assert b.on(d) == [0, 2, 3]
+    assert b.on(d + 1) == [1]
+    assert b.on(d + 2).is_empty()
+    assert b.on(-1).is_empty()
+
+    b.delete_event(2)
+    assert b.events.len() == 3
+    assert b.on(d) == [0, 2]
+    assert b.events[2].text == "Call the bank"
+    b.delete_event(3)
+    b.delete_event(std.u64.MAX)
+    assert b.events.len() == 3
+}
+
+test "agenda: MemFs versioned roundtrip and parent directory creation" {
+    provide { std.sys.MemFs } {
+        let b = Book.new()
+        assert b.add_todo("Write \"quoted\" \\ path\nline2\t结束")
+        assert b.add_todo("placeholder")
+        b.todos[1].text = "NUL \u{0} and emoji 🎉"
+        b.toggle(0)
+        assert b.add_event(20453, "下午3点 看牙医")
+        assert b.add_event_at(20453, 900, "Dentist")
+        assert b.add_event(-1, "Pre-epoch")
+
+        let path = "nested/deep/dir/book.json"
+        assert b.save(path)
+        assert std.sys.Fs.exists(path)?
+        let loaded = Book.load(path)
+        assert loaded == b
+
+        // Overwrite with empty Book and load again (clean cutover).
+        let empty = Book.new()
+        assert empty.save(path)
+        assert Book.load(path) == empty
+    }
+}
+
+test "agenda: MemFs atomic orphan temp and invalid save paths" {
+    provide { std.sys.MemFs } {
+        let b = Book.new()
+        assert b.add_todo("safe")
+        let path = "data/book.json"
+        assert b.save(path)
+        // An interrupted sibling temporary write never touches the committed target.
+        std.sys.Fs.write("data/book.json.123.0.tmp", std.bytes.of_str("partial { broken"))?
+        assert Book.load(path) == b
+
+        assert !Book.save(b, "")
+        assert !Book.save(b, "   ")
+        assert Book.load("does/not/exist.json") == Book.new()
+
+        std.sys.Fs.make_dir_all("data/adir")?
+        assert !Book.save(b, "data/adir")
+        // Parent component is a regular file -> make_dir_all fails -> false, target safe.
+        std.sys.write_text("data/plain.txt", "hello")?
+        assert !Book.save(b, "data/plain.txt/child.json")
+        assert std.sys.Fs.read_text("data/plain.txt")? == "hello"
+    }
+}
+
+test "agenda: MemFs bad file backup, partial salvage and version check" {
+    provide { std.sys.MemFs } {
+        let path = "store/book.json"
+        std.sys.Fs.make_dir_all("store")?
+        std.sys.write_text(path, "{oops")?
+        let empty = Book.load(path)
+        assert empty.todos.is_empty() && empty.events.is_empty()
+        assert std.sys.Fs.exists("${path}.bad")?
+        assert std.sys.Fs.read_text("${path}.bad")? == "{oops"
+        // Load does not destroy or replace the user's broken original; a later save fixes it.
+        assert std.sys.Fs.read_text(path)? == "{oops"
+        let b = Book.new()
+        assert b.add_todo("after bad")
+        assert b.save(path)
+        assert Book.load(path).todos[0].text == "after bad"
+        assert std.sys.Fs.read_text("${path}.bad")? == "{oops"
+
+        // Partially bad list: valid entries survive, bad ones are dropped and backed up.
+        std.sys.write_text(path, "{\"version\":1,\"todos\":[{\"text\":\"a\",\"done\":true},{\"text\":\"no done ok\"},7,{\"done\":true},{\"text\":\"c\",\"done\":5}],\"events\":[{\"day\":10,\"text\":\"ok\",\"minutes\":60},{\"day\":\"bad\",\"text\":\"x\"},{\"day\":11,\"text\":\"badm\",\"minutes\":1440},null]}")?
+        let salv = Book.load(path)
+        assert salv.todos.len() == 2
+        assert salv.todos[0].text == "a" && salv.todos[0].done
+        assert salv.todos[1].text == "no done ok" && !salv.todos[1].done
+        assert salv.events.len() == 1 && salv.events[0].minutes == .Some(60)
+        assert std.sys.Fs.exists("${path}.bad")?
+
+        // Future/unknown version is not silently loaded or overwritten by load.
+        std.sys.write_text(path, "{\"version\":99,\"todos\":[{\"text\":\"future\"}]}")?
+        assert Book.load(path) == Book.new()
+        assert std.sys.Fs.exists("${path}.bad")?
+        assert std.sys.Fs.read_text(path)?.contains("\"version\":99")
+    }
+}
+
+test "agenda: MemFs BOM and non-UTF8 handling" {
+    provide { std.sys.MemFs } {
+        let json = "{\"version\":1,\"todos\":[{\"text\":\"bom\"}],\"events\":[]}"
+        // UTF-8 BOM
+        let u8bom: Vec<u8> = [0xEF, 0xBB, 0xBF]
+        for b in std.bytes.of_str(json) {
+            u8bom.push(b)
+        }
+        std.sys.Fs.write("bom8.json", u8bom)?
+        assert Book.load("bom8.json").todos[0].text == "bom"
+
+        // UTF-16LE BOM (ASCII JSON expanded to u16 code units)
+        let u16bom: Vec<u8> = [0xFF, 0xFE]
+        for b in std.bytes.of_str("{\"version\":1,\"todos\":[{\"text\":\"u16\"}],\"events\":[]}") {
+            u16bom.push(b)
+            u16bom.push(0)
+        }
+        std.sys.Fs.write("bom16.json", u16bom)?
+        assert Book.load("bom16.json").todos[0].text == "u16"
+
+        // Invalid UTF-8 bytes -> empty Book and .bad copy, never a trap.
+        let raw: Vec<u8> = [0x7B, 0xFF, 0xFE]
+        std.sys.Fs.write("bad.bin", raw)?
+        assert Book.load("bad.bin") == Book.new()
+        assert std.sys.Fs.exists("bad.bin.bad")?
+    }
+}
+
+test "agenda: real filesystem roundtrip in disposable worktree folder" {
+    provide { std.sys.Host } {
+        // Dedicated Tidebar folder under ignored worktree build/ (never Smooth's config dir).
+        let dedicated = "build/tidebar-agenda-dedicated"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "agenda")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let path = tmp.join("sub/agenda.json")?
+        let b = Book.new()
+        assert b.add_todo("Disk todo 一")
+        assert b.add_todo("Disk todo 二")
+        b.toggle(1)
+        assert b.add_event(20454, "Disk event")
+        assert b.add_event_at(20454, 1230, "Timed event")
+        assert b.save(path)
+        assert std.sys.Fs.exists(path)?
+
+        let loaded = Book.load(path)
+        assert loaded == b
+
+        // Second save replaces atomically on real disk and leaves no leftover tmp beside it.
+        b.delete_todo(0)
+        assert b.add_todo("Disk todo 三")
+        assert b.save(path)
+        assert Book.load(path) == b
+
+        // Listing subdir finds only agenda.json (no sibling temp left behind).
+        let entries = std.sys.Fs.list(tmp.join("sub")?)?
+        assert entries.len() == 1
+    }
+}

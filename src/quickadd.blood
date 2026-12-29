@@ -1,0 +1,277 @@
+namespace tidebar.quickadd
+
+// Ported from Smooth `crates/core/src/quickadd.rs` (`duration`, `timer`, `narrow`, `length`)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Upstream license: MIT OR Apache-2.0
+// (see LICENSE-Smooth-MIT). This Blood port is part of Tidebar (GPL-3.0-only).
+//
+// Port conventions and differences from upstream:
+// - Pure: no clock, IO or global language/typed-keyboard state. `Words` hours/minutes/seconds
+//   and `timer` phrases are the union of Smooth's `crates/core/src/lang/*.txt` `@add_*` tables
+//   (en + all 15 other locales), so `duration` recognizes Chinese `分钟` etc. alongside English
+//   `5m` deterministically instead of depending on the mutable current/typed locale set.
+// - Locale order for `timer` word stripping follows `i18n.rs` `languages!` order; `no_spaces`
+//   locales (`ja`, `zh-cn`, `zh-tw`) are the ones with `@add_spaces = no`.
+
+/// Seconds in a day: maximum timer length accepted by `duration`/`timer`.
+pub const DAY_MAX: i64 = 86_400
+
+priv fn starts_ws(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    std.text.is_whitespace(std.text.decode_char(s, 0).c)
+}
+
+/// The wide letters and signs of a Chinese or Japanese keyboard as ordinary ones
+/// (Smooth `quickadd::narrow`).
+pub fn narrow(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 0xFF01 && c <= 0xFF5E {
+            std.text.push_scalar(mut out, c - 0xFEE0)
+        } else if c == 0x3000 {
+            std.text.push_scalar(mut out, 32)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+// `str::parse::<i64>()` semantics (single optional leading `+`/`-`, ASCII digits, no inner space).
+priv fn parse_int(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("+") {
+        let r = s[1..]
+        if r.is_empty() || r.starts_with("+") || r.starts_with("-") {
+            return .None
+        }
+    }
+    let n = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+priv fn hour_unit(u: str) -> bool {
+    u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours"
+        || u == "hod" || u == "hodina" || u == "hodiny" || u == "hodin"
+        || u == "std" || u == "stunde" || u == "stunden"
+        || u == "hora" || u == "horas" || u == "heure" || u == "heures"
+        || u == "ó" || u == "óra" || u == "órás"
+        || u == "ora" || u == "ore"
+        || u == "時間" || u == "시간"
+        || u == "godz" || u == "g" || u == "godzina" || u == "godzinę" || u == "godziny" || u == "godzin"
+        || u == "ч" || u == "час" || u == "часа" || u == "часов"
+        || u == "sa" || u == "saat"
+        || u == "giờ" || u == "tiếng"
+        || u == "小时" || u == "个小时" || u == "时"
+        || u == "小時" || u == "個小時" || u == "時"
+}
+
+priv fn minute_unit(u: str) -> bool {
+    u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes"
+        || u == "minuta" || u == "minutu" || u == "minuty" || u == "minut"
+        || u == "minute" || u == "minuten" || u == "minuto" || u == "minutos" || u == "minuti"
+        || u == "p" || u == "perc" || u == "perces"
+        || u == "分" || u == "分間" || u == "분"
+        || u == "minutę"
+        || u == "м" || u == "мин" || u == "минута" || u == "минуты" || u == "минут"
+        || u == "dk" || u == "dakika"
+        || u == "phút"
+        || u == "分钟" || u == "分鐘"
+}
+
+priv fn second_unit(u: str) -> bool {
+    u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds"
+        || u == "sek" || u == "sekunda" || u == "sekundy" || u == "sekund"
+        || u == "sekunde" || u == "sekunden"
+        || u == "seg" || u == "segundo" || u == "segundos"
+        || u == "seconde" || u == "secondes" || u == "secondo" || u == "secondi"
+        || u == "mp" || u == "másodperc"
+        || u == "秒" || u == "秒間" || u == "초"
+        || u == "sekundę"
+        || u == "с" || u == "сек" || u == "секунда" || u == "секунды" || u == "секунд"
+        || u == "sn" || u == "saniye"
+        || u == "giây"
+        || u == "秒钟" || u == "秒鐘"
+}
+
+@derive(Copy)
+priv struct LengthAcc {
+    total: i64
+    last_k: i64
+}
+
+// Smooth `length`'s `flush` closure: consumes `num`/`unit`, updating `acc`.
+priv fn flush_part(mut acc: LengthAcc, num: str, unit: str) -> bool {
+    if num.is_empty() && unit.is_empty() {
+        return true
+    }
+    let k: i64 = if unit.is_empty() && acc.last_k == 3600 {
+        60
+    } else if unit.is_empty() && acc.last_k == 60 {
+        1
+    } else if hour_unit(unit) {
+        3600
+    } else if minute_unit(unit) {
+        60
+    } else if second_unit(unit) {
+        1
+    } else {
+        return false
+    }
+    acc.last_k = k
+    let normalized = num.replace(",", ".")
+    let v = std.num.parse_f64(normalized) catch {
+        std.Malformed { .. } => return false
+    }
+    let secs = std.f64.round(v * k.to_f64())
+    // The comparison also rejects NaN and infinities, and secs <= DAY_MAX prevents overflow.
+    if !(secs >= 0.0 && secs <= 86_400.0) {
+        return false
+    }
+    acc.total += secs.to_i64()
+    acc.total <= DAY_MAX
+}
+
+// Smooth `length(say, text)` after `narrow` for `say` = union of locale unit phrases.
+pub fn length(text: str) -> Option<i64> {
+    let t = std.text.lower(text.trim())
+    // Reject negative lengths instead of losing a minus or reading "1:-30" as 30 seconds.
+    if t.contains("-") || t.contains("−") {
+        return .None
+    }
+    if t.is_empty() {
+        return .None
+    }
+    if parse_int(t) is .Some(m) {
+        return if m >= 1 && m <= 1440 { .Some(m * 60) } else { .None }
+    }
+    if t.contains(":") {
+        let parts = t.split(":")
+        let vals: Vec<i64> = []
+        for p in parts {
+            let .Some(n) = parse_int(p.trim()) else { return .None }
+            vals.push(n)
+        }
+        if vals.len() == 2 {
+            let m = vals[0]
+            let s = vals[1]
+            if m < 0 || s < 0 || m > DAY_MAX / 60 || s > DAY_MAX {
+                return .None
+            }
+            let v = m * 60 + s
+            return if v > 0 && v <= DAY_MAX { .Some(v) } else { .None }
+        }
+        if vals.len() == 3 {
+            let h = vals[0]
+            let m = vals[1]
+            let s = vals[2]
+            if h < 0 || h > DAY_MAX / 3600 || m < 0 || m >= 60 || s < 0 || s >= 60 {
+                return .None
+            }
+            let v = h * 3600 + m * 60 + s
+            return if v > 0 && v <= DAY_MAX { .Some(v) } else { .None }
+        }
+        return .None
+    }
+    let acc = LengthAcc { total: 0, last_k: 0 }
+    let num = ""
+    let unit = ""
+    let before_ws = true // Smooth starts `last` at `' '`.
+    let cs: Vec<std.text.Char> = []
+    for c in t.chars() {
+        cs.push(c)
+    }
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let ws = std.text.is_whitespace(c)
+        let digit = c >= 48 && c <= 57
+        // A fraction can start a number (".5h", "1h .5m"), but the comma in "1h,30m" separates units.
+        let next_digit = i + 1 < cs.len() && cs[i + 1] >= 48 && cs[i + 1] <= 57
+        let fraction = (c == 46 || c == 44) && before_ws && next_digit
+        if digit || fraction {
+            if !unit.is_empty() {
+                if !flush_part(mut acc, num, unit) {
+                    return .None
+                }
+                std.text.clear(mut num)
+                std.text.clear(mut unit)
+            } else if !num.is_empty() && before_ws {
+                return .None
+            }
+            std.text.push_char(mut num, c)
+        } else if (c == 46 || c == 44) && !num.is_empty() && unit.is_empty() {
+            // "1.5h", or "2,5 min" the way it is written in Polish.
+            std.text.push_char(mut num, c)
+        } else if std.text.is_alphabetic(c) {
+            std.text.push_char(mut unit, c)
+        } else if !ws && !num.is_empty() && unit.is_empty() {
+            // "5-10 min" is not 510 of them.
+            return .None
+        }
+        before_ws = ws
+    }
+    if !flush_part(mut acc, num, unit) {
+        return .None
+    }
+    if acc.total > 0 && acc.total <= DAY_MAX { .Some(acc.total) } else { .None }
+}
+
+/// `25`, `10m`, `1h 30`, `1h30`, `1h 30m 15s`, `90s`, `1:30`, `1:30:00`, `5分钟`, `1小时30分` →
+/// seconds (`1..=86400`). Bare numbers without a unit are minutes `1..=1440`. Invalid or
+/// non-positive lengths give `.None`. Smooth `quickadd::duration`.
+pub fn duration(text: str) -> Option<i64> {
+    length(narrow(text))
+}
+
+// Tries one locale's timer phrases in table order (Smooth `w.timer.iter().find_map`).
+// Returns `.Some(rest)` for the first prefix/suffix strip that matches, or `.None`.
+priv fn timer_rest(phrases: [str], text: str, no_spaces: bool) -> Option<str> {
+    for word in phrases {
+        if text.starts_with(word) {
+            let rest = text[word.len()..]
+            if no_spaces || starts_ws(rest) {
+                return .Some(rest.clone())
+            }
+        }
+        if no_spaces && text.ends_with(word) {
+            return .Some(text[0..text.len() - word.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn try_timer_locale(phrases: [str], text: str, no_spaces: bool) -> Option<i64> {
+    let .Some(rest) = timer_rest(phrases, text, no_spaces) else { return .None }
+    length(rest)
+}
+
+/// `timer 25`, `minutnik 1h 30m`, `10分タイマー`, `计时10分钟` → seconds.
+/// Smooth `quickadd::timer` (with the union unit vocabulary for `length`).
+pub fn timer(text: str) -> Option<i64> {
+    let t = std.text.lower(narrow(text.trim()))
+    // Locale order from `i18n.rs` `languages!`: en, cs, de, es, fr, it, hu, pl, pt, vi, tr, ru, ja, zh-cn, zh-tw, ko.
+    if try_timer_locale(["timer"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["časovač", "casovac", "minutka"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["timer", "wecker"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["temporizador", "timer"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["minuteur", "minuterie"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["timer"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["időzítő"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["minutnik"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["timer", "temporizador", "cronômetro"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["hẹn giờ", "đếm ngược"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["zamanlayıcı", "zamanlayici", "sayaç", "sayac"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["таймер"], t, false) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["タイマー"], t, true) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["计时", "倒计时", "计时器", "定时"], t, true) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["計時", "倒數", "計時器", "定時"], t, true) is .Some(v) { return .Some(v) }
+    if try_timer_locale(["타이머"], t, false) is .Some(v) { return .Some(v) }
+    .None
+}

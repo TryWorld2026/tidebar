@@ -1,0 +1,390 @@
+namespace tidebar.agenda
+
+// Ported from Smooth `crates/core/src/store.rs` (`Todo`, `OwnEvent`, `read`, `load`, `save`,
+// `write_atomic`, `keep_bad`) and Home task/event handling in `crates/shell/src/acts.rs`
+// (`TodoDone`, `TodoDelete`, `submit` Field::Todo/Agenda) at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Upstream license: MIT OR Apache-2.0
+// (see LICENSE-Smooth-MIT). This Blood port is part of Tidebar (GPL-3.0-only).
+//
+// Conventions and differences from upstream:
+// - Pure data model + caller-supplied file path: no global config dir, no background writer
+//   thread, no system clock. `needs { std.sys.Fs }` is the only capability for load/save.
+// - `Todo` holds `text` and `done` (per Tidebar spec; upstream `Todo.day` is not stored on
+//   todos). `Event` holds `day` (`tidebar.date.Date.days`), `text` (title, optionally with the
+//   visible time) and optional `minutes` after midnight (`0..=1439`, `.None` = untimed).
+// - On-disk format is versioned JSON: `{"format":"tidebar.agenda","version":1,"todos":[...],
+//   "events":[...]}`. Save writes via `std.sys.Fs.write`, which under `SystemFs` is atomic
+//   (`save_atomic`: sibling temp file, fsync, rename over target, directory sync), so an
+//   interrupted write never truncates the previous file. Orphan `.tmp` files are ignored.
+// - Load follows `store.rs`: UTF-8 (with/without BOM) and Notepad UTF-16LE BOM input; broken
+//   JSON or wrong `version` is copied best-effort to `<path>.bad` and gives `Book.new()`.
+//   Inside a version-1 document, unreadable individual entries are skipped (kept in `.bad`)
+//   while valid entries survive (`one_bad_entry_does_not_cost_the_list`). `load` never
+//   overwrites or deletes the user's file itself.
+
+pub const FORMAT_VERSION: i64 = 1
+
+/// A to-do item on Home (`store.rs` `Todo` sans per-item `day`, per spec).
+@derive(Eq)
+pub struct Todo {
+    pub text: str
+    pub done: bool = false
+}
+
+/// An own event on a day (`store.rs` `OwnEvent` adapted to `day` days-since-epoch).
+/// `minutes` is minutes after midnight (`0..=1439`) when a start time is known.
+@derive(Eq)
+pub struct Event {
+    pub day: i64
+    pub text: str
+    pub minutes: Option<i64> = .None
+}
+
+/// Home task and own-event collection.
+@derive(Eq)
+pub struct Book {
+    pub todos: Vec<Todo>
+    pub events: Vec<Event>
+}
+
+pub fn Book.new() -> Book {
+    Book { todos: [], events: [] }
+}
+
+/// Adds a trimmed non-empty to-do text (Home `Field::Todo` submission without a time).
+/// Returns false and leaves the book unchanged when `text` is empty/whitespace.
+pub fn Book.add_todo(mut b: Book, text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() {
+        return false
+    }
+    b.todos.push(Todo { text: t, done: false })
+    true
+}
+
+/// Adds an untimed own event on `day` (days since 1970-01-01, `Date.days`).
+/// `day` must keep `day * 86_400` clear of `i64` overflow (|day| < 1e12).
+pub fn Book.add_event(mut b: Book, day: i64, text: str) -> bool {
+    b.add_event_at_opt(day, .None, text)
+}
+
+/// Adds an own event with optional minutes after midnight (`0..=1439`) on `day`.
+/// This is also a primitive for Home's quick-add routing where a parsed time routes an entry
+/// to events rather than todos (`acts.rs` `submit` Field::Todo/Agenda).
+pub fn Book.add_event_at_opt(mut b: Book, day: i64, minutes: Option<i64>, text: str) -> bool {
+    if day <= -1_000_000_000_000 || day >= 1_000_000_000_000 {
+        return false
+    }
+    if minutes is .Some(m) {
+        if m < 0 || m >= 1440 {
+            return false
+        }
+    }
+    let t = text.trim()
+    if t.is_empty() {
+        return false
+    }
+    b.events.push(Event { day: day, text: t, minutes: minutes })
+    true
+}
+
+/// Adds a timed own event (`minutes` in `0..=1439`).
+pub fn Book.add_event_at(mut b: Book, day: i64, minutes: i64, text: str) -> bool {
+    b.add_event_at_opt(day, .Some(minutes), text)
+}
+
+/// Home `Act::TodoDone` (`acts.rs` `TodoDone`): flips `done` of `todos[index]` if present;
+/// out-of-range index is a no-op. Saves are left to the caller (`Book.save`).
+pub fn Book.toggle(mut b: Book, index: u64) {
+    if index >= b.todos.len() {
+        return
+    }
+    b.todos[index].done = !b.todos[index].done
+}
+
+/// Home `Act::TodoDelete` (`acts.rs` `TodoDelete`): removes `todos[index]` if present,
+/// shifting later todos down; out-of-range index is a no-op.
+pub fn Book.delete_todo(mut b: Book, index: u64) {
+    let _ = b.todos.try_remove(index)
+}
+
+/// Removes `events[index]` if present, shifting later events down; out-of-range is a no-op.
+pub fn Book.delete_event(mut b: Book, index: u64) {
+    let _ = b.events.try_remove(index)
+}
+
+/// Indices into `b.events` of the events on `day`, sorted ascending by index
+/// (all own events starting on that day, like `state.rs` `planned` for `self.own`).
+pub fn Book.on(b: Book, day: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.events.len() {
+        if b.events[i].day == day {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Quick-add duration in seconds (`tidebar.quickadd.duration`).
+pub fn duration(text: str) -> Option<i64> {
+    tidebar.quickadd.duration(text)
+}
+
+/// Quick-add timer text with a timer word prefix/suffix (`tidebar.quickadd.timer`).
+pub fn timer(text: str) -> Option<i64> {
+    tidebar.quickadd.timer(text)
+}
+
+priv fn encode_book(b: Book) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"format\": \"tidebar.agenda\",\n  \"version\": ")
+    out.push_i64(FORMAT_VERSION)
+    out.push_str(",\n  \"todos\": [")
+    for i in 0..b.todos.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("\n    {\"text\": ")
+        std.json.push_str(mut out, b.todos[i].text)
+        out.push_str(", \"done\": ")
+        out.push_str(if b.todos[i].done { "true" } else { "false" })
+        out.push_str("}")
+    }
+    if b.todos.len() > 0 {
+        out.push_str("\n  ")
+    }
+    out.push_str("],\n  \"events\": [")
+    for i in 0..b.events.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("\n    {\"day\": ")
+        out.push_i64(b.events[i].day)
+        out.push_str(", \"text\": ")
+        std.json.push_str(mut out, b.events[i].text)
+        out.push_str(", \"minutes\": ")
+        if b.events[i].minutes is .Some(m) {
+            out.push_i64(m)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str("}")
+    }
+    if b.events.len() > 0 {
+        out.push_str("\n  ")
+    }
+    out.push_str("]\n}\n")
+    out.into_vec()
+}
+
+/// Atomically writes versioned JSON to `path`, creating its parent directory when needed.
+/// Returns false on invalid path, IO failure, or when `path` names a directory; an existing
+/// complete file at `path` is never left half-written by an interrupted save.
+pub fn Book.save(b: Book, path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    let parent: Option<str> = (try std.path.parent_in(std.path.host_flavor(), path)).ok()
+    try {
+        if parent is .Some(dir) {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        std.sys.Fs.write(path, encode_book(b))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn opt_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if i >= v.len() {
+        return .None
+    }
+    try {
+        .Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn decode_todo(v: std.json.Value) -> Option<Todo> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(tv) = opt_field(v, "text") else { return .None }
+    let .Some(text) = tv.as_str() else { return .None }
+    let done = if opt_field(v, "done") is .Some(dv) {
+        let .Some(d) = dv.as_bool() else { return .None }
+        d
+    } else {
+        false
+    }
+    .Some(Todo { text: text, done: done })
+}
+
+priv fn decode_event(v: std.json.Value) -> Option<Event> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(dv) = opt_field(v, "day") else { return .None }
+    let .Some(day) = dv.as_i64() else { return .None }
+    let .Some(tv) = opt_field(v, "text") else { return .None }
+    let .Some(text) = tv.as_str() else { return .None }
+    let minutes: Option<i64> = if opt_field(v, "minutes") is .Some(mv) {
+        if mv.is_null() {
+            .None
+        } else {
+            let .Some(n) = mv.as_i64() else { return .None }
+            if n < 0 || n >= 1440 {
+                return .None
+            }
+            .Some(n)
+        }
+    } else {
+        .None
+    }
+    .Some(Event { day: day, text: text, minutes: minutes })
+}
+
+// Returns the book and whether any list entry was skipped, or `.None` when the root is not a
+// well-formed version-1 document.
+priv fn decode_root(text: str) -> Option<(Book, bool)> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(ver_v) = opt_field(root, "version") else { return .None }
+    let .Some(ver) = ver_v.as_i64() else { return .None }
+    if ver != FORMAT_VERSION {
+        return .None
+    }
+    let book = Book.new()
+    let dropped = false
+    if opt_field(root, "todos") is .Some(tv) {
+        if !tv.is_array() {
+            return .None
+        }
+        for i in 0..tv.len() {
+            let .Some(item) = opt_at(tv, i) else {
+                dropped = true
+                continue
+            }
+            if decode_todo(item) is .Some(t) {
+                book.todos.push(t)
+            } else {
+                dropped = true
+            }
+        }
+    }
+    if opt_field(root, "events") is .Some(ev) {
+        if !ev.is_array() {
+            return .None
+        }
+        for i in 0..ev.len() {
+            let .Some(item) = opt_at(ev, i) else {
+                dropped = true
+                continue
+            }
+            if decode_event(item) is .Some(e) {
+                book.events.push(e)
+            } else {
+                dropped = true
+            }
+        }
+    }
+    .Some((book, dropped))
+}
+
+// Lossy UTF-16 decode of little-endian u16 pairs starting at byte 2 (after FF FE BOM);
+// odd trailing byte dropped, unpaired surrogates become U+FFFD like Rust `from_utf16_lossy`.
+priv fn utf16_le_lossy(bytes: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 2
+    let n = bytes.len()
+    while i + 1 < n {
+        let u = bytes[i].to_u32() + bytes[i + 1].to_u32() * 256
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < n {
+                let lo = bytes[i].to_u32() + bytes[i + 1].to_u32() * 256
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2
+                    std.text.push_scalar(mut out, 0x10000 + (u - 0xD800) * 0x400 + (lo - 0xDC00))
+                    continue
+                }
+            }
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+    }
+    out
+}
+
+priv fn decode_bytes(bytes: Vec<u8>) -> Option<str> {
+    let n = bytes.len()
+    if n >= 2 && bytes[0] == 255 && bytes[1] == 254 {
+        return .Some(utf16_le_lossy(bytes))
+    }
+    if n >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        let s = std.text.from_utf8_slice(bytes[3..]) catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(s)
+    }
+    let s = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+// Best-effort backup to `<path>.bad` (`store.rs` `keep_bad`); never touches `path`.
+priv fn keep_bad(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.copy_file(path, "${path}.bad")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Loads a Book from `path`, or `Book.new()` when absent, unreadable, or wrong version.
+/// Copies bad/unparseable/partially bad input to `<path>.bad` before returning salvage.
+pub fn Book.load(path: str) -> Book needs { std.sys.Fs } {
+    if path.is_empty() {
+        return Book.new()
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return Book.new()
+    }
+    let .Some(text) = decode_bytes(bytes) else {
+        let _ = keep_bad(path)
+        return Book.new()
+    }
+    let .Some((book, dropped)) = decode_root(text) else {
+        let _ = keep_bad(path)
+        return Book.new()
+    }
+    if dropped {
+        let _ = keep_bad(path)
+    }
+    book
+}
