@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage
+
+// Unit tests for the Smooth `crates/core/src/usage.rs` port (plus `saved.rs` / `money.rs`
+// formats) at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Fixtures are hand-written or taken from upstream public tests only.
+
+priv fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+priv fn day_secs() -> i64 {
+    tidebar.date.DAY
+}
+
+test "usage_tests: ignores nonfinite custom usage and numbers" {
+    let json = "{\"accounts\":[{\"name\":\"Phone\",\"windows\":[{\"label\":\"Broken\",\"used\":\"NaN\"},{\"label\":\"Battery\",\"used\":\"42.5\"}]},{\"name\":\"Broken\",\"windows\":[{\"used\":\"inf\"},{\"used\":\"-Infinity\"}]}]}"
+    let plans = own(json, "local.json", 100)
+    assert plans.len() == 1
+    assert plans[0].name == "Phone"
+    assert plans[0].windows.len() == 1
+    assert near(plans[0].windows[0].used, 0.425)
+    assert plans[0].id == "local.json#Phone"
+    assert plans[0].seen == 100
+
+    let via_parse = parse(json, 100)
+    assert via_parse.len() == 1
+    assert near(via_parse[0].windows[0].used, 0.425)
+
+    for bad in ["", "{", "[]", "{}", "nope", "{\"accounts\":[]}", "{\"accounts\":[{\"name\":\"x\"}]}"] {
+        assert parse(bad, 50).is_empty()
+        assert own(bad, "f", 0).is_empty()
+    }
+}
+
+test "usage_tests: ignores unrepresentable provider usage" {
+    let claude_json = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":\"NaN\",\"resets_at\":1000},\"seven_day\":{\"used_percentage\":1e100,\"resets_at\":2000}}}"
+    assert claude(claude_json, 100).is_none()
+    assert parse(claude_json, 100).is_empty()
+
+    let codex_old = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":\"12.5\",\"resets_at\":400}}}}"
+    let codex_new = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":\"inf\",\"resets_at\":600}}}}"
+    let .Some(cp) = codex("${codex_old}\n${codex_new}", 100) else { assert false; return }
+    assert cp.windows.len() == 1
+    assert near(cp.windows[0].used, 0.125)
+    assert cp.windows[0].reset == 400
+    assert cp.windows[0].length == 18000
+
+    let t3_json = "{\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"label\":\"Weekly\",\"usedPercent\":1e100},{\"label\":\"Session\",\"usedPercent\":\"20\"}]}}"
+    let .Some(tp) = t3(t3_json) else { assert false; return }
+    assert tp.windows.len() == 1
+    assert near(tp.windows[0].used, 0.2)
+    assert tp.windows[0].label == ""
+}
+
+test "usage_tests: reads claude status line, accounts and no secrets" {
+    let .Some(p) = claude("{\"model\":{},\"session_id\":\"SECRET_SESSION\",\"token\":\"sk-live-secret\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":34,\"resets_at\":1000},\"seven_day\":{\"used_percentage\":58.5,\"resets_at\":2000}}}", 5) else { assert false; return }
+    assert p.id == "claude"
+    assert p.name == "Claude"
+    assert p.maker == "Claude"
+    assert p.seen == 5
+    assert p.windows.len() == 2
+    assert near(p.windows[0].used, 0.34) && p.windows[0].reset == 1000 && p.windows[0].length == 18000
+    assert near(p.windows[1].used, 0.585) && p.windows[1].reset == 2000 && p.windows[1].length == 7 * day_secs()
+
+    let via_parse = parse("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":34,\"resets_at\":1000}}}", 77)
+    assert via_parse.len() == 1
+    assert via_parse[0].id == "claude"
+
+    assert claude("{\"rate_limits\":{}}", 0).is_none()
+    assert claude("nope", 0).is_none()
+
+    let .Some(work) = claude_of("work", "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":34,\"resets_at\":1000}}}", 5) else { assert false; return }
+    assert work.id == "claude:work" && work.name == "Claude work" && work.maker == "Claude"
+    let .Some(own_acct) = claude_of("", "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":34,\"resets_at\":1000}}}", 5) else { assert false; return }
+    assert own_acct.id == "claude"
+    let merged = merge([own_acct, work])
+    assert merged.len() == 2
+}
+
+test "usage_tests: reads the claude app history and expiry" {
+    let app = "{\"version\":2,\"samples\":[{\"t\":100000000,\"org\":\"a\",\"u\":{\"fh\":9,\"sd\":28}},{\"t\":101000000,\"org\":\"a\",\"u\":{\"fh\":12,\"sd\":28}},{\"t\":99000000,\"u\":{}}]}"
+    let .Some(p) = claude_app(app, 101_000) else { assert false; return }
+    assert p.id == "claude" && p.seen == 101_000
+    assert p.windows.len() == 2
+    assert near(p.windows[0].used, 0.12) && p.windows[0].reset == 0 && p.windows[0].length == 18000
+    assert near(p.windows[1].used, 0.28) && p.windows[1].length == 7 * day_secs()
+
+    let .Some(w17999) = claude_app(app, 101_000 + 17_999) else { assert false; return }
+    let .Some(w18000) = claude_app(app, 101_000 + 18_000) else { assert false; return }
+    let .Some(wweek) = claude_app(app, 101_000 + 7 * day_secs()) else { assert false; return }
+    assert w17999.windows[0].used > 0.0
+    assert w18000.windows[0].used == 0.0
+    assert near(w18000.windows[1].used, 0.28)
+    assert wweek.windows[1].used == 0.0
+
+    for bad in ["", "[]", "{}", "{\"samples\":[]}", "{\"samples\":[{\"t\":1,\"u\":{}}]}", "{\"samples\":[{\"t\":\"x\",\"u\":{\"fh\":1}}]}"] {
+        assert claude_app(bad, 0).is_none()
+    }
+
+    let via_parse = parse(app, 101_000)
+    assert via_parse.len() == 1 && via_parse[0].id == "claude"
+}
+
+test "usage_tests: merge keeps newest and fills known reset from older reading" {
+    let .Some(line1) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":5,\"resets_at\":110000}}}", 95_000) else { assert false; return }
+    let .Some(app_p) = claude_app("{\"samples\":[{\"t\":101000000,\"u\":{\"fh\":12,\"sd\":28}}]}", 101_000) else { assert false; return }
+
+    let v1: Vec<Plan> = [line1.clone(), app_p.clone()]
+    let m1 = merge(v1)
+    assert m1.len() == 1 && m1[0].seen == 101_000
+    assert m1[0].windows.len() == 2
+    assert near(m1[0].windows[0].used, 0.12) && m1[0].windows[0].reset == 110_000
+
+    let v2: Vec<Plan> = [app_p.clone(), line1.clone()]
+    let m2 = merge(v2)
+    assert m2.len() == 1 && m2[0].seen == 101_000
+    assert near(m2[0].windows[0].used, 0.12) && m2[0].windows[0].reset == 110_000
+
+    let .Some(expired_line) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":5,\"resets_at\":100500}}}", 95_000) else { assert false; return }
+    let v_exp: Vec<Plan> = [expired_line, app_p.clone()]
+    assert merge(v_exp)[0].windows[0].reset == 0
+
+    let .Some(newer) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":5,\"resets_at\":120000}}}", 102_000) else { assert false; return }
+    let v3: Vec<Plan> = [app_p, newer]
+    let m3 = merge(v3)
+    assert m3[0].windows.len() == 1 && near(m3[0].windows[0].used, 0.05) && m3[0].windows[0].reset == 120_000
+
+    let a1 = Plan { id: "a", name: "A", seen: 1 }
+    let b5 = Plan { id: "b", name: "B", seen: 5 }
+    let a3 = Plan { id: "a", name: "A", seen: 3 }
+    let b2 = Plan { id: "b", name: "B", seen: 2 }
+    let vmm: Vec<Plan> = [a1, b5, a3, b2]
+    let mm = merge(vmm)
+    assert mm.len() == 2 && mm[0].id == "a" && mm[0].seen == 3 && mm[1].seen == 5
+}
+
+test "usage_tests: codex jsonl formats and filters" {
+    let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits"
+    let .Some(p) = codex(f, 100) else { assert false; return }
+    assert p.id == "codex" && p.seen == 100
+    assert p.windows.len() == 2
+    assert near(p.windows[0].used, 0.46) && p.windows[0].reset == 99 && p.windows[0].length == 18000
+    assert near(p.windows[1].used, 0.61) && p.windows[1].reset == 110 && p.windows[1].length == 7 * day_secs()
+
+    let via_parse = parse(f, 100)
+    assert via_parse.len() == 1 && via_parse[0].id == "codex"
+
+    let quoted = "{\"type\":\"response_item\",\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":1,\"resets_at\":900}}}}"
+    assert codex(quoted, 135).is_none()
+
+    let plan_line = "{\"payload\":{\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":46,\"resets_at\":600}}}}"
+    let other = "{\"payload\":{\"rate_limits\":{\"limit_id\":\"codex_other\",\"primary\":{\"used_percent\":98,\"resets_at\":700}}}}"
+    let .Some(filtered) = codex("${plan_line}\n${other}", 100) else { assert false; return }
+    assert filtered.windows.len() == 1 && near(filtered.windows[0].used, 0.46) && filtered.windows[0].reset == 600
+    assert codex(other, 100).is_none()
+
+    let line = "{\"timestamp\":\"1970-01-01T00:01:00.500Z\",\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":80,\"resets_in_seconds\":30}}}}"
+    let .Some(ps) = codex(line, 120) else { assert false; return }
+    assert ps.seen == 60
+    assert near(ps.windows[0].used, 0.8) && ps.windows[0].reset == 90
+
+    let older = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":12,\"resets_at\":400},\"secondary\":{\"used_percent\":22,\"resets_at\":800}}}}"
+    let latest = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":91,\"window_minutes\":300,\"resets_at\":null},\"secondary\":{\"used_percent\":53,\"window_minutes\":10080,\"resets_at\":900}}}}"
+    let .Some(pk) = codex("${older}\n${latest}", 100) else { assert false; return }
+    assert pk.windows[0].reset == 0 && pk.windows[1].reset == 900
+    assert near(pk.windows[0].current(1000).used, 0.91)
+}
+
+test "usage_tests: t3 code format" {
+    let t3_json = "{\"displayName\":\"Work\",\"driver\":\"cursor\",\"instanceId\":\"cursor_work\",\"enabled\":true,\"auth\":{\"x\":1},\"token\":\"secret-t3\",\"usageLimits\":{\"checkedAt\":\"1970-01-02T00:00:10.500Z\",\"windows\":[{\"id\":\"a\",\"kind\":\"monthly\",\"label\":\"Other Models\",\"usedPercent\":100,\"resetsAt\":\"1970-01-03T01:00:00.000Z\",\"windowDurationMins\":44640},{\"id\":\"t\",\"kind\":\"monthly\",\"label\":\"Overall\",\"usedPercent\":66.6,\"resetsAt\":\"1970-01-03T01:00:00.000Z\",\"windowDurationMins\":44640}],\"resetCredits\":{\"availableCount\":2}}}"
+    let .Some(p) = t3(t3_json) else { assert false; return }
+    assert p.id == "cursor_work" && p.name == "Work" && p.maker == "Cursor" && p.seen == day_secs() + 10 && p.spare == 2
+    assert p.windows[0].label == "Other Models"
+    assert p.windows[1].label == ""
+    assert near(p.windows[1].used, 0.666) && p.windows[1].reset == 2 * day_secs() + 3600 && p.windows[1].length == 44640 * 60
+
+    assert own(t3_json, "f", 0).len() == 1 && own(t3_json, "f", 0)[0].id == "cursor_work"
+    let via_parse = parse(t3_json, 0)
+    assert via_parse.len() == 1 && via_parse[0].id == "cursor_work"
+
+    let .Some(ca) = t3("{\"driver\":\"claudeAgent\",\"instanceId\":\"claudeAgent\",\"usageLimits\":{\"windows\":[{\"label\":\"Weekly\",\"usedPercent\":3}]}}") else { assert false; return }
+    assert ca.id == "claude" && ca.maker == "Claude"
+
+    for bad in ["", "[]", "{}", "{\"driver\":\"x\",\"usageLimits\":{\"windows\":[],\"unavailable\":{}}}", "{\"enabled\":false,\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"usedPercent\":1}]}}"] {
+        assert t3(bad).is_none()
+    }
+}
+
+test "usage_tests: own custom accounts and moments" {
+    let p = own("[{\"name\":\"Budget\",\"windows\":[{\"label\":\"Tokens\",\"used\":5,\"of\":20,\"resets_at\":\"1970-01-02\",\"minutes\":60}]},{\"name\":\"empty\",\"windows\":[]},7]", "f", 9)
+    assert p.len() == 1
+    assert p[0].id == "f#Budget" && p[0].maker == "Budget" && p[0].seen == 9
+    assert near(p[0].windows[0].used, 0.25) && p[0].windows[0].reset == day_secs() && p[0].windows[0].length == 3600
+
+    assert own("{\"accounts\":[{\"name\":\"A\",\"windows\":[{\"used\":300}]}]}", "f", 0)[0].windows[0].used == 1.0
+    assert own("{\"name\":\"One\",\"windows\":[{\"used\":10,\"minutes\":-5}]}", "f", 0)[0].windows[0].length == 0
+
+    let moments = "{\"name\":\"M\",\"windows\":[{\"used\":1,\"resets_at\":\"1970-01-01T02:00:00+02:00\"},{\"used\":1,\"resets_at\":\"1970-01-01T05:30+05:30\"},{\"used\":1,\"resets_at\":\"1969-12-31T16:00-08:00\"},{\"used\":1,\"resets_at\":\"1970-01-01T05:30:07+05:30\"},{\"used\":1,\"resets_at\":\"1970-01-01T00:01Z\"},{\"used\":1,\"resets_at\":\"1970-01-01T00:00:05.250Z\"},{\"used\":1,\"resets_at\":1700000000000},{\"used\":1,\"resets_at\":\"1970-01-01T00:00:05+02:00\"}]}"
+    let mw = own(moments, "f", 0)[0].windows
+    assert mw[0].reset == 0
+    assert mw[1].reset == 0
+    assert mw[2].reset == 0
+    assert mw[3].reset == 7
+    assert mw[4].reset == 60
+    assert mw[5].reset == 5
+    assert mw[6].reset == 1_700_000_000
+    assert mw[7].reset == 5 - 7200
+
+    let bad_moments = "{\"name\":\"B\",\"windows\":[{\"used\":1,\"resets_at\":\"soon\"},{\"used\":1,\"resets_at\":\"1970-01-01T\"},{\"used\":1,\"resets_at\":\"ąęśćżźółnń\"},{\"used\":1,\"resets_at\":\"2025-02-29T00:00:00Z\"},{\"used\":1,\"resets_at\":\"2024-02-29T00:00:00Z\"},{\"used\":1,\"resets_at\":\"1970-01-01T00:00:00+ab:00\"}]}"
+    let bw = own(bad_moments, "f", 0)[0].windows
+    for i in 0..4 {
+        assert bw[i].reset == 0
+    }
+    assert bw[4].reset == 19_782 * day_secs()
+    assert bw[5].reset == 0
+
+    assert parse(moments, 0)[0].id == "local#M"
+}
+
+test "usage_tests: money balances and saved service formats" {
+    let money_json = "[{\"name\":\"API\",\"balance\":\"12.40\",\"currency\":\"usd\"},{\"name\":\"Work\",\"maker\":\"Claude\",\"balance\":{\"amount\":3,\"currency\":\"EUR\"},\"windows\":[{\"used\":250,\"of\":1000,\"currency\":\"USD\"}]},{\"name\":\"x\",\"balance\":\"NaN\",\"currency\":\"USD\"}]"
+    let p = own(money_json, "f", 9)
+    assert p.len() == 2
+    let .Some(b0) = p[0].balance else { assert false; return }
+    assert (b0.amount - 12.4).abs() < 0.0001 && b0.unit == "USD"
+    assert p[0].maker == "API" && p[0].windows.is_empty() && p[0].main(.Fullest, 0).is_none()
+    let .Some(b1) = p[1].balance else { assert false; return }
+    assert (b1.amount - 3.0).abs() < 0.0001 && b1.unit == "EUR"
+    assert p[1].maker == "Claude"
+    assert near(p[1].windows[0].used, 0.25)
+    let .Some(worth1) = p[1].windows[0].worth else { assert false; return }
+    assert (worth1.amount - 1000.0).abs() < 0.0001
+
+    let purses = own("{\"is_available\":true,\"balance_infos\":[{\"currency\":\"CNY\",\"total_balance\":\"11.20\",\"granted_balance\":\"2.00\"},{\"currency\":\"USD\",\"total_balance\":\"0.5\"},{\"currency\":\"USD\"}]}", "f", 5)
+    assert purses.len() == 2
+    assert purses[0].id == "f#DeepSeek CNY" && purses[0].maker == "DeepSeek"
+    let .Some(pb0) = purses[0].balance else { assert false; return }
+    assert (pb0.amount - 11.2).abs() < 0.0001
+    assert purses[1].id == "f#DeepSeek USD"
+    assert parse("{\"is_available\":true,\"balance_infos\":[{\"currency\":\"CNY\",\"total_balance\":\"11.20\"}]}", 5).len() == 1
+
+    let router = own("{\"data\":{\"total_credits\":100.5,\"total_usage\":25.75}}", "f", 5)
+    assert router.len() == 1 && router[0].name == "OpenRouter"
+    let .Some(rb0) = router[0].balance else { assert false; return }
+    assert (rb0.amount - 74.75).abs() < 0.0001
+    assert own("{\"data\":{\"total_credits\":100.5}}", "f", 5).is_empty()
+
+    let ag = own("{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.25,\"reset_time\":\"1970-01-02T00:00:00Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.75}]},{\"name\":\"Claude and GPT models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":1},{\"window\":\"5h\"}]},{\"name\":\"none\",\"buckets\":[]}]}}}", "f", 7)
+    assert ag.len() == 2
+    assert ag[0].id == "f#Gemini Models" && ag[0].maker == "Antigravity" && ag[0].seen == 7
+    assert ag[1].id == "f#Claude and GPT models"
+    assert ag[0].windows[0].length == 18000 && near(ag[0].windows[0].used, 0.25)
+    assert ag[0].windows[1].length == 7 * day_secs() && near(ag[0].windows[1].used, 0.75) && ag[0].windows[1].reset == day_secs()
+    assert ag[1].windows.len() == 1 && near(ag[1].windows[0].used, 0.0)
+
+    let bad_money = "[{}, {\"balance\":null}, {\"balance\":1e300,\"currency\":\"USD\"}, {\"balance\":{\"currency\":\"USD\"}}]"
+    assert own(bad_money, "f", 0).is_empty()
+}
+
+test "usage_tests: extreme numbers and explicit null types stay safe" {
+    let own_extreme = "{\"name\":\"X\",\"windows\":[{\"used\":-50,\"minutes\":1e100},{\"used\":250,\"of\":0,\"resets_at\":1e20}]}"
+    let px = own(own_extreme, "f", 123)
+    assert px.len() == 1
+    assert px[0].windows[0].used == 0.0 && px[0].windows[0].length == 100_000_000_000
+    assert near(px[0].windows[1].used, 1.0) && px[0].windows[1].reset == 100_000_000_000
+    for i in 0..px[0].windows.len() {
+        assert px[0].windows[i].used >= 0.0 && px[0].windows[i].used <= 1.0
+    }
+
+    assert codex("{\"type\":null,\"rate_limits\":{\"primary\":{\"used_percent\":10,\"resets_at\":100}}}", 1).is_none()
+    assert codex("{\"type\":\"event_msg\",\"payload\":{\"type\":\"response_item\",\"rate_limits\":{\"primary\":{\"used_percent\":10,\"resets_at\":100}}}}", 1).is_none()
+    let .Some(ok_c) = codex("{\"type\":\"event_msg\",\"timestamp\":1700000000,\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"usedPercent\":25,\"resetsAt\":1700003600}}}}", 1) else { assert false; return }
+    assert ok_c.seen == 1_700_000_000 && ok_c.windows[0].reset == 1_700_003_600 && near(ok_c.windows[0].used, 0.25)
+}
+
+test "usage_tests: plan main, current, gone and in_order" {
+    let windows: Vec<Window> = [
+        Window { label: "", used: 0.3, reset: 0, length: 7 * day_secs() },
+        Window { label: "", used: 0.2, reset: 0, length: 18000 },
+        Window { label: "Opus", used: 0.99, reset: 0, length: 7 * day_secs() }
+    ]
+    let p = Plan { name: "T", windows: windows }
+    let .Some(s) = p.main(.Session, 0) else { assert false; return }
+    let .Some(wk) = p.main(.Week, 0) else { assert false; return }
+    let .Some(fl) = p.main(.Fullest, 0) else { assert false; return }
+    assert s.length == 18000 && wk.length == 7 * day_secs() && fl.used == 0.3
+
+    let w = Window { label: "", used: 0.8, reset: 18000, length: 18000 }
+    assert near(w.current(18000).used, 0.0) && near(w.current(17999).used, 0.8)
+    let .Some(g) = w.gone(9000) else { assert false; return }
+    assert near(g, 0.5)
+    assert w.gone(18000).is_none() && w.gone(-1).is_none()
+
+    let all: Vec<Plan> = [
+        Plan { id: "a", name: "A", maker: "A" },
+        Plan { id: "codex", name: "Codex", maker: "Codex" },
+        Plan { id: "b", name: "B", maker: "B" },
+        Plan { id: "claude", name: "Claude", maker: "Claude" },
+        Plan { id: "a2", name: "A2", maker: "A" },
+        Plan { id: "claude:work", name: "W", maker: "Claude" }
+    ]
+    let ordered = in_order(all)
+    assert ordered.len() == 6
+    assert ordered[0].id == "claude" && ordered[1].id == "claude:work" && ordered[2].id == "codex"
+    assert ordered[3].id == "a" && ordered[4].id == "a2" && ordered[5].id == "b"
+}
