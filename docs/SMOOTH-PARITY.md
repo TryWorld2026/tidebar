@@ -160,3 +160,26 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 - 电源：确认框使用原生 `MessageBoxW`（默认取消）；自动化只验证菜单与「关机」确认框 + IDCANCEL，不点击锁定/睡眠/重启/注销确认；快捷搜索的 KIND_POWER 行未实机 Enter。
 - 托盘：真实图标是屏幕像素裁剪（含 Explorer 溢出底色环）而非应用资源原图；隐藏任务栏/遮挡/DPI 异常时回退字母圆标；右键转发入口已接线但未在自动化中点真实右键菜单。
 - 测试环境：并发 worker 编译/全量测试会拉低帧率与 idle CPU/时序门禁（已知 `verify-taskbar` idle CPU 抖动、`verify-panel-motion` lift 段等待）；以上数字为安静环境下的真实运行结果。另：`m0_gate.py` 用 `text=True` 默认 GBK 解码子 Python 的 UTF-8 中文输出会让部分 verify 日志落成 0 字节，需在环境里设 `PYTHONUTF8=1`；本批已对受影响且被 coverage 引用的 `verify-x01.log` 单独 UTF-8 重跑补齐。
+
+## 9. PRD Pass 2A 集成记录（2026-12-29，integrator / Claude Code，子工作树 `pass2a-int`）
+
+**基线**：`40beec0`（已含 S6e `home_draw_cfg`/`home_hit_cfg`、`notes_files`、`ics_local`、`home_store`、`panel_calendar`、`text_input`、`home_cards_cfg` 全部模块与契约），分支 `TryWorld2026/pass2a-int`。
+
+**接线模块**
+- Home 持久化（`home_store`）：启动 `load_board`/`load_events`/`ics_sources` 缓存；勾选待办立即 `save_board` 写 `%APPDATA%\Tidebar\home.json`；`--reset` 只重置 settings，不影响 `home.json`/`events.json`/`Tidebar-local.ics`/`home_cards.json`/`notes\` 读取。
+- 原生文本输入（S1b）：`package.blood` 追加 `win/text_input.cpp`；`main()` provide 链末嵌 `tidebar.bridge_tin.Native`（保留 `bridge_na`/`bridge_clip_paste`/`bridge_power`）；`prompt_and_add_home` 接 Home 添加行 710 与日历 F2/Enter；`KIND_EVENT` 写 `.ics`，todo/note 写 `home.json`。
+- C-07 字面：新增 `ics_local` 接线 helper（`ics_local_path`/`ics_sources`/`ics_merged_occs`/`ics_home_events`/`ics_append_plan`）；本地 `%APPDATA%\Tidebar\Tidebar-local.ics` 原子写（`ics_local.build_local_with_new`：VEVENT + ≤75 UTF-8 字节折行 + 保留旧事件）；Home 日程与日历月视图改走 `ics_local.expand_sources` 合并本地+外部（叠加 legacy `events.json` 只读合并），主循环 2 s 节流（绝不在 draw 读盘）。
+- 日历月视图（cmd 311 / `panel_id 13`）：「面板与工具」第 13 项（`verify-panels.py`/`verify-startmenu.py` 同步 13 项）；420×480 / 窗口 500×608；‹ ›/今天/选日/关闭点击、方向键/PageUp/PageDown/F2/Enter/Esc、悬停；`pan_vis == 13` 绘制。
+- 便签 `.md` 镜像（`notes_files`）：`%LOCALAPPDATA%\Tidebar\notes\` `<stem>_<id>.md`，启动 seed + 保存点 dirty + 1.5 s debounce；孤儿清理只删旧 `<stem>_<id>.md`，用户文件不动。
+- Home 卡片开关（S6e）：`home_cards.json`（默认 mask 191）+ 顶层「Home 卡片显示开关」子菜单 cmd 326–333（`MF_CHECKED` 镜像 `g_home_cards_mask`）+ `home_draw_cfg`/`home_hit_cfg`；关闭待办事项后标签+列表区不画且不可点。
+- 验证：`tools/verify-pass2a-home.py` 74 项黑盒（临时沙箱 `APPDATA`/`LOCALAPPDATA`，真实配置/剪贴板不写）：Home 2 待办跨完整重启列表像素 diff=0、勾选落盘、2 便签 `.md`、`.ics` 本地+外部展示与 2 s 轮询删除/恢复、710 TIN_AUTO 待办/日程/便签、真实对话框弹出+Esc 取消、日历尺寸/翻月/今天/选日/PageDown/PageUp/F2/Esc、卡片菜单 8 项 cmd id + 默认勾选 + 待办开关落盘/绘制消失不可点/恢复、外部 `calendar.ics` 始终未改。
+
+**门禁数字（本批 `blood build -o dist/tidebar.exe` 1.7 MB，PE 无 VC 运行时）**
+- `blood check` ok；`blood test --timeout 15` **1557/1557**（failed=0 skipped=0 refused=0）。
+- `tools/verify-pass2a-home.py` **74/74**；`tools/verify-panels.py` **49/49**；`tools/verify-wave2-panels.py` **23/23**；`tools/verify-prd-p1.py` **29/29**；`tools/verify-panel-motion.py` **51/51**；`tools/verify-startmenu.py` **15/15**；`tools/verify-taskbar.py` **14/14**（安静单跑）；`tools/verify-switcher.py` **18/18**。全部经共享锁 `E:/CodingXM/Tidebar/.collab/gui_run.py --owner pass2a`。
+- `tools/run_quiet_gate.py` → `tools/tests/m0_gate.py`：**19/19**（共享锁 `gui_run.py --owner pass2a` 内；首次在其它 worker 并发 `blood test -k` 满载（load 99%）时 18/19，唯一失败 `verify_taskbar_regression` 的 `idle_cpu_near_zero` 0.078s 抖动；安静窗口第二次 19/19：taskbar idle CPU 0.047s，其余 18 项全过，`docs/verify/m0/m0-gate-results.json` / `gate-runs.json` 为最终 19/19 事实）
+- `tools/check-license.py` PASS（163 源文件 / 24 系统库）；`tools/check-prd-coverage.py` PASS（50 ID，未新增 `已完成`）。
+
+**截图（`docs/verify/m2/`）**：`p2a-home-persist.png`、`p2a-home-persist-restart.png`、`p2a-home-schedule.png`、`p2a-home-quickadd-todo.png`、`p2a-home-quickadd-event.png`、`p2a-home-note-add.png`、`p2a-home-mask-todo-off.png`、`p2a-calendar.png`、`p2a-dialog.png`；`docs/verify/m1/panel-calendar.png`。
+
+**已知边界**：C-06/C-07 保持「进行中」（未标已完成）：Home 内便签/待办编辑改色删除 UI、快捷笔记/天气/系统状态卡片本体与空位回填、多便签 Markdown 预览 UI、日历事件点击/编辑/删除/提醒与日程行宿主动作 700–703 未做；`Tidebar-local.ics` 只写基础 VEVENT（无 RRULE/ALARM/TZID），外部订阅沿用 `calendar` 解析限制；`events.json` 只读 legacy 合并、快速添加不再写；日历 Enter 与 F2 同义（无独立键盘光标）；Stash（312 / panel 14）未接；Home 卡片开关固定槽位不重排空位。交接摘要：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-PASS2A-RESULT.md` 与 `status/pass2a-integrator.md`。
