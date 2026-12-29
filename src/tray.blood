@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows 11 notification area (system tray) backend via UIAutomation COM ABI (pure Blood FFI).
+/// Behavioral reference: Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth),
+/// `smooth/crates/platform/src/tray.rs` (`Icon`, notification-area icon listing and activation),
+/// license GPL-3.0-only. Unlike Smooth's in-process replacement `Shell_TrayWnd` host that intercepts
+/// `Shell_NotifyIcon` messages, this backend does NOT take over Explorer's tray window: it discovers
+/// Explorer's real UIA tray buttons on the live desktop and invokes them through standard UIA patterns.
+/// No DLL injection, no remote memory (`ReadProcessMemory`/`VirtualAllocEx`), no `Shell_NotifyIcon`
+/// spoofing, no Explorer state mutation, no cursor movement or foreground/focus changes.
+///
+/// Discovery targets verified read-only on Windows 11 (10.0.26xxx) and classic fallbacks:
+/// - Visible tray icons: `Shell_TrayWnd` subtree, ControlType `Button` (50000), `AutomationId`
+///   `SystemTrayIcon`, `ClassName` `SystemTray.*` (e.g. `SystemTray.AccentButton`), excluding
+///   `SystemTray.ShowDesktopButton` (which also carries `AutomationId = SystemTrayIcon`). Only
+///   buttons with a non-blank accessible `Name` are returned (`overflow = false`).
+/// - Overflow (hidden) icons: `TopLevelWindowForOverflowXamlIsland` subtree (`SystemTray.NormalButton`,
+///   `AutomationId = NotifyItemIcon`, present in UIA even while the flyout is visually closed and
+///   DWM-cloaked), with classic `NotifyIconOverflowWindow` fallback. Marked `overflow = true`.
+/// - Classic `TrayNotifyWnd` toolbar buttons (older Win11 / Win10 `ToolbarWindow32`) are merged and
+///   deduplicated with plain-data identity + screen rectangle.
+///
+/// Activation:
+/// - Primary (`secondary = false`): re-resolves a live UIA element matching `overflow`, `name`,
+///   `automation_id`, `class_name` (closest bounding-rect center on ties) and invokes via
+///   `InvokePattern.Invoke` (pattern id 10000, slot 3), then UIA fallbacks `TogglePattern.Toggle`
+///   (10015, slot 3), `ExpandCollapsePattern.Expand`/`Collapse` (10005, slots 3/4) and
+///   `LegacyIAccessiblePattern.DoDefaultAction` (10018, slot 4). Never uses `SetCursorPos`/`SendInput`.
+/// - Secondary (`secondary = true`): UIA exposes no right-click pattern. Without invoking primary
+///   action, posts `WM_RBUTTONDOWN`/`WM_RBUTTONUP` to the nearest native HWND ancestor of the element
+///   (the XAML input site window, or the native button HWND on classic toolbars) at the icon's center
+///   converted via `ScreenToClient`. Does not move the mouse or change focus. This is best-effort:
+///   some windowless XAML taskbar buttons ignore synthesized posted right-button messages.
+///
+/// `Icon` is plain data only; no COM pointers or ownership of UIA objects are retained. Every COM
+/// interface/BSTR is released before `list`/`click` returns on all structured paths. Caller must
+/// initialize COM on the calling thread as MTA (`CoInitializeEx(NULL, COINIT_MULTITHREADED)`); this
+/// module intentionally neither initializes nor uninitializes COM on public calls. `list` and `click`
+/// perform synchronous cross-process UIA calls and should run on an MTA background thread.
+/// Distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.tray
+
+pub shareable extern service Tray {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn sys_free_string(b: u64) = "SysFreeString";
+    priv fn sys_string_len(b: u64) -> u32 = "SysStringLen";
+    priv fn co_create_instance(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninit() = "CoUninitialize";
+    priv fn find_window(cls: u64, title: u64) -> u64 = "FindWindowW";
+    priv fn find_window_ex(parent: u64, after: u64, cls: u64, title: u64) -> u64 = "FindWindowExW";
+    priv fn screen_to_client(hwnd: u64, pt: u64) -> i32 = "ScreenToClient";
+    priv fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> i32 = "PostMessageW";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+}
+
+priv const TREE_SCOPE_CHILDREN: u64 = 2u64
+priv const MAX_TREE_DEPTH: u32 = 10u32
+priv const MAX_NODE_CHILDREN: u32 = 64u32
+priv const ROOT_BUDGET: u32 = 2000u32
+
+// Non-overlapping offsets inside the per-call 1024-byte `scratch` buffer that persist across recursion.
+priv const OFF_BUDGET: u64 = 200u64
+priv const OFF_BEST_EL: u64 = 208u64
+priv const OFF_BEST_DIST: u64 = 216u64
+priv const CLSCTX_INPROC_SERVER: u32 = 1u32
+
+// UIA property/method vtable slots (UIAutomationClient.h, SDK 10.0.26100.0).
+priv const IUNKNOWN_RELEASE: u64 = 2u64
+priv const UIA_ELEMENT_FROM_HANDLE: u64 = 6u64
+priv const UIA_CREATE_TRUE_CONDITION: u64 = 21u64
+priv const UIA_RAW_VIEW_WALKER: u64 = 16u64
+priv const WALKER_GET_PARENT: u64 = 3u64
+priv const ARR_LENGTH: u64 = 3u64
+priv const ARR_GET_ELEMENT: u64 = 4u64
+priv const EL_FIND_ALL: u64 = 6u64
+priv const EL_GET_PATTERN: u64 = 16u64
+priv const EL_CONTROL_TYPE: u64 = 21u64
+priv const EL_NAME: u64 = 23u64
+priv const EL_IS_ENABLED: u64 = 28u64
+priv const EL_AUTOMATION_ID: u64 = 29u64
+priv const EL_CLASS_NAME: u64 = 30u64
+priv const EL_NATIVE_HWND: u64 = 36u64
+priv const EL_BOUNDING_RECT: u64 = 43u64
+priv const EL_CLICKABLE_POINT: u64 = 20u64
+
+// Pattern IDs from UIAutomationClient.h.
+priv const UIA_INVOKE_PATTERN: u32 = 10000u32
+priv const UIA_EXPAND_COLLAPSE_PATTERN: u32 = 10005u32
+priv const UIA_TOGGLE_PATTERN: u32 = 10015u32
+priv const UIA_LEGACY_ACCESSIBLE_PATTERN: u32 = 10018u32
+
+priv const PATTERN_METHOD_FIRST: u64 = 3u64
+priv const EXPAND_COLLAPSE_COLLAPSE: u64 = 4u64
+priv const EXPAND_COLLAPSE_STATE: u64 = 5u64
+priv const LEGACY_DO_DEFAULT_ACTION: u64 = 4u64
+priv const EXPAND_STATE_EXPANDED: u32 = 1u32
+
+priv const CONTROL_TYPE_BUTTON: u32 = 50000u32
+priv const CONTROL_TYPE_SPLIT_BUTTON: u32 = 50031u32
+
+priv const MODE_VISIBLE: u32 = 0u32
+priv const MODE_OVERFLOW: u32 = 1u32
+priv const MODE_CLASSIC: u32 = 2u32
+
+priv const MAX_BSTR_UNITS: u64 = 8192u64
+
+priv const WM_RBUTTONDOWN: u32 = 0x0204u32
+priv const WM_RBUTTONUP: u32 = 0x0205u32
+priv const MK_RBUTTON: u64 = 2u64
+
+priv const SHOW_DESKTOP_CLASS: str = "SystemTray.ShowDesktopButton"
+priv const CHEVRON_CLASS: str = "SystemTray.ChevronButton"
+priv const TRAY_CLASS_PREFIX: str = "SystemTray."
+
+/// Plain-data snapshot of one named notification-area button. Holds no COM resources.
+pub struct Icon {
+    pub name: str,
+    pub overflow: bool = false,
+    pub automation_id: str = "",
+    pub class_name: str = "",
+    pub x: i32 = 0i32,
+    pub y: i32 = 0i32,
+    pub width: i32 = 0i32,
+    pub height: i32 = 0i32,
+    pub enabled: bool = true,
+}
+
+/// User-facing description of capabilities and limitations (Chinese, for Main UI display).
+pub fn limitations() -> str {
+    "通知区域后端通过 Windows UIAutomation 读取 Explorer 的实际托盘按钮，不注入进程、不接管 Shell_NotifyIcon、不移动鼠标也不改变前台焦点。左键优先使用 InvokePattern（不支持时回退 Toggle/ExpandCollapse/DoDefaultAction）。限制：1) 溢出区图标来自系统的 TopLevelWindowForOverflowXamlIsland（旧版回退 NotifyIconOverflowWindow），若系统未创建对应 UIA 树则该部分为空；2) 可访问名称为空白的按钮会被省略，名称仅作可访问文本（部分程序名称即长提示文本，不提供像素图标）；3) 重名按钮按 AutomationId/ClassName 与屏幕中心距离就近匹配，找不到安全匹配时 click 返回 false 而不乱点；4) UIA 没有右键模式，secondary=true 仅向按钮所属输入窗口异步投递 WM_RBUTTONDOWN/UP（不移动光标、不抢焦点），部分 Win11 XAML 无窗口按钮会忽略投递消息，返回 true 只代表消息已成功投递，不保证菜单一定弹出；5) 调用方线程必须已初始化 MTA（CoInitializeEx 多线程模式），且 list/click 为同步跨进程调用，应在后台 MTA 线程执行。"
+}
+
+priv fn load_u32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn store_i64(p: u64, v: i64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i64>(p).write(v) }
+priv fn load_u16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn store_u32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store_i32(p: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(p).write(v) }
+priv fn store_u16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Tray, std.Unsafe } {
+    if obj != 0u64 { let _ = Tray.call0(slot(obj, IUNKNOWN_RELEASE), obj) }
+}
+
+priv fn add_ref(obj: u64) needs { Tray, std.Unsafe } {
+    if obj != 0u64 { let _ = Tray.call0(slot(obj, 1u64), obj) }
+}
+
+/// Write ASCII `s` as NUL-terminated UTF-16LE into `buf` (capacity >= `s.len()`*2 + 2 bytes).
+priv fn wide_into(buf: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(s.byte(i).to_u16())
+        i += 1u64
+    }
+    std.ffi.MutPtr.from_raw<u16>(buf + n * 2u64).write(0u16)
+}
+
+/// Convert UTF-16LE bytes (little-endian u16 at `raw`) of length `n` to owned UTF-8 `str`.
+priv fn utf16_units_to_str(raw: u64, n: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load_u16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load_u16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                std.text.push_scalar(mut out, 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32))
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
+            }
+        } else {
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Convert BSTR to owned `str` and always `SysFreeString(b)`. BSTR is heap BSTR, not WinRT HSTRING.
+priv fn bstr_to_str(b: u64) -> str needs { Tray, std.Unsafe } {
+    if b == 0u64 { return "" }
+    defer Tray.sys_free_string(b)
+    let raw_n = Tray.sys_string_len(b).to_u64()
+    let n = if raw_n > MAX_BSTR_UNITS { MAX_BSTR_UNITS } else { raw_n }
+    if n == 0u64 { return "" }
+    utf16_units_to_str(b, n)
+}
+
+/// Call BSTR-returning getter at `method_slot` on `el` and take its string ("" on failure). Always frees BSTR.
+priv fn read_bstr(el: u64, method_slot: u64, scratch: u64) -> str needs { Tray, std.Unsafe } {
+    if el == 0u64 { return "" }
+    store64(scratch + 64u64, 0u64)
+    let hr = Tray.call1(slot(el, method_slot), el, scratch + 64u64)
+    let b = load64(scratch + 64u64)
+    if hr < 0i32 {
+        if b != 0u64 { Tray.sys_free_string(b) }
+        return ""
+    }
+    bstr_to_str(b)
+}
+
+/// Build 16-byte GUID bytes at `buf` (Data1 u32, Data2 u16, Data3 u16, Data4 u64 little-endian).
+priv fn put_guid(buf: u64, d1: u32, d2: u32, d3: u32, tail: u64) needs { std.Unsafe } {
+    store_u32(buf, d1)
+    store_u16(buf + 4u64, d2.to_u16())
+    store_u16(buf + 6u64, d3.to_u16())
+    store64(buf + 8u64, tail)
+}
+
+/// Create `IUIAutomation*` via `CoCreateInstance(CLSID_CUIAutomation, CLSCTX_INPROC_SERVER, IID_IUIAutomation)`.
+/// Caller must already be in an initialized COM apartment (MTA). Returns owned pointer or 0.
+priv fn uia_create(scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    // CLSID_CUIAutomation = {ff48dba4-60ef-4201-aa87-54103eef594e}
+    // IID_IUIAutomation   = {30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}
+    put_guid(scratch, 0xff48dba4u32, 0x60efu32, 0x4201u32, 0x4e59ef3e105487aau64)
+    put_guid(scratch + 16u64, 0x30cbe57du32, 0xd9d0u32, 0x452au32, 0xee2548acc57a13abu64)
+    store64(scratch + 32u64, 0u64)
+    let hr = Tray.co_create_instance(scratch, 0u64, CLSCTX_INPROC_SERVER, scratch + 16u64, scratch + 32u64)
+    let uia = load64(scratch + 32u64)
+    if hr < 0i32 || uia == 0u64 {
+        release_com(uia)
+        return 0u64
+    }
+    uia
+}
+
+priv fn create_true_condition(uia: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    store64(scratch + 40u64, 0u64)
+    let hr = Tray.call1(slot(uia, UIA_CREATE_TRUE_CONDITION), uia, scratch + 40u64)
+    let cond = load64(scratch + 40u64)
+    if hr < 0i32 || cond == 0u64 {
+        release_com(cond)
+        return 0u64
+    }
+    cond
+}
+
+/// Own a UIA element for top-level HWND `hwnd` via `IUIAutomation::ElementFromHandle` (slot 6).
+priv fn element_from_hwnd(uia: u64, hwnd: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    if hwnd == 0u64 { return 0u64 }
+    store64(scratch + 32u64, 0u64)
+    let hr = Tray.call2(slot(uia, UIA_ELEMENT_FROM_HANDLE), uia, hwnd, scratch + 32u64)
+    let el = load64(scratch + 32u64)
+    if hr < 0i32 || el == 0u64 {
+        release_com(el)
+        return 0u64
+    }
+    el
+}
+
+/// Pure predicate: is this descendant element one of Explorer's named notification-area tray buttons?
+/// Never accepts taskbar app buttons (`Taskbar.TaskListButtonAutomationPeer`), Start/Search `ToggleButton`,
+/// or `SystemTray.ShowDesktopButton` (which shares `AutomationId = SystemTrayIcon`).
+priv fn accept_button(mode: u32, ct: u32, cls: str, aid: str, name: str) -> bool {
+    if ct != CONTROL_TYPE_BUTTON && ct != CONTROL_TYPE_SPLIT_BUTTON { return false }
+    if name.trim().is_empty() { return false }
+    if cls == SHOW_DESKTOP_CLASS || cls == CHEVRON_CLASS { return false }
+    if aid == "OverflowChevron" || aid == "StartButton" || aid == "SearchButton" { return false }
+    if mode == MODE_CLASSIC {
+        // Only used on classic TrayNotifyWnd / NotifyIconOverflowWindow subtrees.
+        return !cls.starts_with("Taskbar.")
+    }
+    if mode == MODE_OVERFLOW {
+        return aid == "NotifyItemIcon" || aid == "SystemTrayIcon" || cls.starts_with(TRAY_CLASS_PREFIX)
+    }
+    aid == "SystemTrayIcon" || cls.starts_with(TRAY_CLASS_PREFIX)
+}
+
+/// Pure identity check for re-finding a clicked icon: `name` always exact; `automation_id` and
+/// `class_name` constrained only when the caller supplied non-empty values.
+priv fn identity_match(icon: Icon, name: str, aid: str, cls: str) -> bool {
+    if icon.name.is_empty() || name != icon.name { return false }
+    if !icon.automation_id.is_empty() && aid != icon.automation_id { return false }
+    if !icon.class_name.is_empty() && cls != icon.class_name { return false }
+    true
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+/// Manhattan distance in i64 between target rect center and candidate rect center (pure, overflow-safe).
+/// When target has a zero-area rect (caller only supplied text identity), distance is 0.
+priv fn center_dist(icon: Icon, cx: i32, cy: i32, cw: i32, ch: i32) -> i64 {
+    if icon.width <= 0i32 && icon.height <= 0i32 { return 0i64 }
+    let ix = icon.x.to_i64() + icon.width.to_i64() / 2i64
+    let iy = icon.y.to_i64() + icon.height.to_i64() / 2i64
+    let x = cx.to_i64() + cw.to_i64() / 2i64
+    let y = cy.to_i64() + ch.to_i64() / 2i64
+    abs_i64(ix - x) + abs_i64(iy - y)
+}
+
+/// Strict `<` so equal-distance duplicates deterministically keep the first element in UIA order. Pure.
+priv fn better_match(new_dist: i64, best_dist: i64) -> bool {
+    new_dist < best_dist
+}
+
+/// Pure `MAKELPARAM(x, y)` (signed 16-bit low words packed into u64 without signed->unsigned traps).
+priv fn make_lparam(x: i32, y: i32) -> u64 {
+    ((y & 65535i32).to_u64() << 16u64) | (x & 65535i32).to_u64()
+}
+
+priv fn rect_right_left_w(l: i32, r: i32) -> i32 {
+    if r > l { r - l } else { 0i32 }
+}
+
+priv fn same_snapshot(a: Icon, b: Icon) -> bool {
+    a.name == b.name && a.overflow == b.overflow && a.automation_id == b.automation_id &&
+        a.class_name == b.class_name && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+priv fn has_same(out: Vec<Icon>, icon: Icon) -> bool {
+    for prev in out {
+        if same_snapshot(prev, icon) { return true }
+    }
+    false
+}
+
+/// Read bounding rectangle (`RECT`: 4 i32s, 16B) into scratch+80; returns true on S_OK. Pure ABI wrapper.
+priv fn read_rect(el: u64, scratch: u64) -> bool needs { Tray, std.Unsafe } {
+    if el == 0u64 { return false }
+    store64(scratch + 80u64, 0u64)
+    store64(scratch + 88u64, 0u64)
+    let hr = Tray.call1(slot(el, EL_BOUNDING_RECT), el, scratch + 80u64)
+    hr >= 0i32
+}
+
+/// Snapshot one live `IUIAutomationElement` into plain `Icon` (no COM reference retained).
+priv fn snapshot_icon(el: u64, overflow: bool, scratch: u64) -> Icon needs { Tray, std.Unsafe } {
+    let name = read_bstr(el, EL_NAME, scratch)
+    let aid = read_bstr(el, EL_AUTOMATION_ID, scratch)
+    let cls = read_bstr(el, EL_CLASS_NAME, scratch)
+    store_u32(scratch + 76u64, 0u32)
+    let hr_en = Tray.call1(slot(el, EL_IS_ENABLED), el, scratch + 76u64)
+    let enabled = if hr_en >= 0i32 { load_u32(scratch + 76u64) != 0u32 } else { true }
+    let has_r = read_rect(el, scratch)
+    let x = load_i32(scratch + 80u64)
+    let y = load_i32(scratch + 84u64)
+    let r = load_i32(scratch + 88u64)
+    let b = load_i32(scratch + 92u64)
+    Icon {
+        name: name,
+        overflow: overflow,
+        automation_id: aid,
+        class_name: cls,
+        x: if has_r { x } else { 0i32 },
+        y: if has_r { y } else { 0i32 },
+        width: if has_r { rect_right_left_w(x, r) } else { 0i32 },
+        height: if has_r { rect_right_left_w(y, b) } else { 0i32 },
+        enabled: enabled,
+    }
+}
+
+priv fn element_ct(el: u64, scratch: u64) -> u32 needs { Tray, std.Unsafe } {
+    if el == 0u64 { return 0u32 }
+    store_u32(scratch + 72u64, 0u32)
+    let _ = Tray.call1(slot(el, EL_CONTROL_TYPE), el, scratch + 72u64)
+    load_u32(scratch + 72u64)
+}
+
+/// Fetch owned `IUIAutomationElementArray*` of immediate children (`TreeScope_Children`, raw condition).
+priv fn children_array(cur: u64, cond: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    if cur == 0u64 || cond == 0u64 { return 0u64 }
+    store64(scratch + 48u64, 0u64)
+    let hr_f = Tray.call3(slot(cur, EL_FIND_ALL), cur, TREE_SCOPE_CHILDREN, cond, scratch + 48u64)
+    let arr = load64(scratch + 48u64)
+    if hr_f < 0i32 || arr == 0u64 {
+        release_com(arr)
+        return 0u64
+    }
+    arr
+}
+
+priv fn array_len_capped(arr: u64, scratch: u64) -> u32 needs { Tray, std.Unsafe } {
+    store_u32(scratch + 72u64, 0u32)
+    let hr_n = Tray.call1(slot(arr, ARR_LENGTH), arr, scratch + 72u64)
+    if hr_n < 0i32 { return 0u32 }
+    let raw_n = load_u32(scratch + 72u64)
+    if raw_n > MAX_NODE_CHILDREN { MAX_NODE_CHILDREN } else { raw_n }
+}
+
+priv fn array_item(arr: u64, index: u32, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    store64(scratch + 56u64, 0u64)
+    let hr_g = Tray.call2(slot(arr, ARR_GET_ELEMENT), arr, index.to_u64(), scratch + 56u64)
+    let el = load64(scratch + 56u64)
+    if hr_g < 0i32 || el == 0u64 {
+        release_com(el)
+        return 0u64
+    }
+    el
+}
+
+/// Recursively collect descendants of borrowed `cur`. `TreeScope_Children` recursion is used instead of
+/// one-shot `TreeScope_Descendants` because the Win11 overflow XAML island root fragment returns an empty
+/// Descendants array via UIA even when it has live children. All child `el` and `arr` references released here.
+priv fn walk_collect(overflow: bool, mode: u32, cur: u64, depth: u32, cond: u64, mut out: Vec<Icon>, scratch: u64) needs { Tray, std.Unsafe } {
+    if cur == 0u64 || depth > MAX_TREE_DEPTH || load_u32(scratch + OFF_BUDGET) == 0u32 { return }
+    store_u32(scratch + OFF_BUDGET, load_u32(scratch + OFF_BUDGET) - 1u32)
+
+    let ct = element_ct(cur, scratch)
+    let icon = snapshot_icon(cur, overflow, scratch)
+    if accept_button(mode, ct, icon.class_name, icon.automation_id, icon.name) {
+        if !has_same(out, icon) { out.push(icon) }
+    }
+
+    let arr = children_array(cur, cond, scratch)
+    if arr == 0u64 { return }
+    let n = array_len_capped(arr, scratch)
+    for i in 0u32..n {
+        let el = array_item(arr, i, scratch)
+        if el != 0u64 {
+            walk_collect(overflow, mode, el, depth + 1u32, cond, mut out, scratch)
+            release_com(el)
+        }
+    }
+    release_com(arr)
+}
+
+priv fn collect_descendants(root_el: u64, overflow: bool, mode: u32, cond: u64, mut out: Vec<Icon>, scratch: u64) needs { Tray, std.Unsafe } {
+    if root_el == 0u64 || cond == 0u64 { return }
+    store_u32(scratch + OFF_BUDGET, ROOT_BUDGET)
+    walk_collect(overflow, mode, root_el, 0u32, cond, mut out, scratch)
+}
+
+priv fn find_window_named(cls: str, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    let buf = scratch + 256u64
+    wide_into(buf, cls)
+    Tray.find_window(buf, 0u64)
+}
+
+priv fn find_child_named(parent: u64, cls: str, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    if parent == 0u64 { return 0u64 }
+    let buf = scratch + 256u64
+    wide_into(buf, cls)
+    Tray.find_window_ex(parent, 0u64, buf, 0u64)
+}
+
+/// Immediate Win32 child HWND of `parent` after `after` (`NULL` class = any class).
+priv fn next_child_hwnd(parent: u64, after: u64) -> u64 needs { Tray, std.Unsafe } {
+    if parent == 0u64 { return 0u64 }
+    Tray.find_window_ex(parent, after, 0u64, 0u64)
+}
+
+/// Enumerate one HWND root's descendants into `out`.
+priv fn collect_root(uia: u64, hwnd: u64, overflow: bool, mode: u32, cond: u64, mut out: Vec<Icon>, scratch: u64) needs { Tray, std.Unsafe } {
+    if hwnd == 0u64 { return }
+    let root_el = element_from_hwnd(uia, hwnd, scratch)
+    if root_el != 0u64 {
+        collect_descendants(root_el, overflow, mode, cond, mut out, scratch)
+    }
+    release_com(root_el)
+}
+
+/// Enumerate all current tray icon sources (visible taskbar notification area first, then overflow).
+/// Caller owns COM apartment (MTA) and `uia` + `cond`. Returns plain `Icon` rows.
+priv fn collect_all(uia: u64, cond: u64, scratch: u64) -> Vec<Icon> needs { Tray, std.Unsafe } {
+    let out: Vec<Icon> = []
+    let shell = find_window_named("Shell_TrayWnd", scratch)
+    if shell != 0u64 {
+        collect_root(uia, shell, false, MODE_VISIBLE, cond, mut out, scratch)
+        let notify = find_child_named(shell, "TrayNotifyWnd", scratch)
+        if notify != 0u64 {
+            collect_root(uia, notify, false, MODE_CLASSIC, cond, mut out, scratch)
+        }
+    }
+    let ov_modern = find_window_named("TopLevelWindowForOverflowXamlIsland", scratch)
+    if ov_modern != 0u64 {
+        collect_root(uia, ov_modern, true, MODE_OVERFLOW, cond, mut out, scratch)
+        // On Win11 the tray icon XAML tree lives under a child HWND (DesktopWindowContentBridge);
+        // UIA FindAll from the outer island HWND fragment does not cross into it.
+        let cursor: u64 = 0u64
+        for _ in 0u32..8u32 {
+            let child = next_child_hwnd(ov_modern, cursor)
+            if child == 0u64 { break }
+            collect_root(uia, child, true, MODE_OVERFLOW, cond, mut out, scratch)
+            cursor = child
+        }
+    }
+    let ov_classic = find_window_named("NotifyIconOverflowWindow", scratch)
+    if ov_classic != 0u64 {
+        collect_root(uia, ov_classic, true, MODE_CLASSIC, cond, mut out, scratch)
+    }
+    out
+}
+
+/// List current named notification-area buttons from `Shell_TrayWnd` and Explorer's overflow window.
+/// Pure data `Icon`s only (no icon pixels/COM handles retained). Returns `[]` when UIA or Explorer is
+/// unavailable or caller thread has no COM apartment initialized. Caller thread must be MTA.
+pub fn list() -> Vec<Icon> needs { Tray, std.Unsafe } {
+    let scratch = Tray.alloc(1024u64)
+    if scratch == 0u64 { return [] }
+    defer Tray.free(scratch)
+    let uia = uia_create(scratch)
+    if uia == 0u64 { return [] }
+    defer release_com(uia)
+    let cond = create_true_condition(uia, scratch)
+    if cond == 0u64 { return [] }
+    defer release_com(cond)
+    collect_all(uia, cond, scratch)
+}
+
+/// Return `IUIAutomationElement*` owned reference to a specific pattern interface (`GetCurrentPattern`, slot 16).
+priv fn get_pattern(el: u64, pattern_id: u32, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    store64(scratch + 56u64, 0u64)
+    let hr = Tray.call2(slot(el, EL_GET_PATTERN), el, pattern_id.to_u64(), scratch + 56u64)
+    let pat = load64(scratch + 56u64)
+    if hr < 0i32 || pat == 0u64 {
+        release_com(pat)
+        return 0u64
+    }
+    pat
+}
+
+/// Invoke via supported UIA patterns without mouse/focus side effects. Returns true on S_OK.
+priv fn invoke_primary(el: u64, scratch: u64) -> bool needs { Tray, std.Unsafe } {
+    let inv = get_pattern(el, UIA_INVOKE_PATTERN, scratch)
+    if inv != 0u64 {
+        let hr = Tray.call0(slot(inv, PATTERN_METHOD_FIRST), inv)
+        release_com(inv)
+        if hr >= 0i32 { return true }
+    }
+
+    let tog = get_pattern(el, UIA_TOGGLE_PATTERN, scratch)
+    if tog != 0u64 {
+        let hr = Tray.call0(slot(tog, PATTERN_METHOD_FIRST), tog)
+        release_com(tog)
+        if hr >= 0i32 { return true }
+    }
+
+    let exp = get_pattern(el, UIA_EXPAND_COLLAPSE_PATTERN, scratch)
+    if exp != 0u64 {
+        store_u32(scratch + 72u64, 0u32)
+        let hr_s = Tray.call1(slot(exp, EXPAND_COLLAPSE_STATE), exp, scratch + 72u64)
+        let is_expanded = hr_s >= 0i32 && load_u32(scratch + 72u64) == EXPAND_STATE_EXPANDED
+        let hr = if is_expanded {
+            Tray.call0(slot(exp, EXPAND_COLLAPSE_COLLAPSE), exp)
+        } else {
+            Tray.call0(slot(exp, PATTERN_METHOD_FIRST), exp)
+        }
+        release_com(exp)
+        if hr >= 0i32 { return true }
+    }
+
+    let leg = get_pattern(el, UIA_LEGACY_ACCESSIBLE_PATTERN, scratch)
+    if leg != 0u64 {
+        let hr = Tray.call0(slot(leg, LEGACY_DO_DEFAULT_ACTION), leg)
+        release_com(leg)
+        if hr >= 0i32 { return true }
+    }
+    false
+}
+
+/// Find nearest ancestor (including self) with non-zero `NativeWindowHandle` via raw view walker.
+/// Releases all walker/parent references it acquires; does not release borrowed `el`. Returns HWND or 0.
+priv fn nearest_native_hwnd(uia: u64, el: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    if uia == 0u64 || el == 0u64 { return 0u64 }
+    store64(scratch + 48u64, 0u64)
+    let hr_w = Tray.call1(slot(uia, UIA_RAW_VIEW_WALKER), uia, scratch + 48u64)
+    let walker = load64(scratch + 48u64)
+    if hr_w < 0i32 || walker == 0u64 {
+        release_com(walker)
+        return 0u64
+    }
+
+    store64(scratch + 64u64, 0u64)
+    let hr_self = Tray.call1(slot(el, EL_NATIVE_HWND), el, scratch + 64u64)
+    if hr_self >= 0i32 && load64(scratch + 64u64) != 0u64 {
+        let h = load64(scratch + 64u64)
+        release_com(walker)
+        return h
+    }
+
+    let owned: u64 = 0u64
+    let depth: u64 = 0u64
+    while depth < 8u64 {
+        let cur = if owned != 0u64 { owned } else { el }
+        store64(scratch + 56u64, 0u64)
+        let hr_p = Tray.call2(slot(walker, WALKER_GET_PARENT), walker, cur, scratch + 56u64)
+        let next = load64(scratch + 56u64)
+        if owned != 0u64 {
+            release_com(owned)
+            owned = 0u64
+        }
+        if hr_p < 0i32 || next == 0u64 {
+            release_com(next)
+            break
+        }
+        owned = next
+        store64(scratch + 64u64, 0u64)
+        let hr_h = Tray.call1(slot(owned, EL_NATIVE_HWND), owned, scratch + 64u64)
+        let h = load64(scratch + 64u64)
+        if hr_h >= 0i32 && h != 0u64 {
+            release_com(owned)
+            release_com(walker)
+            return h
+        }
+        depth += 1u64
+    }
+    release_com(owned)
+    release_com(walker)
+    0u64
+}
+
+
+/// Best-effort secondary click via posted right-button messages to owning native input window.
+/// Does not call Invoke, does not move cursor, does not change focus or foreground window.
+priv fn invoke_secondary(uia: u64, el: u64, fallback_hwnd: u64, scratch: u64) -> bool needs { Tray, std.Unsafe } {
+    let target_hwnd = nearest_native_hwnd(uia, el, scratch)
+    let hwnd = if target_hwnd != 0u64 { target_hwnd } else { fallback_hwnd }
+    if hwnd == 0u64 { return false }
+
+    let sx: i32 = 0i32
+    let sy: i32 = 0i32
+    if read_rect(el, scratch) && load_i32(scratch + 88u64) > load_i32(scratch + 80u64) && load_i32(scratch + 92u64) > load_i32(scratch + 84u64) {
+        let l = load_i32(scratch + 80u64)
+        let t = load_i32(scratch + 84u64)
+        sx = l + (load_i32(scratch + 88u64) - l) / 2i32
+        sy = t + (load_i32(scratch + 92u64) - t) / 2i32
+    } else {
+        // GetClickablePoint (slot 20) outputs `POINT` (2 i32s) into scratch+80.
+        store64(scratch + 80u64, 0u64)
+        let hr_cp = Tray.call1(slot(el, EL_CLICKABLE_POINT), el, scratch + 80u64)
+        if hr_cp < 0i32 { return false }
+        sx = load_i32(scratch + 80u64)
+        sy = load_i32(scratch + 84u64)
+    }
+
+    store_i32(scratch + 112u64, sx)
+    store_i32(scratch + 116u64, sy)
+    if Tray.screen_to_client(hwnd, scratch + 112u64) == 0i32 { return false }
+    let lp = make_lparam(load_i32(scratch + 112u64), load_i32(scratch + 116u64))
+    let ok1 = Tray.post_message(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, lp)
+    if ok1 == 0i32 { return false }
+    let ok2 = Tray.post_message(hwnd, WM_RBUTTONUP, 0u64, lp)
+    ok2 != 0i32
+}
+
+/// Recursive best-match search over borrowed `cur`. Keeps an AddRef'd best element pointer at
+/// `OFF_BEST_EL` (releasing any previously stored best on replacement) and distance at `OFF_BEST_DIST`.
+priv fn walk_find(mode: u32, cur: u64, depth: u32, target: Icon, cond: u64, scratch: u64) needs { Tray, std.Unsafe } {
+    if cur == 0u64 || depth > MAX_TREE_DEPTH || load_u32(scratch + OFF_BUDGET) == 0u32 { return }
+    store_u32(scratch + OFF_BUDGET, load_u32(scratch + OFF_BUDGET) - 1u32)
+
+    let ct = element_ct(cur, scratch)
+    let name = read_bstr(cur, EL_NAME, scratch)
+    let aid = read_bstr(cur, EL_AUTOMATION_ID, scratch)
+    let cls = read_bstr(cur, EL_CLASS_NAME, scratch)
+    if accept_button(mode, ct, cls, aid, name) && identity_match(target, name, aid, cls) {
+        let _ = read_rect(cur, scratch)
+        let cx = load_i32(scratch + 80u64)
+        let cy = load_i32(scratch + 84u64)
+        let cw = rect_right_left_w(cx, load_i32(scratch + 88u64))
+        let ch = rect_right_left_w(cy, load_i32(scratch + 92u64))
+        let d = center_dist(target, cx, cy, cw, ch)
+        let best = load64(scratch + OFF_BEST_EL)
+        if best == 0u64 || better_match(d, load_i64(scratch + OFF_BEST_DIST)) {
+            add_ref(cur)
+            store64(scratch + OFF_BEST_EL, cur)
+            store_i64(scratch + OFF_BEST_DIST, d)
+            release_com(best)
+        }
+    }
+
+    let arr = children_array(cur, cond, scratch)
+    if arr == 0u64 { return }
+    let n = array_len_capped(arr, scratch)
+    for i in 0u32..n {
+        let el = array_item(arr, i, scratch)
+        if el != 0u64 {
+            walk_find(mode, el, depth + 1u32, target, cond, scratch)
+            release_com(el)
+        }
+    }
+    release_com(arr)
+}
+
+/// Search one HWND root's descendants for the best live match to `icon`; returns owned `el` or 0.
+priv fn find_in_root(uia: u64, hwnd: u64, mode: u32, target: Icon, cond: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    store64(scratch + OFF_BEST_EL, 0u64)
+    store_i64(scratch + OFF_BEST_DIST, 0i64)
+    store_u32(scratch + OFF_BUDGET, ROOT_BUDGET)
+    let root_el = element_from_hwnd(uia, hwnd, scratch)
+    if root_el == 0u64 { return 0u64 }
+    defer release_com(root_el)
+    walk_find(mode, root_el, 0u32, target, cond, scratch)
+    load64(scratch + OFF_BEST_EL)
+}
+
+
+/// Find live UIA element matching `icon.overflow` and identity; also outputs fallback root HWND at `scratch+120`.
+priv fn find_match(uia: u64, icon: Icon, cond: u64, scratch: u64) -> u64 needs { Tray, std.Unsafe } {
+    if icon.overflow {
+        let modern_hwnd = find_window_named("TopLevelWindowForOverflowXamlIsland", scratch)
+        if modern_hwnd != 0u64 {
+            let el0 = find_in_root(uia, modern_hwnd, MODE_OVERFLOW, icon, cond, scratch)
+            if el0 != 0u64 {
+                store64(scratch + 120u64, modern_hwnd)
+                return el0
+            }
+            let cursor: u64 = 0u64
+            for _ in 0u32..8u32 {
+                let child = next_child_hwnd(modern_hwnd, cursor)
+                if child == 0u64 { break }
+                let elc = find_in_root(uia, child, MODE_OVERFLOW, icon, cond, scratch)
+                if elc != 0u64 {
+                    store64(scratch + 120u64, child)
+                    return elc
+                }
+                cursor = child
+            }
+        }
+        let classic_hwnd = find_window_named("NotifyIconOverflowWindow", scratch)
+        if classic_hwnd != 0u64 {
+            let el = find_in_root(uia, classic_hwnd, MODE_CLASSIC, icon, cond, scratch)
+            if el != 0u64 {
+                store64(scratch + 120u64, classic_hwnd)
+                return el
+            }
+        }
+        store64(scratch + 120u64, 0u64)
+        return 0u64
+    }
+
+    let shell = find_window_named("Shell_TrayWnd", scratch)
+    if shell == 0u64 { return 0u64 }
+    let vis = find_in_root(uia, shell, MODE_VISIBLE, icon, cond, scratch)
+    if vis != 0u64 {
+        store64(scratch + 120u64, shell)
+        return vis
+    }
+    let notify = find_child_named(shell, "TrayNotifyWnd", scratch)
+    if notify != 0u64 {
+        let el = find_in_root(uia, notify, MODE_CLASSIC, icon, cond, scratch)
+        if el != 0u64 {
+            store64(scratch + 120u64, shell)
+            return el
+        }
+    }
+    store64(scratch + 120u64, shell)
+    0u64
+}
+
+/// Activate a tray icon previously returned by `list` (or matched by accessible `name` and `overflow`).
+/// `secondary = false` uses UIA InvokePattern and UIA pattern fallbacks. `secondary = true` posts
+/// right-button mouse messages to the icon's owning input window without moving the cursor or stealing focus.
+/// Never clicks when `icon.name` is blank or no live matching element is found. Caller thread must be MTA.
+/// Returns true when Invoke/pattern succeeded (`secondary = false`) or messages were posted (`secondary = true`).
+pub fn click(icon: Icon, secondary: bool) -> bool needs { Tray, std.Unsafe } {
+    if icon.name.trim().is_empty() { return false }
+    let scratch = Tray.alloc(1024u64)
+    if scratch == 0u64 { return false }
+    defer Tray.free(scratch)
+    let uia = uia_create(scratch)
+    if uia == 0u64 { return false }
+    defer release_com(uia)
+    let cond = create_true_condition(uia, scratch)
+    if cond == 0u64 { return false }
+    defer release_com(cond)
+
+    let el = find_match(uia, icon, cond, scratch)
+    if el == 0u64 { return false }
+    defer release_com(el)
+    let fallback_hwnd = load64(scratch + 120u64)
+    if secondary {
+        return invoke_secondary(uia, el, fallback_hwnd, scratch)
+    }
+    invoke_primary(el, scratch)
+}
