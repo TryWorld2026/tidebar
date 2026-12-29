@@ -87,6 +87,7 @@ pub shareable extern service Launcher {
     fn find_first(@ptr path: [u16], @ptr mut data: [u16]) -> u64 = "FindFirstFileW";
     fn find_next(h: u64, @ptr mut data: [u16]) -> i32 = "FindNextFileW";
     fn find_close(h: u64) -> i32 = "FindClose";
+    fn file_attrs(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
     @indirect fn vt_qi(fp: u64, this: u64, riid: Guid, mut out: u64) -> i32;
     @indirect fn vt_u32_1(fp: u64, this: u64) -> u32;
     @indirect fn vt_hr_bind(fp: u64, this: u64, pbc: u64, bhid: Guid, riid: Guid, mut out: u64) -> i32;
@@ -185,6 +186,10 @@ priv fn item_prop_str(item: u64, key: PropKey) -> str needs { Launcher } {
     let hr = Launcher.vt_qi(vfunc(item, 0u64), item, IID_ISHELL_ITEM2, mut i2)
     if hr < 0i32 || i2 == 0u64 { return "" }
     defer release_com(i2)
+    item_prop_str_i2(i2, key)
+}
+
+priv fn item_prop_str_i2(i2: u64, key: PropKey) -> str needs { Launcher } {
     let p: u64 = 0u64
     let hr2 = Launcher.vt_hr_str(vfunc(i2, 17u64), i2, key, mut p)
     if hr2 < 0i32 || p == 0u64 { return "" }
@@ -208,11 +213,14 @@ priv fn extract_item_icon(item: u64, want: u32) -> u64 needs { Launcher } {
                 if h != 0u64 { Launcher.icon_free(h) }
             }
             let sizes: [u32; 5] = [px, 128u32, 64u32, 48u32, 32u32]
-            for s in sizes {
-                let h: u64 = 0u64
-                let hr3 = Launcher.vt_hr_extract(vfunc(ex, 4u64), ex, buf[..], idx.to_u32(), mut h, 0u64, s)
-                if hr3 >= 0i32 && h != 0u64 { return h }
-                if h != 0u64 { Launcher.icon_free(h) }
+            for i in 0u64..5u64 {
+                let s = sizes[i]
+                if i == 0u64 || s != px {
+                    let h: u64 = 0u64
+                    let hr3 = Launcher.vt_hr_extract(vfunc(ex, 4u64), ex, buf[..], idx.to_u32(), mut h, 0u64, s)
+                    if hr3 >= 0i32 && h != 0u64 { return h }
+                    if h != 0u64 { Launcher.icon_free(h) }
+                }
             }
         }
     }
@@ -317,11 +325,22 @@ priv fn shortcut_shown(path: str, fallback: str) -> str needs { Launcher } {
     if name.is_empty() { fallback.clone() } else { name }
 }
 
-/// Windows' `sort_into_folders` walk over Programs: remembers the first-level folder's shell
-/// display name (Windows shows one level: deeper shortcuts belong to the outer folder), skips
-/// Startup and reparse points, stops descending past depth 5, and collects `(shown_name, folder)`
-/// pairs for `.lnk`, `.url` and `.appref-ms` shortcuts into `links`.
-priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, top: str, skip1: str, skip2: str, mut links: Vec<(str, str)>, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
+priv fn file_name_of(path: str) -> str {
+    let slash = last_byte(path, 92u8)
+    if slash < path.len() { path[slash + 1u64..path.len()].clone() } else { path.clone() }
+}
+
+priv fn file_attrs_of(path: str) -> u32 needs { Launcher } {
+    if path.is_empty() { return 0u32 }
+    let w = to_wide(path)
+    let a = Launcher.file_attrs(w)
+    if a == 0xFFFFFFFFu32 { return 0u32 }
+    a
+}
+
+// Filesystem fallback for a Programs directory when shell enumeration cannot bind it.
+// `skip1l`/`skip2l` are lowercase Startup folder paths.
+priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, top: str, skip1l: str, skip2l: str, mut links: Vec<(str, str)>, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
     if depth > 5u64 { return }
     let pattern = to_wide("$dir\\*")
     let data: Vec<u16> = Vec.filled<u16>(600u64, 0u16)
@@ -337,9 +356,9 @@ priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, top: s
             if attr & FILE_ATTRIBUTE_DIRECTORY != 0u32 {
                 if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 && depth < 5u64 {
                     let lf = ascii_lower(full)
-                    if lf != ascii_lower(skip1) && lf != ascii_lower(skip2) {
+                    if lf != skip1l && lf != skip2l {
                         let next_top = if top.is_empty() { shortcut_shown(full, name) } else { top.clone() }
-                        walk_shortcuts(stop, full, depth + 1u64, next_top, skip1, skip2, mut links, mut out, mut seen)
+                        walk_shortcuts(stop, full, depth + 1u64, next_top, skip1l, skip2l, mut links, mut out, mut seen)
                     }
                 }
             } else if ends_ci(name, ".lnk") || ends_ci(name, ".url") || ends_ci(name, ".appref-ms") {
@@ -356,6 +375,82 @@ priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, top: s
         }
         for i in 0u64..600u64 { data[i] = 0u16 }
         continue(Launcher.find_next(h, mut data[..]) != 0i32)
+    }
+}
+
+// Walk Programs child items from IEnumShellItems so each shortcut's shell item is obtained
+// directly from its folder rather than re-parsed through SHCreateItemFromParsingName.
+// Returns false only when this folder's enumerator could not be bound (caller falls back).
+priv fn walk_shell_items(stop: std.sync.Atomic<bool>, folder_item: u64, depth: u64, top: str, skip1l: str, skip2l: str, mut links: Vec<(str, str)>, mut out: Vec<Entry>, mut seen: Map<str, bool>) -> bool needs { Launcher } {
+    if depth > 5u64 { return true }
+    let en: u64 = 0u64
+    let hr = Launcher.vt_hr_bind(vfunc(folder_item, 3u64), folder_item, 0u64, BHID_ENUM_ITEMS, IID_ENUM_SHELL_ITEMS, mut en)
+    if hr < 0i32 || en == 0u64 { return false }
+    defer release_com(en)
+    loop (go: bool = true) {
+        if !go || stop.load(.Relaxed) { break }
+        let one: u64 = 0u64
+        let got: u32 = 0u32
+        let nhr = Launcher.vt_hr_next(vfunc(en, 3u64), en, 1u32, mut one, mut got)
+        if nhr < 0i32 || got == 0u32 || one == 0u64 { break }
+        let full = item_disp_name(one, SIGDN_FILESYSPATH)
+        if !full.is_empty() {
+            let attr = file_attrs_of(full)
+            if attr & FILE_ATTRIBUTE_DIRECTORY != 0u32 {
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 && depth < 5u64 {
+                    let lf = ascii_lower(full)
+                    if lf != skip1l && lf != skip2l {
+                        let next_top = if top.is_empty() {
+                            let shown = item_disp_name(one, SIGDN_NORMALDISPLAY)
+                            if shown.is_empty() { file_name_of(full) } else { shown }
+                        } else { top.clone() }
+                        let sub_depth = depth + 1u64
+                        if !walk_shell_items(stop, one, sub_depth, next_top, skip1l, skip2l, mut links, mut out, mut seen) {
+                            walk_shortcuts(stop, full, sub_depth, next_top, skip1l, skip2l, mut links, mut out, mut seen)
+                        }
+                    }
+                }
+            } else {
+                let fname = file_name_of(full)
+                if ends_ci(fname, ".lnk") || ends_ci(fname, ".url") || ends_ci(fname, ".appref-ms") {
+                    let key = ascii_lower(full)
+                    if !seen.contains(key) && !ends_ci(fname, ".url") {
+                        seen.insert(key, true)
+                        let i2: u64 = 0u64
+                        let hrq = Launcher.vt_qi(vfunc(one, 0u64), one, IID_ISHELL_ITEM2, mut i2)
+                        let has_i2 = hrq >= 0i32 && i2 != 0u64
+                        let target = if has_i2 { item_prop_str_i2(i2, PKEY_LINK_TARGET) } else { "" }
+                        let app_id = if has_i2 { item_prop_str_i2(i2, PKEY_APP_ID) } else { "" }
+                        if i2 != 0u64 { release_com(i2) }
+                        let shown = item_disp_name(one, SIGDN_NORMALDISPLAY)
+                        let nm = if shown.is_empty() { file_stem(fname) } else { shown }
+                        links.push((nm.clone(), top.clone()))
+                        out.push(Entry { name: nm, path: full, target, app_id })
+                    } else {
+                        let shown = item_disp_name(one, SIGDN_NORMALDISPLAY)
+                        let nm = if shown.is_empty() { file_stem(fname) } else { shown }
+                        links.push((nm, top.clone()))
+                    }
+                }
+            }
+        }
+        release_com(one)
+        continue(true)
+    }
+    true
+}
+
+priv fn walk_programs_root(stop: std.sync.Atomic<bool>, fid: Guid, skip1l: str, skip2l: str, mut links: Vec<(str, str)>, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
+    let dir = known_dir(fid)
+    if dir.is_empty() { return }
+    let root: u64 = 0u64
+    if Launcher.known_item(fid, 0u32, 0u64, IID_ISHELL_ITEM, mut root) < 0i32 || root == 0u64 {
+        walk_shortcuts(stop, dir, 0u64, "", skip1l, skip2l, mut links, mut out, mut seen)
+        return
+    }
+    defer release_com(root)
+    if !walk_shell_items(stop, root, 0u64, "", skip1l, skip2l, mut links, mut out, mut seen) {
+        walk_shortcuts(stop, dir, 0u64, "", skip1l, skip2l, mut links, mut out, mut seen)
     }
 }
 
@@ -382,8 +477,12 @@ pub fn catalog_until(stop: std.sync.Atomic<bool>) -> Vec<Entry> needs { Launcher
             let name = item_disp_name(one, SIGDN_NORMALDISPLAY)
             let parse = item_disp_name(one, SIGDN_PARENTRELATIVEPARSING)
             let fspath = item_disp_name(one, SIGDN_FILESYSPATH)
-            let target = item_prop_str(one, PKEY_LINK_TARGET)
-            let app_id = if !parse.is_empty() && !parse.contains(":\\") { parse.clone() } else { item_prop_str(one, PKEY_APP_ID) }
+            let i2: u64 = 0u64
+            let hrq = Launcher.vt_qi(vfunc(one, 0u64), one, IID_ISHELL_ITEM2, mut i2)
+            let has_i2 = hrq >= 0i32 && i2 != 0u64
+            let target = if has_i2 { item_prop_str_i2(i2, PKEY_LINK_TARGET) } else { "" }
+            let app_id = if !parse.is_empty() && !parse.contains(":\\") { parse.clone() } else if has_i2 { item_prop_str_i2(i2, PKEY_APP_ID) } else { "" }
+            if i2 != 0u64 { release_com(i2) }
             release_com(one)
             if !name.is_empty() {
                 let path = if !fspath.is_empty() { fspath } else if !parse.is_empty() && parse.contains(":\\") { parse.clone() } else if !parse.is_empty() { "$APPS_FOLDER_PREFIX$parse" } else { "" }
@@ -401,11 +500,11 @@ pub fn catalog_until(stop: std.sync.Atomic<bool>) -> Vec<Entry> needs { Launcher
     if stop.load(.Relaxed) { return out }
     let s1 = known_dir(FOLDERID_STARTUP)
     let s2 = known_dir(FOLDERID_COMMON_STARTUP)
+    let s1l = ascii_lower(s1)
+    let s2l = ascii_lower(s2)
     let links: Vec<(str, str)> = []
-    let p1 = known_dir(FOLDERID_PROGRAMS)
-    if !p1.is_empty() { walk_shortcuts(stop, p1, 0u64, "", s1, s2, mut links, mut out, mut seen) }
-    let p2 = known_dir(FOLDERID_COMMON_PROGRAMS)
-    if !p2.is_empty() { walk_shortcuts(stop, p2, 0u64, "", s1, s2, mut links, mut out, mut seen) }
+    walk_programs_root(stop, FOLDERID_PROGRAMS, s1l, s2l, mut links, mut out, mut seen)
+    walk_programs_root(stop, FOLDERID_COMMON_PROGRAMS, s1l, s2l, mut links, mut out, mut seen)
     sort_into_folders(mut out, links)
     out
 }
