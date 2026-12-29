@@ -7,6 +7,7 @@ priv enum CatalogJob {
     Pinned(Vec<str>, u32)
     Enumerate
     Icons(Vec<(u64, tidebar.launcher.Entry)>, u32)
+    Recent(u64, u32)
 }
 
 priv enum Job {
@@ -30,6 +31,7 @@ priv enum ResultMsg {
     Pinned(Vec<tidebar.launcher.Entry>, Vec<u64>)
     Catalog(Vec<tidebar.launcher.Entry>)
     Icons(Vec<(u64, u64)>)
+    Recent(u64, Vec<tidebar.filehits.Hit>, Vec<u64>)
     Players(Vec<tidebar.media.Player>)
     Playing(Option<tidebar.media.Track>, bool, Option<u64>, str)
     Brightness(i32, u64)
@@ -48,12 +50,13 @@ priv fn drain_results(results: std.sync.Channel<ResultMsg>) needs { tidebar.laun
         if result is .Icons(icons) {
             for (_, h) in icons { tidebar.launcher.release(h) }
         }
+        if result is .Recent(_, _, icons) { free_icons(icons) }
     }
 }
 
 // Shell extensions may take time while obtaining icons. Keep their STA
 // independent of media transport and the UI's dispatch loop.
-priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, tidebar.launcher.Launcher } {
+priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, tidebar.launcher.Launcher, tidebar.launcher.RecentFiles } {
     if Win.initialize(0) < 0 {
         let _ = results.try_send(.CatalogUnavailable)
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
@@ -89,6 +92,22 @@ priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.C
                     icons.push((id, tidebar.launcher.icon(entry, size)))
                 }
                 let _ = results.try_send(.Icons(icons))
+            }
+            .Recent(epoch, size) => {
+                let found = tidebar.launcher.recent(6)
+                let items: Vec<tidebar.filehits.Hit> = []
+                let icons: Vec<u64> = []
+                for hit in found {
+                    if icons.len() >= 6 || stop.load(.Relaxed) { break }
+                    let entry = tidebar.launcher.Entry { name: hit.name.clone(), path: hit.path.clone() }
+                    icons.push(tidebar.launcher.icon(entry, size))
+                    items.push(hit.clone())
+                }
+                if stop.load(.Relaxed) {
+                    free_icons(icons)
+                    break
+                }
+                let _ = results.try_send(.Recent(epoch, items, icons))
             }
         }
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
