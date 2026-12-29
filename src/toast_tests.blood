@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure tests for Smooth `core/src/toast.rs` port (`tidebar.notify` toast XML helpers).
+namespace tidebar.notify
+
+priv fn eq_lines(got: [str], want: [str]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+test "toast comments and CDATA are not confused with elements" {
+    let xml = "<toast><visual><binding template=\"ToastGeneric\"><!-- <text>not visible</text> --><text>Real message</text><!-- </visual> --><text>Second line</text></binding></visual></toast>"
+    assert eq_lines(lines(xml, []), ["Real message", "Second line"])
+    let xml2 = "<toast><visual><binding><?data <text>not visible</text>?><!-- <text placement='attribution'>false source</text> --><text><![CDATA[Real <text>]]></text><text placement='attribution'>actual source</text></binding></visual></toast>"
+    assert eq_lines(lines(xml2, []), ["Real <text>"])
+    assert source(xml2, []) is .Some("actual source")
+}
+
+test "toast callers and groups" {
+    assert callers(["Chat", "Mail", "Mail", "Shop", "News", "Mail"]) == "Mail 3 · Chat · Shop"
+    assert callers([]) == ""
+    let g = groups(["mail", "build", "mail", "build", "build", "clock"])
+    assert g.len() == 3u64
+    assert g[0] == [0u64, 2u64]
+    assert g[1] == [1u64, 3u64, 4u64]
+    assert g[2] == [5u64]
+    assert groups([]).is_empty()
+}
+
+test "toast asks for an answer scenarios" {
+    for x in ["<toast scenario='alarm'>", "<toast launch=\"a>b\" scenario=\"incomingCall\"><visual/></toast>", "<toast scenario = 'Reminder'/>"] {
+        assert asks(x)
+    }
+    for x in ["", "<toast", "<toast>", "<toast scenario='default'>", "<toast scenario='urgent'>", "<toasts scenario='alarm'>", "<toast><text scenario='alarm'/></toast>"] {
+        assert !asks(x)
+    }
+}
+
+test "toast badges" {
+    for x in ["<badge value=\"7\"/>"] {
+        assert badge(x) is .Some("7")
+    }
+    assert badge("<?xml version=\"1.0\"?><badge version='1' value='250' />") is .Some("99+")
+    assert badge("<badge value=\"newMessage\"/>") is .Some("")
+    assert badge("<badge value=\"4294967296\"/>").is_none()
+    for none in ["<badge value=\"0\"/>", "<badge value=\"none\"/>", "<badge value=\"available\"/>", "<badge/>", "<badge", "", "<toast value=\"3\"/>"] {
+        assert badge(none).is_none()
+    }
+}
+
+test "toast reads visible lines and entity decoding" {
+    let xml = "<toast launch=\"a>b\"><visual><binding template=\"ToastGeneric\"><text hint-maxLines=\"1\"> Ola &amp; Jan </text><text/><text></text><image src=\"x\"/><group><subgroup><text id='2' lang=\"a>b\">1 &lt; 2 &#380;&#x142;&nbsp;</text></subgroup></group><text><![CDATA[a & b]]></text><text>c{end}d</text></binding></visual><actions><input id=\"r\" type=\"text\"/><action content=\"x\"/><text>no</text></actions></toast>".replace("{end}", "\r\n")
+    assert eq_lines(lines(xml, []), ["Ola & Jan", "1 < 2 żł&nbsp;", "a & b", "c\nd"])
+    for x in ["", "<text", "<text>", "<text>ą", "<texts>a</texts>", "<text a=\"", "<toast><visual/></toast>", "&", "<text>&</text"] {
+        let ls = lines(x, [])
+        for l in ls { assert l == "&" }
+    }
+}
+
+test "toast keeps attribution source apart and strips www." {
+    let of = "<toast><visual><binding template=\"ToastGeneric\"><text>Instagram</text><text>Yoo</text><text placement=\"Attribution\">www.instagram.com</text></binding></visual></toast>"
+    assert eq_lines(lines(of, []), ["Instagram", "Yoo"])
+    assert source(of, []) is .Some("instagram.com")
+    assert source(of.replace("www.instagram.com", "example.com:8080"), []) is .Some("example.com:8080")
+    assert source(of.replace("www.instagram.com", ""), []).is_none()
+    let sms = "<text placement = 'Attribution'>Via SMS</text><text>a</text>"
+    assert eq_lines(lines(sms, []), ["a"])
+    assert source(sms, []) is .Some("Via SMS")
+    assert eq_lines(lines("<text hint-placement=\"attribution\">a</text><text placement=\"\">b</text>", []), ["a", "b"])
+    assert source("<toast><visual><text>a</text><text>placement=\"attribution\"</text></visual></toast>", []).is_none()
+    let tb = title_body(of, [])
+    assert tb.0 == "Instagram" && tb.1 == "Yoo"
+}
+
+test "toast literal tags and substitutions" {
+    let xml = "<visual><text>A &amp; <![CDATA[</text> &amp; </visual>]]> B</text><text>Next</text></visual><text>Action</text>"
+    assert eq_lines(lines(xml, []), ["A & </text> &amp; </visual> B", "Next"])
+    assert eq_lines(lines("<text>One<!-- two --> three</text>", []), ["One three"])
+    assert eq_lines(lines("<text>One <b>two</b></text><text>Next</text>", []), ["One two", "Next"])
+    assert lines("<text><![CDATA[unfinished</text>", []).is_empty()
+
+    let values: [(str, str)] = [("title", "Ola & {body}"), ("body", " 1 &lt; 2\r\n3 "), ("none", "")]
+    assert eq_lines(lines("<text>{title}</text><text> {body} </text><text>{none}</text>", values), ["Ola & {body}", "1 &lt; 2\n3"])
+    let own = ["{other}", "{Title}", "a {title}", "{}", "{", "}"]
+    let mut_parts = ""
+    for w in own { mut_parts.push("<text>$w</text>") }
+    assert eq_lines(lines(mut_parts, values), own)
+    assert eq_lines(lines("<text>{title}</text>", []), ["{title}"])
+    assert source("<text placement=\"attribution\">{title}</text>", values) is .Some("Ola & {body}")
+}
+
+test "toast face image path and round hint" {
+    let f = face("<toast><image placement=\"hero\" src=\"C:\\a.png\"/><image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"C:\\b &amp; c.png\"/></toast>")
+    assert f is .Some(Face { path: "C:\\b & c.png", round: true })
+    let f2 = face("<image src='file:///C%3A%5CTemp%5Cz%C4%85b.png' placement = 'appLogoOverride'/>")
+    assert f2 is .Some(Face { path: "C:\\Temp\\ząb.png", round: false })
+    assert face("<image id=\"1\" placement=\"appLogoOverride\" src=\"C:\\Temp/x\"/>") is .Some(Face { path: "C:\\Temp\\x", round: false })
+    assert face("<image alt=\"Ola > Jan\" placement=\"appLogoOverride\" src=\"C:\\x.png\"/>") is .Some(Face { path: "C:\\x.png", round: false })
+    for x in ["", "<image", "<image >", "<image src=\"C:\\a.png\"/>", "<image placement=\"appLogoOverride\" src=\"https://example.com/a.png\"/>", "<image placement=\"appLogoOverride\" src=\"ms-appx:///a.png\"/>", "<image placement=\"appLogoOverride\" src=\"\\\\server\\a.png\"/>", "<image placement=\"appLogoOverride\" xsrc=\"C:\\a.png\"/>"] {
+        assert face(x).is_none()
+    }
+}
+
+test "toast click protocol safety and tell targets" {
+    assert click("<toast activationType=\"protocol\" launch=\"ms-settings:printers\"><visual/></toast>") is .Some(Click.Open("ms-settings:printers"))
+    assert click("<?xml version='1.0'?><toast launch='https://example.com/?a=1&amp;b=>' scenario='reminder' activationType = 'Protocol'/>") is .Some(Click.Open("https://example.com/?a=1&b=>"))
+    for x in ["", "<toast", "<toast>", "<toasts activationType=\"protocol\" launch=\"a-b:c\"/>", "<toast activationType=\"protocol\"/>", "<toast activationType=\"foreground\" launch=\"\"/>", "<toast activationType=\"system\" launch=\"dismiss\"/>", "<toast><actions><action activationType=\"protocol\" launch=\"ms-settings:printers\"/></actions></toast>", "<toast activationType=\"protocol\" launch=\"\"/>", "<toast activationType=\"protocol\" launch=\"calc.exe\"/>", "<toast activationType=\"protocol\" launch=\"C:\\Windows\\notepad.exe\"/>", "<toast activationType=\"protocol\" launch=\"\\\\server\\a.exe\"/>", "<toast activationType=\"protocol\" launch=\"File:///C:/Windows/notepad.exe\"/>", "<toast activationType=\"protocol\" launch=\"shell:AppsFolder\\x\"/>", "<toast activationType=\"protocol\" launch=\"search-ms:query=a\"/>", "<toast activationType=\"protocol\" launch=\"Search:query=a\"/>", "<toast activationType=\"protocol\" launch=\"ms-msdt:/id PCWDiagnostic\"/>", "<toast activationType=\"protocol\" launch=\" ms-settings:printers\"/>", "<toast activationType=\"protocol\" launch=\"1a:b\"/>"] {
+        assert click(x).is_none()
+    }
+    assert click("<toast launch=\"ms-settings:printers\"/>") is .Some(Click.Tell("ms-settings:printers"))
+    assert click("<toast activationType=\"Foreground\" launch=\"action=open&amp;chat=7\"/>") is .Some(Click.Tell("action=open&chat=7"))
+}
+
+test "toast listener manifest, Claude session links" {
+    let m = "<Package><Applications><Application Id=\"Other\" Executable=\"o.exe\"><uap:VisualElements/></Application><Application Id=\"App\" Executable=\"a.exe\"><Extensions><desktop:Extension Category=\"windows.toastNotificationActivation\"><desktop:ToastNotificationActivation ToastActivatorCLSID=\"849d5497-0c74-4be8-a4e0-6f1b2a4f2c11\"/></desktop:Extension></Extensions></Application></Applications></Package>"
+    assert listener(m, "App") is .Some("849d5497-0c74-4be8-a4e0-6f1b2a4f2c11")
+    assert listener(m, "Third").is_none()
+    assert listener("<Application Id=\"App\"/>", "App").is_none()
+
+    let app = "Claude_pzs8sxrjxfjjc!Claude"
+    assert session(app, "session-local_f2b0-1a") is .Some("claude://code/continue?session=local_f2b0-1a")
+    for g in ["", "session-", "session-local_", "session-other", "local_f2b0", "session-local_a&b=c", "session-local_a b", "session-local_ą"] {
+        assert session(app, g).is_none()
+    }
+    let many = "a".repeat(65)
+    let long = "session-local_$many"
+    assert session(app, long).is_none()
+    assert session("Other_app!App", "session-local_f2b0").is_none()
+}

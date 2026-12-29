@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure tests for `tidebar.notify` WinRT notification support.
+/// NEVER calls `list`, `remove` or `clear` (never requests access, never reads or mutates real notifications).
+namespace tidebar.notify
+
+test "notification FILETIME ticks convert to unix seconds" {
+    // 1601 epoch offset = 0 unix; 1970-01-01T00:00:01Z = 1 s after epoch; 2023-11-14T22:13:20Z = 1700000000 s.
+    assert filetime_to_unix(116444736000000000i64) == 0i64
+    assert filetime_to_unix(116444736010000000i64) == 1i64
+    assert filetime_to_unix((11644473600i64 + 1700000000i64) * 10000000i64) == 1700000000i64
+}
+
+test "notification fallback app label from AUMID" {
+    assert fallback_app("Claude_pzs8sxrjxfjjc!Claude") == "Claude_pzs8sxrjxfjjc"
+    assert fallback_app("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App") == "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+    assert fallback_app("PlainAumid") == "PlainAumid"
+    assert fallback_app("") == ""
+}
+
+test "notification settings help explains denial and unpackaged apps" {
+    assert settings_uri() == "ms-settings:notifications"
+    let help = access_help()
+    assert help.contains("ms-settings:notifications")
+    assert help.contains("unpackaged")
+    assert help.contains("request_access=false")
+}
+
+test "note struct fields and sort order helper" {
+    let a = Note { id: 1u32, title: "t1", body: "b1", app: "a1", aumid: "m1", at: 100i64 }
+    let b = Note { id: 2u32, title: "t2", body: "b2", app: "a2", aumid: "m2", at: 200i64 }
+    assert newest_first(a, b) == std.Ordering.Greater
+    assert newest_first(b, a) == std.Ordering.Less
+    assert newest_first(a, a) == std.Ordering.Equal
+}
+
+test "HSTRING UTF-16 surrogate decoding via Notifications scratch" {
+    provide { std.Unsafe } {
+        provide { Notifications } {
+            let scratch = Notifications.alloc(256u64)
+            assert scratch != 0u64
+            let buf = Notifications.alloc(32u64)
+            assert buf != 0u64
+            assert wide_ascii(buf, "Notify") == 6u32
+            assert load16(buf) == 78u16 && load16(buf + 12u64) == 0u16
+
+            // 'A', '歌' (0x6B4C), '🎵' (surrogates 0xD83D / 0xDFB5) + lone high surrogate -> U+FFFD.
+            let raw_ptr = scratch
+            std.ffi.MutPtr.from_raw<u16>(raw_ptr).write(65u16)
+            std.ffi.MutPtr.from_raw<u16>(raw_ptr + 2u64).write(27468u16)
+            std.ffi.MutPtr.from_raw<u16>(raw_ptr + 4u64).write((55296u32 + 60u32).to_u16())
+            std.ffi.MutPtr.from_raw<u16>(raw_ptr + 6u64).write((56320u32 + 949u32).to_u16())
+            std.ffi.MutPtr.from_raw<u16>(raw_ptr + 8u64).write(55296u16)
+            store64(scratch + 64u64, 0u64)
+            let hr = Notifications.create_string(raw_ptr, 5u32, scratch + 64u64)
+            let handle = load64(scratch + 64u64)
+            assert hr >= 0i32 && handle != 0u64
+            // Move scratch out from raw_ptr before reading handle slot (no overlap since len uses +128).
+            let got = take_hstring(handle, scratch)
+            let expected = "A歌🎵"
+            std.text.push_scalar(mut expected, 65533u32)
+            assert got == expected
+            Notifications.free(buf)
+            Notifications.free(scratch)
+        }
+    }
+}

@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Live Windows notifications via WinRT `UserNotificationListener` (raw COM vtable ABI, pure Blood).
+/// Ported from Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786
+/// (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - `platform/src/notify.rs`: `UserNotificationListener::Current()`, `GetAccessStatus`,
+///   `RequestAccessAsync` (only when `request_access == true`), `GetNotificationsAsync` (Toast),
+///   `ask()` (`IUserNotification` Id / AppInfo / CreationTime / Notification -> Visual -> Bindings ->
+///   GetTextElements -> Text; first text line = title, remaining = body joined with `\n`),
+///   `RemoveNotification(id)` and `ClearNotifications()`, `CreationTime` 100-ns FILETIME ticks
+///   (`at = ticks / 10_000_000 - 11_644_473_600`).
+/// - Unlike Smooth's private `wpndatabase.db` reader (explicitly avoided here), this uses ONLY the official
+///   WinRT `UserNotificationListener` API; there is no database read, bypass, or background watcher.
+/// Vtable slots and GUIDs verified against `windows` crate 0.62.2 and `windows-future` 0.3.2:
+/// `IUserNotificationListener` (RequestAccessAsync 6, GetAccessStatus 7, GetNotificationsAsync 10,
+/// ClearNotifications 12, RemoveNotification 13), `IUserNotificationListenerStatics` (Current 6),
+/// `IAsyncInfo` (Status 7, Cancel 9, Close 10), `IAsyncOperation` (GetResults 8),
+/// `IVector`/`IVectorView` (GetAt 6, Size 7), `IUserNotification` (Notification 6, AppInfo 7, Id 8,
+/// CreationTime 9), `INotification` (Visual 8), `INotificationVisual` (Bindings 8),
+/// `INotificationBinding` (GetTextElements 11), `IAdaptiveNotificationText` (Text 6),
+/// `IAppInfo` (AppUserModelId 7, DisplayInfo 8), `IAppDisplayInfo` (DisplayName 6).
+/// Every `IAsyncOperation` poll is bounded by deadlines and calls `IAsyncInfo::Cancel`/`Close` on timeout.
+/// Caller should run on an MTA thread (this module calls `RoInitialize(RO_INIT_MULTITHREADED)` and balances
+/// `RoUninitialize` on structured exits, tolerating an already-initialized STA via `RPC_E_CHANGED_MODE`).
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.notify
+
+pub shareable extern service Notifications {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    priv fn ro_uninit() = "RoUninitialize";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+}
+
+priv const TICKS_PER_SEC: i64 = 10000000i64
+/// Seconds between 1601-01-01 and 1970-01-01 (11644473600 s).
+priv const UNIX_EPOCH_SECS: i64 = 11644473600i64
+/// `UserNotificationListenerAccessStatus::Allowed` = 1 (Unspecified = 0, Denied = 2).
+priv const ACCESS_ALLOWED: u32 = 1u32
+/// `NotificationKinds.Toast` = 1.
+priv const KIND_TOAST: u64 = 1u64
+priv const ASYNC_STARTED: u32 = 0u32
+priv const ASYNC_COMPLETED: u32 = 1u32
+/// `RPC_E_CHANGED_MODE` (0x80010106): thread already initialized in a different apartment model.
+priv const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+
+priv const LIST_TIMEOUT_MS: u64 = 1500u64
+priv const ACCESS_TIMEOUT_MS: u64 = 5000u64
+priv const POLL_INTERVAL_MS: u32 = 4u32
+priv const MAX_NOTIFICATIONS: u32 = 512u32
+priv const MAX_BINDINGS: u32 = 32u32
+priv const MAX_TEXTS: u32 = 64u32
+
+priv const CLASS_LISTENER: str = "Windows.UI.Notifications.Management.UserNotificationListener"
+
+priv const IID_LISTENER_STATICS_LO: u64 = 0x4aa34386ff6123cfu64
+priv const IID_LISTENER_STATICS_HI: u64 = 0x233bb6e504b83db7u64
+priv const IID_LISTENER_LO: u64 = 0x4cef8a0662553e41u64
+priv const IID_LISTENER_HI: u64 = 0x034bbea533601582u64
+priv const IID_USER_NOTIFICATION_LO: u64 = 0x42d54e53adf7e52fu64
+priv const IID_USER_NOTIFICATION_HI: u64 = 0x3eb215a55eeb339cu64
+priv const IID_NOTIFICATION_LO: u64 = 0x4f82eb76108037feu64
+priv const IID_NOTIFICATION_HI: u64 = 0x202e0a5307dabc97u64
+priv const IID_NOTIFICATION_VISUAL_LO: u64 = 0x4e11aa5668835b8eu64
+priv const IID_NOTIFICATION_VISUAL_HI: u64 = 0x5bbc57699a5fd386u64
+priv const IID_NOTIFICATION_BINDING_LO: u64 = 0x4ad30370f29e4b85u64
+priv const IID_NOTIFICATION_BINDING_HI: u64 = 0xbfeae7359edaeab4u64
+priv const IID_APP_INFO_LO: u64 = 0x4de86a09cf7f59b3u64
+priv const IID_APP_INFO_HI: u64 = 0xd18068d59257c0a6u64
+priv const IID_ADAPTIVE_TEXT_LO: u64 = 0x4326609a46d4a3beu64
+priv const IID_ADAPTIVE_TEXT_HI: u64 = 0xa3342087debf0ba4u64
+priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
+priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
+
+/// A Windows toast notification visible to this app (Smooth `notify::Note` core fields).
+pub struct Note {
+    pub id: u32,
+    pub title: str,
+    pub body: str,
+    pub app: str,
+    pub aumid: str,
+    /// Unix timestamp in whole seconds (UTC).
+    pub at: i64,
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Notifications, std.Unsafe } {
+    if obj != 0u64 { let _ = Notifications.call0(slot(obj, 2u64), obj) }
+}
+
+/// `(obj, &mut out)` COM getter into `scratch` (offset 0); returns owned pointer or 0 (never leaks partials).
+priv fn get_obj(obj: u64, index: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(obj, index), obj, scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Notifications.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    let out = load64(scratch + 16u64)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// Cast an owned `obj` pointer to a specific WinRT interface IID, releasing `obj`; returns owned result or 0.
+priv fn cast_owned(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let q = query_iid(obj, lo, hi, scratch)
+    release_com(obj)
+    q
+}
+
+priv fn wide_ascii(buf: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(s.byte(i).to_u16())
+        i += 1u64
+    }
+    std.ffi.MutPtr.from_raw<u16>(buf + n * 2u64).write(0u16)
+    n.to_u32()
+}
+
+/// Consume an owned WinRT HSTRING into an owned UTF-8 `str` (surrogate-safe) and always `WindowsDeleteString`.
+/// Uses `scratch + 128` for the temporary length; `scratch` must have at least 192 writable bytes.
+priv fn take_hstring(h: u64, scratch: u64) -> str needs { Notifications, std.Unsafe } {
+    if h == 0u64 { return "" }
+    defer Notifications.delete_string(h)
+    let lenp = scratch + 128u64
+    store32(lenp, 0u32)
+    let raw = Notifications.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    if raw == 0u64 || n == 0u64 { return "" }
+
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                std.text.push_scalar(mut out, 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32))
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
+            }
+        } else {
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Call a WinRT string-returning method (`(this, out_HSTRING*)`) and take its HSTRING. 0/empty on failure.
+priv fn read_hstring(obj: u64, method_slot: u64, scratch: u64) -> str needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(obj, method_slot), obj, scratch)
+    let h = load64(scratch)
+    if hr < 0i32 { if h != 0u64 { Notifications.delete_string(h) }; return "" }
+    take_hstring(h, scratch)
+}
+
+/// Initialize MTA on this thread for the scope; `ro_done(did)` must run via `defer` after COM releases.
+priv fn ro_begin_ok() -> bool needs { Notifications, std.Unsafe } {
+    let hr = Notifications.ro_init(1u32)
+    if hr >= 0i32 || hr == RPC_E_CHANGED_MODE { return true }
+    false
+}
+
+priv fn ro_done(did_init: bool) needs { Notifications, std.Unsafe } {
+    if did_init { Notifications.ro_uninit() }
+}
+
+/// `UserNotificationListener` default interface pointer (owned) via `IUserNotificationListenerStatics.Current`,
+/// or 0 when unavailable.
+priv fn current_listener(scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let name_buf = Notifications.alloc(256u64)
+    if name_buf == 0u64 { return 0u64 }
+    defer Notifications.free(name_buf)
+    let chars = wide_ascii(name_buf, CLASS_LISTENER)
+
+    store64(scratch, 0u64)
+    let hr_str = Notifications.create_string(name_buf, chars, scratch)
+    let hname = load64(scratch)
+    if hr_str < 0i32 || hname == 0u64 {
+        if hname != 0u64 { Notifications.delete_string(hname) }
+        return 0u64
+    }
+
+    store64(scratch + 32u64, IID_LISTENER_STATICS_LO)
+    store64(scratch + 40u64, IID_LISTENER_STATICS_HI)
+    store64(scratch, 0u64)
+    let hr_fac = Notifications.activation_factory(hname, scratch + 32u64, scratch)
+    Notifications.delete_string(hname)
+    let fac = load64(scratch)
+    if hr_fac < 0i32 || fac == 0u64 {
+        release_com(fac)
+        return 0u64
+    }
+
+    // Statics::Current is slot 6 and returns IUserNotificationListener directly; QI for certainty.
+    let cur = get_obj(fac, 6u64, scratch + 16u64)
+    release_com(fac)
+    cast_owned(cur, IID_LISTENER_LO, IID_LISTENER_HI, scratch + 16u64)
+}
+
+/// Current `UserNotificationListenerAccessStatus` value (1 = Allowed, 0/2 = not allowed, -1 on COM error).
+priv fn access_status(listener: u64, scratch: u64) -> u32 needs { Notifications, std.Unsafe } {
+    store32(scratch + 64u64, 0u32)
+    let hr = Notifications.call1(slot(listener, 7u64), listener, scratch + 64u64)
+    if hr < 0i32 { return 0u32 }
+    load32(scratch + 64u64)
+}
+
+/// Bounded async wait for an `IAsyncOperation<T>`; writes `GetResults()` raw ABI bytes (up to 8B) into `res_out`.
+/// Consumes (releases) `async_op` in every case and always closes `IAsyncInfo` and cancels on timeout.
+priv fn await_op(async_op: u64, timeout_ms: u64, res_out: u64, scratch: u64) -> bool needs { Notifications, std.Unsafe } {
+    if async_op == 0u64 { return false }
+    store64(res_out, 0u64)
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch + 80u64)
+    if info == 0u64 {
+        release_com(async_op)
+        return false
+    }
+    let start = Notifications.tick_ms()
+    let state_code: u32 = ASYNC_STARTED
+    loop (round: u64 = 0u64) {
+        store32(scratch + 64u64, ASYNC_STARTED)
+        let hr = Notifications.call1(slot(info, 7u64), info, scratch + 64u64)
+        if hr < 0i32 { state_code = 2u32; break }
+        let status = load32(scratch + 64u64)
+        if status != ASYNC_STARTED { state_code = status; break }
+        let elapsed = Notifications.tick_ms() - start
+        if elapsed >= timeout_ms || round >= timeout_ms / 2u64 + 4u64 {
+            store32(scratch + 64u64, ASYNC_STARTED)
+            let hr2 = Notifications.call1(slot(info, 7u64), info, scratch + 64u64)
+            if hr2 >= 0i32 && load32(scratch + 64u64) == ASYNC_COMPLETED {
+                state_code = ASYNC_COMPLETED
+                break
+            }
+            state_code = 0u32
+            break
+        }
+        Notifications.sleep(POLL_INTERVAL_MS)
+        continue(round + 1u64)
+    }
+    let ok = if state_code == ASYNC_COMPLETED {
+        let hr_g = Notifications.call1(slot(async_op, 8u64), async_op, res_out)
+        hr_g >= 0i32
+    } else {
+        false
+    }
+    if state_code == ASYNC_STARTED { let _ = Notifications.call0(slot(info, 9u64), info) }
+    let _ = Notifications.call0(slot(info, 10u64), info)
+    release_com(info)
+    release_com(async_op)
+    ok
+}
+
+/// Acquire a listener and ensure `Allowed` (only prompting user consent when `request_access == true`).
+/// Caller must handle `ro_begin`/`ro_done` on its own scope; this returns an owned `IUserNotificationListener*` or 0.
+priv fn allowed_listener(request_access: bool, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let listener = current_listener(scratch)
+    if listener == 0u64 { return 0u64 }
+    let status = access_status(listener, scratch)
+    if status == ACCESS_ALLOWED { return listener }
+    if !request_access {
+        release_com(listener)
+        return 0u64
+    }
+    // RequestAccessAsync (slot 6, no args) -> IAsyncOperation<UserNotificationListenerAccessStatus>.
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(listener, 6u64), listener, scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        release_com(listener)
+        return 0u64
+    }
+    let ok = await_op(async_op, ACCESS_TIMEOUT_MS, scratch + 48u64, scratch)
+    let granted = ok && load32(scratch + 48u64) == ACCESS_ALLOWED
+    if !granted {
+        release_com(listener)
+        return 0u64
+    }
+    listener
+}
+
+priv fn collection_size(vec: u64, scratch: u64) -> u32 needs { Notifications, std.Unsafe } {
+    store32(scratch + 64u64, 0u32)
+    let hr = Notifications.call1(slot(vec, 7u64), vec, scratch + 64u64)
+    if hr < 0i32 { return 0u32 }
+    load32(scratch + 64u64)
+}
+
+/// `GetAt` (slot 6) on `IVector`/`IVectorView`; returns owned COM item pointer or 0.
+priv fn collection_at(vec: u64, index: u32, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call2(slot(vec, 6u64), vec, index.to_u64(), scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// Collect non-empty text elements across all toast bindings (`Visual.Bindings` -> `GetTextElements` -> `Text`).
+priv fn toast_text_lines(user: u64, scratch: u64) -> Vec<str> needs { Notifications, std.Unsafe } {
+    let out: Vec<str> = []
+    let notif_raw = get_obj(user, 6u64, scratch + 16u64)
+    let notif = cast_owned(notif_raw, IID_NOTIFICATION_LO, IID_NOTIFICATION_HI, scratch + 16u64)
+    if notif == 0u64 { return out }
+    defer release_com(notif)
+
+    let vis_raw = get_obj(notif, 8u64, scratch + 16u64)
+    let vis = cast_owned(vis_raw, IID_NOTIFICATION_VISUAL_LO, IID_NOTIFICATION_VISUAL_HI, scratch + 16u64)
+    if vis == 0u64 { return out }
+    defer release_com(vis)
+
+    let bindings = get_obj(vis, 8u64, scratch + 16u64)
+    if bindings == 0u64 { return out }
+    defer release_com(bindings)
+
+    let bcount = collection_size(bindings, scratch)
+    let bmax = if bcount < MAX_BINDINGS { bcount } else { MAX_BINDINGS }
+    for bi in 0u32..bmax {
+        let b_item = collection_at(bindings, bi, scratch + 16u64)
+        if b_item == 0u64 { continue }
+        let binding = cast_owned(b_item, IID_NOTIFICATION_BINDING_LO, IID_NOTIFICATION_BINDING_HI, scratch + 16u64)
+        if binding == 0u64 { continue }
+        let tv = get_obj(binding, 11u64, scratch + 16u64)
+        release_com(binding)
+        if tv == 0u64 { continue }
+        let tcount = collection_size(tv, scratch)
+        let tmax = if tcount < MAX_TEXTS { tcount } else { MAX_TEXTS }
+        for ti in 0u32..tmax {
+            let t_item = collection_at(tv, ti, scratch + 16u64)
+            if t_item == 0u64 { continue }
+            let text_obj = cast_owned(t_item, IID_ADAPTIVE_TEXT_LO, IID_ADAPTIVE_TEXT_HI, scratch + 16u64)
+            if text_obj == 0u64 { continue }
+            let t = read_hstring(text_obj, 6u64, scratch)
+            release_com(text_obj)
+            let trimmed = t.trim().clone().replace("\r\n", "\n")
+            if !trimmed.is_empty() { out.push(trimmed) }
+        }
+        release_com(tv)
+    }
+    out
+}
+
+/// `(app_display_name, app_user_model_id)` from `IUserNotification.AppInfo`; unpackaged apps may lack AppInfo.
+priv fn app_names(user: u64, scratch: u64) -> (str, str) needs { Notifications, std.Unsafe } {
+    let info_raw = get_obj(user, 7u64, scratch + 16u64)
+    let info = cast_owned(info_raw, IID_APP_INFO_LO, IID_APP_INFO_HI, scratch + 16u64)
+    if info == 0u64 { return ("", "") }
+    defer release_com(info)
+    let aumid = read_hstring(info, 7u64, scratch)
+    let di = get_obj(info, 8u64, scratch + 16u64)
+    let name_out = if di != 0u64 {
+        let n = read_hstring(di, 6u64, scratch)
+        release_com(di)
+        n
+    } else {
+        ""
+    }
+    (name_out, aumid)
+}
+
+priv fn filetime_to_unix(ticks: i64) -> i64 {
+    ticks / TICKS_PER_SEC - UNIX_EPOCH_SECS
+}
+
+/// Best-effort sender label when WinRT `AppInfo.DisplayInfo.DisplayName` is unavailable or blank. Pure.
+priv fn fallback_app(aumid: str) -> str {
+    let bang = aumid.find("!") catch { std.NotFound { .. } => aumid.len() }
+    if bang > 0u64 { return aumid[0u64..bang].clone() }
+    aumid.clone()
+}
+
+priv fn read_one_note(item: u64, scratch: u64) -> Option<Note> needs { Notifications, std.Unsafe } {
+    let user = cast_owned(item, IID_USER_NOTIFICATION_LO, IID_USER_NOTIFICATION_HI, scratch + 16u64)
+    if user == 0u64 { return .None }
+    defer release_com(user)
+
+    store32(scratch + 64u64, 0u32)
+    let hr_id = Notifications.call1(slot(user, 8u64), user, scratch + 64u64)
+    if hr_id < 0i32 { return .None }
+    let id = load32(scratch + 64u64)
+
+    store64(scratch + 64u64, 0u64)
+    let hr_t = Notifications.call1(slot(user, 9u64), user, scratch + 64u64)
+    let at = if hr_t >= 0i32 { filetime_to_unix(load_i64(scratch + 64u64)) } else { 0i64 }
+
+    let app_pair = app_names(user, scratch)
+    let aumid = app_pair.1
+    let app = if app_pair.0.is_empty() { fallback_app(aumid) } else { app_pair.0 }
+
+    let ls = toast_text_lines(user, scratch)
+    let title = if ls.is_empty() { "" } else { ls[0u64].clone() }
+    let rest: Vec<str> = []
+    for i in 1u64..ls.len() { rest.push(ls[i].clone()) }
+    .Some(Note { id: id, title: title, body: std.text.join(rest, "\n"), app: app, aumid: aumid, at: at })
+}
+
+priv fn newest_first(a: Note, b: Note) -> std.Ordering {
+    if a.at > b.at { return std.Ordering.Less }
+    if a.at < b.at { return std.Ordering.Greater }
+    if a.id > b.id { return std.Ordering.Less }
+    if a.id < b.id { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// List current Windows toast notifications via the official WinRT `UserNotificationListener`.
+/// - `request_access == false`: never prompts for consent; returns `.None` immediately if access is not already `Allowed`
+///   (use this for background polling).
+/// - `request_access == true`: requests Windows notification-listener access once (bounded to 5 s) if not yet allowed.
+/// - Returns `.None` if WinRT access is unavailable/denied (e.g. unpackaged app policy) or enumeration times out (1.5 s).
+/// - Caller should be an MTA thread; all references are released and `RoInitialize` is balanced on every exit.
+pub fn list(request_access: bool) -> Option<Vec<Note>> needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return .None }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(request_access, scratch)
+    if listener == 0u64 { return .None }
+    defer release_com(listener)
+
+    // GetNotificationsAsync(NotificationKinds.Toast = 1) (slot 10).
+    store64(scratch, 0u64)
+    let hr = Notifications.call2(slot(listener, 10u64), listener, KIND_TOAST, scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        return .None
+    }
+    if !await_op(async_op, LIST_TIMEOUT_MS, scratch + 48u64, scratch) { return .None }
+    let vec = load64(scratch + 48u64)
+    if vec == 0u64 { return .None }
+    defer release_com(vec)
+
+    let count = collection_size(vec, scratch)
+    let cap = if count < MAX_NOTIFICATIONS { count } else { MAX_NOTIFICATIONS }
+    let out: Vec<Note> = []
+    for i in 0u32..cap {
+        let item = collection_at(vec, i, scratch + 16u64)
+        if item == 0u64 { continue }
+        let note = read_one_note(item, scratch)
+        release_com(item)
+        if note is .Some(n) { out.push(n) }
+    }
+    out.sort_by(newest_first)
+    .Some(out)
+}
+
+/// Remove one toast notification by its Windows notification id via the listener.
+/// Never prompts for access; returns `false` when listener/access is unavailable or Windows rejects removal.
+pub fn remove(id: u32) -> bool needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return false }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(false, scratch)
+    if listener == 0u64 { return false }
+    defer release_com(listener)
+    let hr = Notifications.call1(slot(listener, 13u64), listener, id.to_u64())
+    hr >= 0i32
+}
+
+/// Clear all toast notifications via the listener. Never prompts for access; `false` if unavailable/rejected.
+pub fn clear() -> bool needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return false }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(false, scratch)
+    if listener == 0u64 { return false }
+    defer release_com(listener)
+    let hr = Notifications.call0(slot(listener, 12u64), listener)
+    hr >= 0i32
+}
+
+/// Windows Settings URI where users can review notification settings (`ms-settings:` link safe for `ShellExecuteW`/protocol).
+pub fn settings_uri() -> str {
+    "ms-settings:notifications"
+}
+
+/// Human-readable explanation for the UI when `list` returns `.None` (denied or unsupported on unpackaged apps).
+pub fn access_help() -> str {
+    "Windows 通知访问不可用或被拒绝：WinRT UserNotificationListener 对无包标识（unpackaged）的桌面应用或受组策略/隐私设置限制的环境可能直接拒绝读取。后台轮询（request_access=false）不会弹出授权框；可在界面显式调用 list(true) 由用户授权一次，并引导用户打开 Windows 设置 > 系统 > 通知（${settings_uri()}）检查通知与访问权限。若解包身份不被 Windows 支持，请以 MSIX/sparse 包标识运行；返回 .None 时界面应显示此说明而非空白列表。"
+}

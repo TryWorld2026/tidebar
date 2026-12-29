@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// What a notification says and shows, taken from its original toast XML.
+/// Pure string/XML parsing ported from Smooth `core/src/toast.rs` at commit
+/// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (https://github.com/fursonek/smooth).
+/// Original authors: fursonek and contributors. Distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.notify
+
+/// Local picture shown beside the words (Smooth `toast::Face`).
+pub struct Face {
+    pub path: str,
+    pub round: bool,
+}
+
+/// What a click on a notification does (Smooth `toast::Click`).
+pub enum Click {
+    /// It opens a safe address (`https:` / `ms-settings:` etc., never files or executable paths).
+    Open(str)
+    /// The program that sent it gets these words back.
+    Tell(str)
+}
+
+priv const BYTE_GT: u8 = 62u8
+priv const BYTE_LT: u8 = 60u8
+priv const BYTE_DQUOTE: u8 = 34u8
+priv const BYTE_SQUOTE: u8 = 39u8
+priv const BYTE_AMP: u8 = 38u8
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let p = from
+    while p < s.len() && is_ws_byte(s.byte(p)) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
+    let n = prefix.len()
+    if at + n > s.len() { return false }
+    for i in 0u64..n {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find_at(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let i = s.find_from(needle, from) catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(i)
+}
+
+priv fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            std.text.push_scalar(mut out, c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// A `>` inside of quotes does not end a tag. Returns absolute byte offset of `>`.
+priv fn end_of_tag_from(s: str, from: u64) -> Option<u64> {
+    let quote: u8 = 0u8
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote == 0u8 {
+            if c == BYTE_GT { return .Some(i) }
+            if c == BYTE_DQUOTE || c == BYTE_SQUOTE { quote = c }
+        } else if quote == c {
+            quote = 0u8
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 97u8 + 10u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 65u8 + 10u8).to_u32()) }
+    .None
+}
+
+priv fn parse_u32_radix(s: str, base: u32) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let out: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let d: Option<u32> = if base == 16u32 {
+            hex_val(b)
+        } else if is_digit_byte(b) {
+            .Some((b - 48u8).to_u32())
+        } else {
+            .None
+        }
+        let .Some(digit) = d else { return .None }
+        let next = (out.to_u64() * base.to_u64()) + digit.to_u64()
+        if next > 4294967295u64 { return .None }
+        out = next.to_u32()
+    }
+    .Some(out)
+}
+
+priv fn valid_scalar(cp: u32) -> bool {
+    cp < 0x110000u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+/// Decode the five XML entities and numeric `&#...;` / `&#x...;` references, leaving anything else untouched.
+priv fn plain(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let .Some(amp) = find_byte_from(s, BYTE_AMP, pos) else { break }
+        out.push(s[pos..amp])
+        // `sub` starts at `&`; `end` mirrors Rust `rest.find(';').unwrap_or(0)`.
+        let end_opt = find_byte_from(s, 59u8, amp + 1u64)
+        let has_semi = end_opt.is_some()
+        let end: u64 = if end_opt is .Some(e) { e - amp } else { 0u64 }
+        let name = if has_semi && end > 1u64 { s[amp + 1u64..amp + end] } else { "" }
+        let cp: Option<u32> = if name == "quot" {
+            .Some(34u32)
+        } else if name == "apos" {
+            .Some(39u32)
+        } else if name == "lt" {
+            .Some(60u32)
+        } else if name == "gt" {
+            .Some(62u32)
+        } else if name == "amp" {
+            .Some(38u32)
+        } else if name.starts_with("#") {
+            let num = name[1u64..]
+            let v: Option<u32> = if num.starts_with("x") || num.starts_with("X") {
+                parse_u32_radix(num[1u64..], 16u32)
+            } else {
+                parse_u32_radix(num, 10u32)
+            }
+            if v is .Some(code) && valid_scalar(code) { .Some(code) } else { .None }
+        } else {
+            .None
+        }
+        if cp is .Some(code) {
+            std.text.push_scalar(mut out, code)
+            pos = amp + end + 1u64
+        } else {
+            out.push("&")
+            pos = amp + 1u64
+        }
+    }
+    out.push(s[pos..n])
+    out
+}
+
+priv fn attr(tag: str, name: str) -> Option<str> {
+    let at: u64 = 0u64
+    loop {
+        let .Some(i) = find_at(tag, name, at) else { return .None }
+        at = i + name.len()
+        let eq = skip_ws(tag, at)
+        if eq >= tag.len() || tag.byte(eq) != 61u8 { continue }
+        let vs = skip_ws(tag, eq + 1u64)
+        if i == 0u64 || !is_ws_byte(tag.byte(i - 1u64)) { continue }
+        if vs >= tag.len() { return .None }
+        let q = tag.byte(vs)
+        if q != BYTE_DQUOTE && q != BYTE_SQUOTE { return .None }
+        let body_start = vs + 1u64
+        let .Some(qend) = find_byte_from(tag, q, body_start) else { return .None }
+        return .Some(plain(tag[body_start..qend]))
+    }
+}
+
+/// What a piece of text says and the byte offset in `s` right after `</text`. CDATA stays literal.
+priv fn text_content(s: str, start: u64) -> Option<(str, u64)> {
+    let out = ""
+    let cur = start
+    loop {
+        let .Some(lt) = find_byte_from(s, BYTE_LT, cur) else { return .None }
+        out.push(plain(s[cur..lt]))
+        let tag_at = lt + 1u64
+        if starts_at(s, tag_at, "/text") {
+            return .Some((out, tag_at + 5u64))
+        }
+        if starts_at(s, tag_at, "!--") {
+            let .Some(close) = find_at(s, "-->", tag_at + 3u64) else { return .None }
+            cur = close + 3u64
+        } else if starts_at(s, tag_at, "![CDATA[") {
+            let .Some(close) = find_at(s, "]]>", tag_at + 8u64) else { return .None }
+            out.push(s[tag_at + 8u64..close])
+            cur = close + 3u64
+        } else {
+            let .Some(gt) = end_of_tag_from(s, tag_at) else { return .None }
+            cur = gt + 1u64
+        }
+    }
+}
+
+/// What `{name}` stands for in the sender's `values` map; unknown names stay literal braces.
+priv fn value_of(words: str, values: [(str, str)]) -> Option<str> {
+    if words.len() < 2u64 { return .None }
+    if words.byte(0u64) != 123u8 || words.byte(words.len() - 1u64) != 125u8 { return .None }
+    let name = words[1u64..words.len() - 1u64]
+    for kv in values {
+        if kv.0 == name { return .Some(kv.1.trim().clone()) }
+    }
+    .None
+}
+
+/// Each visible text piece and whether it is the attribution/source.
+priv fn texts(xml: str, values: [(str, str)]) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let pos: u64 = 0u64
+    let n = xml.len()
+    loop {
+        if pos >= n { break }
+        let .Some(lt) = find_byte_from(xml, BYTE_LT, pos) else { break }
+        pos = lt + 1u64
+        if starts_at(xml, pos, "!--") {
+            let .Some(close) = find_at(xml, "-->", pos + 3u64) else { break }
+            pos = close + 3u64
+            continue
+        }
+        if starts_at(xml, pos, "?") {
+            let .Some(close) = find_at(xml, "?>", pos + 1u64) else { break }
+            pos = close + 2u64
+            continue
+        }
+        if starts_at(xml, pos, "![CDATA[") {
+            let .Some(close) = find_at(xml, "]]>", pos + 8u64) else { break }
+            pos = close + 3u64
+            continue
+        }
+        if starts_at(xml, pos, "/visual") { break }
+        if !starts_at(xml, pos, "text") { continue }
+        let tag_start = pos + 4u64
+        let .Some(gt) = end_of_tag_from(xml, tag_start) else { break }
+        let tag = xml[tag_start..gt]
+        pos = gt + 1u64
+        if tag.ends_with("/") || (!tag.is_empty() && !is_ws_byte(tag.byte(0u64))) { continue }
+        let .Some((text, after)) = text_content(xml, pos) else { break }
+        pos = after
+        let trimmed = text.trim().clone()
+        let words = match value_of(trimmed, values) {
+            .Some(v) => v
+            .None => trimmed
+        }
+        if !words.is_empty() {
+            let src = match attr(tag, "placement") {
+                .Some(p) => eq_ci(p, "attribution")
+                .None => false
+            }
+            out.push((words.replace("\r\n", "\n"), src))
+        }
+    }
+    out
+}
+
+/// The words in the toast, one entry for each piece of non-empty text that is not source/attribution.
+pub fn lines(xml: str, values: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in texts(xml, values) {
+        if !pair.1 { out.push(pair.0.clone()) }
+    }
+    out
+}
+
+/// Convenience `(title, body)` split: first visible line is the title, the rest join with `\n`.
+pub fn title_body(xml: str, values: [(str, str)]) -> (str, str) {
+    let all = lines(xml, values)
+    let title = if all.is_empty() { "" } else { all[0u64].clone() }
+    let rest: Vec<str> = []
+    for i in 1u64..all.len() { rest.push(all[i].clone()) }
+    (title, std.text.join(rest, "\n"))
+}
+
+/// Where it comes from apart from the message (e.g. browser attribution URL without leading `www.`).
+pub fn source(xml: str, values: [(str, str)]) -> Option<str> {
+    for pair in texts(xml, values) {
+        if pair.1 {
+            let t = pair.0.clone()
+            let clean = if t.starts_with("www.") { t[4u64..].clone() } else { t }
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+priv fn pct_decode(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let b_len = s.len()
+    let i: u64 = 0u64
+    while i < b_len {
+        if s.byte(i) == 37u8 && i + 3u64 <= b_len {
+            let h1 = hex_val(s.byte(i + 1u64))
+            let h2 = hex_val(s.byte(i + 2u64))
+            if h1 is .Some(hi) && h2 is .Some(lo) {
+                bytes.push(((hi * 16u32) + lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        bytes.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `C:\...` or `file:///C:/...`. Anything that would have to be fetched is left out.
+priv fn local_file(src: str) -> Option<str> {
+    let raw = if src.len() >= 5u64 && eq_ci(src[0u64..5u64], "file:") {
+        let cut: u64 = 5u64
+        while cut < src.len() && src.byte(cut) == 47u8 { cut += 1u64 }
+        pct_decode(src[cut..])
+    } else {
+        src.clone()
+    }
+    let p = raw.replace("/", "\\")
+    let b0 = p.byte(0u64)
+    if p.len() > 3u64 && is_alpha_byte(b0) && p.byte(1u64) == 58u8 && p.byte(2u64) == 92u8 {
+        return .Some(p)
+    }
+    .None
+}
+
+/// App logo override picture if it points at a local file on this PC.
+pub fn face(xml: str) -> Option<Face> {
+    let pos: u64 = 0u64
+    loop {
+        let .Some(i) = find_at(xml, "<image", pos) else { return .None }
+        let start = i + 6u64
+        let .Some(gt) = end_of_tag_from(xml, start) else { return .None }
+        let tag = xml[start..gt]
+        let is_logo = match attr(tag, "placement") {
+            .Some(p) => eq_ci(p, "appLogoOverride")
+            .None => false
+        }
+        if is_logo {
+            let .Some(src) = attr(tag, "src") else { return .None }
+            let .Some(path) = local_file(src) else { return .None }
+            let round = match attr(tag, "hint-crop") {
+                .Some(c) => eq_ci(c, "circle")
+                .None => false
+            }
+            return .Some(Face { path: path, round: round })
+        }
+        pos = gt + 1u64
+    }
+}
+
+priv fn head(xml: str) -> Option<str> {
+    let .Some(i) = find_at(xml, "<toast", 0u64) else { return .None }
+    let start = i + 6u64
+    let .Some(gt) = end_of_tag_from(xml, start) else { return .None }
+    let t = xml[start..gt].clone()
+    if t.is_empty() || !is_ws_byte(t.byte(0u64)) { return .None }
+    .Some(t)
+}
+
+/// Whether the toast waits for an answer (alarm, reminder, incomingCall), so Windows' banner should handle it.
+pub fn asks(xml: str) -> bool {
+    let .Some(tag) = head(xml) else { return false }
+    let .Some(sc) = attr(tag, "scenario") else { return false }
+    eq_ci(sc, "alarm") || eq_ci(sc, "reminder") || eq_ci(sc, "incomingCall")
+}
+
+/// `ms-settings:...` or `https://...`, never `file:`/`shell:`/`search:`/`ms-msdt:` or a one-letter drive path.
+priv fn is_link(s: str) -> bool {
+    let .Some(colon) = find_byte_from(s, 58u8, 0u64) else { return false }
+    if colon <= 1u64 { return false }
+    let scheme = s[0u64..colon]
+    if !is_alpha_byte(scheme.byte(0u64)) { return false }
+    for i in 1u64..scheme.len() {
+        let b = scheme.byte(i)
+        if !(is_alpha_byte(b) || is_digit_byte(b) || b == 43u8 || b == 45u8 || b == 46u8) { return false }
+    }
+    for bad in ["file", "shell", "search", "search-ms", "ms-msdt"] {
+        if eq_ci(scheme, bad) { return false }
+    }
+    true
+}
+
+/// What a click on the toast does, if launch is non-empty and activationType is supported.
+pub fn click(xml: str) -> Option<Click> {
+    let .Some(tag) = head(xml) else { return .None }
+    let .Some(words) = attr(tag, "launch") else { return .None }
+    if words.is_empty() { return .None }
+    let act = match attr(tag, "activationType") {
+        .Some(a) => lower_ascii(a)
+        .None => ""
+    }
+    if act == "protocol" {
+        return if is_link(words) { .Some(Click.Open(words)) } else { .None }
+    }
+    if act == "" || act == "foreground" || act == "background" {
+        return .Some(Click.Tell(words))
+    }
+    .None
+}
+
+/// Toast activator CLSID declared in a packaged app's manifest for app id `app`.
+pub fn listener(manifest: str, app: str) -> Option<str> {
+    let pos: u64 = 0u64
+    loop {
+        let .Some(i) = find_at(manifest, "<Application", pos) else { return .None }
+        let next = find_at(manifest, "<Application", i + 12u64)
+        let seg_end: u64 = if next is .Some(nx) { nx } else { manifest.len() }
+        let .Some(rel_gt) = end_of_tag_from(manifest[i + 12u64..seg_end], 0u64) else { return .None }
+        let first_tag = manifest[i + 12u64..i + 12u64 + rel_gt]
+        let matches = match attr(first_tag, "Id") {
+            .Some(id) => id == app
+            .None => false
+        }
+        if matches {
+            let seg = manifest[i..seg_end]
+            let .Some(k) = find_at(seg, "ToastNotificationActivation", 0u64) else { return .None }
+            let kstart = k + 27u64
+            let .Some(gt) = end_of_tag_from(seg, kstart) else { return .None }
+            return attr(seg[kstart..gt], "ToastActivatorCLSID")
+        }
+        pos = seg_end
+    }
+}
+
+/// Claude session deep link when sender and group identify a local Claude session.
+pub fn session(aumid: str, group: str) -> Option<str> {
+    if !aumid.starts_with("Claude_") || !group.starts_with("session-") { return .None }
+    let id = group[8u64..]
+    if !id.starts_with("local_") { return .None }
+    let rest = id[6u64..]
+    if rest.len() < 1u64 || rest.len() > 64u64 { return .None }
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if !(is_alpha_byte(b) || is_digit_byte(b) || b == 45u8) { return .None }
+    }
+    .Some("claude://code/continue?session=$id")
+}
+
+/// Those of one sender together, as positions in the newest-first list.
+pub fn groups(from: [str]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0u64..from.len() {
+        let found: i64 = -1i64
+        for gi in 0u64..out.len() {
+            if from[out[gi][0u64]] == from[i] {
+                found = gi.to_i64()
+                break
+            }
+        }
+        if found >= 0i64 {
+            let idx = found.to_u64()
+            out[idx].push(i)
+        } else {
+            let g: Vec<u64> = [i]
+            out.push(g)
+        }
+    }
+    out
+}
+
+/// Top three senders by count (stable ties), formatted `"Name N · Name2 · Name3"`.
+pub fn callers(from: [str]) -> str {
+    let gs = groups(from)
+    let used: Vec<bool> = []
+    for _ in 0u64..gs.len() { used.push(false) }
+    let parts: Vec<str> = []
+    for _ in 0u64..std.num.min(gs.len(), 3u64) {
+        let best: i64 = -1i64
+        let best_len: u64 = 0u64
+        for gi in 0u64..gs.len() {
+            if !used[gi] && (best < 0i64 || gs[gi].len() > best_len) {
+                best = gi.to_i64()
+                best_len = gs[gi].len()
+            }
+        }
+        if best < 0i64 { break }
+        let bi = best.to_u64()
+        used[bi] = true
+        let name = from[gs[bi][0u64]].clone()
+        if gs[bi].len() > 1u64 {
+            parts.push("$name ${gs[bi].len()}")
+        } else {
+            parts.push(name)
+        }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Badge text on the app: number (`99+` cap) or an empty string for status glyphs; `.None` for no badge.
+pub fn badge(xml: str) -> Option<str> {
+    let .Some(i) = find_at(xml, "<badge", 0u64) else { return .None }
+    let start = i + 6u64
+    let .Some(gt) = end_of_tag_from(xml, start) else { return .None }
+    let tag = xml[start..gt]
+    let .Some(v0) = attr(tag, "value") else { return .None }
+    let v = v0.trim()
+    let num = std.num.parse_u64(v) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if num > 0u64 {
+        if num > 4294967295u64 { return .None }
+        if num > 99u64 { return .Some("99+") }
+        return .Some("$num")
+    }
+    for ok in ["activity", "alarm", "alert", "attention", "error", "newMessage"] {
+        if v == ok { return .Some("") }
+    }
+    .None
+}
