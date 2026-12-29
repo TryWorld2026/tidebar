@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Production wiring of OLE drop targets and UI Automation onto Tidebar's shared input HWND.
+// Integrated with Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/shell/src/drop.rs` (`accept`/`refuse` lifetime, copy-only drop into the in-memory
+//   stash) and `crates/shell/src/input.rs` (`dropped` keeping `StashKind::Files`/`Text` in the
+//   session-only stash rather than launching, pasting or writing the clipboard).
+// - `crates/shell/src/uia.rs` (`publish` after repaint from a copy of what is shown, `answer`
+//   on `WM_GETOBJECT`, `forget` on window teardown) and `crates/shell/src/win.rs` (`WM_GETOBJECT`
+//   returning the provider reply synchronously on the window thread).
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Lifecycle and performance contract (all entry points run on main's STA / window thread):
+// - One `ConnectLink` lives in a thread-pinned `std.hot` box, referenced from a window property
+//   on the single shared `win.input` HWND. Multi-monitor `Scene`s share that `input`, so OLE
+//   registration and UIA publication happen once per input window, never once per monitor.
+// - `connect_drop_sync` is driven only by `st.prefs.stash` (initial state and setting changes).
+//   Enabling calls `incoming.accept` on this STA; disabling immediately calls `incoming.refuse`
+//   (`RevokeDragDrop` + balanced `OleUninitialize` before `DestroyWindow`). `connect_close` is
+//   idempotent and runs from `window_proc` (`WM_CLOSE`/`WM_DESTROY`/`WM_NCDESTROY`), `Pair.close`
+//   and a `defer` in main's event loop, always before `DestroyWindow` on normal exit.
+// - `DROP_MESSAGE` never carries pointers and its `w`/`l` are ignored. `connect_drain_drops`
+//   pops only the current `ConnectLink.drop_handle` when history is still enabled, bounded by
+//   `incoming.MAX_PENDING`. Payloads go only into `st.shelf` in memory: no process launch, no
+//   paste, no real clipboard read/write.
+// - Before a UIA client first asks `WM_GETOBJECT`, `connect_after_paint` builds no strings, no
+//   `access.Item` vectors and calls `access.publish` zero times (only a Copy-struct geometry
+//   cache is maintained). Once UIA has queried the window, `access.publish` is called only
+//   when the visible node/focus geometry actually changed. `connect_answer_object` answers
+//   `l == UiaRootObjectId` synchronously from that cache for `win.input` and returns `.None`
+//   otherwise (including after `connect_close` removed the window property).
+namespace tidebar.main
+
+pub shareable extern service ConnectOs {
+    priv fn prop_get(hwnd: u64, @ptr key: [u16]) -> u64 = "GetPropW";
+    priv fn prop_set(hwnd: u64, @ptr key: [u16], value: u64) -> i32 = "SetPropW";
+    priv fn prop_remove(hwnd: u64, @ptr key: [u16]) -> u64 = "RemovePropW";
+}
+
+priv const LINK_PROP_NAME: str = "Tidebar.Platform.Link"
+priv const UIA_ROOT_OBJECT_ID: i64 = -25
+pub const CONNECT_MAX_A11Y_NODES: u64 = 1024
+
+@derive(Copy, Eq)
+priv struct A11yNode {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    act: Act,
+    focused: bool,
+}
+
+priv struct ConnectLink {
+    hwnd: u64,
+    drop_handle: u64 = 0,
+    drop_pending: bool = false,
+    uia_touched: bool = false,
+    uia_live: bool = false,
+    uia_dirty: bool = false,
+    nodes: Vec<A11yNode> = [],
+}
+
+@derive(Copy, Eq)
+priv enum DropAction { None, Accept, Refuse(u64) }
+
+priv fn plan_drop_sync(current_handle: u64, drop_pending: bool, enabled: bool) -> DropAction {
+    if !enabled {
+        if current_handle != 0 { return .Refuse(current_handle) }
+        return .None
+    }
+    if current_handle != 0 || drop_pending { return .None }
+    .Accept
+}
+
+/// Pure message gate: `DROP_MESSAGE` is acted on only for the shared `input` HWND. Never trust
+/// message `w`/`l` values as handles or payload pointers.
+pub fn connect_drop_message_for(dest: u64, input: u64) -> bool {
+    input != 0 && dest == input
+}
+
+priv fn link_key() -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in LINK_PROP_NAME.chars() { out.push(c.to_u16()) }
+    out.push(0u16)
+    out
+}
+
+priv fn find_link(hwnd: u64) -> u64 needs { ConnectOs } {
+    if hwnd == 0 { return 0 }
+    let key = link_key()
+    ConnectOs.prop_get(hwnd, key.view_of())
+}
+
+priv fn ensure_link(hwnd: u64) -> u64 needs { ConnectOs } {
+    if hwnd == 0 { return 0 }
+    let existing = find_link(hwnd)
+    if existing != 0 { return existing }
+    let .Ok(handle) = std.hot.try_box_new<ConnectLink>(ConnectLink { hwnd: hwnd }) else { return 0 }
+    let key = link_key()
+    let ok = ConnectOs.prop_set(hwnd, key.view_of(), handle)
+    if ok == 0 {
+        let _ = std.hot.try_box_drop<ConnectLink>(handle)
+        return 0
+    }
+    handle
+}
+
+priv fn publish_link_nodes(hwnd: u64, handle: u64) needs { tidebar.access.Access, std.Unsafe } {
+    if handle == 0 { return }
+    let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else { return }
+    let items = nodes_to_items(link.nodes.view_of())
+    link.uia_live = true
+    link.uia_dirty = false
+    let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+    tidebar.access.publish(hwnd, items)
+}
+
+/// Register (when `enabled`) or immediately revoke OLE drop registration on `win.input` in the
+/// calling STA thread. Idempotent: already-registered links are not re-accepted.
+pub fn connect_drop_sync(hwnd: u64, enabled: bool) needs { ConnectOs, tidebar.incoming.Drop, std.Unsafe } {
+    if hwnd == 0 { return }
+    let handle = if enabled { ensure_link(hwnd) } else { find_link(hwnd) }
+    if handle == 0 { return }
+    let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else { return }
+    let action = plan_drop_sync(link.drop_handle, link.drop_pending, enabled)
+    match action {
+        .Accept => { link.drop_pending = true }
+        .Refuse(_) => { link.drop_handle = 0 }
+        .None => {}
+    }
+    let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+
+    match action {
+        .Accept => {
+            let accepted = tidebar.incoming.accept(hwnd)
+            if std.hot.try_box_take<ConnectLink>(handle) is .Some(link2) {
+                link2.drop_handle = accepted
+                link2.drop_pending = false
+                let _ = std.hot.try_box_put<ConnectLink>(handle, move link2)
+            } else if accepted != 0 {
+                // Link was torn down concurrently: never leave an untracked OLE registration.
+                tidebar.incoming.refuse(accepted)
+            }
+        }
+        .Refuse(old_handle) => {
+            tidebar.incoming.refuse(old_handle)
+        }
+        .None => {}
+    }
+}
+
+/// Bounded FIFO pop from the *currently registered* drop target on the owning STA thread.
+/// Stale `DROP_MESSAGE`s after disabling or closing return `[]` and pop nothing.
+pub fn connect_drain_drops(hwnd: u64, enabled: bool) -> Vec<tidebar.incoming.Load> needs { ConnectOs } {
+    let empty: Vec<tidebar.incoming.Load> = []
+    if !enabled || hwnd == 0 { return empty }
+    let handle = find_link(hwnd)
+    if handle == 0 { return empty }
+    let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else { return empty }
+    let drop_handle = if link.hwnd == hwnd { link.drop_handle } else { 0u64 }
+    let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+    if drop_handle == 0 { return empty }
+    tidebar.incoming.drain(drop_handle, tidebar.incoming.MAX_PENDING)
+}
+
+/// Inserts one popped drop copy into the existing in-memory clipboard stash (`st.shelf`).
+/// Pure memory operation: never launches files/programs, never pastes, never reads or writes
+/// the Windows clipboard. Honors `st.prefs.stash` and stash's own format/size/dedupe caps.
+pub fn connect_stash_load(mut st: State, load: tidebar.incoming.Load) -> bool {
+    if !st.prefs.stash { return false }
+    if !load.files.is_empty() {
+        if load.files.len() > tidebar.stash.MOST_FILES { return false }
+        for path in load.files {
+            if path.is_empty() || path.contains("\0") { return false }
+        }
+        tidebar.stash.insert_item(mut st.shelf, tidebar.stash.Item {
+            text: "", when: st.now, kind: .Files, files: load.files.clone()
+        })
+    } else {
+        if load.text.trim().is_empty() { return false }
+        tidebar.stash.insert(mut st.shelf, load.text, st.now)
+    }
+    if st.panel == .Clips { filter_clips(mut st) }
+    if st.tab == 0 && st.panel == .Home { st.scroll = 0 }
+    true
+}
+
+/// Idempotent teardown before window destruction: detaches the link property, revokes any live
+/// OLE registration on this STA and calls `access.forget` to invalidate live UIA fragments and
+/// release the window's snapshot slot reference. Outstanding COM `Release`s remain safe.
+pub fn connect_close(hwnd: u64) needs { ConnectOs, tidebar.incoming.Drop, tidebar.access.Access, std.Unsafe } {
+    if hwnd == 0 { return }
+    let key = link_key()
+    let handle = ConnectOs.prop_remove(hwnd, key.view_of())
+    if handle != 0 {
+        let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else {
+            tidebar.access.forget(hwnd)
+            return
+        }
+        let old_drop = link.drop_handle
+        link.drop_handle = 0
+        let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+        if old_drop != 0 {
+            tidebar.incoming.refuse(old_drop)
+        }
+        let _ = std.hot.try_box_drop<ConnectLink>(handle)
+    }
+    tidebar.access.forget(hwnd)
+}
+
+/// Called from `window_proc` on `WM_GETOBJECT`. Only windows carrying our link property (the
+/// shared `input` HWND) answer `l == UiaRootObjectId`; `show` and non-root requests return `.None`.
+pub fn connect_answer_object(hwnd: u64, w: u64, l: i64) -> Option<i64> needs { ConnectOs, tidebar.access.Access, std.Unsafe } {
+    if hwnd == 0 || l != UIA_ROOT_OBJECT_ID { return .None }
+    let handle = find_link(hwnd)
+    if handle == 0 { return .None }
+    let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else { return .None }
+    link.uia_touched = true
+    let need_publish = !link.uia_live || link.uia_dirty
+    let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+    if need_publish { publish_link_nodes(hwnd, handle) }
+    tidebar.access.answer(hwnd, w, l)
+}
+
+/// Called from main right after painting (and on field/focus updates). Refreshes the Copy-only
+/// visible-control projection; only calls `access.publish` when a UIA client has queried this
+/// window and the published content/focus set actually changed.
+pub fn connect_after_paint(hwnd: u64, screens: [Scene], field: Field) needs { ConnectOs, tidebar.access.Access, std.Unsafe } {
+    if hwnd == 0 || screens.is_empty() { return }
+    let handle = ensure_link(hwnd)
+    if handle == 0 { return }
+    let nodes: Vec<A11yNode> = []
+    for i in 0..screens.len() {
+        if nodes.len() >= CONNECT_MAX_A11Y_NODES { break }
+        scene_a11y_nodes(screens[i], field, mut nodes, CONNECT_MAX_A11Y_NODES)
+    }
+    let .Some(link) = std.hot.try_box_take<ConnectLink>(handle) else { return }
+    let changed = link.nodes != nodes
+    if changed {
+        link.nodes = nodes
+        link.uia_dirty = true
+    }
+    let should_publish = link.uia_touched && (link.uia_dirty || !link.uia_live)
+    let _ = std.hot.try_box_put<ConnectLink>(handle, move link)
+    if should_publish { publish_link_nodes(hwnd, handle) }
+}
+
+// --- Semantic Chinese names and pure item construction (no Win32, no COM). ---
+
+priv fn open_panel_a11y_name(panel: Panel) -> str {
+    match panel {
+        .Closed => "关闭面板"
+        .Home => "打开主页"
+        .Quick => "打开快捷设置"
+        .Weather => "打开天气面板"
+        .Contributions => "打开 GitHub 贡献面板"
+        .Tray => "打开系统托盘面板"
+        .Network => "打开网络面板"
+        .Bluetooth => "打开蓝牙面板"
+        .Players => "打开播放器面板"
+        .Desks => "打开虚拟桌面面板"
+        .Usage => "打开用量面板"
+        .Privacy => "打开隐私面板"
+        .Layouts => "打开布局面板"
+        .Power => "打开电源面板"
+        .Audio => "打开音量面板"
+        .Tools => "打开工具面板"
+        .Start => "打开开始菜单"
+        .Switcher => "打开窗口切换器"
+        .Peek => "打开桌面预览"
+        .Clips => "打开剪贴板暂存区"
+        .More => "打开更多应用"
+        .Group => "打开应用窗口分组"
+        .Preferences => "打开偏好设置"
+        .Welcome(_) => "打开欢迎引导"
+        .Menu => "打开菜单"
+        .Widget(_) => "打开系统组件面板"
+    }
+}
+
+priv fn field_a11y_name(field: Field) -> str {
+    match field {
+        .None => "文本输入框"
+        .Todo => "待办事项输入框"
+        .Agenda => "日程输入框"
+        .Timer => "计时器名称输入框"
+        .Search => "搜索应用输入框"
+        .Filter => "窗口筛选输入框"
+        .Clips => "剪贴板暂存区搜索输入框"
+        .City => "天气城市输入框"
+        .Github => "GitHub 用户名输入框"
+        .Calendar => "日历订阅地址输入框"
+    }
+}
+
+/// Bounded semantic Chinese label for an interactive action. Never returns clipboard text or
+/// arbitrary file paths; dynamic state names stay short and meaningful to a screen reader.
+priv fn act_a11y_name(act: Act) -> str {
+    match act {
+        .None => ""
+        .Open(panel) => open_panel_a11y_name(panel)
+        .App(_) => "切换应用窗口"
+        .Window(_) => "激活窗口"
+        .CloseWindow(_) => "关闭窗口"
+        .PreviewWindows => "预览应用窗口"
+        .Events(_) => "翻页日程"
+        .Dismiss(_) => "关闭通知"
+        .Snooze(snooze) => if snooze { "稍后提醒" } else { "取消稍后提醒" }
+        .Tab(index) => match index {
+            0 => "暂存区标签页"
+            1 => "待办标签页"
+            2 => "通知标签页"
+            _ => "切换标签页"
+        }
+        .Day(_) => "选择日期"
+        .Month => "选择月份"
+        .ForecastDay(_) => "查看每日天气预报"
+        .Meeting(_) => "打开会议链接"
+        .RefreshData => "刷新数据"
+        .RefreshControl => "刷新设备状态"
+        .Device(_) => "选择播放设备"
+        .Microphone => "切换麦克风"
+        .Session(_) => "调整应用音量"
+        .Silence(_) => "静音或取消静音应用"
+        .Plan(_) => "选择电源计划"
+        .PowerMode(_) => "选择电源模式"
+        .TrayItem(_) => "托盘图标菜单"
+        .RadioToggle(_) => "切换网络开关"
+        .Wifi(_) => "连接无线网络"
+        .Vpn(_) => "切换 VPN 连接"
+        .Player(_) => "选择媒体播放器"
+        .DesktopAt(_) => "切换到虚拟桌面"
+        .NewDesk => "新建虚拟桌面"
+        .CloseDesk => "关闭当前虚拟桌面"
+        .TaskView => "打开任务视图"
+        .Keyboard(_) => "键盘布局"
+        .DataSettings => "打开数据源设置"
+        .StartTimer(_) => "开始计时"
+        .Pause => "暂停计时器"
+        .Stop => "停止计时器"
+        .Field(field) => field_a11y_name(field)
+        .Launch(_) => "启动应用"
+        .WebResult => "打开网页搜索结果"
+        .Tool(_) => "打开工具"
+        .FileHit(_) => "打开文件"
+        .Favorite(_) => "固定或取消固定常用项"
+        .RecentToggle => "切换最近使用"
+        .RecentOpen(_) => "打开最近使用的应用"
+        .Lock => "锁定 Windows 工作站"
+        .Shutdown => "电源关机选项"
+        .Learn => "切换习惯学习"
+        .SearchFiles => "切换文件搜索"
+        .Letters => "显示应用首字母"
+        .JumpLetter(_) => "按首字母跳转"
+        .FoldersToggle => "切换文件夹视图"
+        .FolderBack => "返回上一级文件夹"
+        .OpenFolder(_) => "打开文件夹"
+        .Answer => "提交答案"
+        .Check(_) => "勾选或取消待办事项"
+        .DeleteTodo(_) => "删除待办事项"
+        .DeleteEvent(_) => "删除日程"
+        .Transport(button) => match button {
+            -1 => "上一首"
+            0 => "播放或暂停"
+            1 => "下一首"
+            _ => "媒体播放控制"
+        }
+        .Scroll(_) => "滚动列表"
+        .Mute => "切换静音"
+        .Volume => "调节音量滑块"
+        .Theme => "切换主题外观"
+        .SetTheme(theme_index) => match theme_index {
+            0 => "浅色主题"
+            1 => "深色主题"
+            _ => "跟随系统主题"
+        }
+        .Seconds => "切换显示秒数"
+        .Twelve => "切换十二小时制"
+        .Language => "切换界面语言"
+        .Downloads => "切换下载显示"
+        .Indicators => "切换隐私指示器"
+        .Snip => "屏幕截图"
+        .Night => "切换夜间模式"
+        .Pinned(_) => "启动固定应用"
+        .TaskPin(_) => "固定或取消固定任务栏应用"
+        .Jump(_) => "打开跳转列表项"
+        .PickFile(_) => "选择文件"
+        .PickColor => "选择自定义颜色"
+        .SystemAccent => "使用系统主题色"
+        .Login => "切换开机自动启动"
+        .Motion => "切换动画效果"
+        .Section(_) => "切换设置分区"
+        .Meter(_) => "切换资源指示器"
+        .Magnify => "放大显示"
+        .Brightness => "调节亮度滑块"
+        .Speed(_) => "设置动画速度"
+        .Style => "切换圆角样式"
+        .Accent(_) => "选择主题强调色"
+        .Opacity(_) => "调节背景不透明度"
+        .Edge => "切换任务栏边缘"
+        .Placement(_) => "设置任务栏对齐"
+        .SetEdge(_) => "设置任务栏停靠边缘"
+        .Hide(_) => "设置自动隐藏"
+        .Floating => "切换悬浮任务栏"
+        .Screens => "切换多显示器显示"
+        .ShowDesktop => "显示桌面"
+        .DesktopButton => "显示桌面按钮"
+        .Shell => "切换系统任务栏接管"
+        .Keys => "切换快捷键"
+        .Paste => "切换自动粘贴"
+        .Media => "切换媒体显示"
+        .Seek => "调节播放进度"
+        .Stash => "开关剪贴板历史记录"
+        .Notifications => "切换通知显示"
+        .ClearAlerts => "清除全部通知"
+        .RemoveNote(_) => "移除通知"
+        .Ocr(_) => "识别图片文字"
+        .Run => "打开运行对话框"
+        .SelectClip(_) => "选择暂存项"
+        .CopyClip(_) => "复制到剪贴板"
+        .PinClip(_) => "固定或取消固定暂存项"
+        .DeleteClip(_) => "删除暂存项"
+        .Settings(_) => "打开设置"
+        .Quit => "退出 Tidebar"
+    }
+}
+
+/// Builds bounded UIA items from Copy-only geometry nodes and semantic Chinese labels.
+/// Coordinates are physical screen pixels (`access.Item` contract). Pure, no OS calls.
+priv fn nodes_to_items(nodes: [A11yNode]) -> Vec<tidebar.access.Item> {
+    let out: Vec<tidebar.access.Item> = []
+    for i in 0..nodes.len() {
+        if out.len() >= CONNECT_MAX_A11Y_NODES { break }
+        let node = nodes[i]
+        if node.w <= 0 || node.h <= 0 || node.act == .None { continue }
+        let name = act_a11y_name(node.act)
+        if name.is_empty() { continue }
+        out.push(tidebar.access.Item { name, x: node.x, y: node.y, w: node.w, h: node.h, focused: node.focused })
+    }
+    out
+}

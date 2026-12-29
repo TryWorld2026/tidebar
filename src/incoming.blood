@@ -479,7 +479,9 @@ priv fn accept_inner(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
 }
 
 /// Revokes the drop target registered by `accept` and releases our creator reference.
-/// Idempotent, safe on stale/zero handles; must be called before `hwnd` is destroyed.
+/// Idempotent, safe on stale/zero handles; retires `handle` (and its `TargetState` box) so later
+/// `pop`/`refuse` calls with the same generation-tagged handle are harmless no-ops. Must be called
+/// before `hwnd` is destroyed on the registering STA thread.
 pub fn refuse(handle: u64) needs { Drop, std.Unsafe } {
     if handle == 0 { return }
     let .Some(st) = std.hot.try_box_take<TargetState>(handle) else { return }
@@ -488,13 +490,16 @@ pub fn refuse(handle: u64) needs { Drop, std.Unsafe } {
     st.obj = 0
     st.pending.clear()
     let _ = std.hot.try_box_put<TargetState>(handle, move st)
-    if obj == 0 { return }
-    // Hold a temporary reference across RevokeDragDrop so an external Release during
-    // revocation cannot free `obj` before we release our creator reference.
-    let _ = add_ref_obj(obj)
-    let _ = Drop.revoke(hwnd)
-    let _ = release_obj(obj)
-    let _ = release_obj(obj)
+    if obj != 0 {
+        // Hold a temporary reference across RevokeDragDrop so an external Release during
+        // revocation cannot free `obj` before we release our creator reference.
+        let _ = add_ref_obj(obj)
+        let _ = Drop.revoke(hwnd)
+        let _ = release_obj(obj)
+        let _ = release_obj(obj)
+    }
+    // release_obj may already have dropped the box on its final reference; try_box_drop is idempotent.
+    let _ = std.hot.try_box_drop<TargetState>(handle)
 }
 
 /// Pops the oldest queued drop copy on the owning STA thread, or `.None` when the queue is
@@ -505,4 +510,17 @@ pub fn pop(handle: u64) -> Option<Load> {
     let result: Option<Load> = st.pending.try_remove(0)
     let _ = std.hot.try_box_put<TargetState>(handle, move st)
     result
+}
+
+/// Pops up to `min(max_items, MAX_PENDING)` oldest queued copies on the owning STA thread.
+/// Pure in-memory box access: never touches OLE, Win32 windows or the real clipboard.
+pub fn drain(handle: u64, max_items: u64) -> Vec<Load> {
+    let out: Vec<Load> = []
+    if handle == 0 || max_items == 0 { return out }
+    let limit = std.num.min(max_items, MAX_PENDING)
+    for i in 0..limit {
+        let .Some(item) = pop(handle) else { break }
+        out.push(item)
+    }
+    out
 }

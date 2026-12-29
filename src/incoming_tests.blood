@@ -220,3 +220,44 @@ test "incoming: COM vtable entry zero-guard returns E_POINTER/S_OK without touch
     assert incoming_drag_leave(0) == S_OK
     assert incoming_drop(0, 0, 0, 0, 0) == E_POINTER
 }
+
+test "incoming: drain is bounded FIFO and safe on invalid or zero handles" {
+    assert drain(0, 4).is_empty()
+    assert drain(0xFFFFFFFFu64, 4).is_empty()
+    let .Ok(h) = std.hot.try_box_new<TargetState>(TargetState { hwnd: 4321 }) else { assert false; return }
+    assert drain(h, 0).is_empty()
+
+    if std.hot.try_box_take<TargetState>(h) is .Some(st) {
+        for i in 0..4 {
+            let _ = push_pending(mut st.pending, Load { files: [], text: "d${i}" })
+        }
+        let _ = std.hot.try_box_put<TargetState>(h, move st)
+    }
+    let first = drain(h, 2)
+    assert first.len() == 2 && first[0].text == "d0" && first[1].text == "d1"
+    let .Some(p) = pop(h) else { assert false; return }
+    assert p.text == "d2"
+    // max_items larger than MAX_PENDING is clamped to MAX_PENDING and drains what remains.
+    let rest = drain(h, 1000)
+    assert rest.len() == 1 && rest[0].text == "d3"
+    assert drain(h, 4).is_empty()
+    assert std.hot.try_box_drop<TargetState>(h)
+    assert drain(h, 4).is_empty()
+}
+
+test "incoming: refuse on obj=0 memory state frees TargetState box and retires handle" {
+    let .Ok(h) = std.hot.try_box_new<TargetState>(TargetState { hwnd: 0 }) else { assert false; return }
+    if std.hot.try_box_take<TargetState>(h) is .Some(st) {
+        let _ = push_pending(mut st.pending, Load { files: [], text: "queued" })
+        assert st.pending.len() == 1
+        let _ = std.hot.try_box_put<TargetState>(h, move st)
+    }
+    // obj == 0 skips RevokeDragDrop/OleUninitialize entirely: pure box lifecycle check.
+    provide { std.Unsafe } { provide { Drop } {
+        refuse(h)
+        refuse(h)
+    } }
+    assert std.hot.try_box_take<TargetState>(h).is_none()
+    assert pop(h).is_none()
+    assert drain(h, 4).is_empty()
+}
