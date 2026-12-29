@@ -107,6 +107,8 @@ pub struct Entry {
     pub path: str,
     pub target: str = "",
     pub app_id: str = "",
+    /// Top-level Start Menu Programs subfolder this app belongs to ("" when outside one).
+    pub folder: str = "",
 }
 
 priv fn to_wide(s: str) -> Vec<u16> {
@@ -306,8 +308,20 @@ priv fn link_target_of(path: str) -> str needs { Launcher } {
     item_prop_str(item, PKEY_LINK_TARGET)
 }
 
-priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, skip1: str, skip2: str, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
-    if depth >= 5u64 { return }
+priv fn shortcut_shown(path: str, fallback: str) -> str needs { Launcher } {
+    let item = open_item(path)
+    if item == 0u64 { return fallback.clone() }
+    defer release_com(item)
+    let name = item_disp_name(item, SIGDN_NORMALDISPLAY)
+    if name.is_empty() { fallback.clone() } else { name }
+}
+
+/// Windows' `sort_into_folders` walk over Programs: remembers the first-level folder's shell
+/// display name (Windows shows one level: deeper shortcuts belong to the outer folder), skips
+/// Startup and reparse points, stops descending past depth 5, and collects `(shown_name, folder)`
+/// pairs for `.lnk`, `.url` and `.appref-ms` shortcuts into `links`.
+priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, top: str, skip1: str, skip2: str, mut links: Vec<(str, str)>, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
+    if depth > 5u64 { return }
     let pattern = to_wide("$dir\\*")
     let data: Vec<u16> = Vec.filled<u16>(600u64, 0u16)
     let h = Launcher.find_first(pattern, mut data[..])
@@ -320,18 +334,24 @@ priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, skip1:
         if name != "." && name != ".." && !name.is_empty() {
             let full = "$dir\\$name"
             if attr & FILE_ATTRIBUTE_DIRECTORY != 0u32 {
-                if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 {
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 && depth < 5u64 {
                     let lf = ascii_lower(full)
                     if lf != ascii_lower(skip1) && lf != ascii_lower(skip2) {
-                        walk_shortcuts(stop, full, depth + 1u64, skip1, skip2, mut out, mut seen)
+                        let next_top = if top.is_empty() { shortcut_shown(full, name) } else { top.clone() }
+                        walk_shortcuts(stop, full, depth + 1u64, next_top, skip1, skip2, mut links, mut out, mut seen)
                     }
                 }
-            } else if ends_ci(name, ".lnk") || ends_ci(name, ".appref-ms") {
-                let key = ascii_lower(full)
-                if !seen.contains(key) {
-                    seen.insert(key, true)
-                    let target = link_target_of(full)
-                    out.push(Entry { name: file_stem(name), path: full, target: target, app_id: "" })
+            } else if ends_ci(name, ".lnk") || ends_ci(name, ".url") || ends_ci(name, ".appref-ms") {
+                let stem = file_stem(name)
+                let shown = shortcut_shown(full, stem)
+                links.push((shown.clone(), top.clone()))
+                if ends_ci(name, ".lnk") || ends_ci(name, ".appref-ms") {
+                    let key = ascii_lower(full)
+                    if !seen.contains(key) {
+                        seen.insert(key, true)
+                        let target = link_target_of(full)
+                        out.push(Entry { name: shown, path: full, target: target, app_id: "" })
+                    }
                 }
             }
         }
@@ -382,11 +402,25 @@ pub fn catalog_until(stop: std.sync.Atomic<bool>) -> Vec<Entry> needs { Launcher
     if stop.load(.Relaxed) { return out }
     let s1 = known_dir(FOLDERID_STARTUP)
     let s2 = known_dir(FOLDERID_COMMON_STARTUP)
+    let links: Vec<(str, str)> = []
     let p1 = known_dir(FOLDERID_PROGRAMS)
-    if !p1.is_empty() { walk_shortcuts(stop, p1, 0u64, s1, s2, mut out, mut seen) }
+    if !p1.is_empty() { walk_shortcuts(stop, p1, 0u64, "", s1, s2, mut links, mut out, mut seen) }
     let p2 = known_dir(FOLDERID_COMMON_PROGRAMS)
-    if !p2.is_empty() { walk_shortcuts(stop, p2, 0u64, s1, s2, mut out, mut seen) }
+    if !p2.is_empty() { walk_shortcuts(stop, p2, 0u64, "", s1, s2, mut links, mut out, mut seen) }
+    sort_into_folders(mut out, links)
     out
+}
+
+/// Propagate Start Programs folder homes to catalog entries (skips packaged `!` apps).
+pub fn sort_into_folders(mut apps: Vec<Entry>, shortcuts: [(str, str)]) {
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for e in apps {
+        names.push(e.name.clone())
+        ids.push(if !e.app_id.is_empty() { e.app_id.clone() } else { e.path.clone() })
+    }
+    let folders = tidebar.applist.assign_folders(names, ids, shortcuts)
+    for i in 0u64..apps.len() { apps[i].folder = folders[i].clone() }
 }
 
 priv fn apps_folder_enum() -> u64 needs { Launcher } {
