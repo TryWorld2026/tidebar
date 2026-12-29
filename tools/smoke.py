@@ -288,6 +288,47 @@ def crop_from_screen_box(
     return im.crop(rel)
 
 
+def top_corner_probe_points(
+    left: int, right: int, top: int, k: float, stripe_period: int
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]:
+    """Fixed top-left/right outside and inside probe points (client coords), no search."""
+    oy = int(round(top + 2.0 * k))
+    iy = int(round(top + 12.0 * k))
+    oxl = int(round(left + 2.0 * k))
+    oxr = int(round(right - 2.0 * k)) - 2
+    return (oxl, oy), (oxr, oy), (oxl + stripe_period, iy), (oxr - stripe_period, iy)
+
+
+def rounded_corner_verdict(
+    outside_diffs: Sequence[float],
+    inside_diffs: Sequence[float],
+    outside_region_excluded: bool,
+    inside_region_included: bool,
+    background_phase_matched: bool = True,
+    radius_dip: float = 23.0,
+) -> dict[str, Any]:
+    """Average same-phase corner diffs with unchanged region flags and +5.0 threshold."""
+    if not outside_diffs or len(outside_diffs) != len(inside_diffs):
+        raise ValueError("outside/inside diff lists must be non-empty and equal length")
+    diff_out = round(sum(outside_diffs) / len(outside_diffs), 4)
+    diff_in = round(sum(inside_diffs) / len(inside_diffs), 4)
+    ok = bool(
+        outside_region_excluded
+        and inside_region_included
+        and background_phase_matched
+        and diff_in > diff_out + 5.0
+    )
+    return {
+        "outside_region_excluded": bool(outside_region_excluded),
+        "inside_region_included": bool(inside_region_included),
+        "background_phase_matched": bool(background_phase_matched),
+        "outside_pixel_diff_vs_backdrop": round(diff_out, 2),
+        "inside_pixel_diff_vs_backdrop": round(diff_in, 2),
+        "corner_radius_dip_est": radius_dip,
+        "ok": ok,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Win32 bindings (loaded lazily on Windows only)
 # ---------------------------------------------------------------------------
@@ -1086,37 +1127,51 @@ def run_smoke(
         blur_ratio = (std_glass / std_bg) if std_bg > 0 else 1.0
         blur_ok = std_bg >= 20.0 and blur_ratio <= 0.7 and tint_diff >= 3.0
 
-        # Rounded corners on pill (radius = 23 DIP closed pill).
-        ox2, oy2 = int(round(l + 2.0 * k)), int(round(b_ - 2.0 * k))
-        # Compare two identical background patches. Moving exactly one stripe
-        # period keeps the colour and phase even if the island shifted by 1 px.
+        # Rounded corners on pill (radius = 23 DIP). Fixed top-left and top-right
+        # probes avoid the deep bottom drop shadow. Inside probes shift by one
+        # integer stripe period so each pair shares identical background phase.
+        # Probe geometry and region checks are pre-determined, never chosen by
+        # diff outcomes; two corner diffs are averaged for diff_in > diff_out + 5.
         stripe_period = 2 * max(6, int(round(6.0 * backdrop.scale)))
-        ix2, iy2 = ox2 + stripe_period, int(round(b_ - 12.0 * k))
-        out_c_sb = (wl + ox2, wt + oy2, wl + ox2 + 2, wt + oy2 + 2)
-        in_c_sb = (wl + ix2, wt + iy2, wl + ix2 + 2, wt + iy2 + 2)
-        out_bg_crop = crop_from_screen_box(backdrop_only_full, bar_band_box[:2], out_c_sb)
-        out_rest_crop = crop_from_screen_box(rest_img, bar_box_screen[:2], out_c_sb)
-        in_bg_crop = crop_from_screen_box(backdrop_only_full, bar_band_box[:2], in_c_sb)
-        in_rest_crop = crop_from_screen_box(rest_img, bar_box_screen[:2], in_c_sb)
-        if out_bg_crop.tobytes() != in_bg_crop.tobytes():
-            raise CheckFailure("rounded-corner probes landed on different backdrop colours")
-        diff_out = diff_metrics(out_bg_crop, out_rest_crop)["mean_abs_diff"]
-        diff_in = diff_metrics(in_bg_crop, in_rest_crop)["mean_abs_diff"]
-        corner_rgn_outside = not win.with_region(
-            input_hwnd, lambda rgn, _rb: win.pt_in_region(
-                rgn, int(round(l + 2.0 * k)), int(round(b_ - 2.0 * k))
+        out_l_pt, out_r_pt, in_l_pt, in_r_pt = top_corner_probe_points(l, r_, t, k, stripe_period)
+        probe_pts = (out_l_pt, out_r_pt, in_l_pt, in_r_pt)
+        screen_boxes = [
+            (wl + px, wt + py, wl + px + 2, wt + py + 2) for (px, py) in probe_pts
+        ]
+        for sb in screen_boxes:
+            if not (box_contained_in(sb, bar_band_box) and box_contained_in(sb, bar_box_screen)):
+                raise CheckFailure(f"top-corner probe box {sb} outside capture boxes")
+        out_crops = [
+            (
+                crop_from_screen_box(backdrop_only_full, bar_band_box[:2], screen_boxes[i]),
+                crop_from_screen_box(rest_img, bar_box_screen[:2], screen_boxes[i]),
             )
-        )
-        corner_rgn_inside = win.with_region(
-            input_hwnd, lambda rgn, _rb: win.pt_in_region(
-                rgn, ix2, iy2
+            for i in (0, 1)
+        ]
+        in_crops = [
+            (
+                crop_from_screen_box(backdrop_only_full, bar_band_box[:2], screen_boxes[i]),
+                crop_from_screen_box(rest_img, bar_box_screen[:2], screen_boxes[i]),
             )
+            for i in (2, 3)
+        ]
+        outside_diffs = [diff_metrics(a, b)["mean_abs_diff"] for a, b in out_crops]
+        inside_diffs = [diff_metrics(a, b)["mean_abs_diff"] for a, b in in_crops]
+        bg_phase_ok = all(op[0].tobytes() == ip[0].tobytes() for op, ip in zip(out_crops, in_crops))
+        (ox_l, oy_t), (ox_r, _), (ix_l, iy_t), (ix_r, _) = probe_pts
+        corner_rgn_outside, corner_rgn_inside = win.with_region(
+            input_hwnd,
+            lambda rgn, _rb: (
+                not win.pt_in_region(rgn, ox_l, oy_t) and not win.pt_in_region(rgn, ox_r, oy_t),
+                bool(win.pt_in_region(rgn, ix_l, iy_t)) and bool(win.pt_in_region(rgn, ix_r, iy_t)),
+            ),
         )
-        # Inside glass differs from backdrop due to tint+blur; outside rounded corner
-        # stays close to bare backdrop (only soft drop-shadow darkening).
-        corner_clip_ok = (
-            corner_rgn_outside and corner_rgn_inside and diff_in > diff_out + 5.0
+        corner_res = rounded_corner_verdict(
+            outside_diffs, inside_diffs,
+            bool(corner_rgn_outside), bool(corner_rgn_inside), bg_phase_ok,
         )
+        corner_res["probes"] = "top-left+top-right"
+        corner_clip_ok = corner_res["ok"]
 
         summary["resting"] = {
             "ok": bool(resting_ok),
@@ -1141,14 +1196,7 @@ def run_smoke(
                 "mean_abs_tint_diff": round(tint_diff, 2),
                 "ok": bool(blur_ok),
             },
-            "rounded_corners": {
-                "outside_region_excluded": corner_rgn_outside,
-                "inside_region_included": corner_rgn_inside,
-                "outside_pixel_diff_vs_backdrop": round(diff_out, 2),
-                "inside_pixel_diff_vs_backdrop": round(diff_in, 2),
-                "corner_radius_dip_est": 23.0,
-                "ok": bool(corner_clip_ok),
-            },
+            "rounded_corners": corner_res,
         }
         # Do not silently ignore blur/corner failures: include in overall verdict.
         summary["resting"]["ok"] = bool(
@@ -1478,6 +1526,107 @@ def run_self_tests() -> list[str]:
             good[i] = {"mean_abs_diff": 1.2, "changed_ratio": 0.05}
         check(summarize_consecutive_diffs(good)["continuous_ok"])
 
+    def t_rounded_corners() -> None:
+        from PIL import ImageDraw
+
+        # Strict +5 gate, region flags and matched background phase.
+        check(not rounded_corner_verdict([26.0], [23.0], True, True)["ok"])
+        check(not rounded_corner_verdict([10.0], [15.0], True, True)["ok"])
+        check(rounded_corner_verdict([10.0], [15.1], True, True)["ok"])
+        check(not rounded_corner_verdict([1.0], [30.0], False, True)["ok"])
+        check(not rounded_corner_verdict([1.0], [30.0], True, False)["ok"])
+        check(not rounded_corner_verdict([1.0], [30.0], True, True, False)["ok"])
+        # Averaging is used, never best-corner selection (left alone passes, mean fails).
+        check(not rounded_corner_verdict([2.0, 30.0], [12.0, 12.0], True, True)["ok"])
+
+        def hex_rgb(value: str) -> tuple[int, int, int]:
+            h = value.lstrip("#")
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+        light = hex_rgb(STRIPE_LIGHT)
+        dark = hex_rgb(STRIPE_DARK)
+        glass = (50, 49, 39)
+
+        def in_rr(x: int, y: int, l: int, t: int, r: int, b: int, rad: float, square: bool = False) -> bool:
+            if not (l <= x < r and t <= y < b):
+                return False
+            if square or (l + rad <= x < r - rad) or (t + rad <= y < b - rad):
+                return True
+            cx = l + rad if x < l + rad else r - rad
+            cy = t + rad if y < t + rad else b - rad
+            return (x - cx) ** 2 + (y - cy) ** 2 <= rad * rad
+
+        orig_x, orig_y = 300, 900
+        W, H = 700, 140
+        bg_cache: dict[tuple[int, int], tuple[Image.Image, Image.Image]] = {}
+        scenes = 0
+        for sw in (6, 9, 12):
+            period = 2 * sw
+            for k in (1.0, 1.5, 2.0):
+                for soff in (0, sw // 3, sw - 1):
+                    key = (sw, soff)
+                    if key not in bg_cache:
+                        bg = PILImage.new("RGB", (W, H))
+                        d = ImageDraw.Draw(bg)
+                        for i in range(-soff // sw - 2, W // sw + 2):
+                            x0 = soff + i * sw
+                            col = light if i % 2 == 0 else dark
+                            d.rectangle([x0, 0, x0 + sw - 1, H], fill=col)
+                        dark_bg = Image.eval(bg, lambda v: int(v * 0.3))
+                        bg_cache[key] = (bg, dark_bg)
+                    bg, dark_bg = bg_cache[key]
+                    rad = 23.0 * k
+                    for l_off in range(0, period, max(1, period // 6)):
+                        scenes += 1
+                        l = 320 + l_off
+                        t = 40
+                        r = l + int(round(115.33 * k))
+                        b = t + int(round(46.0 * k))
+                        out_l, out_r, in_l, in_r = top_corner_probe_points(l, r, t, k, period)
+                        out_excl = not in_rr(out_l[0], out_l[1], l, t, r, b, rad) and not in_rr(out_r[0], out_r[1], l, t, r, b, rad)
+                        in_incl = in_rr(in_l[0], in_l[1], l, t, r, b, rad) and in_rr(in_r[0], in_r[1], l, t, r, b, rad)
+
+                        def pair_diffs(rest_im: Image.Image) -> tuple[list[float], list[float], bool]:
+                            outs: list[float] = []
+                            ins: list[float] = []
+                            bgs: list[bool] = []
+                            for (ox, oy), (ix, iy) in ((out_l, in_l), (out_r, in_r)):
+                                obox = (orig_x + ox, orig_y + oy, orig_x + ox + 2, orig_y + oy + 2)
+                                ibox = (orig_x + ix, orig_y + iy, orig_x + ix + 2, orig_y + iy + 2)
+                                obg = crop_from_screen_box(bg, (orig_x, orig_y), obox)
+                                ibg = crop_from_screen_box(bg, (orig_x, orig_y), ibox)
+                                orst = crop_from_screen_box(rest_im, (orig_x, orig_y), obox)
+                                irst = crop_from_screen_box(rest_im, (orig_x, orig_y), ibox)
+                                outs.append(diff_metrics(obg, orst)["mean_abs_diff"])
+                                ins.append(diff_metrics(ibg, irst)["mean_abs_diff"])
+                                bgs.append(obg.tobytes() == ibg.tobytes())
+                            return outs, ins, all(bgs)
+
+
+                        # Rounded glass with bottom drop shadow passes fixed top probes.
+                        rest = bg.copy()
+                        mask = PILImage.new("L", (W, H), 0)
+                        md = ImageDraw.Draw(mask)
+                        md.rounded_rectangle([l, t + 6, r, b + 6], radius=rad, fill=255)
+                        rest.paste(dark_bg, (0, 0), mask)
+                        ImageDraw.Draw(rest).rounded_rectangle([l, t, r, b], radius=rad, fill=glass)
+                        outs, ins, bg_ok = pair_diffs(rest)
+                        check(bg_ok, "same-period top probes must share background phase")
+                        vr = rounded_corner_verdict(outs, ins, out_excl, in_incl, bg_ok)
+                        check(vr["ok"], f"rounded top corner failed: {vr} sw={sw} k={k} l_off={l_off}")
+
+                        # Wrong square glass with forced-True region flags fails pixel check alone.
+                        sq = bg.copy()
+                        ImageDraw.Draw(sq).rectangle([l, t, r, b], fill=glass)
+                        souts, sins, sbg_ok = pair_diffs(sq)
+                        vs = rounded_corner_verdict(souts, sins, True, True, sbg_ok)
+                        check(not vs["ok"], f"square pixels must fail even with region flags true: {vs}")
+                        # Square region flags also fail region assertions.
+                        sq_out_excl = not in_rr(out_l[0], out_l[1], l, t, r, b, rad, True) and not in_rr(out_r[0], out_r[1], l, t, r, b, rad, True)
+                        vs_reg = rounded_corner_verdict(souts, sins, sq_out_excl, True, sbg_ok)
+                        check(not vs_reg["ok"] and not sq_out_excl)
+        check(scenes >= 150, str(scenes))
+
     def t_timing() -> None:
         m = motion_timing([0.0, 0.05, 0.12])
         check(m["frames"] == 3)
@@ -1512,6 +1661,7 @@ def run_self_tests() -> list[str]:
         ("motion_timing", t_timing),
         ("frame_indices", t_indices),
         ("safety_pure", t_safety_pure),
+        ("rounded_corners", t_rounded_corners),
     ])
 
     failures: list[str] = []
