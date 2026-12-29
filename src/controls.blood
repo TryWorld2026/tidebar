@@ -28,6 +28,19 @@ priv enum Report {
     Finished(bool)
 }
 
+// Keep mixer and device commands independent of file indexing and OCR.
+priv fn control_worker(hwnd: u64, stop: std.sync.Atomic<bool>, commands: std.sync.Channel<Command>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, std.Unsafe, tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, tidebar.desks.Workspaces } {
+    let initialized = Win.initialize(1) >= 0
+    defer { if initialized { Win.uninitialize() } }
+    while !stop.load(.Relaxed) {
+        let cmd = commands.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if stop.load(.Relaxed) { break }
+        let report = execute_control(cmd)
+        let _ = results.try_send(.Action(.Controls(report)))
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+    }
+}
+
 priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, tidebar.desks.Workspaces, std.Unsafe } {
     let page = Panel.Audio
     let ok = true
@@ -75,11 +88,11 @@ priv fn control_page(panel: Panel) -> bool {
     panel == .Desks || panel == .Layouts || panel == .Audio || panel == .Power || panel == .Tray || panel == .Network || panel == .Bluetooth
 }
 
-priv fn send_control(mut st: State, actions: std.sync.Channel<ActionJob>, cmd: Command) {
-    if actions.try_send(.Control(cmd.clone())) is .Ok(_) { st.controls_pending += 1 }
+priv fn send_control(mut st: State, commands: std.sync.Channel<Command>, cmd: Command) {
+    if commands.try_send(cmd.clone()) is .Ok(_) { st.controls_pending += 1 }
 }
 
-priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act, secondary: bool, fraction: f32) {
+priv fn control_action(mut st: State, commands: std.sync.Channel<Command>, action: Act, secondary: bool, fraction: f32) {
     let sound = st.sound
     let cmd = match action {
         .RadioToggle(kind) => {
@@ -109,14 +122,14 @@ priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
         _ => return
     }
     st.error = ""
-    send_control(mut st, actions, cmd)
+    send_control(mut st, commands, cmd)
 }
 
 priv fn control_count(st: State) -> u64 {
     match st.panel {
         .Bluetooth => 1 + st.radios.paired.len()
         .Network => 3 + st.radios.vpns.len()
-        .Players => 1 + st.players.len()
+        .Players => st.players.len() + if st.track.is_some() { 2 } else { 1 }
         .Desks => st.desktops.len() + if st.desktops.len() > 1 { 3 } else { 2 }
         .Layouts => st.layouts.len()
         .Tray => st.tray.len()
@@ -242,6 +255,7 @@ priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         }
         else if st.panel == .Players {
             if i == 0 { option_row(mut ui, y, "", "跟随系统", "", .Player(st.players.len()), st.player.is_empty()) }
+            else if i > st.players.len() { option_row(mut ui, y, "", "载入当前曲目的本地歌词", "LRC", .PickFile(2), false) }
             else {
                 let player = st.players[i-1]
                 option_row(mut ui, y, "", player.name, if player.playing { "播放中" } else { "" }, .Player(i-1), st.player == player.id)
