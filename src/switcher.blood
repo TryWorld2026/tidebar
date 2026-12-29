@@ -166,14 +166,23 @@ priv fn switcher_selected_hwnd(st: State) -> u64 {
     handles[std.num.min(handles.len() - 1, st.chosen ?? 0)]
 }
 
+/// Window under the pointer (`st.hot` from `scene.target`), restricted to currently
+/// visible handles; falls back to the selected handle when the pointer is elsewhere.
+priv fn switcher_pointed_hwnd(st: State) -> u64 {
+    let handles = switch_handles(st)
+    let hot = if st.hot is .Window(h) { h } else if st.hot is .CloseWindow(h) { h } else { 0u64 }
+    if hot != 0 && handles.contains(hot) { return hot }
+    switcher_selected_hwnd(st)
+}
+
 /// Upstream `switcher.rs` close button: the last 24×24 box of the title strip
 /// (`t.cut_right(24).center(24, 24)` after the 18+7 icon advance).
 priv fn switch_close_rect(r: tidebar.shapes.Rect) -> tidebar.shapes.Rect {
     tidebar.shapes.rect(r.right() - 28.0, r.y + 4.0, 24.0, 24.0)
 }
 
-/// Smooth `out.ring`: the selected tile's `(rect, 16)` ring, drawn by the outer
-/// view pass rather than painted as a filled card inside the content layer.
+/// Smooth `out.ring`: the selected tile's `(rect, 16)` ring, recorded in `layers.json`
+/// and stroked on the panel canvas by `switch_panel` for live rendering.
 priv fn switcher_ring(st: State, spots: [Spot]) -> Option<tidebar.shapes.Rect> {
     if st.panel != .Switcher && st.panel != .Peek { return .None }
     let hwnd = switcher_selected_hwnd(st)
@@ -201,12 +210,62 @@ priv fn switch_size(st: State, width: f32, room: f32) -> (f32, f32) {
     (w, std.f32.min(h, room))
 }
 
+@derive(Copy)
+priv struct SwitchCard {
+    hwnd: u64
+    r: tidebar.shapes.Rect
+    on: bool
+    close: bool
+}
+
+/// Pure card geometry/selection shared by `switch_panel` and headless hit tests.
+priv fn switch_cards(st: State, w: f32, h: f32) -> Vec<SwitchCard> {
+    let out: Vec<SwitchCard> = []
+    let handles = switch_handles(st)
+    let n = handles.len()
+    if n == 0 { return out }
+    let a = tidebar.shapes.rect(SWITCH_PAD, SWITCH_PAD, std.f32.max(0.0, w - 2.0 * SWITCH_PAD), std.f32.max(0.0, h - 2.0 * SWITCH_PAD))
+    if !st.draft.is_empty() {
+        let _ = a.cut_top(34.0)
+        let _ = a.cut_top(6.0)
+    }
+    let g = switch_grid(n, a.w, a.h)
+    let cols = g.cols
+    let rows = g.rows
+    let tw = std.f32.min(g.w, a.w / cols.to_f32())
+    let th = std.f32.min(g.h, std.f32.min(a.h / rows.to_f32(), tw / 1.6 + SWITCH_HEAD))
+    let left = a.x + (a.w - cols.to_f32() * tw) * 0.5
+    let pointed = switcher_pointed_hwnd(st)
+    for i in 0..n {
+        let hwnd = handles[i]
+        let (cx, cy) = switch_cell(i, n, cols)
+        let r = tidebar.shapes.rect(left + cx * tw, a.y + cy * th, tw, th).inset(4.0, 4.0)
+        let on = if st.panel == .Peek { st.hot == .Window(hwnd) || st.hot == .CloseWindow(hwnd) } else { (st.chosen ?? 0) == i }
+        out.push(SwitchCard { hwnd: hwnd, r: r, on: on, close: hwnd == pointed })
+    }
+    out
+}
+
+/// `scene.target` returns the first matching spot in insertion order (unlike
+/// upstream `rposition`), so each close spot precedes its own `.Window` spot.
+/// `.Window` spots keep their relative `switch_handles` order for `preview_targets`.
+priv fn switch_card_spots(cards: [SwitchCard]) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for card in cards {
+        if card.close {
+            let cr = switch_close_rect(card.r)
+            out.push(Spot { r: cr, act: .CloseWindow(card.hwnd) })
+        }
+        out.push(Spot { r: card.r, act: .Window(card.hwnd) })
+    }
+    out
+}
+
 /// 切换面板内容：搜索筛选框（有 draft 时）、空态、窗口卡片与 `.Window(hwnd)` 热区。
 priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     let p = ui.p
     let c = p.c
-    let handles = switch_handles(st)
-    let n = handles.len()
+    let cards = switch_cards(st, p.w, p.h)
     let a = tidebar.shapes.rect(SWITCH_PAD, SWITCH_PAD, std.f32.max(0.0, p.w - 2.0 * SWITCH_PAD), std.f32.max(0.0, p.h - 2.0 * SWITCH_PAD))
     if !st.draft.is_empty() {
         let f = a.cut_top(34.0)
@@ -216,45 +275,40 @@ priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         // Anchor the IME candidate window before the first character.
         ui.spot(a.x, a.y, 0.0, 34.0, .Field(.Filter))
     }
-    if n == 0 {
+    if cards.is_empty() {
         p.text(if st.draft.is_empty() { "没有可切换的窗口" } else { "没有匹配的窗口" }, a.x, a.y + a.h * 0.5 - 16.0, a.w, 32.0, 14.0, 400, CENTER, c.dim)
         return
     }
-    let g = switch_grid(n, a.w, a.h)
-    let cols = g.cols
-    let rows = g.rows
-    let tw = std.f32.min(g.w, a.w / cols.to_f32())
-    let th = std.f32.min(g.h, std.f32.min(a.h / rows.to_f32(), tw / 1.6 + SWITCH_HEAD))
-    let left = a.x + (a.w - cols.to_f32() * tw) * 0.5
-    let pointed = switcher_selected_hwnd(st)
-    let close: Option<(tidebar.shapes.Rect, u64)> = .None
-    for i in 0..n {
-        let hwnd = handles[i]
-        let (title, icon) = switch_meta(st, hwnd)
-        let (cx, cy) = switch_cell(i, n, cols)
-        let r = tidebar.shapes.rect(left + cx * tw, a.y + cy * th, tw, th).inset(4.0, 4.0)
-        let on = if st.panel == .Peek { st.hot == .Window(hwnd) || st.hot == .CloseWindow(hwnd) } else { (st.chosen ?? 0) == i }
-        // Smooth ui.spot registers the window spot without painting a card fill;
-        // the selected accent outline belongs to the outer `view` overlay.
-        ui.button(r.x, r.y, r.w, r.h, 16.0, .Window(hwnd))
+    // Layer order: card fills -> hover glow from ui.button -> labels, shot plates and
+    // close glyphs -> selection outer ring. DWM thumbnails sit inside `shot` only.
+    for card in cards {
+        p.fill(card.r.x, card.r.y, card.r.w, card.r.h, 16.0, if card.on { c.accent.alpha(0.22) } else { c.card })
+    }
+    for s in switch_card_spots(cards) {
+        let radius = if s.act is .CloseWindow(_) { 12.0f32 } else { 16.0f32 }
+        ui.button(s.r.x, s.r.y, s.r.w, s.r.h, radius, s.act)
+    }
+    for i in 0..cards.len() {
+        let card = cards[i]
+        let r = card.r
+        let (title, icon) = switch_meta(st, card.hwnd)
         let t = tidebar.shapes.rect(r.x + 10.0, r.y + 5.0, std.f32.max(0.0, r.w - 14.0), 22.0)
         let has_icon = p.icon(icon, t.x + 9.0, t.y + 11.0, 16.0)
         let tx = if has_icon { t.x + 28.0 } else { t.x + 4.0 }
-        let badge = if st.panel == .Peek || on { 30.0f32 } else if i < 9 { 20.0f32 } else { 0.0f32 }
-        if st.panel != .Peek && !on && i < 9 { p.text("${i + 1}", t.right() - 18.0, t.y, 18.0, 22.0, 11.0, 600, RIGHT, c.faint) }
-        p.text(title, tx, t.y, std.f32.max(0.0, t.right() - badge - tx), t.h, 12.0, if on { 600 } else { 400 }, LEFT, if on { c.text } else { c.dim })
+        let badge = if card.close { 30.0f32 } else if st.panel != .Peek && i < 9 { 20.0f32 } else { 0.0f32 }
+        if st.panel != .Peek && !card.close && i < 9 { p.text("${i + 1}", t.right() - 18.0, t.y, 18.0, 22.0, 11.0, 600, RIGHT, c.faint) }
+        p.text(title, tx, t.y, std.f32.max(0.0, t.right() - badge - tx), t.h, 12.0, if card.on { 600 } else { 400 }, LEFT, if card.on { c.text } else { c.dim })
         let shot = tidebar.shapes.rect(r.x + SHOT_X, r.y + SHOT_Y, std.f32.max(0.0, r.w - SHOT_DX), std.f32.max(0.0, r.h - SHOT_DY))
-        p.fill(shot.x, shot.y, shot.w, shot.h, 11.0, c.card)
+        p.fill(shot.x, shot.y, shot.w, shot.h, 11.0, c.well)
         // DWM 实时画面盖在缩略图矩形上；无画面时由应用图标兜底（上游最小化窗口同理）。
         let _ = p.icon(icon, shot.cx(), shot.cy(), std.f32.min(48.0, std.f32.min(shot.w, shot.h)))
-        if (st.panel == .Peek && on) || (st.panel != .Peek && hwnd == pointed) {
-            close = .Some((switch_close_rect(r), hwnd))
+        if card.close {
+            let cr = switch_close_rect(r)
+            p.glyph("\u{e711}", cr.cx(), cr.cy(), 14.0, c.dim)
         }
     }
-    // Close sits behind all window spots in hit order, like Smooth's trailing close.
-    if close is .Some((cr, chwnd)) {
-        ui.button(cr.x, cr.y, cr.w, cr.h, 12.0, .CloseWindow(chwnd))
-        p.glyph("\u{e711}", cr.cx(), cr.cy(), 14.0, c.dim)
+    if switcher_ring(st, ui.spots) is .Some(sr) {
+        p.stroke_round(sr, 16.0, 2.0, c.accent)
     }
 }
 
