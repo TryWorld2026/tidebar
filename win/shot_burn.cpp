@@ -26,6 +26,18 @@
 //   -4 segment text malformed (or > 4096 segments), -5 PNG encode / temp write failed,
 //   -6 atomic replace failed.
 //
+// M06 addition: tb_shot_burn_copy_png(src, dst, data) burns into a NEW output file and never
+// touches the source:
+//   * both paths are normalized to absolute paths with GetFullPathNameW and compared
+//     case-insensitively; src == dst returns -7 without reading or writing anything;
+//   * an existing `dst` returns -8 without overwriting it;
+//   * the PNG is decoded from `src`, drawn, encoded to "<dst>.tmp", then moved with
+//     MoveFileExW(..., MOVEFILE_WRITE_THROUGH) WITHOUT MOVEFILE_REPLACE_EXISTING;
+//   * returns the burned segment count (>= 0; blank data returns 0 and creates no file),
+//     or the same negative codes above plus -7 same path / -8 destination exists.
+// tb_shot_burn_png keeps its exact original behaviour (decode `path`, temp "<path>.tmp",
+// atomic replace of `path`) and signature.
+//
 // Self-contained TU (does not include native.h) so it compiles both into dist/tidebar.exe
 // (package.blood c_sources) and into the standalone probe built by tools/verify-shot-burn.py.
 // Uses only libraries already linked by Tidebar: windowscodecs (WIC), gdi32, ole32.
@@ -53,6 +65,8 @@ constexpr int32_t E_DECODE = -3;
 constexpr int32_t E_PARSE = -4;
 constexpr int32_t E_ENCODE = -5;
 constexpr int32_t E_REPLACE = -6;
+constexpr int32_t E_SAME = -7;
+constexpr int32_t E_EXISTS = -8;
 
 constexpr uint64_t MAX_PATH_BYTES = 32767;
 constexpr uint64_t MAX_DATA_BYTES = 8u * 1024u * 1024u;
@@ -148,6 +162,30 @@ bool utf8_to_wide(const uint8_t* data, size_t len, std::wstring& out) {
     out.assign(static_cast<size_t>(n), L'\0');
     return MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data),
                                static_cast<int>(len), out.data(), n) == n;
+}
+
+// True when `path` exists (file or directory); only attributes are read.
+bool path_exists_w(const std::wstring& path) {
+    if (path.empty()) return false;
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Normalizes to an absolute path (collapses "." / ".." and separators) with GetFullPathNameW.
+bool normalize_abs(const std::wstring& path, std::wstring& out) {
+    if (path.empty() || path.size() > MAX_PATH_BYTES) return false;
+    const DWORD need = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return false;
+    std::wstring buf(static_cast<size_t>(need), L'\0');
+    const DWORD got = GetFullPathNameW(path.c_str(), need, buf.data(), nullptr);
+    if (got == 0 || got >= need) return false;
+    buf.resize(static_cast<size_t>(got));
+    out.swap(buf);
+    return true;
+}
+
+// Case-insensitive Windows path equality on already-normalized absolute paths.
+bool same_path(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
 bool read_file(const std::wstring& path, std::vector<uint8_t>& out) {
@@ -327,10 +365,14 @@ void draw_segment(MemDib& dib, const Seg& s) {
     DeleteObject(pen);
 }
 
-// Decodes the PNG, draws `segs` on the DIB, re-encodes to "<path>.tmp" and atomically
-// replaces `wpath`. All COM objects live inside this function and are released before it
-// returns, so the temp file handle is closed before MoveFileExW.
-int32_t burn_png_file(const std::wstring& wpath, const std::vector<Seg>& segs) {
+// Decodes `src`, draws `segs` on the DIB, re-encodes to "<dst>.tmp" and moves it to `dst`.
+// replace_dst = true: overwrite `dst` atomically (the original in-place tb_shot_burn_png).
+// replace_dst = false: refuse an existing `dst` (-8) and move WITHOUT MOVEFILE_REPLACE_EXISTING.
+// All COM objects live inside this function and are released before it returns, so the temp
+// file handle is closed before MoveFileExW.
+int32_t burn_png_file(const std::wstring& src, const std::wstring& dst, const std::vector<Seg>& segs,
+                      bool replace_dst) {
+    if (!replace_dst && path_exists_w(dst)) return E_EXISTS;
     Com<IWICImagingFactory> fac;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(fac.put()));
@@ -339,12 +381,12 @@ int32_t burn_png_file(const std::wstring& wpath, const std::vector<Seg>& segs) {
     if (FAILED(hr) || !fac) return E_DECODE;
 
     std::vector<uint8_t> file;
-    if (!read_file(wpath, file)) return E_IO;
+    if (!read_file(src, file)) return E_IO;
 
     UINT w = 0;
     UINT h = 0;
     uint32_t rc = 0;
-    std::wstring tmp = wpath + L".tmp";
+    std::wstring tmp = dst + L".tmp";
     {
         Com<IWICStream> inStream;
         Com<IWICBitmapDecoder> dec;
@@ -415,9 +457,12 @@ int32_t burn_png_file(const std::wstring& wpath, const std::vector<Seg>& segs) {
         DeleteFileW(tmp.c_str());
         return static_cast<int32_t>(rc);
     }
-    if (!MoveFileExW(tmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD flags = replace_dst ? (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                                    : MOVEFILE_WRITE_THROUGH;
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), flags)) {
+        const bool dst_now_exists = !replace_dst && path_exists_w(dst);
         DeleteFileW(tmp.c_str());
-        return E_REPLACE;
+        return dst_now_exists ? E_EXISTS : E_REPLACE;
     }
     return static_cast<int32_t>(segs.size());
 }
@@ -446,7 +491,49 @@ __declspec(dllexport) int32_t tb_shot_burn_png(uint64_t path_addr, uint64_t path
             return E_ARG;
         }
         ComInit com;
-        return burn_png_file(wpath, segs);
+        return burn_png_file(wpath, wpath, segs, true);
+    } catch (...) {
+        return E_ARG; // never let an exception cross the C ABI
+    }
+}
+
+// Burns `data` segments from `src` PNG into a NEW file `dst` without modifying `src`.
+// Refuses (and never reads/writes the PNG) when normalized absolute paths are equal (-7) or
+// when `dst` already exists (-8). Temp file is "<dst>.tmp", moved without REPLACE_EXISTING.
+__declspec(dllexport) int32_t tb_shot_burn_copy_png(uint64_t src_addr, uint64_t src_len,
+                                                    uint64_t dst_addr, uint64_t dst_len,
+                                                    uint64_t data_addr, uint64_t data_len) {
+    try {
+        if (src_addr == 0 || src_len == 0 || src_len > MAX_PATH_BYTES) return E_ARG;
+        if (dst_addr == 0 || dst_len == 0 || dst_len > MAX_PATH_BYTES) return E_ARG;
+        if (data_len > MAX_DATA_BYTES || (data_len > 0 && data_addr == 0)) return E_ARG;
+
+        std::wstring wsrc;
+        std::wstring wdst;
+        if (!utf8_to_wide(reinterpret_cast<const uint8_t*>(src_addr), static_cast<size_t>(src_len),
+                          wsrc)) {
+            return E_ARG;
+        }
+        if (!utf8_to_wide(reinterpret_cast<const uint8_t*>(dst_addr), static_cast<size_t>(dst_len),
+                          wdst)) {
+            return E_ARG;
+        }
+        std::wstring nsrc;
+        std::wstring ndst;
+        if (!normalize_abs(wsrc, nsrc) || !normalize_abs(wdst, ndst)) return E_ARG;
+        if (same_path(nsrc, ndst)) return E_SAME; // never touch src when dst == src
+        if (path_exists_w(ndst)) return E_EXISTS; // never overwrite an existing file
+
+        std::string text;
+        if (data_len > 0) {
+            text.assign(reinterpret_cast<const char*>(data_addr), static_cast<size_t>(data_len));
+        }
+        std::vector<Seg> segs;
+        if (!parse_segments(text, segs)) return E_PARSE;
+        if (segs.empty()) return 0; // nothing to draw: leave src untouched, create no dst
+
+        ComInit com;
+        return burn_png_file(nsrc, ndst, segs, false);
     } catch (...) {
         return E_ARG; // never let an exception cross the C ABI
     }
