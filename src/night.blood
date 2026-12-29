@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows 11 night light state for Quick Settings: strict reader/writer of Windows' CloudStore night-light record.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only (smooth/Cargo.toml):
+/// - smooth/crates/core/src/night.rs: Bond Compact Binary `HEAD`/`MIDDLE`/`BODY`/`ON`/`BY_HAND`/`WHEN` layout, `number`/`put`
+///   LEB128 varints, strict `read`/`on` validation and `switched` (manual change with no schedule, header timestamp strictly
+///   newer than previous, `WHEN` in 100 ns ticks since 1601). A record with anything unknown is never written.
+/// - smooth/crates/platform/src/night.rs and platform/src/util.rs `reg_bytes`/`reg_set_bytes`/`now`: HKCU CloudStore
+///   `...bluelightreductionstate` value `Data` read via `RegGetValueW` (`RRF_RT_ANY`) and written via `RegSetKeyValueW`
+///   (`REG_BINARY`), and Unix seconds from `GetSystemTimeAsFileTime`.
+/// Unlike Smooth's `switch`, `switch(on)` returns `bool` and fails closed: it refuses unknown or absent records, does nothing
+/// when the requested state already holds, and compares the record again on a fresh read immediately before committing so an
+/// intervening schedule/sync change is never overwritten. Only this single value is ever read or written (no other keys or values).
+/// `get()` returns `.None` on unknown/never-used records; fallback to Windows Settings (`ms-settings:nightlight`) and explicit
+/// user action belong to `main` (this module never opens UI or settings pages). Nothing is cached in globals.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.night
+
+pub shareable extern service Light {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn reg_get(hkey: u64, @ptr subkey: [u16], @ptr value: [u16], flags: u32, pdwtype: u64, pvdata: u64, pcbdata: u64) -> i32 = "RegGetValueW";
+    priv fn reg_set(hkey: u64, @ptr subkey: [u16], @ptr value: [u16], dwtype: u32, @ptr lpdata: [u8], cbdata: u32) -> i32 = "RegSetKeyValueW";
+    priv fn system_filetime(out: u64) = "GetSystemTimeAsFileTime";
+}
+
+priv const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+priv const RRF_RT_ANY: u32 = 65535u32
+priv const REG_BINARY: u32 = 3u32
+/// Upper bound on bytes read from the registry before validating (a known record is well under 100 bytes).
+priv const MAX_RECORD_BYTES: u64 = 4096u64
+/// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix epoch).
+priv const EPOCH_SECS: u64 = 11644473600u64
+priv const TICKS_PER_SEC: u64 = 10000000u64
+
+/// Exact UTF-16LE subkey of Windows' night-light CloudStore state (raw string keeps `$` literal).
+priv const REG_PATH: str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate"
+priv const REG_VALUE: str = "Data"
+
+priv fn load8(p: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(p).read()
+}
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read()
+}
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(p).read()
+}
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+}
+
+/// NUL-terminated UTF-16 code units for Win32 `LPCWSTR` parameters. Pure.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Read the single CloudStore `Data` value (Smooth `reg_bytes`). Returns `.None` on error, empty or oversized data. Pure IO only on this value.
+priv fn record() -> Option<Vec<u8>> needs { Light, std.Unsafe } {
+    let path = to_wide(REG_PATH)
+    let name = to_wide(REG_VALUE)
+    let scratch = Light.alloc(64u64)
+    if scratch == 0u64 { return .None }
+    defer Light.free(scratch)
+    store32(scratch, 0u32)
+    if Light.reg_get(HKEY_CURRENT_USER, path, name, RRF_RT_ANY, 0u64, 0u64, scratch) != 0i32 { return .None }
+    let want = load32(scratch).to_u64()
+    if want == 0u64 || want > MAX_RECORD_BYTES { return .None }
+    let buf = Light.alloc(want)
+    if buf == 0u64 { return .None }
+    defer Light.free(buf)
+    store32(scratch, want.to_u32())
+    if Light.reg_get(HKEY_CURRENT_USER, path, name, RRF_RT_ANY, 0u64, buf, scratch) != 0i32 { return .None }
+    let got = load32(scratch).to_u64()
+    if got > want { return .None }
+    let out: Vec<u8> = Vec.with_capacity(got)
+    for i in 0..got {
+        out.push(load8(buf + i))
+    }
+    .Some(out)
+}
+
+/// Write only the single CloudStore `Data` value as `REG_BINARY` (Smooth `reg_set_bytes`). Never touches any other key/value.
+priv fn write_record(data: [u8]) -> bool needs { Light, std.Unsafe } {
+    if data.is_empty() { return false }
+    let path = to_wide(REG_PATH)
+    let name = to_wide(REG_VALUE)
+    Light.reg_set(HKEY_CURRENT_USER, path, name, REG_BINARY, data, data.len().to_u32()) == 0i32
+}
+
+/// Current Unix time in whole seconds since 1970 from `GetSystemTimeAsFileTime` (Smooth `now`).
+priv fn unix_now_secs() -> u64 needs { Light, std.Unsafe } {
+    let p = Light.alloc(16u64)
+    if p == 0u64 { return 0u64 }
+    defer Light.free(p)
+    Light.system_filetime(p)
+    let secs = load64(p) / TICKS_PER_SEC
+    if secs < EPOCH_SECS { 0u64 } else { secs - EPOCH_SECS }
+}
+
+/// Byte-for-byte equality of two byte slices. Pure.
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Whether `field` starts at offset `pos` inside `d`. Pure.
+priv fn matches_at(d: [u8], pos: u64, field: [u8]) -> bool {
+    if pos > d.len() || field.len() > d.len() - pos { return false }
+    for i in 0..field.len() {
+        if d[pos + i] != field[i] { return false }
+    }
+    true
+}
+
+/// Smooth `take`: consume `field` at cursor `pos` iff it matches, returning whether it was there.
+priv fn take(d: [u8], mut pos: u64, field: [u8]) -> bool {
+    if !matches_at(d, pos, field) { return false }
+    pos += field.len()
+    true
+}
+
+/// Smooth `number`: LEB128 unsigned varint (at most 10 bytes, last byte must terminate with high bit clear).
+priv fn number(d: [u8], mut pos: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..10u64 {
+        if pos >= d.len() { return .None }
+        let b = d[pos]
+        pos += 1u64
+        n = n | ((b & 127u8).to_u64() << (7u64 * i))
+        if b < 128u8 { return .Some(n) }
+    }
+    .None
+}
+
+/// Smooth `put`: append LEB128 unsigned varint.
+priv fn put_varint(mut out: std.bytes.Bytes, n: u64) {
+    let v = n
+    while v >= 128u64 {
+        out.push_byte(((v & 127u64).to_u8()) | 128u8)
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Smooth `read`: parse a fully understood record into `(written_unix_secs, on)`, else `.None`.
+/// Layout: HEAD, varint written, MIDDLE, size byte, [BODY, optional ON, optional BY_HAND, optional WHEN+varint, 0x00], 3 zero bytes.
+priv fn parse_state(state: [u8]) -> Option<(u64, bool)> {
+    let head: Vec<u8> = [0x43, 0x42, 1, 0, 0x0a, 2, 1, 0, 0x2a, 6]
+    let middle: Vec<u8> = [0x2a, 0x2b, 0x0e]
+    let body_head: Vec<u8> = [0x43, 0x42, 1, 0]
+    let on_field: Vec<u8> = [0x10, 0]
+    let by_hand: Vec<u8> = [0xd0, 10, 2]
+    let when: Vec<u8> = [0xc6, 20]
+
+    if !matches_at(state, 0u64, head) { return .None }
+    let pos: u64 = head.len()
+    let .Some(written) = number(state, mut pos) else { return .None }
+    if !matches_at(state, pos, middle) { return .None }
+    pos += middle.len()
+    // strip_suffix([0; 3]) then split_first(): at least `size` (1 byte) plus the 3 trailing zero bytes.
+    if pos + 4u64 > state.len() { return .None }
+    if state[state.len() - 1u64] != 0u8 || state[state.len() - 2u64] != 0u8 || state[state.len() - 3u64] != 0u8 { return .None }
+    let size = state[pos].to_u64()
+    let inner_from = pos + 1u64
+    let inner_to = state.len() - 3u64
+    if size >= 128u64 || size != inner_to - inner_from { return .None }
+    let body = state[inner_from..inner_to]
+    if !matches_at(body, 0u64, body_head) { return .None }
+    let bpos: u64 = body_head.len()
+    let is_on = take(body, mut bpos, on_field)
+    let _ = take(body, mut bpos, by_hand)
+    if take(body, mut bpos, when) {
+        if number(body, mut bpos).is_none() { return .None }
+    }
+    if body.len() - bpos == 1u64 && body[bpos] == 0u8 { return .Some((written, is_on)) }
+    .None
+}
+
+/// Smooth `on`: whether night light is on in a fully understood record; `.None` otherwise.
+priv fn state_on(state: [u8]) -> Option<bool> {
+    let .Some((_, is_on)) = parse_state(state) else { return .None }
+    .Some(is_on)
+}
+
+/// Smooth `switched`: record that switches night light to `to` as done by hand. `now` is Unix seconds since 1970.
+/// Returns `.None` when `state` is unknown or timestamps would overflow u64 (never writes a guess).
+priv fn switched(state: [u8], to: bool, now: u64) -> Option<Vec<u8>> {
+    let .Some((before, _)) = parse_state(state) else { return .None }
+    if before == std.u64.MAX { return .None }
+    if now > (std.u64.MAX / TICKS_PER_SEC) - EPOCH_SECS { return .None }
+
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    body.push_bytes([0x43, 0x42, 1, 0])
+    if to { body.push_bytes([0x10, 0]) }
+    body.push_bytes([0xd0, 10, 2])
+    body.push_bytes([0xc6, 20])
+    // In steps of 100 nanoseconds since 1601.
+    put_varint(mut body, (now + EPOCH_SECS) * TICKS_PER_SEC)
+    body.push_byte(0u8)
+    let blen = body.len()
+    if blen == 0u64 || blen >= 128u64 { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_bytes([0x43, 0x42, 1, 0, 0x0a, 2, 1, 0, 0x2a, 6])
+    // Windows only looks at a record that is newer than the one before.
+    let next_written = if now > before + 1u64 { now } else { before + 1u64 }
+    put_varint(mut out, next_written)
+    out.push_bytes([0x2a, 0x2b, 0x0e])
+    out.push_byte(blen.to_u8())
+    out.push_bytes(body.view_of())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Pure guard for compare-before-commit: `fresh` must still be byte-identical to the record `switched` was computed from,
+/// and its parsed state must still be the opposite of `target`. Pure.
+priv fn commit_still_valid(before: [u8], fresh: [u8], target: bool) -> bool {
+    if !same_bytes(before, fresh) { return false }
+    state_on(fresh) == .Some(!target)
+}
+
+/// Night light state from Windows' record: `.Some(true/false)` when understood, `.None` when never used or unknown.
+/// Main should offer/fall back to Windows Settings (`ms-settings:nightlight`) on `.None`. Read-only; touches no other keys.
+pub fn get() -> Option<bool> needs { Light, std.Unsafe } {
+    let .Some(d) = record() else { return .None }
+    state_on(d.view_of())
+}
+
+/// User-requested night light switch. Returns `true` when the requested state is (or was already) committed to Windows' record,
+/// `false` when the current record is missing/unknown, changed concurrently, or the registry write failed (fail closed, nothing written).
+/// Only call on explicit user action from `main`. On `false` with an unknown record, main owns fallback to Windows Settings.
+pub fn switch(on: bool) -> bool needs { Light, std.Unsafe } {
+    let .Some(d) = record() else { return false }
+    let cur = state_on(d.view_of())
+    if cur.is_none() { return false }
+    if cur == .Some(on) { return true }
+    let now = unix_now_secs()
+    let .Some(next) = switched(d.view_of(), on, now) else { return false }
+    // A schedule or sync may have written meanwhile: compare again immediately before committing.
+    let .Some(fresh) = record() else { return false }
+    if !commit_still_valid(d.view_of(), fresh.view_of(), on) { return false }
+    if state_on(next.view_of()) != .Some(on) { return false }
+    write_record(next.view_of())
+}
