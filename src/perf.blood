@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Read-only local performance telemetry for Tidebar's details panel.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/counters.rs and smooth/crates/core/src/counters.rs: local `PerfOpenQueryHandle`,
+///   `PerfAddCounters`, `PerfQueryCounterData` (PERF_COUNTER_IDENTIFIER wildcard, PerfTime100NSec delta) and safe parser.
+/// - smooth/crates/platform/src/gpu.rs and smooth/crates/core/src/gpu.rs: GPU Engine running-time counter (id 1),
+///   GPU Adapter Memory dedicated counter (id 2), DXGI adapter names/LUIDs (`CreateDXGIFactory1`/`EnumAdapters1`/`GetDesc1`),
+///   busiest-engine card load, EMA sticky card choice.
+/// - smooth/crates/core/src/flow.rs and platform/src/stats.rs: network byte counters from local `GetIfTable2` rows only
+///   (never opens sockets, scans or generates traffic); interface-switch/reset/gap spike suppression.
+/// - smooth/crates/platform/src/stats.rs and core/src/stats.rs: per-process CPU time deltas against `GetSystemTimes`
+///   total (kernel includes idle), working memory and UTF-16 image names from `SystemProcessInformation`.
+///   All COM references and Perf handles/buffers are released; `Monitor.close` is idempotent.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.perf
+
+pub shareable extern service Counters {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn perf_open(machine: u64, out: u64) -> u32 = "PerfOpenQueryHandle";
+    priv fn perf_add(q: u64, ids: u64, size: u32) -> u32 = "PerfAddCounters";
+    priv fn perf_query(q: u64, buf: u64, size: u32, actual: u64) -> u32 = "PerfQueryCounterData";
+    priv fn perf_close(q: u64) -> u32 = "PerfCloseQueryHandle";
+    priv fn cpu_clock(idle: u64, kernel: u64, user: u64) -> i32 = "GetSystemTimes";
+    priv fn tick() -> u64 = "GetTickCount64";
+    priv fn if_table(out: u64) -> i32 = "GetIfTable2";
+    priv fn mib_free(p: u64) = "FreeMibTable";
+    priv fn nt_info(cls: i32, buf: u64, len: u32, needed: u64) -> i32 = "NtQuerySystemInformation";
+    priv fn dxgi_factory(iid: u64, out: u64) -> i32 = "CreateDXGIFactory1";
+    @indirect priv fn vt0(f: u64, obj: u64) -> i32;
+    @indirect priv fn vt1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn vt2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+}
+
+pub struct Process {
+    pub name: str = "",
+    pub cpu: f32 = 0.0,
+    pub memory: u64 = 0,
+}
+
+pub struct Reading {
+    /// Bytes per second uploaded (primary local adapter).
+    pub upload: u64 = 0,
+    /// Bytes per second downloaded (primary local adapter).
+    pub download: u64 = 0,
+    /// Chosen card load 0..1, or -1 when GPU counters are unavailable.
+    pub gpu: f32 = -1.0,
+    /// Chosen card dedicated GPU memory currently in use, in bytes.
+    pub vram: u64 = 0,
+    pub gpu_name: str = "",
+    /// Top 8 processes ordered by CPU descending, then memory descending.
+    pub processes: Vec<Process> = [],
+}
+
+/// Worker-owned state. Construct with `Monitor {}` and call `sample()` roughly every 2 s while the panel is open;
+/// call `close()` when the panel closes. Not thread-safe by itself; confine one instance to one worker.
+/// State fields are public only so `Monitor {}` can be built outside namespace `tidebar.perf`.
+pub struct Monitor {
+    pub q_eng: u64 = 0,
+    pub q_mem: u64 = 0,
+    pub eng_buf: u64 = 0,
+    pub eng_cap: u64 = 0,
+    pub mem_buf: u64 = 0,
+    pub mem_cap: u64 = 0,
+    pub eng_at: u64 = 0,
+    pub eng_hist: Vec<(u64, u64, u64, u64)> = [],
+    pub proc_buf: u64 = 0,
+    pub proc_cap: u64 = 0,
+    pub proc_hist: Vec<(u64, u64, u64)> = [],
+    pub proc_total: u64 = 0,
+    pub proc_ms: u64 = 0,
+    pub net_gap: bool = true,
+    pub net_adapter: u32 = 0,
+    pub net_down: u64 = 0,
+    pub net_up: u64 = 0,
+    pub net_ms: u64 = 0,
+    pub choice_ids: Vec<u64> = [],
+    pub choice_usual: Vec<f32> = [],
+    pub choice_now: u64 = 0,
+    pub choice_has: bool = false,
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read().to_u32() }
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read().to_u32() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } { load64(load64(obj) + index * 8u64) }
+
+priv fn write_guid(p: u64, d1: u32, d2: u32, d3: u32, tail: u64) needs { std.Unsafe } {
+    store32(p, d1)
+    store16(p + 4u64, d2.to_u16())
+    store16(p + 6u64, d3.to_u16())
+    store64(p + 8u64, tail)
+}
+
+priv fn wide_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 65536u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 65536u32
+            out.push((0xd800u32 + (v >> 10u32)).to_u16())
+            out.push((0xdc00u32 + (v & 1023u32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Open local `PerfOpenQueryHandle` and add wildcard instance counters for `instance`. Returns `(query, buf, cap_bytes)`.
+priv fn open_perf(d1: u32, d2: u32, d3: u32, tail: u64, instance: str) -> (u64, u64, u64) needs { Counters, std.Unsafe } {
+    let units = wide_units(instance)
+    let raw_size = 40u64 + units.len() * 2u64
+    let size = ((raw_size + 7u64) / 8u64) * 8u64
+    let m = Counters.alloc(size + 128u64)
+    if m == 0u64 { return (0u64, 0u64, 0u64) }
+    defer Counters.free(m)
+    store64(m, 0u64)
+    if Counters.perf_open(0u64, m) != 0u32 { return (0u64, 0u64, 0u64) }
+    let q = load64(m)
+    if q == 0u64 { return (0u64, 0u64, 0u64) }
+    let ask = m + 32u64
+    write_guid(ask, d1, d2, d3, tail)
+    store32(ask + 16u64, 0u32) // Status
+    store32(ask + 20u64, size.to_u32())
+    store32(ask + 24u64, 0xffffffffu32) // PERF_WILDCARD_COUNTER: all counters in set
+    store32(ask + 28u64, 0xffffffffu32) // no instance-id filter
+    store32(ask + 32u64, 0u32)
+    store32(ask + 36u64, 0u32)
+    let i: u64 = 0
+    while i < units.len() {
+        store16(ask + 40u64 + i * 2u64, units[i])
+        i += 1
+    }
+    let rc = Counters.perf_add(q, ask, size.to_u32())
+    if rc != 0u32 || load32(ask + 16u64) != 0u32 {
+        let _ = Counters.perf_close(q)
+        return (0u64, 0u64, 0u64)
+    }
+    let cap: u64 = 131072u64
+    let buf = Counters.alloc(cap)
+    if buf == 0u64 {
+        let _ = Counters.perf_close(q)
+        return (0u64, 0u64, 0u64)
+    }
+    (q, buf, cap)
+}
+
+priv fn copy_raw(src: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        out.push_u64_le(load64(src + i))
+        i += 8u64
+    }
+    while i < n {
+        out.push(load8(src + i).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// Query one open Perf counter set; grows and replaces `buf` in the returned tuple when Windows asks for more space.
+priv fn query_perf(q: u64, buf: u64, cap: u64, ids: [u64]) -> (u64, u64, Option<PerfData>) needs { Counters, std.Unsafe } {
+    let cur_buf = buf
+    let cur_cap = cap
+    if q == 0u64 || cur_buf == 0u64 || cur_cap < 8u64 { return (cur_buf, cur_cap, .None) }
+    let scratch = Counters.alloc(16u64)
+    if scratch == 0u64 { return (cur_buf, cur_cap, .None) }
+    defer Counters.free(scratch)
+    for _ in 0..4 {
+        store32(scratch, 0u32)
+        let cb = if cur_cap > 1073741824u64 { 1073741824u32 } else { cur_cap.to_u32() }
+        let e = Counters.perf_query(q, cur_buf, cb, scratch)
+        let n = load32(scratch).to_u64()
+        let need = ((n + 7u64) / 8u64) * 8u64
+        // ERROR_NOT_ENOUGH_MEMORY is Win32 error 8 (PerfQueryCounterData returns Win32 error codes).
+        if e == 8u32 && need > cur_cap && need < 134217728u64 {
+            let nb = Counters.alloc(need + 65536u64)
+            if nb == 0u64 { break }
+            Counters.free(cur_buf)
+            cur_buf = nb
+            cur_cap = need + 65536u64
+            continue
+        }
+        if e == 0u32 && need <= cur_cap {
+            let bytes = copy_raw(cur_buf, n)
+            return (cur_buf, cur_cap, read_perf(bytes.view_of(), ids))
+        }
+        break
+    }
+    (cur_buf, cur_cap, .None)
+}
+
+/// Non-software DXGI adapters `(luid_id, cleaned_name)` (main-screen adapter order from DXGI).
+priv fn dxgi_cards() -> Vec<(u64, str)> needs { Counters, std.Unsafe } {
+    let out: Vec<(u64, str)> = []
+    let m = Counters.alloc(1024u64)
+    if m == 0u64 { return out }
+    defer Counters.free(m)
+    // IID_IDXGIFactory1 {770aae78-f26f-4dba-a829-253c83d1b387}
+    write_guid(m, 0x770aae78u32, 0xf26fu32, 0x4dbau32, 0x87b3d1833c2529a8u64)
+    store64(m + 64u64, 0u64)
+    if Counters.dxgi_factory(m, m + 64u64) < 0i32 { return out }
+    let factory = load64(m + 64u64)
+    if factory == 0u64 { return out }
+    let i: u32 = 0
+    while i < 16u32 {
+        store64(m + 64u64, 0u64)
+        let hr = Counters.vt2(slot(factory, 12u64), factory, i.to_u64(), m + 64u64)
+        if hr < 0i32 { break }
+        let adapter = load64(m + 64u64)
+        if adapter != 0u64 {
+            let hr_d = Counters.vt1(slot(adapter, 10u64), adapter, m + 128u64)
+            let release_fn = slot(adapter, 2u64)
+            let _ = Counters.vt0(release_fn, adapter)
+            if hr_d >= 0i32 {
+                // DXGI_ADAPTER_DESC1: Description[128] at 0, DedicatedVideoMemory at 272, AdapterLuid at 296, Flags at 304.
+                if (load32(m + 128u64 + 304u64) & 2u32) == 0u32 {
+                    let units: Vec<u16> = []
+                    let k: u64 = 0
+                    while k < 128u64 {
+                        let ch = load16(m + 128u64 + k * 2u64)
+                        if ch == 0u32 { break }
+                        units.push(ch.to_u16())
+                        k += 1u64
+                    }
+                    let name = utf16_units_to_str(units.view_of()).replace("(R)", "").replace("(TM)", "").trim()
+                    let low = load32(m + 128u64 + 296u64).to_u64()
+                    let high = load32(m + 128u64 + 300u64).to_u64()
+                    out.push(((high << 32u32) | low, name))
+                }
+            }
+        }
+        i += 1
+    }
+    let release_factory = slot(factory, 2u64)
+    let _ = Counters.vt0(release_factory, factory)
+    out
+}
+
+/// Local active physical adapter `(present, index, in_octets, out_octets)` from `GetIfTable2`.
+/// Local table read only; sends zero packets and ignores loopback, tunnels, filter interfaces and down links.
+priv fn local_traffic() -> (bool, u32, u64, u64) needs { Counters, std.Unsafe } {
+    let m = Counters.alloc(16u64)
+    if m == 0u64 { return (false, 0u32, 0u64, 0u64) }
+    defer Counters.free(m)
+    store64(m, 0u64)
+    if Counters.if_table(m) != 0i32 { return (false, 0u32, 0u64, 0u64) }
+    let table = load64(m)
+    if table == 0u64 { return (false, 0u32, 0u64, 0u64) }
+    defer Counters.mib_free(table)
+    let count = load32(table).to_u64()
+    let limit = if count > 4096u64 { 4096u64 } else { count }
+    let best_score: i32 = 0
+    let best_row: u64 = 0
+    for i in 0..limit {
+        let row = table + 8u64 + i * 1352u64
+        // MIB_IF_ROW2: InterfaceIndex 8, Type 1128, Flags 1152, OperStatus 1156, MediaConnectState 1164, In 1208, Out 1280.
+        let score = flow_iface_score(load32(row + 1128u64), load32(row + 1156u64), load32(row + 1164u64), load8(row + 1152u64))
+        if score > best_score {
+            best_score = score
+            best_row = row
+        }
+    }
+    if best_row == 0u64 { return (false, 0u32, 0u64, 0u64) }
+    (true, load32(best_row + 8u64), load64(best_row + 1208u64), load64(best_row + 1280u64))
+}
+
+priv fn process_cpu_fraction(used: u64, old: u64, dt: u64) -> f32 {
+    if dt == 0u64 || used <= old { return 0.0 }
+    let f = (used - old).to_f32() / dt.to_f32()
+    if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+priv fn process_cmp(a: Process, b: Process) -> std.Ordering {
+    if a.cpu > b.cpu { return .Less }
+    if a.cpu < b.cpu { return .Greater }
+    if a.memory > b.memory { return .Less }
+    if a.memory < b.memory { return .Greater }
+    a.name.cmp(b.name)
+}
+
+priv fn find_proc_used(hist: [(u64, u64, u64)], pid: u64, started: u64) -> Option<u64> {
+    for h in hist {
+        if h.0 == pid && h.1 == started { return .Some(h.2) }
+    }
+    .None
+}
+
+/// Take a read-only local sample. First sample (or first after a >5 s pause) warms CPU/network baselines with 0 rates;
+/// subsequent ~2 s calls report deltas. GPU uses `PerfTime100NSec` deltas so pauses stay accurate.
+pub fn Monitor.sample(mut m: Monitor) -> Reading needs { Counters, std.Unsafe } {
+    // Network throughput from local interface table only.
+    let now_ms = Counters.tick()
+    let (ok_net, adapter, down_now, up_now) = local_traffic()
+    let prev_flow: Option<FlowCount> = if m.net_gap { .None } else { .Some(FlowCount { adapter: m.net_adapter, down: m.net_down, up: m.net_up }) }
+    let now_flow: Option<FlowCount> = if ok_net { .Some(FlowCount { adapter, down: down_now, up: up_now }) } else { .None }
+    let secs = if m.net_ms == 0u64 || now_ms <= m.net_ms { 0.0 } else { (now_ms - m.net_ms).to_f64() / 1000.0 }
+    let (down_bps, up_bps) = flow_speed(prev_flow, now_flow, secs)
+    m.net_gap = !ok_net
+    m.net_adapter = adapter
+    m.net_down = down_now
+    m.net_up = up_now
+    m.net_ms = now_ms
+
+    // Processes via SystemProcessInformation (includes processes we cannot OpenProcess).
+    if m.proc_buf == 0u64 {
+        m.proc_cap = 1048576u64
+        m.proc_buf = Counters.alloc(m.proc_cap)
+        if m.proc_buf == 0u64 { m.proc_cap = 0u64 }
+    }
+    let procs: Vec<RawProc> = []
+    let scratch = Counters.alloc(64u64)
+    defer Counters.free(scratch)
+    if m.proc_buf != 0u64 && scratch != 0u64 {
+        let attempt: u32 = 0
+        while attempt < 4u32 {
+            store32(scratch, 0u32)
+            let hr = Counters.nt_info(5i32, m.proc_buf, m.proc_cap.to_u32(), scratch)
+            let needed = load32(scratch).to_u64()
+            if hr == 0i32 {
+                let n = if needed > m.proc_cap { m.proc_cap } else { needed }
+                let bytes = copy_raw(m.proc_buf, n)
+                procs = parse_nt_procs(bytes.view_of(), m.proc_buf)
+                break
+            }
+            if needed <= m.proc_cap || needed > 67108864u64 { break }
+            let new_cap = needed + 65536u64
+            let nb = Counters.alloc(new_cap)
+            if nb == 0u64 { break }
+            Counters.free(m.proc_buf)
+            m.proc_buf = nb
+            m.proc_cap = new_cap
+            attempt += 1u32
+        }
+    }
+    let total_now: u64 = if scratch != 0u64 && Counters.cpu_clock(scratch, scratch + 8u64, scratch + 16u64) != 0i32 {
+        load64(scratch + 8u64) + load64(scratch + 16u64)
+    } else { 0u64 }
+    let fresh = m.proc_ms != 0u64 && now_ms >= m.proc_ms && now_ms - m.proc_ms <= 5000u64 && total_now > m.proc_total
+    let dt = if total_now > m.proc_total { total_now - m.proc_total } else { 0u64 }
+    let next_hist: Vec<(u64, u64, u64)> = []
+    let ranked: Vec<Process> = []
+    for r in move procs {
+        if r.pid == 0u64 { continue }
+        let used_now = r.used
+        let mem_now = r.memory
+        let pid = r.pid
+        let started = r.started
+        let name_str = if r.name.is_empty() { "pid_$pid" } else { r.name }
+        let cpu = if fresh {
+            match find_proc_used(m.proc_hist, pid, started) {
+                .Some(was) => process_cpu_fraction(used_now, was, dt),
+                .None => 0.0,
+            }
+        } else { 0.0 }
+        next_hist.push((pid, started, used_now))
+        ranked.push(Process { name: name_str, cpu, memory: mem_now })
+    }
+    m.proc_hist = next_hist
+    m.proc_total = total_now
+    m.proc_ms = now_ms
+    ranked.sort_by(process_cmp)
+    while ranked.len() > 8u64 {
+        let _ = ranked.pop() ?? Process {}
+    }
+
+    // GPU: open Perf handles lazily while panel is sampled.
+    if m.q_eng == 0u64 {
+        // ENGINES {978c167d-4764-4d9c-9824-14747351dc81}
+        let (q, b, c) = open_perf(0x978c167du32, 0x4764u32, 0x4d9cu32, 0x81dc517374142498u64, "*")
+        m.q_eng = q
+        m.eng_buf = b
+        m.eng_cap = c
+    }
+    if m.q_mem == 0u64 {
+        // MEMORY {be2139c7-ab81-424d-b107-d87f7c9322ac}
+        let (q, b, c) = open_perf(0xbe2139c7u32, 0xab81u32, 0x424du32, 0xac22937c7fd807b1u64, "*")
+        m.q_mem = q
+        m.mem_buf = b
+        m.mem_cap = c
+    }
+    // Dedicated (id 2) and shared (id 3) memory usage per LUID.
+    let (mbuf, mcap, mres) = query_perf(m.q_mem, m.mem_buf, m.mem_cap, [2u64, 3u64])
+    m.mem_buf = mbuf
+    m.mem_cap = mcap
+    let mems: Vec<(u64, u64)> = []
+    if mres is .Some(md) {
+        for row in md.rows {
+            if row.values.len() >= 2u64 {
+                if memory_card(row.name) is .Some(cid) {
+                    mems.push((cid, row.values[0]))
+                }
+            }
+        }
+    }
+
+    // Engine running time (id 1) deltas in PerfTime100NSec units.
+    let (ebuf, ecap, eres) = query_perf(m.q_eng, m.eng_buf, m.eng_cap, [1u64])
+    m.eng_buf = ebuf
+    m.eng_cap = ecap
+    let shares: Vec<(u64, u64, f32)> = []
+    if eres is .Some(ed) {
+        let ran: Vec<(u64, u64, u64, u64)> = []
+        for row in ed.rows {
+            if row.values.len() >= 1u64 {
+                if engine_part(row.name) is .Some(ep) {
+                    ran.push((ep.0, ep.1, ep.2, row.values[0]))
+                }
+            }
+        }
+        shares = engine_shares(ed.at, m.eng_at, m.eng_hist, ran)
+        m.eng_hist = ran
+        m.eng_at = ed.at
+    }
+
+    let dx = dxgi_cards()
+    let loads: Vec<(u64, f32)> = []
+    for c in dx {
+        loads.push((c.0, card_load(shares, c.0)))
+    }
+    if loads.is_empty() {
+        // Counter-only fallback if DXGI factory enumeration is unavailable.
+        for u in mems {
+            loads.push((u.0, card_load(shares, u.0)))
+        }
+    }
+    let (ci, cu, chosen, chas) = choice_pick(loads, m.choice_ids, m.choice_usual, m.choice_now, m.choice_has)
+    m.choice_ids = ci
+    m.choice_usual = cu
+    m.choice_now = chosen
+    m.choice_has = chas
+
+    let gpu = -1.0
+    let gpu_name = ""
+    let vram: u64 = 0
+    if !loads.is_empty() {
+        let target = if chas { chosen } else { loads[0].0 }
+        let use_id = loads[0].0
+        gpu = loads[0].1
+        for l in loads {
+            if l.0 == target {
+                gpu = l.1
+                use_id = l.0
+                break
+            }
+        }
+        for c in dx {
+            if c.0 == use_id {
+                gpu_name = c.1.clone()
+                break
+            }
+        }
+        for u in mems {
+            if u.0 == use_id {
+                vram = u.1
+                break
+            }
+        }
+    }
+    Reading {
+        upload: if up_bps > 0.0 { up_bps.to_u64() } else { 0u64 },
+        download: if down_bps > 0.0 { down_bps.to_u64() } else { 0u64 },
+        gpu, vram, gpu_name, processes: ranked,
+    }
+}
+
+/// Release open Perf query handles, query buffers and process baselines. Safe to call repeatedly.
+pub fn Monitor.close(mut m: Monitor) needs { Counters, std.Unsafe } {
+    if m.q_eng != 0u64 {
+        let _ = Counters.perf_close(m.q_eng)
+        m.q_eng = 0u64
+    }
+    if m.q_mem != 0u64 {
+        let _ = Counters.perf_close(m.q_mem)
+        m.q_mem = 0u64
+    }
+    if m.eng_buf != 0u64 {
+        Counters.free(m.eng_buf)
+        m.eng_buf = 0u64
+    }
+    if m.mem_buf != 0u64 {
+        Counters.free(m.mem_buf)
+        m.mem_buf = 0u64
+    }
+    if m.proc_buf != 0u64 {
+        Counters.free(m.proc_buf)
+        m.proc_buf = 0u64
+    }
+    m.eng_cap = 0u64
+    m.mem_cap = 0u64
+    m.proc_cap = 0u64
+    m.proc_hist.clear()
+    m.proc_total = 0u64
+    m.proc_ms = 0u64
+    m.net_gap = true
+}
