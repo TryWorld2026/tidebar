@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Apartment-bound shell requests originating from explicit user actions.
+namespace tidebar.main
+
+priv enum ActionJob {
+    Notes(bool)
+    Dismiss(u32)
+    Clear
+    Ocr(tidebar.stash.Item, u64)
+    Run
+}
+
+priv enum ActionReply {
+    Notes(Option<Vec<tidebar.notify.Note>>)
+    Recognized(Option<str>, u64)
+    Done(bool)
+}
+
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr } {
+    let initialized = Win.initialize(1) >= 0
+    defer { if initialized { Win.uninitialize() } }
+    while !stop.load(.Relaxed) {
+        let job = actions.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if stop.load(.Relaxed) { break }
+        let reply = match job {
+            .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
+            .Dismiss(id) => {
+                let _ = tidebar.notify.remove(id)
+                ActionReply.Notes(tidebar.notify.list(false))
+            }
+            .Clear => {
+                let _ = tidebar.notify.clear()
+                ActionReply.Notes(tidebar.notify.list(false))
+            }
+            .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
+            .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
+        }
+        let _ = results.try_send(.Action(reply))
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+    }
+}
+
+priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: ActionJob) {
+    if !st.prefs.notifications || st.notes_pending { return }
+    st.notes_pending = actions.try_send(action.clone()) is .Ok(_)
+}
+
+priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) {
+    match action {
+        .Notifications => {
+            st.prefs.notifications = !st.prefs.notifications
+            st.notes_denied = false
+            st.notes.clear()
+            if st.prefs.notifications { load_notes(mut st, actions, .Notes(true)) }
+        }
+        .ClearAlerts => {
+            st.alerts.clear()
+            if !st.notes.is_empty() { load_notes(mut st, actions, .Clear) }
+        }
+        .RemoveNote(id) => load_notes(mut st, actions, .Dismiss(id))
+        .Ocr(i) => {
+            if i >= st.shelf.items.len() || st.ocr_pending || st.shelf.items[i].kind != .Image { return }
+            st.error = ""
+            st.ocr_pending = actions.try_send(.Ocr(st.shelf.items[i].clone(), st.clip_epoch)) is .Ok(_)
+        }
+        .Run => { let _ = actions.try_send(.Run); navigate(mut st, .Closed) }
+        _ => {}
+    }
+}
+
+priv fn action_result(mut st: State, reply: ActionReply) {
+    match reply {
+        .Notes(rows) => {
+            st.notes_pending = false
+            if !st.prefs.notifications { return }
+            st.notes_denied = rows.is_none()
+            if rows is .Some(items) { st.notes = items.clone() }
+            else { st.notes.clear() }
+        }
+        .Recognized(text, epoch) => {
+            st.ocr_pending = false
+            if epoch != st.clip_epoch || !st.prefs.stash { return }
+            if text is .Some(words) && !words.trim().is_empty() {
+                tidebar.stash.insert(mut st.shelf, words, st.now)
+                if st.panel == .Clips { filter_clips(mut st) }
+            } else if st.panel == .Clips { st.error = "未识别到文字，请检查 Windows OCR 语言包" }
+        }
+        .Done(ok) => { if !ok { st.error = "系统未能完成此操作" } }
+    }
+}
+
+priv fn refresh_qr(mut st: State) {
+    let value = ""
+    if st.panel == .Clips && !st.clip_results.is_empty() {
+        let i = st.clip_results[clip_chosen_pos(st.clip_results, st.chosen)]
+        if i < st.shelf.items.len() {
+            let item = st.shelf.items[i]
+            if item.kind == .Text && item.text.len() <= 858 && clip_is_link(item.text) { value = item.text.trim().clone() }
+        }
+    }
+    if value == st.qr_text { return }
+    st.qr_matrix = if value.is_empty() { .None } else { tidebar.qr.encode(value) }
+    st.qr_text = value
+}
+
+priv fn qr_view(p: Canvas, matrix: tidebar.qr.Matrix, x: f32, y: f32, w: f32, h: f32) needs { Win, std.Unsafe } {
+    let step = std.f32.floor(std.f32.min(w,h)/(matrix.size+8).to_f32())
+    if step < 1.0 { return }
+    let side = step*(matrix.size+8).to_f32()
+    let left = std.f32.floor(x+(w-side)/2.0)
+    let top = std.f32.floor(y+(h-side)/2.0)
+    p.fill(left, top, side, side, 6.0, tidebar.shapes.rgb(0xffffff))
+    for row in 0..matrix.size {
+        let col = 0u64
+        while col < matrix.size {
+            if !matrix.dark(col, row) { col += 1; continue }
+            let start = col
+            while col < matrix.size && matrix.dark(col, row) { col += 1 }
+            p.fill(left+(start+4).to_f32()*step, top+(row+4).to_f32()*step, (col-start).to_f32()*step, step, 0.0, tidebar.shapes.rgb(0))
+        }
+    }
+}

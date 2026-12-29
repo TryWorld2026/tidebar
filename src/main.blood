@@ -5,7 +5,7 @@ namespace tidebar.main
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
+        provide { std.sys.Host, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
             let args = std.os.args()
             if args.contains("--version") {
                 std.sys.Stdio.eprintln("Tidebar 0.2.0 · Blood · Smooth 1f8b2cc")
@@ -47,6 +47,7 @@ priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs {
     let apps = tidebar.apps.list()
     let loads: Vec<f32> = []
     State {
+        folder: path.clone(), sources: load_sources("$path/sources.json"),
         trial: args.contains("--try"), name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
         today, day: today, minute, now, apps, timers, stats, loads,
         selection: (0, 0), favorite_path, favorites, config_path, prefs, allow_media: !args.contains("--no-media"),
@@ -150,7 +151,11 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
             st.alarm = false
             st.remind_until = 0
         }
-        .Day(day) => { st.day = day; st.first_event = 0 }
+        .Day(day) => {
+            if st.panel == .Contributions { navigate(mut st, .Home) }
+            st.day = day
+            st.first_event = 0
+        }
         .Events(by) => { st.first_event = std.num.max(0, st.first_event.to_i64() + by.to_i64()).to_u64() }
         .Month => { st.whole = !st.whole }
         .StartTimer(seconds) => {
@@ -174,7 +179,19 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
         }
         .Window(hwnd) => { navigate(mut st, .Closed); st.activate_after_close = hwnd }
         .Motion => { st.motion.reduced = !st.motion.reduced; st.prefs.reduced = st.motion.reduced }
-        .Section(index) => { st.section = index }
+        .Section(index) => { st.section = index; st.field = .None; st.draft = ""; st.error = "" }
+        .DataSettings => { st.section = 5; navigate(mut st, .Preferences) }
+        .RefreshData => { st.refresh_data = true }
+        .ForecastDay(index) => { st.forecast_day = index }
+        .Meeting(index) => {
+            if index < st.imported.len() {
+                let url = st.imported[index].url
+                if url.starts_with("https://") && url.len() < 3800 && tidebar.feeds.https_target(url).is_some() {
+                    let _ = wide(m+512, 3800, url)
+                    if Desktop.open_url(0, 0, m+512, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+                }
+            }
+        }
         .Meter(bit) => { st.prefs.meters = st.prefs.meters ^ bit }
         .Magnify => { st.prefs.magnify = !st.prefs.magnify }
         .Brightness => {}
@@ -215,7 +232,8 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
             let _ = wide(m+512, 256, "ms-settings:${urls[n.to_u64()]}")
             if Desktop.open_url(0, 0, m+512, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
         }
-        .Field(id) => { if st.field != id { st.field = id; st.draft = "" } }
+        .Field(id) => { if st.field != id { st.field = id; st.draft = source_value(st.sources, id); st.error = "" } }
+        .Notifications | .ClearAlerts | .RemoveNote(_) | .Ocr(_) | .Run => {}
         .None | .Quit => {}
     }
 }
@@ -224,7 +242,7 @@ priv fn free_icons(icons: [u64]) needs { tidebar.launcher.Launcher } {
     for icon in icons { tidebar.launcher.release(icon) }
 }
 
-priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
+priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
     let _ = Desktop.aware(-4)
     let s = new_scope()?
     defer { s.close() }
@@ -264,6 +282,10 @@ priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe
     let loads = std.sync.Channel.new<CatalogJob>(1)
     defer { std.sync.Channel.release(move loads) }
     let requests = std.sync.Channel.new<Job>(0)
+    let actions = std.sync.Channel.new<ActionJob>(0)
+    defer { std.sync.Channel.release(move actions) }
+    let data_jobs = std.sync.Channel.new<DataJob>(0)
+    defer { std.sync.Channel.release(move data_jobs) }
     let devices = std.sync.Channel.new<DeviceJob>(0)
     defer { std.sync.Channel.release(move devices) }
     let results = std.sync.Channel.new<ResultMsg>(0)
@@ -275,6 +297,8 @@ priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe
     defer { let _ = std.sync.Atomic.into_inner(move stop) }
     let initial = st.stats
     scope {
+        let extra = fork { action_worker(hwnd, stop, actions, results) }
+        let feeds = fork { data_worker(hwnd, stop, data_jobs, results) }
         let worker = fork { media_worker(hwnd, stop, requests, results) }
         let meters = fork { device_worker(hwnd, initial, stop, devices, results) }
         let catalogue = fork { catalog_worker(hwnd, stop, loads, results) }
@@ -283,13 +307,17 @@ priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe
             loads.close()
             requests.close()
             devices.close()
+            data_jobs.close()
+            actions.close()
+            std.tasks.Task.join_ok(move extra)
+            std.tasks.Task.join_ok(move feeds)
             std.tasks.Task.join_ok(move meters)
             std.tasks.Task.join_ok(move catalogue)
             std.tasks.Task.join_ok(move worker)
             drain_results(results)
         }
         sample_media(mut st, requests)
-        events(mut s, g, mut win, mut screens, mut monitors, primary, path, mut st, children, mark, requests, devices, loads, results)?
+        events(mut s, g, mut win, mut screens, mut monitors, primary, path, mut st, children, mark, requests, devices, loads, data_jobs, actions, results)?
     }
 }
 
@@ -299,7 +327,9 @@ priv fn sample_media(mut st: State, requests: std.sync.Channel<Job>) {
     }
 }
 
-priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut monitors: Vec<Display>, primary: u64, path: str, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard } fails { NativeError } {
+priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut monitors: Vec<Display>, primary: u64, path: str, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, data_jobs: std.sync.Channel<DataJob>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard } fails { NativeError } {
+    refresh_sources(mut st, s.m, data_jobs)
+    load_notes(mut st, actions, .Notes(false))
     let hook = update_keys(mut st, win.input, 0)
     defer { if hook != 0 { let _ = Keys.remove(hook) } }
     let typing_target = 0u64
@@ -384,6 +414,8 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             repaint = 0
             let clock_changed = minute != st.minute || day != st.today
             if clock_changed { repaint |= bit(STATUS) }
+            if tick % 5 == 0 && !st.notes_denied { load_notes(mut st, actions, .Notes(false)) }
+            if tick % 1800 == 0 || day != st.today { st.refresh_data = true }
             if st.remind_until != 0 && st.now >= st.remind_until {
                 st.remind_until = 0
                 repaint |= bit(PILL)
@@ -444,6 +476,16 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if results.try_recv() is .Ok(value) {
                 repaint = bit(APPS)
                 match value {
+                    .Action(reply) => {
+                        action_result(mut st, reply)
+                        repaint = bit(PILL) | bit(STATUS)
+                        dirty = st.panel != .Closed
+                    }
+                    .Data(reply) => {
+                        apply_data(mut st, reply)
+                        repaint = bit(PILL) | bit(STATUS)
+                        dirty = true
+                    }
                     .Catalog(entries) => {
                         st.catalog = entries
                         st.pinned = st.favorites.indices(st.catalog)
@@ -596,6 +638,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             if msg == 0x202 {
                 if act == .Quit { break }
+                service_action(mut st, actions, act)
                 if act == .ShowDesktop { let _ = tidebar.shellbar.desktop() }
                 if act is .Transport(button) { let _ = requests.try_send(.Control(button)) }
                 else if act == .Answer { answer(mut st, win.input) }
@@ -666,6 +709,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         if before != .Quick && st.panel == .Quick && devices_ready {
             let _ = devices.try_send(.Brightness(-1, st.brightness_revision))
         }
+        if st.refresh_data { refresh_sources(mut st, s.m, data_jobs) }
         if previous.shortcuts != st.prefs.shortcuts || previous.stash != st.prefs.stash {
             hook = update_keys(mut st, win.input, hook)
         }
@@ -689,6 +733,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             else {
                 if listening { let _ = tidebar.stash.Clipboard.unlisten(win.input); listening = false }
                 st.shelf = tidebar.stash.Shelf {}
+                st.clip_epoch += 1
                 st.clip_results.clear()
             }
         }
@@ -720,6 +765,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         }
         if st.field != editing { st.selection = (0, 0) }
         if dirty {
+            if st.panel == .Clips || before == .Clips { refresh_qr(mut st) }
             let available = screens[active].window.room()
             scroll(mut st, 0, available)
             visible_icons(mut st, screens[active].window.scale, available, loads)
@@ -756,7 +802,14 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         }
         if st.field != editing || (switched && input != 0) {
             if input != 0 { let _ = Desktop.destroy(input); allow_focus(win.input, false); input = 0 }
-            if st.field != .None { input = editor(s.m, screens[active], st.field)? }
+            if st.field != .None {
+                input = editor(s.m, screens[active], st.field)?
+                if !st.draft.is_empty() {
+                    let _ = wide(s.m+512, 1024, st.draft)
+                    let _ = Desktop.send(input, 12, 0, (s.m+512).to_i64())
+                    let _ = Desktop.send(input, 0xb1, 0, -1)
+                }
+            }
             editing = st.field
         } else if input != 0 && (msg == 0x202 || msg == 0x205) {
             if Desktop.foreground() != win.input { let _ = Desktop.activate(win.input) }
