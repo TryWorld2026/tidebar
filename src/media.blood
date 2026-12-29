@@ -4,13 +4,18 @@
 /// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
 /// - smooth/crates/platform/src/media.rs: `manager()` (`RequestAsync`), `read()` (`GetPlaybackInfo` PlaybackStatus == Playing,
 ///   `GetTimelineProperties` Start/End/Position/LastUpdatedTime, 100-ns ticks = 1e7/s, Unix epoch FILETIME offset 11644473600 s,
-///   playback age clamped 0..6h added only when playing), media properties `Title`/`Artist`, and transport
-///   `TrySkipPreviousAsync` / `TryTogglePlayPauseAsync` / `TrySkipNextAsync` boolean results.
+///   playback age clamped 0..6h added only when playing), media properties `Title`/`Artist`, transport
+///   `TrySkipPreviousAsync` / `TryTogglePlayPauseAsync` / `TrySkipNextAsync` boolean results, `Cmd::Seek` (`TryChangePlaybackPositionAsync`
+///   TimeSpan = seconds * 1e7 100-ns ticks), and `cover()` / `read()` (`Thumbnail` -> `OpenReadAsync`).
+/// Cover art uses `IRandomAccessStreamReference.OpenReadAsync` -> `CreateStreamOverRandomAccessStream` (the `shcore` export behind
+/// `SHCreateStreamOverRandomAccessStream`) -> WIC decoder / 32bppBGRA format converter / scaler -> `CreateIconIndirect`.
+/// Vtable slots and GUIDs verified against `windows` crate 0.62.2 (`IGlobalSystemMediaTransportControlsSession` slot 24 seek,
+/// `...MediaProperties` slot 15 Thumbnail, `IRandomAccessStreamReference` slot 6 OpenReadAsync).
 /// Unlike Smooth's background worker (`answer()` 3 s deadline and `manager()` up to 60 s sleeps), this module is called
-/// directly from an RoInitialize'd STA thread: every `IAsyncOperation` poll is bounded by short deadlines and calls
+/// from an RoInitialize'd apartment thread (UI calls from MTA): every `IAsyncOperation` poll is bounded by short deadlines and calls
 /// `IAsyncInfo::Cancel` on timeout so a hung player cannot block the UI thread indefinitely.
-/// Cover art is intentionally not decoded here: decoding `IRandomAccessStreamReference` thumbnails to HICON/pixels would
-/// add unbounded codec/stream latency and ownership surface beyond the `Track` contract.
+/// `cover` returns a NEW owned HICON (or 0) with no caching here: callers cache by song and release via `tidebar.launcher.release`.
+/// Only local GSMTC metadata/transport APIs are used; `current`/`cover` never touch playback, seek, or volume.
 /// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.media
 
@@ -26,9 +31,20 @@ pub shareable extern service Media {
     priv fn system_filetime(out: u64) = "GetSystemTimeAsFileTime";
     priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
     priv fn ro_uninit() = "RoUninitialize";
+    priv fn stream_over_random(stream: u64, iid: u64, out: u64) -> i32 = "CreateStreamOverRandomAccessStream";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn create_dib(hdc: u64, bmi: u64, usage: u32, bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    priv fn create_bitmap(w: u32, h: u32, planes: u32, bpp: u32, bits: u64) -> u64 = "CreateBitmap";
+    priv fn delete_object(obj: u64) -> u32 = "DeleteObject";
+    priv fn create_icon(info: u64) -> u64 = "CreateIconIndirect";
+    priv fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
+    priv fn stream_on_hglobal(h: u64, del: u32, out: u64) -> i32 = "CreateStreamOnHGlobal";
     @indirect priv fn call0(f: u64, obj: u64) -> i32;
     @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
     @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn call_fmt(f: u64, obj: u64, src: u64, fmt: u64, dither: u64, pal: u64, alpha: f64, trans: u64) -> i32;
 }
 
 priv const TICKS_PER_SEC: u64 = 10000000u64
@@ -47,6 +63,9 @@ priv const CONNECT_TIMEOUT_MS: u64 = 1500u64
 priv const PROPS_TIMEOUT_MS: u64 = 600u64
 priv const CONTROL_TIMEOUT_MS: u64 = 1000u64
 priv const POLL_INTERVAL_MS: u32 = 4u32
+priv const COVER_TIMEOUT_MS: u64 = 1500u64
+priv const MAX_COVER_PX: u32 = 512u32
+priv const MAX_SOURCE_PX: u32 = 16384u32
 
 priv const CLASS_NAME: str = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager"
 
@@ -74,6 +93,7 @@ priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>
 priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
 priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
 priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
 
 priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
     load64(load64(obj) + index * 8u64)
@@ -126,16 +146,14 @@ priv fn wide_ascii(buf: u64, s: str) -> u32 needs { std.Unsafe } {
 /// Convert an owned WinRT HSTRING to a Blood UTF-8 `str` and always call `WindowsDeleteString` once.
 priv fn take_hstring(h: u64) -> str needs { Media, std.Unsafe } {
     if h == 0u64 { return "" }
+    // Keep the HSTRING alive for the whole UTF-16 decode; WindowsDeleteString runs on every exit after decoding.
+    defer Media.delete_string(h)
     let lenp = Media.alloc(8u64)
-    if lenp == 0u64 {
-        Media.delete_string(h)
-        return ""
-    }
+    if lenp == 0u64 { return "" }
+    defer Media.free(lenp)
     store32(lenp, 0u32)
     let raw = Media.raw_string(h, lenp)
     let n = load32(lenp).to_u64()
-    Media.free(lenp)
-    Media.delete_string(h)
     if raw == 0u64 || n == 0u64 { return "" }
 
     let out = ""
@@ -401,6 +419,202 @@ pub fn control(manager: u64, action: i32) -> bool needs { Media, std.Unsafe } {
     let async_op = get_obj(session, slot_index, scratch)
     if async_op == 0u64 { return false }
     await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
+}
+
+/// Seek the current GSMTC session to an absolute position `seconds` from the start
+/// (`TryChangePlaybackPositionAsync` slot 24, TimeSpan in 100-ns ticks = seconds * 1e7, Smooth `Cmd::Seek`).
+/// Returns true only when the player accepted the seek within `CONTROL_TIMEOUT_MS`. Rejects `manager == 0`,
+/// negative `seconds`, and i64 tick overflow without sending anything. Does not change volume or play state.
+pub fn seek(manager: u64, seconds: i64) -> bool needs { Media, std.Unsafe } {
+    let ticks = seek_ticks(seconds)
+    if manager == 0u64 || ticks < 0i64 { return false }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Media.free(scratch)
+
+    let session = get_obj(manager, 6u64, scratch)
+    if session == 0u64 { return false }
+    defer release_com(session)
+
+    store64(scratch, 0u64)
+    let hr = Media.call2(slot(session, 24u64), session, ticks.to_u64(), scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        return false
+    }
+    await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
+}
+
+/// 100-ns TimeSpan ticks for a non-negative seek target, or -1 when negative or overflowing i64. Pure.
+priv fn seek_ticks(seconds: i64) -> i64 {
+    if seconds < 0i64 || seconds > 922337203685i64 { return -1i64 }
+    seconds * 10000000i64
+}
+
+/// New owned square HICON decoded from the current session's GSMTC `Thumbnail` (`size` clamped to 1..=512 px; 0 for invalid
+/// size 0, no session, missing thumbnail, timeout, or codec/GDI failure). Callers cache by song and release non-zero handles
+/// via `tidebar.launcher.release` (DestroyIcon). Never plays, pauses, seeks, or changes volume.
+pub fn cover(manager: u64, size: u32) -> u64 needs { Media, std.Unsafe } {
+    if manager == 0u64 || size == 0u32 { return 0u64 }
+    let scratch = Media.alloc(256u64)
+    if scratch == 0u64 { return 0u64 }
+    defer Media.free(scratch)
+
+    let session = get_obj(manager, 6u64, scratch)
+    if session == 0u64 { return 0u64 }
+    defer release_com(session)
+
+    // TryGetMediaPropertiesAsync (slot 7) -> Thumbnail (slot 15, IRandomAccessStreamReference).
+    let props_async = get_obj(session, 7u64, scratch)
+    if props_async == 0u64 { return 0u64 }
+    let props = await_object(props_async, PROPS_TIMEOUT_MS, scratch)
+    if props == 0u64 { return 0u64 }
+    defer release_com(props)
+
+    let thumb = get_obj(props, 15u64, scratch)
+    if thumb == 0u64 { return 0u64 }
+    defer release_com(thumb)
+
+    // IRandomAccessStreamReference::OpenReadAsync (slot 6) -> IAsyncOperation<IRandomAccessStreamWithContentType>.
+    let open_async = get_obj(thumb, 6u64, scratch)
+    if open_async == 0u64 { return 0u64 }
+    let ras = await_object(open_async, COVER_TIMEOUT_MS, scratch)
+    if ras == 0u64 { return 0u64 }
+    defer release_com(ras)
+
+    // SHCreateStreamOverRandomAccessStream macro target in shcore: CreateStreamOverRandomAccessStream(IUnknown*, REFIID, void**).
+    // IID_IStream = 0000000c-0000-0000-c000-000000000046.
+    store64(scratch + 64u64, 0x0cu64)
+    store64(scratch + 72u64, 0x46000000000000c0u64)
+    store64(scratch + 80u64, 0u64)
+    let hr_st = Media.stream_over_random(ras, scratch + 64u64, scratch + 80u64)
+    let istream = load64(scratch + 80u64)
+    if hr_st < 0i32 || istream == 0u64 {
+        release_com(istream)
+        return 0u64
+    }
+    defer release_com(istream)
+
+    let w = if size > MAX_COVER_PX { MAX_COVER_PX } else { size }
+    cover_wic(istream, w, scratch)
+}
+
+/// Decode an IStream thumbnail through WIC to 32bppBGRA, scale to `w` x `w`, and build an owned HICON (0 on failure).
+/// Allocations for output pixels are bounded by `w <= 512` (<= 1 MiB color DIB + <= 32 KiB monochrome mask).
+priv fn cover_wic(istream: u64, w: u32, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    // CLSID_WICImagingFactory = cacaf262-9370-4615-a13b-9f5539da4c0a, IID_IWICImagingFactory = ec5ec8a9-c395-4314-9c77-54d7a935ff70.
+    store64(scratch + 64u64, 0x46159370cacaf262u64)
+    store64(scratch + 72u64, 0x0a4cda39559f3ba1u64)
+    store64(scratch + 96u64, 0x4314c395ec5ec8a9u64)
+    store64(scratch + 104u64, 0x70ff35a9d754779cu64)
+    store64(scratch + 112u64, 0u64)
+    // CLSCTX_INPROC_SERVER = 1.
+    let hr_fac = Media.co_create(scratch + 64u64, 0u64, 1u32, scratch + 96u64, scratch + 112u64)
+    let factory = load64(scratch + 112u64)
+    if hr_fac < 0i32 || factory == 0u64 {
+        release_com(factory)
+        return 0u64
+    }
+    defer release_com(factory)
+
+    // IWICImagingFactory::CreateDecoderFromStream (slot 4), vendor = null (default), WICDecodeMetadataCacheOnDemand = 0.
+    store64(scratch + 112u64, 0u64)
+    let hr_dec = Media.call4(slot(factory, 4u64), factory, istream, 0u64, 0u64, scratch + 112u64)
+    let decoder = load64(scratch + 112u64)
+    if hr_dec < 0i32 || decoder == 0u64 {
+        release_com(decoder)
+        return 0u64
+    }
+    defer release_com(decoder)
+
+    // IWICBitmapDecoder::GetFrame (slot 13, index 0).
+    store64(scratch + 112u64, 0u64)
+    let hr_frame = Media.call2(slot(decoder, 13u64), decoder, 0u64, scratch + 112u64)
+    let frame = load64(scratch + 112u64)
+    if hr_frame < 0i32 || frame == 0u64 {
+        release_com(frame)
+        return 0u64
+    }
+    defer release_com(frame)
+
+    // IWICBitmapSource::GetSize (slot 3): reject empty or absurdly large source dimensions before pixel decode.
+    store32(scratch + 32u64, 0u32)
+    store32(scratch + 36u64, 0u32)
+    let hr_sz = Media.call2(slot(frame, 3u64), frame, scratch + 32u64, scratch + 36u64)
+    let sw = load32(scratch + 32u64)
+    let sh = load32(scratch + 36u64)
+    if hr_sz < 0i32 || sw == 0u32 || sh == 0u32 || sw > MAX_SOURCE_PX || sh > MAX_SOURCE_PX { return 0u64 }
+
+    // CreateFormatConverter (slot 10) -> IWICFormatConverter::Initialize (slot 8) to GUID_WICPixelFormat32bppBGRA.
+    let converter = get_obj(factory, 10u64, scratch)
+    if converter == 0u64 { return 0u64 }
+    defer release_com(converter)
+    // GUID_WICPixelFormat32bppBGRA = 6fddc324-4e03-4bfe-b185-3d77768dc90f.
+    store64(scratch + 64u64, 0x4bfe4e036fddc324u64)
+    store64(scratch + 72u64, 0x0fc98d76773d85b1u64)
+    // WICBitmapDitherTypeNone = 0, palette = null, alphaThreshold = 0.0, WICBitmapPaletteTypeCustom = 0.
+    let hr_fmt = Media.call_fmt(slot(converter, 8u64), converter, frame, scratch + 64u64, 0u64, 0u64, 0.0, 0u64)
+    if hr_fmt < 0i32 { return 0u64 }
+
+    // CreateBitmapScaler (slot 11) -> IWICBitmapScaler::Initialize (slot 8), WICBitmapInterpolationModeFant = 3.
+    let scaler = get_obj(factory, 11u64, scratch)
+    if scaler == 0u64 { return 0u64 }
+    defer release_com(scaler)
+    let hr_scale = Media.call4(slot(scaler, 8u64), scaler, converter, w.to_u64(), w.to_u64(), 3u64)
+    if hr_scale < 0i32 { return 0u64 }
+
+    // Top-down 32bpp BI_RGB DIB section; negative biHeight = 2^32 - w in u32 two's complement.
+    let bmi = Media.alloc(64u64)
+    if bmi == 0u64 { return 0u64 }
+    defer Media.free(bmi)
+    loop (off: u64 = 0u64) {
+        if off >= 64u64 { break }
+        store64(bmi + off, 0u64)
+        continue(off + 8u64)
+    }
+    store32(bmi, 40u32)
+    store32(bmi + 4u64, w)
+    store32(bmi + 8u64, (4294967296u64 - w.to_u64()).to_u32())
+    store16(bmi + 12u64, 1u16)
+    store16(bmi + 14u64, 32u16)
+    store32(bmi + 20u64, w * w * 4u32)
+
+    store64(scratch + 120u64, 0u64)
+    // DIB_RGB_COLORS = 0.
+    let hbm_color = Media.create_dib(0u64, bmi, 0u32, scratch + 120u64, 0u64, 0u32)
+    if hbm_color == 0u64 { return 0u64 }
+    defer { let _ = Media.delete_object(hbm_color) }
+    let bits = load64(scratch + 120u64)
+    if bits == 0u64 { return 0u64 }
+
+    // IWICBitmapSource::CopyPixels (slot 7): WICRect = null (whole frame), stride = w*4, buffer = w*w*4.
+    let hr_px = Media.call4(slot(scaler, 7u64), scaler, 0u64, w.to_u64() * 4u64, w.to_u64() * w.to_u64() * 4u64, bits)
+    if hr_px < 0i32 { return 0u64 }
+
+    // Monochrome 1bpp mask (all zeros = opaque where alpha is handled by 32bpp icon color data).
+    let mask_stride = ((w + 31u32) / 32u32) * 4u32
+    let mask_bytes = mask_stride * w
+    let mask_buf = Media.alloc(mask_bytes.to_u64())
+    if mask_buf == 0u64 { return 0u64 }
+    defer Media.free(mask_buf)
+    loop (off: u64 = 0u64) {
+        if off >= mask_bytes.to_u64() { break }
+        store32(mask_buf + off, 0u32)
+        continue(off + 4u64)
+    }
+    let hbm_mask = Media.create_bitmap(w, w, 1u32, 1u32, mask_buf)
+    if hbm_mask == 0u64 { return 0u64 }
+    defer { let _ = Media.delete_object(hbm_mask) }
+
+    // ICONINFO x64: BOOL fIcon (0), DWORD xHotspot (4), DWORD yHotspot (8), pad (12), HBITMAP hbmMask (16), HBITMAP hbmColor (24).
+    store32(scratch + 160u64, 1u32)
+    store32(scratch + 164u64, 0u32)
+    store32(scratch + 168u64, 0u32)
+    store32(scratch + 172u64, 0u32)
+    store64(scratch + 176u64, hbm_mask)
+    store64(scratch + 184u64, hbm_color)
+    Media.create_icon(scratch + 160u64)
 }
 
 /// Release the owned manager reference returned by `connect`. Safe to call with 0.
