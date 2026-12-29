@@ -11,7 +11,8 @@
 ///   (dead thread -> 0, `ConsoleWindowClass` IME thread, `GUITHREADINFO.hwndFocus` or Store
 ///   `Windows.UI.Core.CoreWindow` child), `layout()` (`thread != 0` guard on `GetKeyboardLayout`),
 ///   `choose()` (wait up to 20x25 ms for foreground, post `WM_INPUTLANGCHANGEREQUEST` to typed part,
-///   sleep 80 ms, `part == h || layout == to || post to h`).
+///   sleep 80 ms, `part == h || layout == to || post to h`), hardened here so a timed-out or lost
+///   foreground hand-back never posts to `h` or a later foreground window.
 /// - smooth/crates/core/src/keyboard.rs: `label` (`label_codes`), `writes_two_ways` (`writes_two_ways`),
 ///   `sign` (`ime_sign`), `next` (`next_layout`).
 /// - `Layout.code` is Smooth's `Layout.short` label (`EN`, `UK`, `PL`, `EN²`, ...). `Layout.active` marks
@@ -318,6 +319,15 @@ pub fn next_layout(ids: [u64], now: u64, by: i32) -> Option<u64> {
     if v == now { .None } else { .Some(v) }
 }
 
+/// Upstream `Now` invariant: the current HKL belongs to the layout list. Keep Windows' list order and
+/// append the current HKL at the end when `GetKeyboardLayoutList` omitted it.
+priv fn ids_with_current(ids: Vec<u64>, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { out.push(id) }
+    if now != 0u64 && !out.contains(now) { out.push(now) }
+    out
+}
+
 // --- Win32 / Registry helpers ---
 
 /// `RegGetValueW(RRF_RT_ANY)` bytes into `scratch + R_DATA` (at most 8192 bytes); returns byte count (0 on failure).
@@ -533,25 +543,40 @@ pub fn layout_ids() -> Vec<u64> needs { Workspaces, std.Unsafe } {
     out
 }
 
-priv fn target_layout_id(target: u64) -> u64 needs { Workspaces, std.Unsafe } {
-    if target == 0u64 { return 0u64 }
+/// Thread whose keyboard layout counts for `target` (`typed_into`), or 0 for a dead/zero window.
+/// Read-only; safe on the UI thread before enqueueing an asynchronous layout action.
+pub fn target_thread(target: u64) -> u32 needs { Workspaces, std.Unsafe } {
+    if target == 0u64 { return 0u32 }
     let scratch = Workspaces.alloc(SCRATCH_BYTES)
-    if scratch == 0u64 { return 0u64 }
+    if scratch == 0u64 { return 0u32 }
     defer Workspaces.free(scratch)
-    let (_, thread) = typed_into(target, scratch)
-    thread_layout(thread)
+    typed_into(target, scratch).1
 }
 
-/// Switch `target`'s thread layout `by` places round `layout_ids()` via `change`. Never falls back to
-/// thread 0 or the worker's own foreground window. Returns false when there is nothing to switch to.
+/// `target` is still foreground, alive and typed into through `thread` (never thread 0).
+priv fn target_foreground(target: u64, thread: u32, scratch: u64) -> bool needs { Workspaces, std.Unsafe } {
+    if target == 0u64 || thread == 0u32 || Workspaces.win_thread(target, 0u64) == 0u32 { return false }
+    let fg = Workspaces.foreground()
+    if fg != target { return false }
+    typed_into(fg, scratch).1 == thread
+}
+
+/// Switch `target` from `expected_thread`'s current HKL `by` places round the layout list. The worker
+/// re-checks that `target` is still the foreground window on `expected_thread` immediately before use;
+/// never falls back to thread 0, the worker's own thread, or a window that gained focus later.
 /// User-initiated action only (wheel on the status language mark); call off the UI thread.
-pub fn cycle(target: u64, by: i32) -> bool needs { Workspaces, std.Unsafe } {
-    if target == 0u64 || by == 0i32 { return false }
-    let now = target_layout_id(target)
+pub fn cycle(target: u64, expected_thread: u32, by: i32) -> bool needs { Workspaces, std.Unsafe } {
+    if target == 0u64 || expected_thread == 0u32 || by == 0i32 { return false }
+    let scratch = Workspaces.alloc(SCRATCH_BYTES)
+    if scratch == 0u64 { return false }
+    defer Workspaces.free(scratch)
+    if !target_foreground(target, expected_thread, scratch) { return false }
+    let now = thread_layout(expected_thread)
     if now == 0u64 { return false }
-    let ids = layout_ids()
+    let ids = ids_with_current(layout_ids(), now)
     let .Some(to) = next_layout(ids, now, by) else { return false }
-    change(target, to)
+    if !target_foreground(target, expected_thread, scratch) { return false }
+    change_thread(target, expected_thread, to)
 }
 
 /// All keyboard layouts the user can choose from (plus `target`'s current one if not listed), named as in Smooth
@@ -640,22 +665,31 @@ pub fn layouts(target: u64) -> Vec<Layout> needs { Workspaces, std.Unsafe } {
 /// Returns false if `target` or `id` is 0, or Windows rejects the message. User-initiated action only;
 /// never called by tests with a reachable window.
 pub fn change(target: u64, id: u64) -> bool needs { Workspaces, std.Unsafe } {
+    change_thread(target, 0u32, id)
+}
+
+priv fn change_thread(target: u64, expected_thread: u32, id: u64) -> bool needs { Workspaces, std.Unsafe } {
     if target == 0u64 || id == 0u64 { return false }
     let scratch = Workspaces.alloc(SCRATCH_BYTES)
     if scratch == 0u64 { return false }
     defer Workspaces.free(scratch)
 
     let h = target
+    let thread = typed_into(h, scratch).1
+    if thread == 0u32 || (expected_thread != 0u32 && thread != expected_thread) { return false }
     let tries: u64 = 0u64
     while tries < 20u64 {
-        if Workspaces.foreground() == h { break }
+        if target_foreground(h, thread, scratch) { break }
         Workspaces.sleep(25u32)
         tries += 1u64
     }
-    let tp = typed_into(h, scratch)
-    let part = tp.0
-    let thread = tp.1
+    // Menu hand-back may time out while Tidebar or another program is still in front. Never post on timeout.
+    if !target_foreground(h, thread, scratch) { return false }
+    let part = typed_into(h, scratch).0
+    if part == 0u64 || !target_foreground(h, thread, scratch) { return false }
     if !post_lang_change(part, id) { return false }
     Workspaces.sleep(80u32)
-    part == h || same_hkl(thread_layout(thread), id) || post_lang_change(h, id)
+    if part == h || same_hkl(thread_layout(thread), id) { return true }
+    if !target_foreground(h, thread, scratch) { return false }
+    post_lang_change(h, id)
 }
