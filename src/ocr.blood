@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows.Media.Ocr OCR over retained shelf DIB/DIBV5 images via raw WinRT vtables (pure Blood).
+/// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+/// - smooth/crates/platform/src/ocr.rs (GPL-3.0-only): `engine()` (`TryCreateFromUserProfileLanguages`
+///   then fallback to the first `AvailableRecognizerLanguages` item accepted by `TryCreateFromLanguage`),
+///   `ready()` and `read()` (`RecognizeAsync` -> `OcrResult.Lines` -> each `OcrLine.Text`).
+/// - smooth/crates/core/src/stash.rs `read_text` (GPL-3.0-only): trims lines, drops empty lines, removes
+///   OCR-inserted spaces between CJK characters and joins lines with CRLF.
+/// Original authors: fursonek and contributors. Smooth platform/core and Tidebar are GPL-3.0-only.
+///
+/// Called from a background worker thread already initialized as MTA (`RoInitialize(RO_INIT_MULTITHREADED)`).
+/// Pixel input is `tidebar.stash.dib_preview` (top-down premultiplied BGRA8) copied into an `IBuffer` via
+/// `CryptographicBuffer.CreateFromByteArray` and converted to `SoftwareBitmap` (BGRA8) with
+/// `SoftwareBitmapStatics.CreateCopyFromBuffer`. Every WinRT/COM reference, `HSTRING` and `CoTaskMemAlloc`
+/// block is released on every exit path, and `RecognizeAsync` polling is bounded by a deadline with
+/// `IAsyncInfo.Cancel` on timeout. Nothing is written to disk, network or clipboard.
+namespace tidebar.ocr
+
+pub shareable extern service Ocr {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    priv fn ro_uninit() = "RoUninitialize";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call5(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+}
+
+priv const CLASS_OCR_ENGINE: str = "Windows.Media.Ocr.OcrEngine"
+priv const CLASS_BITMAP: str = "Windows.Graphics.Imaging.SoftwareBitmap"
+priv const CLASS_CRYPTO: str = "Windows.Security.Cryptography.CryptographicBuffer"
+
+// IID tags for `write_iid` (lo/hi u64 words computed from windows-rs 0.62.2 GUIDs).
+priv const T_OCR_STATICS: u64 = 1
+priv const T_OCR_ENGINE: u64 = 2
+priv const T_CRYPTO_STATICS: u64 = 3
+priv const T_IBUFFER: u64 = 4
+priv const T_BITMAP_STATICS: u64 = 5
+priv const T_BITMAP: u64 = 6
+priv const T_ASYNC_INFO: u64 = 7
+priv const T_CLOSABLE: u64 = 8
+
+// Vtable slots (IInspectable occupies slots 0..5: QI=0, AddRef=1, Release=2).
+priv const SLOT_MAX_DIM: u64 = 6
+priv const SLOT_AVAIL_LANGS: u64 = 7
+priv const SLOT_TRY_LANG: u64 = 9
+priv const SLOT_TRY_PROFILE: u64 = 10
+priv const SLOT_RECOGNIZE: u64 = 6
+priv const SLOT_CREATE_FROM_BYTES: u64 = 9
+priv const SLOT_BITMAP_FROM_BUFFER: u64 = 9
+priv const SLOT_RESULT_LINES: u64 = 6
+priv const SLOT_VEC_GET_AT: u64 = 6
+priv const SLOT_VEC_SIZE: u64 = 7
+priv const SLOT_LINE_TEXT: u64 = 7
+priv const SLOT_ASYNC_RESULTS: u64 = 8
+priv const SLOT_INFO_STATUS: u64 = 7
+priv const SLOT_INFO_CANCEL: u64 = 9
+priv const SLOT_INFO_CLOSE: u64 = 10
+
+/// `BitmapPixelFormat.Bgra8` (Windows.Graphics.Imaging).
+priv const PIXEL_FORMAT_BGRA8: u64 = 87
+priv const ASYNC_STARTED: u32 = 0
+priv const ASYNC_COMPLETED: u32 = 1
+
+/// Total OCR budget in milliseconds for one `RecognizeAsync` operation.
+pub const OCR_TIMEOUT_MS: u64 = 15000
+priv const POLL_INTERVAL_MS: u32 = 4
+/// Fallback max side when `OcrEngine.MaxImageDimension` is unavailable.
+priv const DEFAULT_MAX_SIDE: u64 = 2600
+/// Hard cap on bytes copied into a WinRT IBuffer (64 MiB).
+priv const MAX_BMP_BYTES: u64 = 67_108_864
+
+// Owned COM handle slots tracked in a 16-slot CoTaskMemAlloc array.
+priv const S_OCR_STATICS: u64 = 0
+priv const S_ENGINE: u64 = 1
+priv const S_BUF_STATICS: u64 = 2
+priv const S_IBUF: u64 = 3
+priv const S_BMP_STATICS: u64 = 4
+priv const S_BITMAP: u64 = 5
+priv const S_RESULT: u64 = 6
+priv const S_LINES: u64 = 7
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Ocr, std.Unsafe } {
+    if obj != 0 { let _ = Ocr.call0(slot(obj, 2), obj) }
+}
+
+priv fn write_iid(p: u64, tag: u64) needs { std.Unsafe } {
+    let lo: u64 = 0x354033845bffa85au64
+    let hi: u64 = 0xa828d42091694099u64
+    if tag == T_OCR_ENGINE {
+        lo = 0x31405b765a14bc41u64
+        hi = 0xac832656258880b6u64
+    } else if tag == T_CRYPTO_STATICS {
+        lo = 0x4cdf3cb0320b7e22u64
+        hi = 0xeb650091281d6386u64
+    } else if tag == T_IBUFFER {
+        lo = 0x11dfbc53905a0fe0u64
+        hi = 0xda86c64f1e00498cu64
+    } else if tag == T_BITMAP_STATICS {
+        lo = 0x4a9d672fdf0385dbu64
+        hi = 0x863e342f44c26e80u64
+    } else if tag == T_BITMAP {
+        lo = 0x483f7eef689e0708u64
+        hi = 0x73e0188893da3f96u64
+    } else if tag == T_ASYNC_INFO {
+        lo = 0x0000000000000036u64
+        hi = 0x46000000000000c0u64
+    } else if tag == T_CLOSABLE {
+        lo = 0x40267fa430d5a829u64
+        hi = 0x9ea94eae5bd7bb83u64
+    }
+    store64(p, lo)
+    store64(p + 8, hi)
+}
+
+/// QueryInterface for `tag`; returns an owned reference or 0 (never leaks partial results).
+priv fn query_iid(obj: u64, tag: u64, scratch: u64) -> u64 needs { Ocr, std.Unsafe } {
+    if obj == 0 { return 0 }
+    write_iid(scratch, tag)
+    store64(scratch + 16, 0)
+    let hr = Ocr.call2(slot(obj, 0), obj, scratch, scratch + 16)
+    let out = load64(scratch + 16)
+    if hr < 0 || out == 0 {
+        release_com(out)
+        return 0
+    }
+    out
+}
+
+priv fn wide_ascii(buf: u64, capacity: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n = s.len()
+    let limit = if capacity > 0 { capacity - 1 } else { 0u64 }
+    let count = if n < limit { n } else { limit }
+    for i in 0..count {
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2).write(s.byte(i).to_u16())
+    }
+    std.ffi.MutPtr.from_raw<u16>(buf + count * 2).write(0)
+    count.to_u32()
+}
+
+/// Owned activation factory for `class_name` with IID `tag` (0 on failure). Caller releases via `release_com`.
+priv fn get_factory(class_name: str, tag: u64, scratch: u64, wide_buf: u64, wide_cap: u64) -> u64 needs { Ocr, std.Unsafe } {
+    let chars = wide_ascii(wide_buf, wide_cap, class_name)
+    store64(scratch, 0)
+    if Ocr.create_string(wide_buf, chars, scratch) < 0 { return 0 }
+    let hname = load64(scratch)
+    write_iid(wide_buf + wide_cap * 2, tag)
+    store64(scratch, 0)
+    let hr = Ocr.activation_factory(hname, wide_buf + wide_cap * 2, scratch)
+    if hname != 0 { let _ = Ocr.delete_string(hname) }
+    let factory = load64(scratch)
+    if hr < 0 || factory == 0 {
+        release_com(factory)
+        return 0
+    }
+    factory
+}
+
+/// Close an `IClosable` if implemented, then release its reference. Never touches `obj` ownership.
+priv fn close_closable(obj: u64, scratch: u64) needs { Ocr, std.Unsafe } {
+    if obj == 0 { return }
+    let closable = query_iid(obj, T_CLOSABLE, scratch)
+    if closable != 0 {
+        let _ = Ocr.call0(slot(closable, 6), closable)
+        release_com(closable)
+    }
+}
+
+/// Release every tracked COM handle (closing the SoftwareBitmap first) and free the slot block.
+priv fn release_slots(slots: u64) needs { Ocr, std.Unsafe } {
+    if slots == 0 { return }
+    let scratch = Ocr.alloc(64)
+    if scratch != 0 {
+        close_closable(load64(slots + S_BITMAP * 8), scratch)
+        Ocr.free(scratch)
+    }
+    for k in 0..16u64 {
+        let idx = 15 - k
+        release_com(load64(slots + idx * 8))
+        store64(slots + idx * 8, 0)
+    }
+    Ocr.free(slots)
+}
+
+priv fn new_slots() -> u64 needs { Ocr, std.Unsafe } {
+    let slots = Ocr.alloc(16 * 8)
+    if slots == 0 { return 0 }
+    for i in 0..16u64 { store64(slots + i * 8, 0) }
+    slots
+}
+
+/// Create an `OcrEngine` (owned IOcrEngine reference) from user profile languages, or else the
+/// first available recognizer language Windows accepts (Smooth `engine()`). Returns 0 if none.
+priv fn create_engine(statics: u64, scratch: u64) -> u64 needs { Ocr, std.Unsafe } {
+    if statics == 0 { return 0 }
+    // TryCreateFromUserProfileLanguages (slot 10).
+    store64(scratch, 0)
+    let hr = Ocr.call1(slot(statics, SLOT_TRY_PROFILE), statics, scratch)
+    let raw = load64(scratch)
+    if hr >= 0 && raw != 0 {
+        let q = query_iid(raw, T_OCR_ENGINE, scratch + 32)
+        release_com(raw)
+        if q != 0 { return q }
+    } else {
+        release_com(raw)
+    }
+
+    // AvailableRecognizerLanguages (slot 7) -> IVectorView<Language>.
+    store64(scratch, 0)
+    if Ocr.call1(slot(statics, SLOT_AVAIL_LANGS), statics, scratch) < 0 { return 0 }
+    let langs = load64(scratch)
+    if langs == 0 { return 0 }
+    store32(scratch + 24, 0)
+    let hr_size = Ocr.call1(slot(langs, SLOT_VEC_SIZE), langs, scratch + 24)
+    let count = if hr_size < 0 { 0u64 } else { load32(scratch + 24).to_u64() }
+    let found: u64 = 0
+    let i: u64 = 0
+    while found == 0 && i < count {
+        store64(scratch + 16, 0)
+        if Ocr.call2(slot(langs, SLOT_VEC_GET_AT), langs, i, scratch + 16) >= 0 {
+            let lang = load64(scratch + 16)
+            if lang != 0 {
+                store64(scratch + 32, 0)
+                let hr_e = Ocr.call2(slot(statics, SLOT_TRY_LANG), statics, lang, scratch + 32)
+                release_com(lang)
+                let cand = load64(scratch + 32)
+                if hr_e >= 0 && cand != 0 {
+                    found = query_iid(cand, T_OCR_ENGINE, scratch + 64)
+                    release_com(cand)
+                } else {
+                    release_com(cand)
+                }
+            }
+        }
+        i += 1
+    }
+    release_com(langs)
+    found
+}
+
+/// Whether Windows has an OCR language available for this user.
+pub fn ready() -> bool needs { Ocr, std.Unsafe } {
+    let scratch = Ocr.alloc(512)
+    if scratch == 0 { return false }
+    defer Ocr.free(scratch)
+    let factory = get_factory(CLASS_OCR_ENGINE, T_OCR_STATICS, scratch, scratch + 128, 128)
+    if factory == 0 { return false }
+    defer release_com(factory)
+    let engine = create_engine(factory, scratch)
+    if engine == 0 { return false }
+    release_com(engine)
+    true
+}
+
+/// Maximum image side reported by `OcrEngine.MaxImageDimension` (slot 6), or `DEFAULT_MAX_SIDE`.
+priv fn max_image_side(statics: u64, scratch: u64) -> u64 needs { Ocr, std.Unsafe } {
+    if statics == 0 { return DEFAULT_MAX_SIDE }
+    store32(scratch, 0)
+    if Ocr.call1(slot(statics, SLOT_MAX_DIM), statics, scratch) >= 0 {
+        let d = load32(scratch).to_u64()
+        if d >= 64 { return d }
+    }
+    DEFAULT_MAX_SIDE
+}
+
+/// Poll `IAsyncInfo` and return an owned `GetResults()` object on Completed within `timeout_ms`.
+/// Always consumes (cancels on timeout, closes and releases) `async_op`.
+priv fn await_object(async_op: u64, timeout_ms: u64, scratch: u64) -> u64 needs { Ocr, std.Unsafe } {
+    if async_op == 0 { return 0 }
+    let info = query_iid(async_op, T_ASYNC_INFO, scratch + 32)
+    if info == 0 {
+        release_com(async_op)
+        return 0
+    }
+    let start = Ocr.tick_ms()
+    let max_rounds = timeout_ms / 2 + 4
+    let status: i32 = -1
+    loop (round: u64 = 0) {
+        store32(scratch, ASYNC_STARTED)
+        let hr = Ocr.call1(slot(info, SLOT_INFO_STATUS), info, scratch)
+        if hr < 0 {
+            status = -1
+            break
+        }
+        let st = load32(scratch)
+        if st != ASYNC_STARTED {
+            status = st.to_i32()
+            break
+        }
+        if Ocr.tick_ms() - start >= timeout_ms || round >= max_rounds {
+            // Last-chance non-blocking status check before cancelling.
+            store32(scratch, ASYNC_STARTED)
+            if Ocr.call1(slot(info, SLOT_INFO_STATUS), info, scratch) >= 0 && load32(scratch) == ASYNC_COMPLETED {
+                status = 1
+            } else {
+                status = 0
+            }
+            break
+        }
+        Ocr.sleep(POLL_INTERVAL_MS)
+        continue(round + 1)
+    }
+    let ok = status == 1
+    if !ok {
+        if status == 0 {
+            let _ = Ocr.call0(slot(info, SLOT_INFO_CANCEL), info)
+        }
+        let _ = Ocr.call0(slot(info, SLOT_INFO_CLOSE), info)
+        release_com(info)
+        release_com(async_op)
+        return 0
+    }
+    // GetResults must run before IAsyncInfo.Close (Close invalidates the operation's results).
+    store64(scratch, 0)
+    let hr = Ocr.call1(slot(async_op, SLOT_ASYNC_RESULTS), async_op, scratch)
+    let result = load64(scratch)
+    let _ = Ocr.call0(slot(info, SLOT_INFO_CLOSE), info)
+    release_com(info)
+    release_com(async_op)
+    if hr < 0 || result == 0 {
+        release_com(result)
+        return 0
+    }
+    result
+}
+
+/// Convert an owned WinRT `HSTRING` to a UTF-8 Blood `str` and always delete the `HSTRING` once.
+priv fn take_hstring(h: u64) -> str needs { Ocr, std.Unsafe } {
+    if h == 0 { return "" }
+    defer Ocr.delete_string(h)
+    let lenp = Ocr.alloc(8)
+    if lenp == 0 { return "" }
+    defer Ocr.free(lenp)
+    store32(lenp, 0)
+    let raw = Ocr.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    if raw == 0 || n == 0 { return "" }
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let unit = load16(raw + i * 2).to_u32()
+        if unit >= 55296 && unit <= 56319 && i + 1 < n {
+            let next = load16(raw + (i + 1) * 2).to_u32()
+            if next >= 56320 && next <= 57343 {
+                std.text.push_scalar(mut out, 65536 + (unit - 55296) * 1024 + (next - 56320))
+                i += 2
+            } else {
+                std.text.push_scalar(mut out, 65533)
+                i += 1
+            }
+        } else {
+            if unit >= 55296 && unit <= 57343 {
+                std.text.push_scalar(mut out, 65533)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// CJK Unified Ideographs, CJK Symbols/Hiragana/Katakana, and Halfwidth/Fullwidth forms
+/// (upstream `stash.rs` `read_text` `sign` ranges).
+priv fn is_cjk(cp: u32) -> bool {
+    (cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0xff00 && cp <= 0xffef)
+}
+
+/// Trim one OCR line and drop spaces the reader inserted between two CJK characters.
+priv fn clean_line(line: str) -> str {
+    let trimmed = line.trim()
+    let chars: Vec<u32> = []
+    for c in trimmed.chars() {
+        let u: u32 = c
+        chars.push(u)
+    }
+    let out = ""
+    for i in 0..chars.len() {
+        let drop_space = chars[i] == 32 && i > 0 && i + 1 < chars.len() && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1])
+        if !drop_space {
+            std.text.push_scalar(mut out, chars[i])
+        }
+    }
+    out
+}
+
+/// Join OCR lines as upstream `stash.read_text`: non-empty cleaned lines separated by `\r\n`.
+priv fn join_lines(lines: [str]) -> str {
+    let out = ""
+    let first = true
+    for line in lines {
+        let cleaned = clean_line(line)
+        if !cleaned.is_empty() {
+            if !first { out.push("\r\n") }
+            out.push(cleaned)
+            first = false
+        }
+    }
+    out
+}
+
+/// Copy preview BGRA pixels into a new `IBuffer` (owned IBuffer ref or 0).
+priv fn make_ibuffer(bgra: [u8], scratch: u64) -> u64 needs { Ocr, std.Unsafe } {
+    if bgra.is_empty() || bgra.len() > MAX_BMP_BYTES { return 0 }
+    let cs = get_factory(CLASS_CRYPTO, T_CRYPTO_STATICS, scratch, scratch + 128, 128)
+    if cs == 0 { return 0 }
+    defer release_com(cs)
+    let mem = Ocr.alloc(bgra.len())
+    if mem == 0 { return 0 }
+    defer Ocr.free(mem)
+    let p = std.ffi.MutPtr.from_raw<u8>(mem)
+    for i in 0..bgra.len() { p.write_at(i, bgra[i]) }
+    store64(scratch + 64, 0)
+    let hr = Ocr.call3(slot(cs, SLOT_CREATE_FROM_BYTES), cs, bgra.len(), mem, scratch + 64)
+    let raw = load64(scratch + 64)
+    if hr < 0 || raw == 0 {
+        release_com(raw)
+        return 0
+    }
+    let buf = query_iid(raw, T_IBUFFER, scratch + 96)
+    release_com(raw)
+    buf
+}
+
+priv fn recognize_dib(dib: [u8]) -> Option<str> needs { Ocr, std.Unsafe } {
+    let slots = new_slots()
+    if slots == 0 { return .None }
+    defer release_slots(slots)
+    let scratch = Ocr.alloc(4096)
+    if scratch == 0 { return .None }
+    defer Ocr.free(scratch)
+
+    let statics = get_factory(CLASS_OCR_ENGINE, T_OCR_STATICS, scratch, scratch + 256, 512)
+    if statics == 0 { return .None }
+    store64(slots + S_OCR_STATICS * 8, statics)
+
+    let max_side = max_image_side(statics, scratch)
+    let .Some(preview) = tidebar.stash.dib_preview(dib, max_side) else { return .None }
+    if preview.width == 0 || preview.height == 0 { return .None }
+    if preview.width > 2_147_483_647 || preview.height > 2_147_483_647 { return .None }
+    if preview.bgra.len() != preview.width * preview.height * 4 { return .None }
+
+    let engine = create_engine(statics, scratch)
+    if engine == 0 { return .None }
+    store64(slots + S_ENGINE * 8, engine)
+
+    let ibuf = make_ibuffer(preview.bgra.view_of(), scratch)
+    if ibuf == 0 { return .None }
+    store64(slots + S_IBUF * 8, ibuf)
+
+    let bmp_statics = get_factory(CLASS_BITMAP, T_BITMAP_STATICS, scratch, scratch + 256, 512)
+    if bmp_statics == 0 { return .None }
+    store64(slots + S_BMP_STATICS * 8, bmp_statics)
+    store64(slots + S_BITMAP * 8, 0)
+    let hr_bmp = Ocr.call5(
+        slot(bmp_statics, SLOT_BITMAP_FROM_BUFFER),
+        bmp_statics,
+        ibuf,
+        PIXEL_FORMAT_BGRA8,
+        preview.width,
+        preview.height,
+        slots + S_BITMAP * 8
+    )
+    if hr_bmp < 0 || load64(slots + S_BITMAP * 8) == 0 { return .None }
+
+    // RecognizeAsync (IOcrEngine slot 6) -> IAsyncOperation<OcrResult>.
+    store64(scratch, 0)
+    let hr_op = Ocr.call2(slot(engine, SLOT_RECOGNIZE), engine, load64(slots + S_BITMAP * 8), scratch)
+    let async_op = load64(scratch)
+    if hr_op < 0 || async_op == 0 {
+        release_com(async_op)
+        return .None
+    }
+    let result = await_object(async_op, OCR_TIMEOUT_MS, scratch)
+    if result == 0 { return .None }
+    store64(slots + S_RESULT * 8, result)
+
+    // OcrResult.Lines (slot 6) -> IVectorView<OcrLine>.
+    store64(slots + S_LINES * 8, 0)
+    if Ocr.call1(slot(result, SLOT_RESULT_LINES), result, slots + S_LINES * 8) < 0 { return .None }
+    let lines = load64(slots + S_LINES * 8)
+    if lines == 0 { return .Some("") }
+
+    store32(scratch + 80, 0)
+    if Ocr.call1(slot(lines, SLOT_VEC_SIZE), lines, scratch + 80) < 0 { return .None }
+    let count = load32(scratch + 80).to_u64()
+    let texts: Vec<str> = []
+    for i in 0..count {
+        store64(scratch + 88, 0)
+        if Ocr.call2(slot(lines, SLOT_VEC_GET_AT), lines, i, scratch + 88) < 0 {
+            continue
+        }
+        let line = load64(scratch + 88)
+        if line == 0 { continue }
+        store64(scratch + 96, 0)
+        let hr_t = Ocr.call1(slot(line, SLOT_LINE_TEXT), line, scratch + 96)
+        let hstr = load64(scratch + 96)
+        if hr_t >= 0 {
+            texts.push(take_hstring(hstr))
+        } else if hstr != 0 {
+            let _ = Ocr.delete_string(hstr)
+        }
+        release_com(line)
+    }
+    .Some(join_lines(texts.view_of()))
+}
+
+/// Recognize text in a shelf image item using the user's OCR profile language (or an installed fallback).
+/// Returns `.None` for non-picture items, undecodable DIBs, missing OCR languages, timeout or WinRT failure.
+/// Caller runs on an MTA worker thread (`needs { Ocr, std.Unsafe }`); UI updates belong on the caller's thread.
+pub fn recognize(item: tidebar.stash.Item) -> Option<str> needs { Ocr, std.Unsafe } {
+    if item.kind != tidebar.stash.ItemKind.Image || item.image.is_empty() {
+        return .None
+    }
+    recognize_dib(item.image.view_of())
+}

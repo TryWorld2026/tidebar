@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure QR encoder (ISO/IEC 18004): byte mode, error correction level L, versions 1..20.
+/// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+/// - smooth/crates/core/src/qr.rs (GPL-3.0-only): `code`, `squares`, `room`, `filled`, `woven`,
+///   GF(256) arithmetic with polynomial 0x11d (`times`, `divisor`, `remainder`), fixed frame and
+///   alignment marks (`Sheet::new`, `marks`, `format`), zig-zag placement with the 8 standard masks,
+///   and ISO mask penalty selection (`penalty`).
+/// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+namespace tidebar.qr
+
+/// A QR symbol row by row; `cells[y * size + x]` is true when the module is dark.
+/// The 4-module quiet zone around the symbol is not included.
+pub struct Matrix {
+    pub size: u64
+    pub cells: Vec<bool>
+}
+
+/// Dark module at column `x`, row `y`.
+pub fn Matrix.dark(m: Matrix, x: u64, y: u64) -> bool {
+    m.cells[y * m.size + x]
+}
+
+/// Error-correction codewords per block and block count for level L, versions 1..20.
+priv fn block_params(version: u64) -> (u64, u64) {
+    match version {
+        1 => (7, 1)
+        2 => (10, 1)
+        3 => (15, 1)
+        4 => (20, 1)
+        5 => (26, 1)
+        6 => (18, 2)
+        7 => (20, 2)
+        8 => (24, 2)
+        9 => (30, 2)
+        10 => (18, 4)
+        11 => (20, 4)
+        12 => (24, 4)
+        13 => (26, 4)
+        14 => (30, 4)
+        15 => (22, 6)
+        16 => (24, 6)
+        17 => (28, 6)
+        18 => (30, 6)
+        19 => (28, 7)
+        _ => (28, 8)
+    }
+}
+
+/// Modules available for data once every fixed pattern is drawn (Smooth `squares`).
+priv fn squares(version: u64) -> u64 {
+    let n = version * 4 + 17
+    let marks = if version == 1 { 0u64 } else { version / 7 + 2 }
+    let small = if marks == 0 { 0u64 } else { (marks * marks - 3) * 25 - (marks - 2) * 2 * 5 }
+    let ver_bits = if version >= 7 { 36u64 } else { 0u64 }
+    n * n - 3 * 64 - 2 * (n - 16) - 31 - small - ver_bits
+}
+
+/// Data codewords available in a version (Smooth `room`).
+priv fn room(version: u64) -> u64 {
+    let (ec, blocks) = block_params(version)
+    squares(version) / 8 - ec * blocks
+}
+
+priv fn put_bits(mut bits: Vec<bool>, value: u64, count: u64) {
+    for j in 0..count {
+        bits.push((value >> (count - 1 - j)) & 1 == 1)
+    }
+}
+
+/// Byte-mode header, payload, 4-bit terminator rounded to bytes, and 0xEC/0x11 pad bytes.
+priv fn filled(text: [u8], version: u64) -> Vec<u64> {
+    let bits: Vec<bool> = Vec.with_capacity(room(version) * 8)
+    put_bits(mut bits, 4, 4)
+    put_bits(mut bits, text.len(), if version < 10 { 8u64 } else { 16u64 })
+    for b in text {
+        put_bits(mut bits, b.to_u64(), 8)
+    }
+    let capacity = room(version) * 8
+    let target = std.num.min(bits.len() + 4, capacity)
+    if bits.len() < target {
+        bits.reserve(target - bits.len())
+        for _ in bits.len()..target {
+            bits.push(false)
+        }
+    }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 8 <= bits.len() {
+        let word: u64 = 0
+        for j in 0..8 {
+            word = (word << 1) | (if bits[at + j] { 1u64 } else { 0u64 })
+        }
+        out.push(word)
+        at += 8
+    }
+    let pad: u64 = 0
+    while out.len() < room(version) {
+        out.push(if pad % 2 == 0 { 0xecu64 } else { 0x11u64 })
+        pad += 1
+    }
+    out
+}
+
+/// GF(256) multiply with primitive polynomial x^8+x^4+x^3+x^2+1 (0x11d).
+priv fn times(a: u64, b: u64) -> u64 {
+    let z: u64 = 0
+    for i in 0..8 {
+        let bit = (b >> (7 - i)) & 1
+        z = ((z << 1) & 255) ^ ((z >> 7) * 0x1d) ^ (bit * a)
+    }
+    z
+}
+
+priv fn divisor(degree: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(degree, 0)
+    if degree == 0 { return out }
+    out[degree - 1] = 1
+    let root: u64 = 1
+    for _ in 0..degree {
+        for i in 0..degree {
+            let next = if i + 1 < degree { out[i + 1] } else { 0u64 }
+            out[i] = times(out[i], root) ^ next
+        }
+        root = times(root, 2)
+    }
+    out
+}
+
+priv fn remainder(data: [u64], div: [u64]) -> Vec<u64> {
+    let n = div.len()
+    let out: Vec<u64> = Vec.filled(n, 0)
+    if n == 0 { return out }
+    for b in data {
+        let k = b ^ out[0]
+        for i in 0..n {
+            let next = if i + 1 < n { out[i + 1] } else { 0u64 }
+            out[i] = next ^ times(div[i], k)
+        }
+    }
+    out
+}
+
+/// Split data into short/long blocks, compute Reed-Solomon checks and interleave them.
+priv fn woven(data: [u64], version: u64) -> Vec<u64> {
+    let (ec, nb) = block_params(version)
+    let short = data.len() / nb
+    let long = data.len() % nb
+    let div = divisor(ec)
+    let blocks: Vec<Vec<u64>> = []
+    let checks: Vec<Vec<u64>> = []
+    let offset: u64 = 0
+    for i in 0..nb {
+        let len = short + (if i >= nb - long { 1u64 } else { 0u64 })
+        let blk: Vec<u64> = []
+        for j in 0..len {
+            blk.push(data[offset + j])
+        }
+        offset += len
+        checks.push(remainder(blk.view_of(), div.view_of()))
+        blocks.push(blk)
+    }
+    let out: Vec<u64> = []
+    for col in 0..=short {
+        for b in 0..nb {
+            if col < blocks[b].len() {
+                out.push(blocks[b][col])
+            }
+        }
+    }
+    for r in 0..ec {
+        for b in 0..nb {
+            out.push(checks[b][r])
+        }
+    }
+    out
+}
+
+/// Center coordinates of alignment patterns across and down (Smooth `marks`).
+priv fn marks(version: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if version == 1 { return out }
+    let n = version / 7 + 2
+    let last = version * 4 + 10
+    let step = (version * 8 + n * 3 + 5) / (n * 4 - 4) * 2
+    out.push(6)
+    let j: u64 = 0
+    while j < n - 1 {
+        let i = n - 2 - j
+        out.push(last - i * step)
+        j += 1
+    }
+    out
+}
+
+priv fn masked(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (x / 3 + y / 2) % 2 == 0
+        5 => x * y % 2 + x * y % 3 == 0
+        6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+}
+
+priv struct Sheet {
+    n: u64
+    dark: Vec<bool>
+    fixed: Vec<bool>
+}
+
+priv fn sheet_set(mut s: Sheet, x: u64, y: u64, dark: bool) {
+    s.dark[y * s.n + x] = dark
+    s.fixed[y * s.n + x] = true
+}
+
+/// Error-correction level L format bits plus the selected mask, written twice (Smooth `format`).
+priv fn sheet_format(mut s: Sheet, mask: u64) {
+    let data = (1u64 << 3) | mask
+    let r: u64 = data
+    for _ in 0..10 {
+        r = (r << 1) ^ ((r >> 9) * 0x537)
+    }
+    let bits = ((data << 10) | r) ^ 0x5412
+    let n = s.n
+    for i in 0..15u64 {
+        let on = (bits >> i) & 1 == 1
+        if i <= 5 {
+            sheet_set(mut s, 8, i, on)
+        } else if i == 6 {
+            sheet_set(mut s, 8, 7, on)
+        } else if i == 7 {
+            sheet_set(mut s, 8, 8, on)
+        } else if i == 8 {
+            sheet_set(mut s, 7, 8, on)
+        } else {
+            sheet_set(mut s, 14 - i, 8, on)
+        }
+        if i < 8 {
+            sheet_set(mut s, n - 1 - i, 8, on)
+        } else {
+            sheet_set(mut s, 8, n - 15 + i, on)
+        }
+    }
+    sheet_set(mut s, 8, n - 8, true)
+}
+
+priv fn sheet_new(version: u64) -> Sheet {
+    let n = version * 4 + 17
+    let s = Sheet { n: n, dark: Vec.filled(n * n, false), fixed: Vec.filled(n * n, false) }
+    for i in 0..n {
+        sheet_set(mut s, 6, i, i % 2 == 0)
+        sheet_set(mut s, i, 6, i % 2 == 0)
+    }
+    let corners: [(i64, i64)] = [(3, 3), (n.to_i64() - 4, 3), (3, n.to_i64() - 4)]
+    for (cx, cy) in corners {
+        for uy in 0..9u64 {
+            let dy = uy.to_i64() - 4
+            for ux in 0..9u64 {
+                let dx = ux.to_i64() - 4
+                let x = cx + dx
+                let y = cy + dy
+                let ax = if dx < 0 { -dx } else { dx }
+                let ay = if dy < 0 { -dy } else { dy }
+                let far = if ax > ay { ax } else { ay }
+                if x >= 0 && y >= 0 && x < n.to_i64() && y < n.to_i64() {
+                    sheet_set(mut s, x.to_u64(), y.to_u64(), far != 2 && far != 4)
+                }
+            }
+        }
+    }
+    let at = marks(version)
+    let count = at.len()
+    if count > 0 {
+        let last = count - 1
+        for i in 0..count {
+            for k in 0..count {
+                if !((i == 0 && k == 0) || (i == 0 && k == last) || (i == last && k == 0)) {
+                    let cx = at[i]
+                    let cy = at[k]
+                    for dy in 0..5u64 {
+                        for dx in 0..5u64 {
+                            let ax = if dx > 2 { dx - 2 } else { 2 - dx }
+                            let ay = if dy > 2 { dy - 2 } else { 2 - dy }
+                            let far = if ax > ay { ax } else { ay }
+                            sheet_set(mut s, cx + dx - 2, cy + dy - 2, far != 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sheet_format(mut s, 0)
+    if version >= 7 {
+        let r: u64 = version
+        for _ in 0..12 {
+            r = (r << 1) ^ ((r >> 11) * 0x1f25)
+        }
+        let bits = (version << 12) | r
+        for i in 0..18u64 {
+            let a = n - 11 + i % 3
+            let b = i / 3
+            sheet_set(mut s, a, b, (bits >> i) & 1 == 1)
+            sheet_set(mut s, b, a, (bits >> i) & 1 == 1)
+        }
+    }
+    s
+}
+
+/// Place codeword bits in upward/downward column pairs from the right and apply `mask`.
+priv fn sheet_write(mut s: Sheet, words: [u64], mask: u64) {
+    let n = s.n
+    let total = words.len() * 8
+    let pos: u64 = 0
+    for k in 0..(n / 2) {
+        let raw_right = n - 1 - 2 * k
+        let right = if raw_right <= 6 { raw_right - 1 } else { raw_right }
+        for i in 0..n {
+            let y = if k % 2 == 0 { n - 1 - i } else { i }
+            for col in 0..2u64 {
+                let x = right - col
+                if !s.fixed[y * n + x] {
+                    let bit = if pos < total { (words[pos / 8] >> (7 - pos % 8)) & 1 == 1 } else { false }
+                    pos += 1
+                    s.dark[y * n + x] = bit != masked(mask, x, y)
+                }
+            }
+        }
+    }
+}
+
+priv fn line_at(s: Sheet, line: u64, i: u64) -> bool {
+    if line < s.n { s.dark[line * s.n + i] } else { s.dark[i * s.n + (line - s.n)] }
+}
+
+priv fn corner_at(s: Sheet, line: u64, start: u64, pattern: u64) -> bool {
+    for k in 0..11u64 {
+        let expected = (pattern >> k) & 1 == 1
+        if line_at(s, line, start + k) != expected { return false }
+    }
+    true
+}
+
+/// ISO mask evaluation: runs, finder-like 1:1:3:1:1 patterns with light borders, 2x2 blocks and dark balance.
+priv fn sheet_penalty(s: Sheet) -> u64 {
+    let n = s.n
+    let sum: u64 = 0
+    // Forward 10111010000 -> bits {0,2,3,4,6}; reversed 00001011101 -> bits {4,6,7,8,10}.
+    let fwd_mask: u64 = (1u64 << 0) | (1u64 << 2) | (1u64 << 3) | (1u64 << 4) | (1u64 << 6)
+    let rev_mask: u64 = (1u64 << 4) | (1u64 << 6) | (1u64 << 7) | (1u64 << 8) | (1u64 << 10)
+    for line in 0..(2 * n) {
+        let run: u64 = 1
+        for i in 1..n {
+            if line_at(s, line, i) == line_at(s, line, i - 1) {
+                run += 1
+            } else {
+                if run >= 5 { sum += run - 2 }
+                run = 1
+            }
+        }
+        if run >= 5 { sum += run - 2 }
+        for start in 0..=(n - 11) {
+            if corner_at(s, line, start, fwd_mask) || corner_at(s, line, start, rev_mask) {
+                sum += 40
+            }
+        }
+    }
+    for y in 0..(n - 1) {
+        for x in 0..(n - 1) {
+            let d = s.dark[(y + 1) * n + (x + 1)]
+            if s.dark[y * n + x] == d && s.dark[y * n + (x + 1)] == d && s.dark[(y + 1) * n + x] == d {
+                sum += 3
+            }
+        }
+    }
+    let dark: u64 = 0
+    for c in s.dark {
+        if c { dark += 1 }
+    }
+    let scaled = dark * 20
+    let mid = n * n * 10
+    let diff = if scaled > mid { scaled - mid } else { mid - scaled }
+    sum + (diff / (n * n)) * 10
+}
+
+/// Encode `text` (UTF-8 bytes) into a QR symbol of level L, versions 1..20, choosing the lowest-penalty mask.
+/// Returns `.None` when the payload exceeds version 20 capacity (858 bytes).
+pub fn encode(text: str) -> Option<Matrix> {
+    let bytes = std.bytes.of_str(text)
+    let var_version: u64 = 0
+    for v in 1..=20u64 {
+        let overhead = if v < 10 { 2u64 } else { 3u64 }
+        if bytes.len() + overhead <= room(v) {
+            var_version = v
+            break
+        }
+    }
+    if var_version == 0 { return .None }
+    let version = var_version
+    let data = filled(bytes.view_of(), version)
+    let words = woven(data.view_of(), version)
+    let best: Vec<bool> = []
+    let best_score: u64 = 0
+    for mask in 0..8u64 {
+        let s = sheet_new(version)
+        sheet_write(mut s, words.view_of(), mask)
+        sheet_format(mut s, mask)
+        let score = sheet_penalty(s)
+        if mask == 0 || score < best_score {
+            best_score = score
+            best = s.dark.clone()
+        }
+    }
+    .Some(Matrix { size: version * 4 + 17, cells: best })
+}

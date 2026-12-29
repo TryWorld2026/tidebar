@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.qr
+
+priv fn take_bits(bits: [bool], from: u64, count: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..count {
+        v = (v << 1) | (if bits[from + i] { 1u64 } else { 0u64 })
+    }
+    v
+}
+
+/// Read a QR symbol back from its modules alone: unmask, de-interleave blocks, verify RS syndromes
+/// and decode the byte-mode segment (ported from upstream `qr.rs` test reader).
+priv fn read_back(m: Matrix) -> str {
+    let n = m.size
+    let version = (n - 17) / 4
+    let format: u64 = 0
+    for i in 0..15u64 {
+        let (x, y) = if i < 8 { (n - 1 - i, 8u64) } else { (8u64, n - 15 + i) }
+        if m.dark(x, y) { format |= 1u64 << i }
+    }
+    format ^= 0x5412
+    assert format >> 13 == 1
+    let mask = (format >> 10) & 7
+    let frame = sheet_new(version)
+    let bits: Vec<bool> = []
+    for k in 0..(n / 2) {
+        let raw_right = n - 1 - 2 * k
+        let right = if raw_right <= 6 { raw_right - 1 } else { raw_right }
+        for i in 0..n {
+            let y = if k % 2 == 0 { n - 1 - i } else { i }
+            for col in 0..2u64 {
+                let x = right - col
+                if !frame.fixed[y * n + x] {
+                    bits.push(m.dark(x, y) != masked(mask, x, y))
+                }
+            }
+        }
+    }
+    let words: Vec<u64> = []
+    let at: u64 = 0
+    while at + 8 <= bits.len() {
+        let w: u64 = 0
+        for j in 0..8 {
+            w = (w << 1) | (if bits[at + j] { 1u64 } else { 0u64 })
+        }
+        words.push(w)
+        at += 8
+    }
+    let (ec, blocks) = block_params(version)
+    let capacity = room(version)
+    assert words.len() == capacity + ec * blocks
+    let short = capacity / blocks
+    let long = capacity % blocks
+    let data: Vec<u64> = []
+    for b in 0..blocks {
+        let own = short + (if b >= blocks - long { 1u64 } else { 0u64 })
+        let block: Vec<u64> = []
+        for i in 0..own {
+            let idx = if i < short { i * blocks + b } else { short * blocks + b - (blocks - long) }
+            block.push(words[idx])
+        }
+        for w in block.view_of() { data.push(w) }
+        for i in 0..ec {
+            block.push(words[capacity + i * blocks + b])
+        }
+        let root: u64 = 1
+        for _ in 0..ec {
+            let acc: u64 = 0
+            for w in block.view_of() { acc = times(acc, root) ^ w }
+            assert acc == 0
+            root = times(root, 2)
+        }
+    }
+    let dbits: Vec<bool> = []
+    for w in data.view_of() {
+        for j in 0..8u64 {
+            dbits.push((w >> (7 - j)) & 1 == 1)
+        }
+    }
+    assert take_bits(dbits.view_of(), 0, 4) == 4
+    let wide = if version < 10 { 8u64 } else { 16u64 }
+    let count = take_bits(dbits.view_of(), 4, wide)
+    let out: Vec<u8> = []
+    for i in 0..count {
+        out.push(take_bits(dbits.view_of(), 4 + wide + i * 8, 8).to_u8())
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(ch) }
+    out
+}
+
+priv fn assert_marks(version: u64, want: [u64]) {
+    let got = marks(version)
+    assert got.len() == want.len()
+    for i in 0..got.len() { assert got[i] == want[i] }
+}
+
+test "qr: every version 1..20 round-trips with valid Reed-Solomon checks and capacity limits hold" {
+    assert room(1) == 19 && room(10) == 274 && room(20) == 861
+    let pattern: Vec<u32> = []
+    for c in "https://a.example/ż?q=1&x=".chars() { let u: u32 = c; pattern.push(u) }
+    for v in 1..=20u64 {
+        let most = room(v) - (if v < 10 { 2u64 } else { 3u64 })
+        let candidate = ""
+        let nbytes: u64 = 0
+        for i in 0..10000u64 {
+            let cp = pattern[i % pattern.len()]
+            let w = if cp < 128 { 1u64 } else { 2u64 }
+            if nbytes + w > most { break }
+            std.text.push_scalar(mut candidate, cp)
+            nbytes += w
+        }
+        while nbytes < most {
+            candidate.push("a")
+            nbytes += 1
+        }
+        let .Some(c) = encode(candidate) else { assert false; return }
+        assert c.size <= v * 4 + 17 && c.size + 4 >= v * 4 + 17
+        assert read_back(c) == candidate
+    }
+    let max20 = repeat_char("x", 858)
+    let .Some(big) = encode(max20) else { assert false; return }
+    assert big.size == 20 * 4 + 17
+    assert read_back(big) == max20
+    assert encode(repeat_char("x", 859)).is_none()
+}
+
+test "qr: empty and multibyte payloads use byte mode and version 10 16-bit length" {
+    let .Some(empty) = encode("") else { assert false; return }
+    assert empty.size == 21
+    assert read_back(empty) == ""
+    let unicode = "汉字 🦀 tidebar"
+    let .Some(m) = encode(unicode) else { assert false; return }
+    assert read_back(m) == unicode
+    let payload = repeat_char("é", 120)
+    let .Some(v10) = encode(payload) else { assert false; return }
+    assert v10.size == 57
+    assert read_back(v10) == payload
+}
+
+test "qr: standard fixed frame, alignment centers, version and format information" {
+    let .Some(c) = encode("https://a.example") else { assert false; return }
+    assert c.size == 21
+    let expected = ["#######.", "#.....#.", "#.###.#.", "#.###.#.", "#######.", "........"]
+    let rows = [0u64, 1u64, 2u64, 3u64, 6u64, 7u64]
+    for r in 0..expected.len() {
+        let y = rows[r]
+        let line = ""
+        for x in 0..8u64 {
+            line.push(if c.dark(x, y) { "#" } else { "." })
+        }
+        assert line == expected[r]
+    }
+    assert_marks(1, [])
+    assert_marks(2, [6, 18])
+    assert_marks(7, [6, 22, 38])
+    assert_marks(14, [6, 26, 46, 66])
+    assert_marks(20, [6, 34, 62, 90])
+
+    let s = sheet_new(7)
+    let vbits: u64 = 0
+    for i in 0..18u64 {
+        if s.dark[(i / 3) * s.n + (s.n - 11 + i % 3)] { vbits |= 1u64 << i }
+    }
+    assert vbits == 0x7c94
+    let fbits: u64 = 0
+    for i in 0..8u64 {
+        if s.dark[8 * s.n + (s.n - 1 - i)] { fbits |= 1u64 << i }
+    }
+    assert fbits == 0xc4
+}
+
+test "qr: all eight standard mask formulas match ISO tiles" {
+    let expected = [
+        "#.#.#. .#.#.# #.#.#. .#.#.# #.#.#. .#.#.#",
+        "###### ...... ###### ...... ###### ......",
+        "#..#.. #..#.. #..#.. #..#.. #..#.. #..#..",
+        "#..#.. ..#..# .#..#. #..#.. ..#..# .#..#.",
+        "###... ###... ...### ...### ###... ###...",
+        "###### #..... #..#.. #.#.#. #..#.. #.....",
+        "###### ###... ##.##. #.#.#. #.##.# #...##",
+        "#.#.#. ...### #...## .#.#.# ###... .###.."
+    ]
+    for m in 0..8u64 {
+        let tile = ""
+        for y in 0..6u64 {
+            if y > 0 { tile.push(" ") }
+            for x in 0..6u64 {
+                tile.push(if masked(m, x, y) { "#" } else { "." })
+            }
+        }
+        assert tile == expected[m]
+    }
+}
