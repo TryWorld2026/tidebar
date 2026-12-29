@@ -4,7 +4,9 @@
 namespace tidebar.main
 
 priv enum Command {
-    Inspect(Panel)
+    Inspect(Panel, u64)
+    Keyboard(u64, u64)
+    Desktop(Act)
     Device(str)
     Session(str, i32)
     Silence(str, bool)
@@ -21,14 +23,20 @@ priv enum Report {
     Power(Vec<tidebar.energy.Plan>, i32, bool)
     Radios(tidebar.radios.Network, bool)
     Tray(Vec<tidebar.tray.Icon>)
+    Desks(Vec<tidebar.desks.Desk>)
+    Layouts(Vec<tidebar.desks.Layout>, u64)
     Finished(bool)
 }
 
-priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, std.Unsafe } {
+priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, tidebar.desks.Workspaces, std.Unsafe } {
     let page = Panel.Audio
     let ok = true
     match cmd {
-        .Inspect(panel) => page = panel
+        .Inspect(.Desks, _) => return .Desks(tidebar.desks.list())
+        .Inspect(.Layouts, target) => return .Layouts(tidebar.desks.layouts(target), target)
+        .Inspect(panel, _) => page = panel
+        .Keyboard(target, id) => return .Finished(tidebar.desks.change(target, id))
+        .Desktop(act) => return .Finished(desktop_action(act))
         .Device(id) => ok = tidebar.mixer.choose(id)
         .Session(exe, volume) => ok = tidebar.mixer.volume(exe, volume)
         .Silence(exe, mute) => ok = tidebar.mixer.mute(exe, mute)
@@ -56,13 +64,15 @@ priv fn control_result(mut st: State, report: Report) {
         .Power(plans, mode, success) => { st.plans = plans.clone(); st.mode = mode; ok = success }
         .Radios(network, success) => { st.radios = network.clone(); ok = success }
         .Tray(items) => { st.tray = items.clone() }
+        .Desks(items) => { st.desktops = items.clone() }
+        .Layouts(items, target) => { if target == st.typing_target { st.layouts = items.clone() } }
         .Finished(success) => { ok = success; if success && st.panel == .Tray { navigate(mut st, .Closed) } }
     }
     if !ok && control_page(st.panel) { st.error = "Windows 未能完成此操作" }
 }
 
 priv fn control_page(panel: Panel) -> bool {
-    panel == .Audio || panel == .Power || panel == .Tray || panel == .Network || panel == .Bluetooth
+    panel == .Desks || panel == .Layouts || panel == .Audio || panel == .Power || panel == .Tray || panel == .Network || panel == .Bluetooth
 }
 
 priv fn send_control(mut st: State, actions: std.sync.Channel<ActionJob>, cmd: Command) {
@@ -85,7 +95,17 @@ priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
         .Plan(i) if i < st.plans.len() => Command.Plan(st.plans[i].clone())
         .PowerMode(mode) => Command.Mode(mode)
         .TrayItem(i) if i < st.tray.len() => Command.Tray(st.tray[i].clone(), secondary)
-        .RefreshControl => Command.Inspect(st.panel)
+        .RefreshControl => Command.Inspect(st.panel, st.typing_target)
+        .Keyboard(id) => {
+            if st.typing_target == 0 { st.error = "请先激活一个输入窗口"; return }
+            st.activate_after_close = st.typing_target
+            navigate(mut st, .Closed)
+            Command.Keyboard(st.typing_target, id)
+        }
+        .DesktopAt(_) | .NewDesk | .CloseDesk | .TaskView => {
+            navigate(mut st, .Closed)
+            Command.Desktop(action)
+        }
         _ => return
     }
     st.error = ""
@@ -97,6 +117,8 @@ priv fn control_count(st: State) -> u64 {
         .Bluetooth => 1 + st.radios.paired.len()
         .Network => 3 + st.radios.vpns.len()
         .Players => 1 + st.players.len()
+        .Desks => st.desktops.len() + if st.desktops.len() > 1 { 3 } else { 2 }
+        .Layouts => st.layouts.len()
         .Tray => st.tray.len()
         .Power => st.plans.len() + if st.mode >= 0 { 1 } else { 0 }
         .Audio => st.sound.devices.len() + st.sound.sessions.len() + if st.sound.quiet.is_some() { 1 } else { 0 }
@@ -186,6 +208,8 @@ priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         .Audio => ("声音与混音器", 2i32)
         .Bluetooth => ("蓝牙和设备", 1i32)
         .Players => ("媒体播放器", 2i32)
+        .Desks => ("虚拟桌面", 17i32)
+        .Layouts => ("键盘布局", 18i32)
         .Network => ("网络和 Internet", 0i32)
         _ => ("系统托盘", 11i32)
     }
@@ -211,6 +235,11 @@ priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         if st.panel == .Audio { audio_row(mut ui, st, y, i) }
         else if st.panel == .Power { power_row(mut ui, st, y, i) }
         else if st.panel == .Network || st.panel == .Bluetooth { radio_row(mut ui, st, y, i) }
+        else if st.panel == .Desks { desktop_row(mut ui, st, y, i) }
+        else if st.panel == .Layouts {
+            let layout = st.layouts[i]
+            option_row(mut ui, y, "", layout.name, layout.code, .Keyboard(layout.id), layout.active)
+        }
         else if st.panel == .Players {
             if i == 0 { option_row(mut ui, y, "", "跟随系统", "", .Player(st.players.len()), st.player.is_empty()) }
             else {
