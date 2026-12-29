@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.access
+
+priv fn t_vslot(iface: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(iface) + slot * 8)
+}
+
+priv fn t_call0(f: u64, this: u64) -> i32 needs { Access, std.Unsafe } {
+    Access.vt_call0(f, this)
+}
+
+priv fn t_call1(f: u64, this: u64, a: u64) -> i32 needs { Access, std.Unsafe } {
+    Access.vt_call1(f, this, a)
+}
+
+priv fn t_call2(f: u64, this: u64, a: u64, b: u64) -> i32 needs { Access, std.Unsafe } {
+    Access.vt_call2(f, this, a, b)
+}
+
+priv fn t_call3(f: u64, this: u64, a: u64, b: u64, c: u64) -> i32 needs { Access, std.Unsafe } {
+    Access.vt_call3(f, this, a, b, c)
+}
+
+priv fn t_point(f: u64, this: u64, x: f64, y: f64, out: u64) -> i32 needs { Access, std.Unsafe } {
+    Access.vt_point(f, this, x, y, out)
+}
+
+priv fn t_addref(obj: u64) -> u32 needs { Access, std.Unsafe } {
+    Access.vt_addref(t_vslot(obj, 1), obj)
+}
+
+priv fn t_release(obj: u64) needs { Access, std.Unsafe } {
+    if obj == 0 { return }
+    let _ = Access.vt_addref(t_vslot(obj, 2), obj)
+}
+
+priv fn t_load16(p: u64) -> u16 needs { std.Unsafe } { load16(p) }
+priv fn t_load32(p: u64) -> u32 needs { std.Unsafe } { load32(p) }
+priv fn t_load_i32(p: u64) -> i32 needs { std.Unsafe } { load_i32(p) }
+priv fn t_load_f64(p: u64) -> f64 needs { std.Unsafe } { load_f64(p) }
+priv fn t_store32(p: u64, v: u32) needs { std.Unsafe } { store32(p, v) }
+priv fn t_store64(p: u64, v: u64) needs { std.Unsafe } { store64(p, v) }
+
+priv fn t_alloc_zero(n: u64) -> u64 needs { Access, std.Unsafe } {
+    let p = Access.alloc(n)
+    if p != 0 {
+        let q = (n + 7) / 8
+        for i in 0..q { store64(p + i * 8, 0) }
+    }
+    p
+}
+
+priv fn t_free(p: u64) needs { Access } {
+    Access.free(p)
+}
+
+priv fn t_free_bstr(b: u64) needs { Access } {
+    if b != 0 { Access.sys_free_str(b) }
+}
+
+priv fn t_bstr_matches(b: u64, expected: str) -> bool needs { Access, std.Unsafe } {
+    if b == 0 { return false }
+    let n = Access.sys_str_len(b).to_u64()
+    let cap = expected.len() + 8
+    let tmp = Access.alloc(cap * 2)
+    if tmp == 0 { return false }
+    defer Access.free(tmp)
+    let u = write_wide_str(tmp, expected, cap)
+    if n != u { return false }
+    for i in 0..u {
+        if load16(b + i * 2) != load16(tmp + i * 2) { return false }
+    }
+    true
+}
+
+// Get an owned IRawElementProviderSimple reference from an IRawElementProviderFragment.
+priv fn t_simple_of_frag(frag: u64) -> u64 needs { Access, std.Unsafe } {
+    if frag == 0 { return 0 }
+    let mem = t_alloc_zero(32)
+    if mem == 0 { return 0 }
+    defer t_free(mem)
+    put_guid(mem, 0xd6dd68d1u32, 0x86fdu32, 0x4332u32, 0x4cd2a2debe9a6686u64)
+    let hr = t_call2(t_vslot(frag, 0), frag, mem, mem + 16)
+    let out = load64(mem + 16)
+    if hr < 0 || out == 0 {
+        t_release(out)
+        return 0
+    }
+    out
+}
+
+priv fn t_name_of_frag(frag: u64) -> u64 needs { Access, std.Unsafe } {
+    let s = t_simple_of_frag(frag)
+    if s == 0 { return 0 }
+    defer t_release(s)
+    let mem = t_alloc_zero(32)
+    if mem == 0 { return 0 }
+    defer t_free(mem)
+    let hr = t_call2(t_vslot(s, 5), s, 30005u64, mem)
+    let b = load64(mem + 8) // VARIANT payload union starts at byte offset 8 on x64
+    if hr != 0 {
+        t_free_bstr(b)
+        return 0
+    }
+    b
+}
+
+priv fn t_create_selftest_window(cls_buf: u64, wc: u64) -> u64 needs { Access, std.Unsafe } {
+    write_ascii_wide(cls_buf, "Tidebar.Access.SelfTest")
+    store32(wc, 80)
+    store64(wc + 8, Access.cb_selftest_wndproc().raw())
+    let inst = Access.module_handle(0)
+    store64(wc + 24, inst)
+    store64(wc + 64, cls_buf)
+    let _ = Access.class_register(wc)
+    // WS_POPUP | WS_DISABLED, WS_EX_TOOLWINDOW; never WS_VISIBLE or ShowWindow.
+    Access.window_create(0x80u32, cls_buf, cls_buf, 0x88000000u32, 120, 240, 480, 120, 0, 0, inst, 0)
+}
+
+priv fn t_slot_of(hwnd: u64) -> u64 needs { Access, std.Unsafe } {
+    let key = t_alloc_zero(64)
+    if key == 0 { return 0 }
+    defer t_free(key)
+    write_ascii_wide(key, "Tidebar.Access.Slot")
+    Access.prop_get(hwnd, key)
+}
+
+test "access: pure flat-tree navigation and screen hit-testing bounds" {
+    // Root children: FirstChild / LastChild and empty tree.
+    assert root_nav_target(0, NAV_FIRST_CHILD) == NO_INDEX
+    assert root_nav_target(0, NAV_LAST_CHILD) == NO_INDEX
+    assert root_nav_target(3, NAV_FIRST_CHILD) == 0
+    assert root_nav_target(3, NAV_LAST_CHILD) == 2
+    assert root_nav_target(3, NAV_PARENT) == NO_INDEX
+    assert root_nav_target(3, NAV_NEXT) == NO_INDEX
+
+    // Item siblings: Next/Prev boundaries, leaves have no First/Last child.
+    assert item_nav_target(3, 0, NAV_NEXT) == 1
+    assert item_nav_target(3, 2, NAV_NEXT) == NO_INDEX
+    assert item_nav_target(3, 2, NAV_PREV) == 1
+    assert item_nav_target(3, 0, NAV_PREV) == NO_INDEX
+    assert item_nav_target(3, 1, NAV_FIRST_CHILD) == NO_INDEX
+    assert item_nav_target(3, 1, NAV_LAST_CHILD) == NO_INDEX
+    assert item_nav_target(0, 0, NAV_NEXT) == NO_INDEX
+    assert item_nav_target(2, 5, NAV_NEXT) == NO_INDEX
+
+    // Half-open rectangles, negative virtual-desktop coordinates and non-positive extents.
+    assert rect_contains(-1920, 10, 200, 30, -1920.0, 10.0)
+    assert rect_contains(-1920, 10, 200, 30, -1720.0 - 0.001, 39.999)
+    assert !rect_contains(-1920, 10, 200, 30, -1720.0, 20.0)
+    assert !rect_contains(-1920, 10, 200, 30, -1920.0, 40.0)
+    assert !rect_contains(-1920, 10, 200, 30, -1920.001, 20.0)
+    assert !rect_contains(0, 0, 0, 30, 0.0, 5.0)
+    assert !rect_contains(0, 0, 30, -2, 5.0, 5.0)
+    assert units_of("a中🌟", 16) == 4 // 1 + 1 + 2 UTF-16 code units
+    assert units_of("a中🌟", 3) == 2 // stops before splitting surrogate pair at cap
+    assert units_of("", 4) == 0
+}
+
+test "access: IID layout words, HRESULT values and VARIANT encodings" {
+    assert UIA_E_ELEMENTNOTAVAILABLE.to_i64() == 0x80040201 - 0x100000000
+    assert E_NOINTERFACE.to_i64() == 0x80004002 - 0x100000000
+    assert E_OUTOFMEMORY.to_i64() == 0x8007000e - 0x100000000
+    assert E_FAIL.to_i64() == 0x80004005 - 0x100000000
+
+    provide { std.Unsafe } { provide { Access } {
+        let mem = t_alloc_zero(64)
+        assert mem != 0
+        defer Access.free(mem)
+        // IID_IRawElementProviderSimple = d6dd68d1-86fd-4332-8666-9abedea2d24c
+        put_guid(mem, 0xd6dd68d1u32, 0x86fdu32, 0x4332u32, 0x4cd2a2debe9a6686u64)
+        assert iid_is(mem, IID_SIMPLE_LO, IID_SIMPLE_HI)
+        // IID_IRawElementProviderFragment = f7063da8-8359-439c-9297-bbc5299a7d87
+        put_guid(mem, 0xf7063da8u32, 0x8359u32, 0x439cu32, 0x877d9a29c5bb9792u64)
+        assert iid_is(mem, IID_FRAG_LO, IID_FRAG_HI)
+        // IID_IRawElementProviderFragmentRoot = 620ce2a5-ab8f-40a9-86cb-de3c75599b58
+        put_guid(mem, 0x620ce2a5u32, 0xab8fu32, 0x40a9u32, 0x589b59753cdecb86u64)
+        assert iid_is(mem, IID_FROOT_LO, IID_FROOT_HI)
+        // IID_IUnknown = 00000000-0000-0000-c000-000000000046
+        put_guid(mem, 0u32, 0u32, 0u32, 0x46000000000000c0u64)
+        assert iid_is(mem, IID_UNK_LO, IID_UNK_HI)
+
+        variant_i4(mem + 32, 50033)
+        assert load32(mem + 32) == 3u32 && load_i32(mem + 40) == 50033
+        variant_bool(mem + 32, true)
+        assert load32(mem + 32) == 11u32 && load16(mem + 40) == 0xffffu16
+        variant_bool(mem + 32, false)
+        assert load32(mem + 32) == 11u32 && load16(mem + 40) == 0u16
+        assert variant_bstr(mem + 32, 0) == E_OUTOFMEMORY
+        assert load32(mem + 32) == 0u32 && load64(mem + 40) == 0u64
+    } }
+}
+
+test "access: native COM provider enumerates names, screen rects, runtime ids and focus" {
+    provide { std.Unsafe } { provide { Access } {
+        let cls_buf = t_alloc_zero(128)
+        let wc = t_alloc_zero(80)
+        let mem = t_alloc_zero(512)
+        assert cls_buf != 0 && wc != 0 && mem != 0
+        defer t_free(cls_buf)
+        defer t_free(wc)
+        defer t_free(mem)
+        let hwnd = t_create_selftest_window(cls_buf, wc)
+        assert hwnd != 0
+        defer {
+            forget(hwnd)
+            let _ = Access.window_destroy(hwnd)
+        }
+
+        // Nothing published yet: WM_GETOBJECT falls through.
+        assert answer(hwnd, 0u64, -25) is .None
+
+        let items: Vec<Item> = [
+            Item { name: "搜索设备", x: -1500, y: 40, w: 200, h: 32 },
+            Item { name: "亮度 80%", x: 130, y: 200, w: 240, h: 36, focused: true },
+            Item { name: "Third button", x: 130, y: 250, w: 240, h: 36 },
+        ]
+        publish(hwnd, items)
+
+        // Non-root WM_GETOBJECT object id is ignored.
+        assert answer(hwnd, 0u64, 0) is .None
+        // Real Win32 WM_GETOBJECT dispatch to our window proc -> UiaReturnRawElementProvider.
+        assert Access.message_send(hwnd, 0x3du32, 0u64, -25) != 0
+        match answer(hwnd, 0u64, -25) {
+            .Some(lr) => { assert lr != 0 }
+            .None => { assert false }
+        }
+
+        // Direct vtable ABI checks on a fresh Root with refs=1.
+        let slot_ptr = t_slot_of(hwnd)
+        assert slot_ptr != 0
+        let rb = new_root_base(hwnd, slot_ptr)
+        assert rb != 0
+        defer { let _ = root_release_base(rb) }
+        let rs = rb + R_IF_SIMPLE
+        let rf = rb + R_IF_FRAG
+        let rfr = rb + R_IF_FROOT
+
+        // Unknown IID -> E_NOINTERFACE and NULL out.
+        put_guid(mem, 0x12345678u32, 0x1111u32, 0x2222u32, 0x0102030405060708u64)
+        t_store64(mem + 16, 123u64)
+        assert t_call2(t_vslot(rs, 0), rs, mem, mem + 16) == E_NOINTERFACE
+        assert load64(mem + 16) == 0
+
+        // QI Simple -> FragmentRoot, and AddRef balance.
+        put_guid(mem, 0x620ce2a5u32, 0xab8fu32, 0x40a9u32, 0x589b59753cdecb86u64)
+        assert t_call2(t_vslot(rs, 0), rs, mem, mem + 16) == S_OK
+        let rfr_qi = load64(mem + 16)
+        assert rfr_qi == rfr
+        assert t_addref(rfr_qi) >= 3u32
+        t_release(rfr_qi)
+        t_release(rfr_qi)
+
+        // ProviderOptions: ServerSideProvider | UseComThreading.
+        assert t_call1(t_vslot(rs, 3), rs, mem) == S_OK
+        assert t_load32(mem) == 0x22u32
+        // No pattern providers in the bounded read-only tree.
+        t_store64(mem + 16, 99u64)
+        assert t_call2(t_vslot(rs, 4), rs, 10000u64, mem + 16) == S_OK
+        assert load64(mem + 16) == 0u64
+
+        // Root Name / ControlType properties on Simple interface.
+        assert t_call2(t_vslot(rs, 5), rs, 30005u64, mem + 32) == S_OK
+        assert t_load32(mem + 32) == 8u32
+        let rbstr = load64(mem + 40)
+        assert t_bstr_matches(rbstr, "Tidebar")
+        t_free_bstr(rbstr)
+        assert t_call2(t_vslot(rs, 5), rs, 30003u64, mem + 32) == S_OK
+        assert t_load32(mem + 32) == 3u32 && t_load_i32(mem + 40) == 50033
+
+        // Root HostRawElementProvider -> real UIA host provider for hwnd, released cleanly.
+        t_store64(mem + 16, 0u64)
+        assert t_call1(t_vslot(rs, 6), rs, mem + 16) == S_OK
+        let host_p = load64(mem + 16)
+        assert host_p != 0
+        t_release(host_p)
+
+        // Root BoundingRectangle through Fragment interface matches window rect.
+        assert t_call1(t_vslot(rf, 5), rf, mem + 64) == S_OK
+        assert t_load_f64(mem + 64 + 16) == 480.0
+        assert t_load_f64(mem + 64 + 24) == 120.0
+
+        // Root Navigate FirstChild -> item0 Fragment.
+        assert t_call2(t_vslot(rf, 3), rf, 3u64, mem + 16) == S_OK
+        let item0_frag = load64(mem + 16)
+        assert item0_frag != 0
+
+        // Item0 Name via QI Simple and bounding rect via Fragment interface (negative screen x).
+        let n0 = t_name_of_frag(item0_frag)
+        assert t_bstr_matches(n0, "搜索设备")
+        assert t_load16(n0) == 0x641cu16 // 搜
+        t_free_bstr(n0)
+        assert t_call1(t_vslot(item0_frag, 5), item0_frag, mem + 64) == S_OK
+        assert t_load_f64(mem + 64) == -1500.0
+        assert t_load_f64(mem + 64 + 8) == 40.0
+        assert t_load_f64(mem + 64 + 16) == 200.0
+        assert t_load_f64(mem + 64 + 24) == 32.0
+
+        // Navigate NextSibling -> item1 (focused item).
+        assert t_call2(t_vslot(item0_frag, 3), item0_frag, 1u64, mem + 16) == S_OK
+        let item1_frag = load64(mem + 16)
+        assert item1_frag != 0
+        let n1 = t_name_of_frag(item1_frag)
+        assert t_bstr_matches(n1, "亮度 80%")
+        t_free_bstr(n1)
+
+        // Item1 HasKeyboardFocus=true on Simple; Parent -> root Fragment.
+        let item1_simple = t_simple_of_frag(item1_frag)
+        assert item1_simple != 0
+        assert t_call2(t_vslot(item1_simple, 5), item1_simple, 30008u64, mem + 32) == S_OK
+        assert t_load32(mem + 32) == 11u32 && t_load16(mem + 40) == 0xffffu16
+        assert t_call2(t_vslot(item1_simple, 5), item1_simple, 30011u64, mem + 32) == S_OK
+        assert t_load32(mem + 32) == 8u32
+        assert t_bstr_matches(load64(mem + 40), "2")
+        t_free_bstr(load64(mem + 40))
+        t_release(item1_simple)
+
+        assert t_call2(t_vslot(item1_frag, 3), item1_frag, 0u64, mem + 16) == S_OK
+        let parent_frag = load64(mem + 16)
+        assert parent_frag != 0 && parent_frag != item1_frag
+        // Parent is a Root IRawElementProviderFragment: FirstChild leads back to item0's name.
+        assert t_call2(t_vslot(parent_frag, 3), parent_frag, 3u64, mem + 16) == S_OK
+        let first_child = load64(mem + 16)
+        assert first_child != 0
+        let nfc = t_name_of_frag(first_child)
+        assert t_bstr_matches(nfc, "搜索设备")
+        t_free_bstr(nfc)
+        t_release(first_child)
+        t_release(parent_frag)
+
+        // item1 RuntimeId: SAFEARRAY of [UiaAppendRuntimeId(3), index+1(2)].
+        assert t_call1(t_vslot(item1_frag, 4), item1_frag, mem + 16) == S_OK
+        let sa = load64(mem + 16)
+        assert sa != 0
+        t_store32(mem, 0)
+        t_store32(mem + 32, 0)
+        assert Access.sa_get_element(sa, mem, mem + 32) == S_OK
+        assert t_load_i32(mem + 32) == 3
+        t_store32(mem, 1)
+        assert Access.sa_get_element(sa, mem, mem + 32) == S_OK
+        assert t_load_i32(mem + 32) == 2
+        assert Access.sa_destroy(sa) == S_OK
+
+        // ElementProviderFromPoint on FragmentRoot hits item2 at (140, 255) and misses outside.
+        assert t_point(t_vslot(rfr, 3), rfr, 140.0, 255.0, mem + 16) == S_OK
+        let item2_frag = load64(mem + 16)
+        assert item2_frag != 0
+        let n2 = t_name_of_frag(item2_frag)
+        assert t_bstr_matches(n2, "Third button")
+        t_free_bstr(n2)
+        assert t_point(t_vslot(rfr, 3), rfr, -50.0, -50.0, mem + 16) == S_OK
+        assert load64(mem + 16) == 0u64
+
+        // GetFocus on FragmentRoot returns item1.
+        assert t_call1(t_vslot(rfr, 4), rfr, mem + 16) == S_OK
+        let focus_frag = load64(mem + 16)
+        assert focus_frag != 0
+        let nf = t_name_of_frag(focus_frag)
+        assert t_bstr_matches(nf, "亮度 80%")
+        t_free_bstr(nf)
+        t_release(focus_frag)
+
+        // SetFocus is safe read-only and never changes foreground focus.
+        assert t_call0(t_vslot(item1_frag, 7), item1_frag) == S_OK
+
+        // Republish with one item: stale item2 reference fails with UIA_E_ELEMENTNOTAVAILABLE, never UAF.
+        let fewer: Vec<Item> = [Item { name: "Only", x: 5, y: 6, w: 50, h: 20 }]
+        publish(hwnd, fewer)
+        assert t_call1(t_vslot(item2_frag, 5), item2_frag, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call2(t_vslot(item2_frag, 3), item2_frag, 1u64, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call0(t_vslot(item2_frag, 7), item2_frag) == UIA_E_ELEMENTNOTAVAILABLE
+
+        // forget invalidates live COM fragments before their Release; no dangling slot/snap.
+        forget(hwnd)
+        assert answer(hwnd, 0u64, -25) is .None
+        assert t_call1(t_vslot(item0_frag, 5), item0_frag, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call0(t_vslot(item1_frag, 7), item1_frag) == UIA_E_ELEMENTNOTAVAILABLE
+
+        t_release(item0_frag)
+        t_release(item1_frag)
+        t_release(item2_frag)
+    } }
+}
+
+test "access: real IUIAutomation client enumerates published names and screen rects" {
+    provide { std.Unsafe } { provide { Access } {
+        let cls_buf = t_alloc_zero(128)
+        let wc = t_alloc_zero(80)
+        let mem = t_alloc_zero(1024)
+        assert cls_buf != 0 && wc != 0 && mem != 0
+        defer t_free(cls_buf)
+        defer t_free(wc)
+        defer t_free(mem)
+        let hwnd = t_create_selftest_window(cls_buf, wc)
+        assert hwnd != 0
+        defer {
+            forget(hwnd)
+            let _ = Access.window_destroy(hwnd)
+            let _ = Access.class_unregister(cls_buf, Access.module_handle(0))
+        }
+
+        // Items well separated and within screen pixel coordinates.
+        let items: Vec<Item> = [
+            Item { name: "AlphaButton", x: 410, y: 520, w: 120, h: 28 },
+            Item { name: "Beta Toggle", x: 410, y: 560, w: 120, h: 28 },
+            Item { name: "Gamma 滑块", x: 410, y: 600, w: 160, h: 28, focused: true },
+        ]
+        publish(hwnd, items)
+
+        let hr_init = Access.co_init(0u64, 0u32) // CoInitializeEx(NULL, COINIT_MULTITHREADED) right before activation
+        assert hr_init == 0 || hr_init == 1
+        defer { if hr_init >= 0 { Access.co_uninit() } }
+        // CLSID_CUIAutomation = {ff48dba4-60ef-4201-aa87-54103eef594e}
+        // IID_IUIAutomation   = {30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}
+        put_guid(mem, 0xff48dba4u32, 0x60efu32, 0x4201u32, 0x4e59ef3e105487aau64)
+        put_guid(mem + 16, 0x30cbe57du32, 0xd9d0u32, 0x452au32, 0xee2548acc57a13abu64)
+        let hr_c = Access.co_create(mem, 0, 1u32, mem + 16, mem + 32)
+        assert hr_c >= 0 && load64(mem + 32) != 0
+        let uia = load64(mem + 32)
+        defer t_release(uia)
+
+        let hr_root = t_call2(t_vslot(uia, 6), uia, hwnd, mem + 40) // ElementFromHandle
+        assert hr_root >= 0
+        let root_el = load64(mem + 40)
+        assert root_el != 0
+        defer t_release(root_el)
+
+        let hr_cond = t_call1(t_vslot(uia, 21), uia, mem + 48) // CreateTrueCondition
+        assert hr_cond >= 0
+        let cond = load64(mem + 48)
+        assert cond != 0
+        defer t_release(cond)
+
+        let hr_all = t_call3(t_vslot(root_el, 6), root_el, 2u64, cond, mem + 56) // FindAll(TreeScope_Children)
+        assert hr_all >= 0
+        let arr = load64(mem + 56)
+        assert arr != 0
+        defer t_release(arr)
+
+        assert t_call1(t_vslot(arr, 3), arr, mem + 64) >= 0 // get_Length
+        let n = t_load_i32(mem + 64)
+        assert n == 3
+
+        // Root reports Pane control type; items report Custom control type through the client.
+        assert t_call1(t_vslot(root_el, 21), root_el, mem + 112) >= 0
+        assert t_load_i32(mem + 112) == 50033
+
+        // Collect names and bounding rectangles of the three children via the real UIA client.
+        for i in 0..n.to_u64() {
+            t_store64(mem + 72, 0)
+            assert t_call2(t_vslot(arr, 4), arr, i, mem + 72) >= 0 // GetElement(i)
+            let el = load64(mem + 72)
+            assert el != 0
+            defer t_release(el)
+
+            assert t_call1(t_vslot(el, 23), el, mem + 80) >= 0 // get_CurrentName -> BSTR
+            let b = load64(mem + 80)
+            assert b != 0
+            let matched = t_bstr_matches(b, "AlphaButton") || t_bstr_matches(b, "Beta Toggle") || t_bstr_matches(b, "Gamma 滑块")
+            assert matched
+            t_free_bstr(b)
+
+            assert t_call1(t_vslot(el, 43), el, mem + 96) >= 0 // get_CurrentBoundingRectangle -> RECT (4 i32)
+            let l = t_load_i32(mem + 96)
+            let t = t_load_i32(mem + 100)
+            let r = t_load_i32(mem + 104)
+            let btm = t_load_i32(mem + 108)
+            assert l == 410 && r - l == if t == 600 { 160 } else { 120 }
+            assert (t == 520 && btm - t == 28) || (t == 560 && btm - t == 28) || (t == 600 && btm - t == 28)
+            assert t_call1(t_vslot(el, 21), el, mem + 112) >= 0
+            assert t_load_i32(mem + 112) == 50025
+        }
+
+        // Bounded publish cap: more than MAX_ITEMS entries are truncated to MAX_ITEMS.
+        let many: Vec<Item> = []
+        for i in 0..(MAX_ITEMS + 3) {
+            many.push(Item { name: "row", x: i.to_i32(), y: 0, w: 10, h: 10 })
+        }
+        publish(hwnd, many)
+        assert snap_item_count(t_slot_of(hwnd)) == MAX_ITEMS
+
+        // Empty publish yields an empty valid tree and still answers WM_GETOBJECT.
+        publish(hwnd, [])
+        assert snap_item_count(t_slot_of(hwnd)) == 0
+        assert answer(hwnd, 0u64, -25) is .Some
+    } }
+}
