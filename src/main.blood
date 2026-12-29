@@ -1,7 +1,511 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/{main,app,input,acts}.rs. All native callbacks
+// enqueue messages. Changes to the composition tree stay on the STA thread.
 namespace tidebar.main
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        std.sys.Stdio.write_out("Tidebar 0.2.0\n")?
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Desktop, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
+            let args = std.os.args()
+            if args.contains("--version") {
+                std.sys.Stdio.eprintln("Tidebar 0.2.0 · Blood · Smooth 1f8b2cc")
+                return 0
+            }
+            if args.contains("--help") {
+                std.sys.Stdio.eprintln("Tidebar [--try] [--light] [--no-anim] [--no-media] [--home] [--quit]")
+                return 0
+            }
+            let name = std.sys.Env.var("USERNAME") ?? ""
+            let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+            let dir = std.sys.Env.var("TIDEBAR_HOME") ?? "$base/Tidebar-Blood"
+            run(args, name, dir) catch { NativeError { call, code } => {
+                std.sys.Stdio.eprintln("Tidebar: $call failed ($code)")
+                return 1
+            } }
+            0
+        }
+    }
+}
+
+priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs { std.sys.Fs, Desktop, std.Unsafe, tidebar.apps.Apps, tidebar.stats.Sensors } {
+    let (today, minute) = local(m)
+    set32(m, 1)
+    let _ = Desktop.params(0x1042, 0, m, 0)
+    let config_path = "$path/settings.json"
+    let prefs = tidebar.prefs.Prefs.load(config_path)
+    let reduced = args.contains("--no-anim") || word(m) == 0 || prefs.reduced
+    let speed = [tidebar.motion.Speed.Relaxed, .Normal, .Snappy][prefs.speed.to_u64()]
+    let motion = tidebar.motion.Motion.new(if prefs.calm { .Calm } else { .Springy }, speed, reduced)
+    let now = Desktop.now().to_i64()
+    let timers = tidebar.timer.TimerState.new()
+    timers.timer = prefs.restore_timer(utc(m), now)
+    let agenda_path = "$path/agenda.json"
+    let favorite_path = "$path/favorites.json"
+    let favorites = tidebar.favorites.Favorites.load(favorite_path)
+    let first = tidebar.stats.sample(.None)
+    let apps = tidebar.apps.list()
+    let stats = tidebar.stats.sample(.Some(first))
+    let loads: Vec<f32> = []
+    if stats.cpu >= 0.0 { loads.push(stats.cpu) }
+    State {
+        name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
+        today, day: today, minute, now, apps, timers, stats, loads,
+        selection: (0, 0), favorite_path, favorites, config_path, prefs, allow_media: !args.contains("--no-media"),
+        book: tidebar.agenda.Book.load(agenda_path), path: agenda_path,
+        panel: if args.contains("--home") { .Home } else { .Closed }
+    }
+}
+
+priv fn update(mut st: State, m: u64) needs { Desktop, std.Unsafe, tidebar.stats.Sensors } {
+    let (today, minute) = local(m)
+    let last = st.today.at(st.minute)
+    if st.day == st.today { st.day = today }
+    st.today = today
+    st.minute = minute
+    st.stats = tidebar.stats.sample(.Some(st.stats))
+    if st.stats.cpu >= 0.0 {
+        if st.loads.len() >= 30 { let _ = st.loads.remove(0) ?? 0.0 }
+        st.loads.push(st.stats.cpu)
+    }
+    reminders(mut st, last)
+}
+
+priv fn navigate(mut st: State, next: Panel) {
+    st.panel = next
+    st.error = ""
+    st.scroll = 0
+    st.first_event = 0
+    st.hot = .None
+    st.field = .None
+    st.draft = ""
+    if next == .Home && (st.alarm || st.now < st.remind_until) { st.tab = 2 }
+    st.alarm = false
+    st.remind_until = 0
+    if next == .Start { st.field = .Search; search(mut st) }
+    if next != .Home { st.whole = false }
+}
+
+priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs, tidebar.launcher.Launcher, Desktop, std.Unsafe, tidebar.apps.Apps, tidebar.stats.Sensors } {
+    match act {
+        .Open(next) => navigate(mut st, page(st, next))
+        .Launch(index) => launch(mut st, index)
+        .Check(i) => {
+            let book = st.book.clone()
+            book.toggle(i)
+            let _ = save(mut st, move book)
+        }
+        .DeleteTodo(i) => {
+            let book = st.book.clone()
+            book.delete_todo(i)
+            if save(mut st, move book) && st.scroll > 0 { st.scroll -= 1 }
+        }
+        .DeleteEvent(i) => {
+            let book = st.book.clone()
+            book.delete_event(i)
+            let _ = save(mut st, move book)
+        }
+        .Transport(_) | .Seek | .Scroll(_) | .CopyClip(_) | .Answer => {}
+        .Stash => { st.prefs.stash = !st.prefs.stash }
+        .PinClip(i) => tidebar.stash.pin(mut st.shelf, i)
+        .DeleteClip(i) => tidebar.stash.remove(mut st.shelf, i)
+        .Tab(i) => { st.tab = i; st.scroll = 0; st.field = .None; st.draft = "" }
+        .Dismiss(i) => { let _ = st.alerts.try_remove(i) }
+        .Snooze(focus) => {
+            st.timers.snooze(focus, st.now)
+            st.alarm = false
+            st.remind_until = 0
+        }
+        .Day(day) => { st.day = day; st.first_event = 0 }
+        .Events(by) => { st.first_event = std.num.max(0, st.first_event.to_i64() + by.to_i64()).to_u64() }
+        .Month => { st.whole = !st.whole }
+        .StartTimer(seconds) => {
+            if seconds == 0 { st.timers.start_stopwatch(st.now) }
+            else if seconds == 1500 { st.timers.start_focus(25, st.now) }
+            else { st.timers.start_timer(seconds, st.now) }
+            if st.field == .Timer { st.field = .None; st.draft = "" }
+            st.alarm = false
+            if st.panel == .Quick { navigate(mut st, .Closed) }
+        }
+        .Stop => st.timers.stop()
+        .Pause => st.timers.pause_or_resume(st.now)
+        .App(hwnd) => {
+            navigate(mut st, .Closed)
+            for app in st.apps {
+                if app.hwnd != hwnd { continue }
+                if app.active && app.count == 1 { tidebar.apps.minimize(hwnd) }
+                else { tidebar.apps.activate(tidebar.apps.next_window(app)) }
+                break
+            }
+        }
+        .Window(hwnd) => { navigate(mut st, .Closed); tidebar.apps.activate(hwnd) }
+        .Motion => { st.motion.reduced = !st.motion.reduced; st.prefs.reduced = st.motion.reduced }
+        .Section(index) => { st.section = index }
+        .Meter(bit) => { st.prefs.meters = st.prefs.meters ^ bit }
+        .Magnify => { st.prefs.magnify = !st.prefs.magnify }
+        .Brightness => {}
+        .Style => {
+            st.prefs.calm = !st.prefs.calm
+            st.motion.style = if st.prefs.calm { .Calm } else { .Springy }
+        }
+        .Speed(index) => {
+            st.prefs.speed = index
+            st.motion.speed = [tidebar.motion.Speed.Relaxed, .Normal, .Snappy][index.to_u64()]
+        }
+        .Theme => { st.dark = !st.dark; st.prefs.dark = st.dark }
+        .Accent(color) => { st.prefs.accent = color }
+        .Opacity(amount) => { st.prefs.opacity = amount }
+        .Edge => { st.prefs.top = !st.prefs.top }
+        .Media => {
+            st.prefs.media = !st.prefs.media
+            if !st.prefs.media { st.track = .None }
+        }
+        .Mute => {
+            if tidebar.stats.set_mute(!st.stats.muted) { st.stats.muted = !st.stats.muted }
+        }
+        .Volume => {
+            let v = std.f32.round(fraction * 100.0).to_i32()
+            if tidebar.stats.set_volume(v) { st.stats.volume = v }
+        }
+        .Settings(n) => {
+            let urls = ["network", "bluetooth", "sound", "powersleep", "notifications", "display", "colors", "nightlight", "project", "easeofaccess", ""]
+            let _ = wide(m+512, 256, "ms-settings:${urls[n.to_u64()]}")
+            if Desktop.open_url(0, 0, m+512, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+        }
+        .Field(id) => { if st.field != id { st.field = id; st.draft = "" } }
+        .None | .Quit => {}
+    }
+}
+
+priv fn free_icons(icons: [u64]) needs { tidebar.launcher.Launcher } {
+    for icon in icons { tidebar.launcher.release(icon) }
+}
+
+priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
+    let _ = Desktop.aware(-4)
+    let s = new_scope()?
+    defer { s.close() }
+    if args.contains("--quit") {
+        let _ = wide(s.m + 512, 128, "Tidebar.Blood.Overlay")
+        let _ = wide(s.m + 768, 128, "Tidebar")
+        let hwnd = Desktop.find(s.m + 512, s.m + 768)
+        if hwnd != 0 { let _ = Dispatch.post(hwnd, 0x10, 0, 0) }
+        return
+    }
+    let _ = wide(s.m + 512, 128, "Local\\Tidebar.Blood.Overlay")
+    let lock = Desktop.mutex(0, 0, s.m + 512)
+    if lock == 0 { fail system_error("CreateMutexW") }
+    defer { let _ = Desktop.release_handle(lock) }
+    if Desktop.last_error() == 183 { return }
+    check(Win.initialize(0), "RoInitialize")?
+    defer { Win.uninitialize() }
+    let win = make_pair(s.m)?
+    defer { win.close() }
+    defer { s.rewind(0) }
+    let g = graphics(mut s, win)?
+    let root = s.query(g.root, IID_IContainerVisual)?
+    let children = s.get(root, 6)?
+    let mark = s.refs.len()
+    let st = new_state(s.m, args, name, path)
+    defer { tidebar.apps.dispose(st.apps) }
+    defer { free_icons(st.icons) }
+    defer { tidebar.launcher.release(st.cover) }
+    if st.prefs.stash { st.sequence = tidebar.stash.sequence() }
+    let scene = make_scene(mut s, g, win, st)?
+    render(mut scene, mut s, g, mut st, ALL_TILES)?
+    win.show_windows()?
+    if args.contains("--diagnostics") { std.sys.Stdio.eprintln("Ready ${win.width}x${win.bottom} DPI ${Desktop.dpi(win.show)}") }
+    if Desktop.timer(win.input, 1, 1000, 0) == 0 { fail system_error("SetTimer") }
+    let loads = std.sync.Channel.new<IconBatch>(1)
+    defer { std.sync.Channel.release(move loads) }
+    let requests = std.sync.Channel.new<Job>(0)
+    let results = std.sync.Channel.new<ResultMsg>(0)
+    defer { std.sync.Channel.release(move results) }
+    defer { std.sync.Channel.release(move requests) }
+    let hwnd = win.input
+    scope {
+        let worker = fork { jobs(hwnd, requests, results) }
+        let catalogue = fork { catalog_worker(hwnd, loads, results) }
+        defer {
+            loads.close()
+            requests.close()
+            std.tasks.Task.join_ok(move catalogue)
+            std.tasks.Task.join_ok(move worker)
+            drain_results(results)
+        }
+        sample_media(mut st, requests)
+        events(mut s, g, mut win, mut scene, mut st, children, mark, requests, loads, results)?
+    }
+}
+
+priv fn sample_media(mut st: State, requests: std.sync.Channel<Job>) {
+    if st.prefs.media && st.allow_media && !st.sample_pending {
+        st.sample_pending = requests.try_send(.Sample) is .Ok(_)
+    }
+}
+
+priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, loads: std.sync.Channel<IconBatch>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Desktop, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard } fails { NativeError } {
+    let tick = 0u64
+    let watching = false
+    let pressed = false
+    let press = Press {}
+    let input = 0u64
+    let editing = Field.None
+    while true {
+        let event = Desktop.get(s.m, 0, 0, 0)
+        if event < 0 { fail system_error("GetMessageW") }
+        if event == 0 { break }
+        let dest = load(s.m)
+        let msg = word(s.m + 8)
+        let wp = load(s.m + 16)
+        let lp = word(s.m + 24)
+        let room = win.room()
+        st.now = Desktop.now().to_i64()
+        let before = st.panel
+        let previous = st.prefs
+        let timers = st.timers
+        let dirty = false
+        let repaint = ALL_TILES
+        let resized = false
+        if msg == 0x8010 || msg == 0x10 { break }
+        if msg == 0x113 && wp == 1 {
+            tick += 1
+            let old = st.stats
+            let minute = st.minute
+            let day = st.today
+            update(mut st, s.m)
+            repaint = bit(MEMORY) | bit(CPU)
+            let clock_changed = minute != st.minute || day != st.today
+            let audio = old.volume != st.stats.volume || old.muted != st.stats.muted
+            if old.disk_used != st.stats.disk_used || old.disk_total != st.stats.disk_total { repaint |= bit(DISK) }
+            if clock_changed || audio || old.battery != st.stats.battery || old.charging != st.stats.charging || old.network != st.stats.network {
+                repaint |= bit(STATUS)
+            }
+            if st.remind_until != 0 && st.now >= st.remind_until {
+                st.remind_until = 0
+                repaint |= bit(PILL)
+            }
+            if clock_changed || timers.timer.is_some() || st.timers.timer.is_some() || (audio && st.panel == .Home) {
+                repaint |= bit(PILL)
+            }
+            if st.prefs.stash {
+                let sequence = tidebar.stash.sequence()
+                if sequence != st.sequence {
+                    st.sequence = sequence
+                    if tidebar.stash.read(win.input) is .Some(text) {
+                        tidebar.stash.insert(mut st.shelf, text, st.now)
+                        if st.tab == 0 && st.panel == .Home { st.scroll = 0 }
+                        if st.panel == .Home { repaint |= bit(PILL) }
+                    }
+                }
+            }
+            sample_media(mut st, requests)
+            if tick % 2 == 0 {
+                if tidebar.apps.refresh(mut st.apps) && st.panel != .Start { repaint |= bit(APPS) }
+                if st.panel == .Group && running_count(st) == 0 { navigate(mut st, .Closed) }
+            }
+            dirty = true
+        } else if msg == 0x8041 {
+            if results.try_recv() is .Ok(value) {
+                repaint = bit(APPS)
+                match value {
+                    .Catalog(entries) => {
+                        st.catalog = entries
+                        st.pinned = st.favorites.indices(st.catalog)
+                        st.fetched = Vec.filled<bool>(st.catalog.len(), false)
+                        st.icons = Vec.filled<u64>(st.catalog.len(), 0)
+                        st.loaded = true
+                        if st.panel == .Start { search(mut st); dirty = true }
+                    }
+                    .Brightness(level) => { repaint = bit(STATUS); st.brightness = level; dirty = st.panel == .Quick }
+                    .CatalogUnavailable => { st.loaded = true; dirty = st.panel == .Start }
+                    .MediaUnavailable => { st.allow_media = false }
+                    .Icons(icons) => {
+                        st.loading_icons = false
+                        for (id, h) in icons { st.icons[id] = h; st.fetched[id] = true }
+                        dirty = st.panel == .Start
+                    }
+                    .Playing(track, sample, cover) => {
+                        repaint = bit(PILL)
+                        if sample { st.sample_pending = false }
+                        if cover is .Some(handle) {
+                            if st.prefs.media && st.allow_media {
+                                tidebar.launcher.release(st.cover)
+                                st.cover = handle
+                            } else { tidebar.launcher.release(handle) }
+                        }
+                        if st.prefs.media && st.allow_media {
+                            dirty = match (st.track, track) {
+                                (.None, .None) => false
+                                (.Some(old), .Some(next)) => old.title != next.title || old.artist != next.artist || old.playing != next.playing || (st.panel == .Home && (old.elapsed != next.elapsed || old.duration != next.duration))
+                                _ => true
+                            }
+                            st.track = track
+                        }
+                    }
+                }
+            }
+        } else if msg == 0x8042 && input != 0 && lp == input.to_u32() {
+            repaint = bit(owner(st.panel))
+            st.draft = read_editor(input)
+            st.selection = selection(input, st.draft)
+            if st.field == .Search { search(mut st) }
+            st.error = ""
+            dirty = true
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Search && (wp == 38 || wp == 40 || ((wp == 37 || wp == 39) && st.chosen.is_some())) {
+            repaint = bit(APPS)
+            select_app(mut st, wp, room)
+            dirty = true
+        } else if dest == input && input != 0 && msg == 0x100 && (wp == 13 || wp == 27) {
+            if wp == 27 { navigate(mut st, .Closed) } else {
+                let current = read_editor(input)
+                if current != st.draft {
+                    st.draft = current
+                    if st.field == .Search { search(mut st) }
+                }
+                st.selection = selection(input, st.draft)
+                submit(mut st, win.input)
+            }
+            dirty = true
+        } else if msg == 0x20a {
+            if st.panel == .Closed { continue }
+            repaint = bit(owner(st.panel))
+            let old = st.scroll
+            scroll(mut st, if wp & 0x80000000 != 0 { 1 } else { -1 }, room)
+            dirty = old != st.scroll
+            if dirty { st.chosen = .None }
+        } else if msg == 0x113 && wp == 2 {
+            repaint = bit(owner(st.panel))
+            if input != 0 {
+                let selected = selection(input, st.draft)
+                if selected != st.selection { st.selection = selected; dirty = true }
+            }
+            if Desktop.pointer(s.m) != 0 {
+                let x = signed(s.m).to_f32()
+                let y = signed(s.m + 4).to_f32()
+                let (hit, _) = target(scene, x, y)
+                st.hot = hit
+                let down = Desktop.key_state(1) < 0 || Desktop.key_state(2) < 0
+                if down && !pressed && st.panel != .Closed && !inside(scene, x, y) {
+                    navigate(mut st, .Closed)
+                    dirty = true
+                }
+                pressed = down
+            }
+        } else if msg == 0x200 || msg == 0x201 || msg == 0x202 || msg == 0x205 {
+            let x = client_coord(lp)
+            let y = client_coord(lp >> 16)
+            let (act, f) = target(scene, x, y)
+            st.hot = act
+            if msg == 0x201 {
+                press = pressed_tile(scene, x, y, act)
+                if press.kind != 0 || press.action != .None { let _ = Desktop.capture(win.input) }
+            } else if msg == 0x200 || msg == 0x202 {
+                if Desktop.captured() != win.input { press = Press {} }
+                if press.kind != 0 && std.f32.abs(x - press.start) > 5.0 * win.scale { press.dragging = true }
+                if press.dragging {
+                    dirty = reorder(mut st, scene, press.kind, x)
+                    st.hot = .None
+                    act = .None
+                } else if press.kind == 0 && press.action != .None {
+                    act = press.action
+                    f = slider(scene, act, x)
+                    if msg == 0x200 && act == .Volume && std.f32.round(f * 100.0).to_i32() != st.stats.volume {
+                        click(mut st, s.m, act, f)
+                        dirty = true
+                    }
+                }
+                if msg == 0x202 {
+                    if Desktop.captured() == win.input { let _ = Desktop.release_capture() }
+                    press = Press {}
+                }
+            }
+            if msg == 0x202 {
+                if act == .Quit { break }
+                if act is .Transport(button) { let _ = requests.try_send(.Control(button)) }
+                else if act == .Answer { answer(mut st, win.input) }
+                else if act == .Brightness {
+                    st.brightness = std.f32.round(f * 100.0).to_i32()
+                    let _ = requests.try_send(.Brightness(st.brightness))
+                }
+                else if act is .Seek {
+                    if st.track is .Some(track) {
+                        let seconds = std.f32.round(f * track.duration.to_f32()).to_i64()
+                        let _ = requests.try_send(.Seek(seconds))
+                    }
+                } else if act is .CopyClip(i) {
+                    if i < st.shelf.items.len() && tidebar.stash.copy(win.input, st.shelf.items[i].text) {
+                        navigate(mut st, .Closed)
+                    } else { st.error = "复制失败，剪贴板正忙" }
+                }
+                else if act is .Scroll(by) { scroll(mut st, by, room) }
+                else { click(mut st, s.m, act, f) }
+                dirty = true
+            } else if msg == 0x205 {
+                if act is .Launch(index) { pin(mut st, index) }
+                else if act is .App(hwnd) {
+                    for app in st.apps {
+                        if app.hwnd == hwnd { st.group = app.key.clone(); break }
+                    }
+                    navigate(mut st, .Group)
+                } else { navigate(mut st, page(st, .Menu)) }
+                dirty = true
+            }
+        } else if msg == 0x807e || msg == 0x82e0 || msg == 0x801a {
+            if Desktop.params(48, 0, s.m, 0) != 0 {
+                win.width = Desktop.metric(0)
+                win.top = signed(s.m + 4)
+                win.bottom = signed(s.m + 12)
+                win.scale = Desktop.dpi(win.show).to_f32() / 96.0
+                resized = win != scene.window
+            }
+        } else {
+            let _ = Desktop.translate(s.m)
+            let _ = Desktop.dispatch(s.m)
+            continue
+        }
+        if before != st.panel { repaint = ALL_TILES }
+        if before != .Quick && st.panel == .Quick { let _ = requests.try_send(.Brightness(-1)) }
+        if previous.stash != st.prefs.stash {
+            st.sequence = if st.prefs.stash { tidebar.stash.sequence() } else { 0 }
+            if !st.prefs.stash { st.shelf = tidebar.stash.Shelf {} }
+        }
+        if previous.media && !st.prefs.media {
+            tidebar.launcher.release(st.cover)
+            st.cover = 0
+            let _ = requests.try_send(.Forget)
+        }
+        if timers != st.timers {
+            st.prefs.timer = if st.timers.timer is .Some(t) { .Some(tidebar.timer.KeptTimer.of(t, st.now, utc(s.m))) } else { .None }
+        }
+        if previous != st.prefs && !st.prefs.save(st.config_path) { st.error = "设置保存失败" }
+        if resized || st.dark != scene.palette.dark || previous.top != st.prefs.top || previous.accent != st.prefs.accent || previous.opacity != st.prefs.opacity || previous.reduced != st.prefs.reduced {
+            check(Win.call(slot(children, 12), children), "RemoveAll")?
+            s.rewind(mark)
+            set(g.root, 36, pair_size(s.m, win))?
+            scene = make_scene(mut s, g, win, st)?
+            if resized { win.show_windows()? }
+            dirty = true
+        }
+        if st.field != editing { st.selection = (0, 0) }
+        if dirty {
+            let available = win.room()
+            scroll(mut st, 0, available)
+            visible_icons(mut st, win.scale, available, loads)
+        }
+        if dirty || scene.hot != st.hot { render(mut scene, mut s, g, mut st, if dirty { repaint } else { 0 })? }
+        if st.field != editing {
+            if input != 0 { let _ = Desktop.destroy(input); allow_focus(win.input, false); input = 0 }
+            if st.field != .None { input = editor(s.m, scene, st.field)? }
+            editing = st.field
+        } else if input != 0 && (msg == 0x202 || msg == 0x205) {
+            if Desktop.foreground() != win.input { let _ = Desktop.activate(win.input) }
+            let _ = Desktop.focus(input)
+        }
+        let watch = st.panel != .Closed || st.hot != .None
+        if watch != watching {
+            if watch { let _ = Desktop.timer(win.input, 2, 45, 0) }
+            else { let _ = Desktop.kill_timer(win.input, 2) }
+            watching = watch
+        }
     }
 }

@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/{overlay,surface}.rs. Only repaint dirty surfaces.
+namespace tidebar.main
+
+priv const ALL_TILES: u32 = 0x7e
+
+priv fn bit(kind: i32) -> u32 { 1u32 << kind.to_u32() }
+
+priv struct Tile {
+    kind: i32, glass: Glass, visual: u64, layer: Layer, outgoing: Layer, rect: BoxRect,
+    icon_root: u64 = 0, icons: Vec<Picture> = [],
+    spots: Vec<Spot> = [], visible: bool = false, opened: Panel = .Closed
+}
+
+priv struct Scene {
+    tiles: Vec<Tile>, window: Pair, palette: tidebar.shapes.Palette,
+    measured: Option<Metrics> = .None,
+    start: u64, hot: Act = .None, active: Panel = .Closed
+}
+
+priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+    let shadow = make_shadow(mut s, g, window.scale, palette)?
+    let tiles: Vec<Tile> = []
+    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL] {
+        let rect = bounds(-100.0, -100.0, 1.0, 1.0, 0.5)
+        let glass = make_glass(mut s, g, window, palette, shadow, rect)?
+        let visual = s.query(glass.root, IID_IVisual)?
+        set(visual, 19, 0)?
+        let layer = make_layer(mut s, g, glass.content, 1.0, 1.0)?
+        let outgoing = make_layer(mut s, g, glass.content, 1.0, 1.0)?
+        check(Win.scalar(slot(outgoing.visual, 23), outgoing.visual, 0.0), "hide old page")?
+        // Keep the edge of the page still while the glass grows inwards.
+        let offset = if st.prefs.top { "Vector3((g.w-this.Target.Size.X)/2,0,0)" } else { "Vector3((g.w-this.Target.Size.X)/2,g.h-this.Target.Size.Y,0)" }
+        for page in [layer, outgoing] {
+            bind(mut s, g, page.visual, "Offset", glass.props, offset)?
+        }
+        let icon_root = if kind == APPS { picture_group(mut s, g, glass, st.prefs.top)? } else { 0u64 }
+        tiles.push(Tile { kind, glass, visual, layer, outgoing, rect, icon_root })
+    }
+    Scene { tiles, window, palette, start: Desktop.now() }
+}
+
+priv fn tween(mut s: Scope, g: Gfx, visual: u64, key: str, from: f32, to: f32, duration: f32, delay: f32) needs { Win, std.Unsafe } fails { NativeError } {
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    let animation = s.get(g.compositor, 20)?
+    let timing = s.query(animation, IID_IKeyFrameAnimation)?
+    set(timing, 9, (duration * 10000000.0).to_u64())?
+    if delay > 0.0 { set(timing, 7, (delay * 10000000.0).to_u64())? }
+    check(Win.frame(slot(animation, 6), animation, 0.0, from), "content start")?
+    check(Win.frame(slot(animation, 6), animation, 1.0, to), "content end")?
+    start_animation(mut s, visual, key, animation)?
+}
+
+priv fn transition(mut tile: Tile, mut s: Scope, g: Gfx, r: BoxRect, motion: tidebar.motion.Motion, top: bool) needs { Win, std.Unsafe } fails { NativeError } {
+    let prev = tile.layer
+    tile.layer = tile.outgoing
+    tile.outgoing = prev
+    let v = tile.layer.visual
+    check(Win.scalar(slot(v, 23), v, 0.0), "hide incoming content")?
+    if motion.reduced {
+        check(Win.scalar(slot(prev.visual, 23), prev.visual, 0.0), "hide outgoing content")?
+        check(Win.scalar(slot(v, 23), v, 1.0), "show incoming content")?
+        tween(mut s, g, prev.visual, "Opacity", 0.0, 0.0, 0.001, 0.0)?
+        tween(mut s, g, v, "Opacity", 1.0, 1.0, 0.001, 0.0)?
+        for key in ["Scale.X", "Scale.Y"] { tween(mut s, g, v, key, 1.0, 1.0, 0.001, 0.0)? }
+        return
+    }
+    let time = motion.content_in()
+    let out = motion.content_out()
+    tween(mut s, g, prev.visual, "Opacity", 1.0, 0.0, out, 0.0)?
+    tween(mut s, g, v, "Opacity", 0.0, 1.0, time, out * 0.5)?
+    set(v, 13, triplet(s.m, r.w * 0.5, if top { 0.0 } else { r.h }, 0.0))?
+    for key in ["Scale.X", "Scale.Y"] {
+        tween(mut s, g, v, key, 0.95, 1.0, time * 3.0, 0.0)?
+    }
+}
+
+priv fn physical(window: Pair, place: tidebar.layout.Placed, height: f32, radius: f32, top: bool) -> BoxRect {
+    let k = window.scale
+    let margin = if place.kind == PILL { 8.0f32 } else { 11.0f32 }
+    let left = std.f32.round(place.x * k)
+    let gap = std.f32.round(margin * k)
+    let w = std.f32.round(place.w * k)
+    let h = std.f32.round(height * k)
+    let y = if top { window.top.to_f32() + gap } else { window.bottom.to_f32() - gap - h }
+    bounds(left, y, w, h, radius * k)
+}
+
+priv fn input_region(hwnd: u64, tiles: [Tile]) needs { Desktop } fails { NativeError } {
+    let total = Desktop.rect(0, 0, 0, 0)
+    if total == 0 { fail system_error("CreateRectRgn") }
+    errdefer { let _ = Desktop.delete(total) }
+    for tile in tiles {
+        if !tile.visible { continue }
+        let r = tile.rect
+        let d = (r.r * 2.0).to_i32()
+        let part = Desktop.round_rect(r.x.to_i32(), r.y.to_i32(), (r.x+r.w).to_i32()+1, (r.y+r.h).to_i32()+1, d, d)
+        if part == 0 { fail system_error("CreateRoundRectRgn") }
+        let result = Desktop.combine(total, total, part, 2)
+        let _ = Desktop.delete(part)
+        if result == 0 { fail system_error("CombineRgn") }
+    }
+    // Windows takes ownership of the combined HRGN only on success.
+    if Desktop.window_region(hwnd, total, 0) == 0 { fail system_error("SetWindowRgn") }
+}
+
+priv fn inside(scene: Scene, x: f32, y: f32) -> bool {
+    for tile in scene.tiles {
+        let r = tile.rect
+        if tile.visible && x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h { return true }
+    }
+    false
+}
+
+priv fn target(scene: Scene, x: f32, y: f32) -> (Act, f32) {
+    for tile in scene.tiles {
+        if !tile.visible { continue }
+        let r = tile.rect
+        if x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h { continue }
+        let dx = (x - r.x) / scene.window.scale
+        let dy = (y - r.y) / scene.window.scale
+        for spot in tile.spots {
+            if spot.r.contains(dx, dy) { return (spot.act, (dx - spot.r.x) / spot.r.w) }
+        }
+    }
+    (.None, 0.0)
+}
+
+priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u32) needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let window = scene.window
+    let scale = window.scale
+    let width = window.width.to_f32() / scale
+    let room = window.room()
+    let q = if repaint & (bit(PILL) | bit(STATUS) | bit(DISK)) == 0 && scene.measured is .Some(last) {
+        last
+    } else {
+        let measured = metrics(s.m, g.writer, st)
+        scene.measured = .Some(measured)
+        measured
+    }
+    let (panel_w, panel_h) = panel_size(st, room)
+    let places = arrange(mut st, q, width, std.f32.min(panel_w, width - 16.0))
+    let now = (Desktop.now() - scene.start).to_f32() / 1000.0
+    let changed = false
+    let closing = scene.active != .Closed && st.panel == .Closed
+    let motion = if closing { st.motion.retreat() } else { st.motion.panel() }
+    for tile in mut scene.tiles {
+        let found = false
+        for place in places {
+            if tile.kind != place.kind { continue }
+            found = true
+            let opened = if owner(st.panel) == tile.kind { st.panel } else { Panel.Closed }
+            let height = if opened != .Closed { panel_h } else if place.kind == PILL { 46.0f32 } else { 40.0f32 }
+            let radius = if opened == .Closed { height * 0.5 } else if tile.kind <= CPU { 24.0f32 } else { 28.0f32 }
+            let rect = physical(window, place, height, radius, st.prefs.top)
+            let moved = !tile.visible || rect != tile.rect
+            let switching = tile.opened != opened
+            let resized = !tile.visible || tile.rect.w != rect.w || tile.rect.h != rect.h
+            if switching && tile.visible { transition(mut tile, mut s, g, rect, st.motion, st.prefs.top)? }
+            if moved || switching {
+                tile.glass.move_to(mut s, g, rect, now, if tile.visible { motion } else { .None })?
+                tile.layer.resize(s.m, rect.w, rect.h)?
+                tile.rect = rect
+                changed = true
+            }
+            let dirty = repaint & bit(tile.kind) != 0 || switching || resized
+            if scene.hot != st.hot {
+                for spot in tile.spots {
+                    if spot.act == scene.hot || spot.act == st.hot { dirty = true; break }
+                }
+            }
+            if dirty {
+                let mark = s.refs.len()
+                let p = tile.layer.begin(mut s, g, scale, place.w, height, scene.palette)?
+                let ui = Ui { p, hot: st.hot }
+                if opened == .Closed { bar(mut ui, tile.kind, st, q) } else { panel(mut ui, st) }
+                tile.spots = ui.spots
+                tile.layer.end()?
+                s.rewind(mark)
+            }
+            if tile.kind == APPS && dirty {
+                set(tile.icon_root, 19, if opened == .Closed { 1 } else { 0 })?
+                if opened == .Closed { pictures(mut tile, mut s, g, st, scene.palette, scale, now)? }
+            }
+            tile.opened = opened
+            break
+        }
+        if found != tile.visible {
+            set(tile.visual, 19, if found { 1 } else { 0 })?
+            tile.visible = found
+            changed = true
+        }
+    }
+    if changed { input_region(window.input, scene.tiles)? }
+    scene.hot = st.hot
+    scene.active = st.panel
+}

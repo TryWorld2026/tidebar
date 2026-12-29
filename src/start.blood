@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/start.rs. Six columns, 92-DIP app cells.
+namespace tidebar.main
+
+priv fn entry_order(a: tidebar.launcher.Entry, b: tidebar.launcher.Entry) -> std.Ordering {
+    a.name.lower().cmp(b.name.lower())
+}
+
+priv fn search(mut st: State) {
+    st.scroll = 0
+    st.chosen = .None
+    st.answer = ""
+    st.duration = 0
+    if tidebar.agenda.timer(st.draft) is .Some(seconds) {
+        st.duration = seconds
+        st.answer = "开始计时  ${tidebar.date.exact(seconds)}"
+    } else if tidebar.calc.eval(st.draft, false, false) is .Some(value) {
+        st.answer = tidebar.calc.show(value, false)
+    }
+    if !st.answer.is_empty() { st.matches.clear(); return }
+    st.matches = tidebar.launcher.search(st.catalog, st.draft)
+}
+
+priv fn pin(mut st: State, i: u64) needs { std.sys.Fs } {
+    if i >= st.catalog.len() { return }
+    let favorites = st.favorites.clone()
+    if !favorites.toggle(st.catalog[i].path) { st.error = "最多固定 6 个应用"; return }
+    if !favorites.save(st.favorite_path) { st.error = "固定应用保存失败"; return }
+    st.favorites = favorites
+    st.pinned = st.favorites.indices(st.catalog)
+    st.error = ""
+}
+
+priv fn pin_height(st: State, h: f32) -> f32 {
+    if st.draft.is_empty() && !st.pinned.is_empty() && h >= 412.0 { 126.0 } else { 0.0 }
+}
+
+priv fn grid_rows(st: State, h: f32) -> u64 {
+    std.f32.max(1.0, std.f32.floor((h - 186.0 - pin_height(st, h)) / 92.0)).to_u64()
+}
+
+priv fn select_app(mut st: State, key: u64, room: f32) {
+    if st.matches.is_empty() { return }
+    let step: i64 = match key { 37 => -1, 38 => -6, 39 => 1, _ => 6 }
+    let next = if st.chosen is .Some(i) { i.to_i64() + step } else { (st.scroll * 6).to_i64() }
+    let i = std.num.clamp(next, 0, st.matches.len().to_i64() - 1).to_u64()
+    let rows = grid_rows(st, panel_size(st, room).1)
+    st.chosen = .Some(i)
+    if i / 6 < st.scroll { st.scroll = i / 6 }
+    if i / 6 >= st.scroll + rows { st.scroll = i / 6 + 1 - rows }
+}
+
+priv fn scroll(mut st: State, by: i32, room: f32) {
+    let max: u64 = match st.panel {
+        .Start => {
+            let rows = (st.matches.len() + 5) / 6
+            let count = grid_rows(st, panel_size(st, room).1)
+            if count >= rows { 0 } else { rows - count }
+        }
+        .More | .Group => {
+            let rows = std.f32.max(1.0, (room - 72.0) / 44.0).to_u64()
+            let count = running_count(st)
+            if rows >= count { 0 } else { count - rows }
+        }
+        .Home => {
+            let h = parts(st, room).list
+            let (count, usable) = match st.tab {
+                0 => (st.shelf.items.len(), h / 46.0)
+                1 => (st.book.todos.len(), (h - 42.0) / 42.0)
+                _ => (st.alerts.len(), h / 46.0)
+            }
+            let rows = std.f32.max(1.0, usable).to_u64()
+            if rows >= count { 0 } else { count - rows }
+        }
+        _ => 0
+    }
+    if st.panel == .Home {
+        let count = st.book.on(st.day.days()).len()
+        let rows = parts(st, room).events
+        st.first_event = std.num.min(st.first_event, count - std.num.min(count, rows))
+    }
+    st.scroll = std.num.clamp(st.scroll.to_i64() + by.to_i64(), 0, max.to_i64()).to_u64()
+}
+
+// Request only the current viewport. One batch can be outstanding. A scroll
+// or query change while it runs replaces the next batch, avoiding stale work.
+priv fn visible_icons(mut st: State, k: f32, room: f32, loads: std.sync.Channel<IconBatch>) {
+    if st.panel != .Start || !st.loaded || st.loading_icons { return }
+    let count = 6 * grid_rows(st, panel_size(st, room).1)
+    let first = st.scroll * 6
+    let end = std.num.min(first + count, st.matches.len())
+    let size = std.f32.ceil(40.0 * k).to_u32()
+    let batch: Vec<(u64, tidebar.launcher.Entry)> = []
+    if pin_height(st, panel_size(st, room).1) > 0.0 {
+        for id in st.pinned { if !st.fetched[id] { batch.push((id, st.catalog[id].clone())) } }
+        if !batch.is_empty() { st.loading_icons = loads.try_send(IconBatch { entries: batch, size }) is .Ok(_); return }
+    }
+    for at in first..end {
+        let id = st.matches[at]
+        if !st.fetched[id] { batch.push((id, st.catalog[id].clone())) }
+        if batch.len() == 6 { break }
+    }
+    if !batch.is_empty() { st.loading_icons = loads.try_send(IconBatch { entries: batch, size }) is .Ok(_) }
+}
+
+priv fn app_cell(mut ui: Ui, st: State, index: u64, col: u64, y: f32, selected: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let width = (p.w - 36.0) / 6.0
+    let x = 18.0 + col.to_f32() * width
+    let mid = x + width / 2.0
+    if selected { p.fill(x+2.0, y, width-4.0, 88.0, 16.0, p.c.raised) }
+    ui.button(x+2.0, y, width-4.0, 88.0, 16.0, .Launch(index))
+    if !p.icon(st.icons[index], mid, y + 31.0, 40.0) {
+        p.fill(mid-20.0, y+11.0, 40.0, 40.0, 11.0, p.c.raised)
+        p.glyph("", mid, y+31.0, 19.0, p.c.text)
+    }
+    p.text(st.catalog[index].name, x+4.0, y+56.0, width-8.0, 22.0, 12.0, 400, CENTER, p.c.text)
+}
+
+priv fn start_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    field(mut ui, st, .Search, "搜索应用、计算或计时", 18.0, 18.0, p.w-36.0, 48.0)
+    let extra = pin_height(st, p.h)
+    if extra > 0.0 {
+        p.text("已固定", 24.0, 78.0, 200.0, 32.0, 13.0, 600, LEFT, c.dim)
+        for i in 0..st.pinned.len() { app_cell(mut ui, st, st.pinned[i], i, 115.0, false) }
+    }
+    let label = if st.draft.is_empty() { "所有应用" } else { "搜索结果" }
+    p.text(label, 24.0, 78.0+extra, 200.0, 32.0, 13.0, 600, LEFT, c.dim)
+    let rows = grid_rows(st, p.h)
+    let count = (st.matches.len() + 5) / 6
+    if count > rows {
+        ui.key(p.w-76.0, 94.0+extra, "", .Scroll(-1))
+        ui.key(p.w-39.0, 94.0+extra, "", .Scroll(1))
+        let track = 92.0 * rows.to_f32()
+        let unit = track / count.to_f32()
+        p.fill(p.w-11.0, 114.0+extra+unit*st.scroll.to_f32(), 3.0, unit*rows.to_f32(), 1.5, c.track)
+    }
+    if !st.answer.is_empty() {
+        p.fill(18.0, 115.0, p.w-36.0, 70.0, 16.0, c.card)
+        ui.button(18.0, 115.0, p.w-36.0, 70.0, 16.0, .Answer)
+        p.glyph(if st.duration > 0 { "" } else { "" }, 48.0, 150.0, 22.0, c.accent)
+        p.text(st.answer, 78.0, 115.0, p.w-166.0, 70.0, 22.0, 600, LEFT, c.text)
+        p.glyph(if st.duration > 0 { "" } else { "" }, p.w-50.0, 150.0, 16.0, c.dim)
+    } else if st.matches.is_empty() {
+        p.text(if st.loaded { "未找到结果" } else { "正在读取应用…" }, 20.0, 160.0, p.w-40.0, 36.0, 14.0, 400, CENTER, c.dim)
+    }
+    for i in 0..(rows*6) {
+        let at = st.scroll * 6 + i
+        if at >= st.matches.len() { break }
+        app_cell(mut ui, st, st.matches[at], i % 6, 115.0+extra+(i/6).to_f32()*92.0, st.chosen == .Some(at))
+    }
+    let y = p.h - 38.0
+    p.dot(33.0, y, 15.0, c.accent)
+    p.glyph("", 33.0, y, 15.0, c.on_accent)
+    p.text(st.name, 60.0, y - 18.0, p.w - 190.0, 36.0, 13.0, 600, LEFT, c.text)
+    ui.key(p.w - 75.0, y, "", .Open(.Preferences))
+    ui.key(p.w - 36.0, y, "", .Open(.Closed))
+}

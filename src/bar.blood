@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/bar.rs and shell/src/layout.rs (default bottom row).
+namespace tidebar.main
+
+@derive(Copy)
+priv struct Metrics {
+    disk: f32, free: f32, percent: f32, memory: f32, status: f32,
+    date: f32, clock: f32, pill: f32
+}
+
+priv fn pill_label(st: State) -> str {
+    if st.now < st.remind_until { return st.reminder.clone() }
+    if st.alarm { return "计时结束" }
+    if st.timers.timer is .Some(t) { return t.shown(st.now).0 }
+    if st.track is .Some(track) && track.playing { return track.title.clone() }
+    greeting(st)
+}
+
+priv fn day_label(st: State) -> str { "${weekday(st.today)} ${st.today.d}" }
+
+priv fn metrics(m: u64, writer: u64, st: State) -> Metrics needs { Win, std.Unsafe } {
+    let s = st.stats
+    let disk = measure(m, writer, bytes(s.disk_total - s.disk_used), 13.0, 600)
+    let free = measure(m, writer, "可用", 12.5, 400)
+    let percent = measure(m, writer, "100%", 13.0, 600)
+    let memory = measure(m, writer, bytes(s.mem_total + 858993459), 12.5, 400)
+    let date = measure(m, writer, day_label(st), 13.0, 400)
+    let clock = measure(m, writer, "20:00", 13.5, 600)
+    let status = 30.0f32 + date + 7.0 + clock
+    let icons = if s.network >= 0 { 17.0f32 } else { 0.0f32 }
+    if s.volume >= 0 { icons += if icons > 0.0 { 25.0 } else { 17.0 } }
+    if s.battery >= 0 {
+        if icons > 0.0 { icons += 8.0 }
+        icons += 22.0 + measure(m, writer, "100%", 12.5, 400)
+    }
+    if icons > 0.0 { status += icons + 18.0 }
+    let pill = 55.0 + std.f32.min(320.0, measure(m, writer, pill_label(st), 13.5, 600))
+    Metrics { disk, free, percent, memory, status, date, clock, pill }
+}
+
+priv fn arrange(mut st: State, q: Metrics, w: f32, opened: f32) -> Vec<tidebar.layout.Placed> {
+    let items = [
+        tidebar.layout.Item { kind: DISK, w: 61.0 + q.disk + q.free },
+        tidebar.layout.Item { kind: MEMORY, w: 62.0 + q.percent + q.memory },
+        tidebar.layout.Item { kind: CPU, w: 108.0 + q.percent },
+        tidebar.layout.Item { kind: STATUS, w: q.status },
+        tidebar.layout.Item { kind: PILL, w: q.pill }
+    ]
+    let active = owner(st.panel)
+    let room = w - 16.0
+    let enabled: Vec<tidebar.layout.Item> = []
+    for item in items {
+        if item.kind <= CPU && st.prefs.meters & (1u32 << (item.kind - 1).to_u32()) == 0 { continue }
+        enabled.push(item)
+        room -= item.w + 8.0
+    }
+    let row: Vec<tidebar.layout.Item> = []
+    for item in enabled {
+        if item.kind <= CPU && item.kind != active && room < 52.0 + std.num.min(st.apps.len(), 4).to_f32() * 42.0 {
+            room += item.w + 8.0
+        } else {
+            row.push(item)
+        }
+    }
+    st.shown = tidebar.layout.fit_apps(st.apps.len(), 42.0, 52.0, room)
+    let more = if st.shown < st.apps.len() { 42.0f32 } else { 0.0f32 }
+    row.push(tidebar.layout.Item { kind: APPS, w: 52.0 + st.shown.to_f32() * 42.0 + more })
+    let ordered: Vec<tidebar.layout.Item> = []
+    for kind in st.prefs.order {
+        for item in row { if item.kind == kind { ordered.push(item); break } }
+    }
+    let places = tidebar.layout.rows([], ordered, [], w, 8.0, 8.0)
+    if active == 0 { return places }
+    let hold = if active == PILL { 0.5f32 } else if active < PILL { 1.0f32 } else { 0.0f32 }
+    tidebar.layout.grow(places, active, opened, hold, w, 8.0, 8.0)
+}
+
+priv fn curve(p: Canvas, loads: [f32], x: f32, y: f32, w: f32, h: f32, thickness: f32) needs { Win, std.Unsafe } {
+    let step = w / 29.0
+    let n = loads.len()
+    let col = p.c.accent
+    for i in 0..n {
+        let px = x + w - step * (n - i - 1).to_f32()
+        let py = y + h * (1.0 - loads[i])
+        if i > 0 {
+            let prev = y + h * (1.0 - loads[i - 1])
+            p.line(px - step, prev, px, py, thickness, col)
+        }
+        p.dot(px, py, thickness * 0.5, col)
+    }
+}
+
+priv fn draw_meter(p: Canvas, kind: i32, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let s = st.stats
+    let c = p.c
+    if kind == CPU {
+        p.glyph("", 18.5, 20.0, 15.0, c.dim)
+        p.text(percent(s.cpu), 34.0, 0.0, q.percent, 40.0, 13.0, 600, LEFT, c.text)
+        curve(p, st.loads, 42.0 + q.percent, 11.0, 52.0, 18.0, 1.6)
+        return
+    }
+    let v = if kind == DISK { s.disk } else { s.memory }
+    p.ring(22.0, 20.0, 11.0, 2.4, v, load_color(c, v), c.track)
+    p.glyph(if kind == DISK { "" } else { "" }, 22.0, 20.0, 10.0, c.dim)
+    if kind == DISK {
+        let free = if s.disk < 0.0 { "–" } else { bytes(s.disk_total - s.disk_used) }
+        p.text(free, 42.0, 0.0, q.disk, 40.0, 13.0, 600, LEFT, c.text)
+        p.text("可用", 47.0 + q.disk, 0.0, q.free, 40.0, 12.5, 400, LEFT, c.dim)
+    } else {
+        p.text(percent(s.memory), 42.0, 0.0, q.percent, 40.0, 13.0, 600, LEFT, c.text)
+        p.text(bytes(s.mem_used), 48.0 + q.percent, 0.0, q.memory, 40.0, 12.5, 400, LEFT, c.dim)
+    }
+}
+
+priv fn draw_status(mut ui: Ui, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let s = st.stats
+    let x = 15.0f32
+    if s.network >= 0 {
+        p.glyph(network_symbol(s), x + 8.5, 20.0, 15.0, if s.network == 0 { c.dim } else { c.text })
+        x += 25.0
+    }
+    if s.volume >= 0 {
+        p.glyph(volume_symbol(s), x + 8.5, 20.0, 15.0, if s.muted { c.dim } else { c.text })
+        x += 25.0
+    }
+    if s.battery >= 0 {
+        let col = if s.charging { c.good } else if s.battery <= 20 { c.warn } else { c.text }
+        p.glyph(battery_symbol(s), x + 9.5, 20.0, 17.0, col)
+        p.text("${s.battery}%", x + 22.0, 0.0, 40.0, 40.0, 12.5, 400, LEFT, c.dim)
+    }
+    let date = p.w - 15.0 - q.clock - 7.0 - q.date
+    if date > 15.0 { ui.button(6.0, 4.0, date - 15.0, 32.0, 16.0, .Open(.Quick)) }
+    ui.button(date - 9.0, 4.0, p.w - date + 3.0, 32.0, 16.0, .Open(.Home))
+    p.text(day_label(st), date, 0.0, q.date, 40.0, 13.0, 400, LEFT, c.dim)
+    p.text(tidebar.date.clock(st.minute, true), p.w - 15.0 - q.clock, 0.0, q.clock, 40.0, 13.5, 600, LEFT, c.text)
+}
+
+priv fn start_mark(p: Canvas, x: f32, y: f32, size: f32) needs { Win, std.Unsafe } {
+    let s = size * 0.285
+    for i in 0..4 {
+        let dx = if i % 2 == 0 { -s - 1.0 } else { 1.0 }
+        let dy = if i < 2 { -s - 1.0 } else { 1.0 }
+        let col = if dx * dy > 0.0 { p.c.accent } else { p.c.accent.mix(p.c.text, 0.55) }
+        p.fill(x + dx, y + dy, s, s, s * 0.38, col)
+    }
+}
+
+priv fn app_strip(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    ui.button(8.0, 4.0, 36.0, 32.0, 11.0, .Open(.Start))
+    for i in 0..st.shown {
+        let x = 68.0 + i.to_f32() * 42.0
+        let act = Act.App(st.apps[i].hwnd)
+        let on = st.apps[i].active
+        if on { p.fill(x - 18.0, 3.0, 36.0, 34.0, 11.0, p.c.raised) }
+        ui.button(x - 19.0, 3.0, 38.0, 34.0, 11.0, act)
+        let width = if on { 16.0f32 } else if st.apps[i].count > 1 { 9.0f32 } else { 4.0f32 }
+        p.fill(x - width * 0.5, 34.0, width, 3.4, 1.7, if on { p.c.accent } else { p.c.faint })
+    }
+    if st.shown < st.apps.len() {
+        let x = p.w - 26.0
+        ui.button(x - 18.0, 4.0, 36.0, 32.0, 11.0, .Open(.More))
+        p.glyph("", x, 20.0, 16.0, p.c.dim)
+    }
+}
+
+priv fn bar(mut ui: Ui, kind: i32, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let p = ui.p
+    if kind == APPS { app_strip(mut ui, st); return }
+    if kind == STATUS { draw_status(mut ui, st, q); return }
+    if kind != PILL {
+        draw_meter(p, kind, st, q)
+        ui.button(0.0, 0.0, p.w, p.h, 20.0, .Open(.Widget(kind)))
+        return
+    }
+    ui.button(0.0, 0.0, p.w, p.h, 23.0, .Open(.Home))
+    if st.timers.timer is .Some(t) {
+        p.ring(22.0, 23.0, 9.0, 2.0, t.shown(st.now).1, p.c.accent, p.c.track)
+    } else if st.track is .Some(t) && t.playing {
+        if !p.icon(st.cover, 19.0, 23.0, 23.0) { p.glyph("", 19.0, 23.0, 15.0, p.c.accent) }
+    } else {
+        p.dot(22.0, 23.0, 3.5, p.c.accent)
+    }
+    p.text(pill_label(st), 35.0, 0.0, p.w - 35.0, p.h, 13.5, 600, LEFT, p.c.text)
+}

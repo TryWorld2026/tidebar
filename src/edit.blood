@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell input/acts: a focused Win32 EDIT provides text, clipboard
+// shortcuts, undo and IME composition. Only the compositor paints the field.
+namespace tidebar.main
+
+priv fn allow_focus(hwnd: u64, enabled: bool) needs { Desktop } {
+    let style = Desktop.style(hwnd, -20)
+    let _ = Desktop.set_style(hwnd, -20, if enabled { style & -134217729 } else { style | 0x08000000 })
+}
+
+priv fn editor(m: u64, scene: Scene, field: Field) -> u64 needs { Desktop, std.Unsafe } fails { NativeError } {
+    let x = 0i32
+    let y = 0i32
+    for tile in scene.tiles {
+        if !tile.visible { continue }
+        for spot in tile.spots {
+            if spot.act == .Field(field) {
+                x = (tile.rect.x + (spot.r.x + 36.0) * scene.window.scale).to_i32()
+                y = (tile.rect.y + spot.r.cy() * scene.window.scale).to_i32()
+            }
+        }
+    }
+    let _ = wide(m + 512, 64, "EDIT")
+    let parent = scene.window.input
+    let h = Desktop.create(0, m + 512, 0, 0x50000080, x, y, 1, 1, parent, 1, Desktop.instance(0), 0)
+    if h == 0 { fail system_error("CreateWindowExW(EDIT)") }
+    let _ = Desktop.send(h, 0xc5, 1023, 0)
+    allow_focus(parent, true)
+    let _ = Desktop.activate(parent)
+    let _ = Desktop.focus(h)
+    h
+}
+
+// EM_GETSEL counts UTF-16 units. Only slice the Blood string at UTF-8 boundaries.
+priv fn cursor_byte(text: str, units: u64) -> u64 {
+    let left = units
+    let offset = 0u64
+    for ch in text.chars() {
+        if left == 0 { break }
+        let n = if ch > 65535 { 2u64 } else { 1u64 }
+        if n > left { break }
+        left -= n
+        offset += if ch < 128 { 1 } else if ch < 2048 { 2 } else if ch < 65536 { 3 } else { 4 }
+    }
+    offset
+}
+
+priv fn selection(hwnd: u64, text: str) -> (u64, u64) needs { Desktop } {
+    let range = Desktop.send(hwnd, 0xb0, 0, 0).to_u64()
+    (cursor_byte(text, range & 65535), cursor_byte(text, (range >> 16) & 65535))
+}
+
+priv fn input_text(p: Canvas, st: State, field: Field, hint: str, x: f32, y: f32, w: f32, h: f32, size: f32) needs { Win, std.Unsafe } {
+    let on = st.field == field
+    if !on || st.draft.is_empty() {
+        p.text(hint, x, y, w, h, size, 400, LEFT, p.c.faint)
+        if on { p.fill(x-2.0, y+h/2.0-9.0, 1.5, 18.0, 0.75, p.c.accent) }
+        return
+    }
+    let (start, end) = st.selection
+    let first = 0u64
+    let high = end
+    // Keep the caret in view for long queries without truncating the editor.
+    while first < high {
+        let mid = std.text.floor_char_boundary(st.draft, (first+high)/2)
+        if measure(p.m, p.writer, st.draft[mid..end], size, 400) > w-4.0 {
+            first = mid + 1
+            while first < end && !st.draft.is_char_boundary(first) { first += 1 }
+        } else { high = mid }
+    }
+    let left = x + measure(p.m, p.writer, st.draft[first..std.num.max(first,start)], size, 400)
+    let right = x + measure(p.m, p.writer, st.draft[first..end], size, 400)
+    if end > start { p.fill(left, y+h/2.0-10.0, right-left, 20.0, 2.0, p.c.accent.alpha(0.42)) }
+    p.text(st.draft[first..], x, y, w, h, size, 400, LEFT, p.c.text)
+    p.fill(right, y+h/2.0-9.0, 1.5, 18.0, 0.75, p.c.accent)
+}
+
+priv fn read_editor(hwnd: u64) -> str needs { Desktop } {
+    let buf = Vec.filled<u16>(1024, 0)
+    let n = Desktop.edit_text(hwnd, mut buf, 1024)
+    let text = ""
+    let i = 0u64
+    while i < n.to_u64() {
+        let c = buf[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c <= 0xdbff && i < n.to_u64() && buf[i] >= 0xdc00 && buf[i] <= 0xdfff {
+            c = 65536 + (c - 0xd800) * 1024 + buf[i].to_u32() - 0xdc00
+            i += 1
+        } else if c >= 0xd800 && c <= 0xdfff { c = 0xfffd }
+        text.push_scalar(c)
+    }
+    text
+}
+
+priv fn save(mut st: State, move book: tidebar.agenda.Book) -> bool needs { std.sys.Fs } {
+    if !book.save(st.path) {
+        st.error = "保存失败，请检查数据目录"
+        return false
+    }
+    st.book = book
+    st.error = ""
+    true
+}
+
+priv fn answer(mut st: State, hwnd: u64) needs { tidebar.stash.Clipboard, std.Unsafe } {
+    if st.duration > 0 {
+        st.timers.start_timer(st.duration, st.now)
+    } else if !tidebar.stash.copy(hwnd, st.answer) {
+        st.error = "复制失败，剪贴板正忙"
+        return
+    }
+    navigate(mut st, .Closed)
+}
+
+priv fn launch(mut st: State, i: u64) needs { tidebar.launcher.Launcher } {
+    if i >= st.catalog.len() { return }
+    if tidebar.launcher.open(st.catalog[i]) { navigate(mut st, .Closed) }
+    else { st.error = "无法打开 ${st.catalog[i].name}" }
+}
+
+priv fn submit(mut st: State, hwnd: u64) needs { std.sys.Fs, tidebar.launcher.Launcher, tidebar.stash.Clipboard, std.Unsafe } {
+    let text = st.draft.trim()
+    if text.is_empty() && st.chosen.is_none() { return }
+    match st.field {
+        .None => return
+        .Search => {
+            if !st.answer.is_empty() { answer(mut st, hwnd); return }
+            let at = st.chosen ?? 0
+            if at < st.matches.len() { launch(mut st, st.matches[at]) }
+            return
+        }
+        .Timer => {
+            let .Some(seconds) = tidebar.agenda.duration(text) else {
+                st.error = "请填写计时时长，例如 5 分钟"
+                return
+            }
+            st.timers.start_timer(seconds, st.now)
+        }
+        .Todo | .Agenda => {
+            let book = st.book.clone()
+            let parsed = tidebar.eventparse.parse(text, st.today, st.day)
+            let todo = st.field == .Todo && parsed.is_none()
+            let day = st.day
+            let added = if parsed is .Some(e) {
+                day = e.day
+                book.add_event_at_opt(day.days(), e.minutes, e.title)
+            } else if todo { book.add_todo(text) } else { book.add_event(day.days(), text) }
+            if !added || !save(mut st, move book) { return }
+            st.day = day
+            if todo { st.scroll = st.book.todos.len() }
+            else { st.first_event = st.book.on(st.day.days()).len() }
+        }
+    }
+    st.field = .None
+    st.draft = ""
+    st.error = ""
+}

@@ -20,7 +20,7 @@ Usage
 
 Complements ``tools/reference.py`` (headless ``--render`` comparisons): this script
 never uses ``--render``.  It launches ONLY the binary given via ``--exe`` as
-``--try --diagnostics`` with ``USERNAME=Ada`` and a fresh temporary
+``--try --diagnostics --no-media`` with ``USERNAME=Ada`` and a fresh temporary
 ``TIDEBAR_HOME`` on top of an opaque, test-only, striped tkinter backdrop placed
 inside the primary work area near the bottom.
 
@@ -978,7 +978,7 @@ def run_smoke(
             raise PreconditionError("backdrop stripes are not visibly painted on screen")
 
         proc = subprocess.Popen(
-            [str(exe), "--try", "--diagnostics"],
+            [str(exe), "--try", "--diagnostics", "--no-media"],
             cwd=str(exe.parent),
             env=dict(
                 os.environ,
@@ -1088,13 +1088,18 @@ def run_smoke(
 
         # Rounded corners on pill (radius = 23 DIP closed pill).
         ox2, oy2 = int(round(l + 2.0 * k)), int(round(b_ - 2.0 * k))
-        ix2, iy2 = int(round(l + 12.0 * k)), int(round(b_ - 12.0 * k))
+        # Compare two identical background patches. Moving exactly one stripe
+        # period keeps the colour and phase even if the island shifted by 1 px.
+        stripe_period = 2 * max(6, int(round(6.0 * backdrop.scale)))
+        ix2, iy2 = ox2 + stripe_period, int(round(b_ - 12.0 * k))
         out_c_sb = (wl + ox2, wt + oy2, wl + ox2 + 2, wt + oy2 + 2)
-        in_c_sb = (wl + ix2, wt + iy2, wl + ix2 + 3, wt + iy2 + 3)
+        in_c_sb = (wl + ix2, wt + iy2, wl + ix2 + 2, wt + iy2 + 2)
         out_bg_crop = crop_from_screen_box(backdrop_only_full, bar_band_box[:2], out_c_sb)
         out_rest_crop = crop_from_screen_box(rest_img, bar_box_screen[:2], out_c_sb)
         in_bg_crop = crop_from_screen_box(backdrop_only_full, bar_band_box[:2], in_c_sb)
         in_rest_crop = crop_from_screen_box(rest_img, bar_box_screen[:2], in_c_sb)
+        if out_bg_crop.tobytes() != in_bg_crop.tobytes():
+            raise CheckFailure("rounded-corner probes landed on different backdrop colours")
         diff_out = diff_metrics(out_bg_crop, out_rest_crop)["mean_abs_diff"]
         diff_in = diff_metrics(in_bg_crop, in_rest_crop)["mean_abs_diff"]
         corner_rgn_outside = not win.with_region(
@@ -1104,7 +1109,7 @@ def run_smoke(
         )
         corner_rgn_inside = win.with_region(
             input_hwnd, lambda rgn, _rb: win.pt_in_region(
-                rgn, int(round(l + 12.0 * k)), int(round(b_ - 12.0 * k))
+                rgn, ix2, iy2
             )
         )
         # Inside glass differs from backdrop due to tint+blur; outside rounded corner
@@ -1158,9 +1163,9 @@ def run_smoke(
         x0 = max(bi[0], min(bi[2] - motion_w, x0))
         motion_box = (
             int(x0),
-            int(backdrop.client_screen_box()[1] + 4),
+            bi[1],
             int(x0 + motion_w),
-            int(backdrop.client_screen_box()[3] - 4),
+            bi[3],
         )
         if not box_contained_in(motion_box, bi):
             raise CheckFailure(f"motion capture box {motion_box} escapes backdrop {bi}")
