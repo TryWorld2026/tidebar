@@ -1,0 +1,570 @@
+namespace tidebar.calc
+
+// Ported from Smooth `crates/core/src/calc.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (`eval`, `show`, `ungroup`, `spaced`, `P`),
+// plus a local YYYY-MM-DD check matching `Date::parse` (`crates/core/src/date.rs`)
+// so this module stays self-contained. No dynamic evaluation, nesting capped at 64.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+
+const NO_CHAR: u32 = 0x110000
+
+priv fn is_digit_cp(u: u32) -> bool {
+    u >= 48 && u <= 57
+}
+
+priv fn is_alpha_cp(u: u32) -> bool {
+    (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+priv fn is_num_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 44u8 || b == 46u8
+}
+
+priv fn is_word_num_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 46u8
+}
+
+priv fn cps_str(c: Vec<u32>, from: u64, to: u64) -> str {
+    let out = std.text.with_capacity(to - from)
+    for k in from..to {
+        std.text.push_scalar(mut out, c[k])
+    }
+    out
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// `5,000` → `5000`. What is not grouped in thousands stays as it is: `1,5`, `0,500`.
+/// `part` stands between the thousands, `point` before the decimals.
+priv fn ungroup(s: str, part: str, point: str) -> str {
+    let sb = point.byte(0)
+    let out = ""
+    let len = s.len()
+    let rest_at: u64 = 0
+    while rest_at < len {
+        let at = rest_at
+        while at < len && !is_num_byte(s.byte(at)) {
+            at += 1
+        }
+        if at == len {
+            out.push(s[rest_at..len])
+            return out
+        }
+        out.push(s[rest_at..at])
+        let end = at
+        while end < len && is_num_byte(s.byte(end)) {
+            end += 1
+        }
+        let wend: u64 = 0
+        while wend < end - at && s.byte(at + wend) != sb {
+            wend += 1
+        }
+        // Groups of `part` in `s[at .. at + wend]` via pure byte indices (no kept views).
+        let sep_count: u64 = 0
+        let first_sep = wend
+        let all_more_3 = true
+        let cur_start: u64 = 0
+        for k in 0..(wend + 1) {
+            if k == wend || s.byte(at + k) == part.byte(0) {
+                let glen = k - cur_start
+                if sep_count == 0 {
+                    first_sep = k
+                } else if glen != 3 {
+                    all_more_3 = false
+                }
+                sep_count += 1
+                cur_start = k + 1
+            }
+        }
+        let grouped_flag = sep_count >= 2 && first_sep >= 1 && first_sep <= 3 && s.byte(at) != 48u8 && all_more_3
+        if grouped_flag {
+            let whole_str = s[at..(at + wend)].clone()
+            out.push(whole_str.replace(part, ""))
+            out.push(s[(at + wend)..end])
+        } else {
+            out.push(s[at..end])
+        }
+        rest_at = end
+    }
+    out
+}
+
+/// Between two digits a space can only part thousands: `10 000`, but not `2 3`.
+priv fn spaced(s: str) -> bool {
+    let words = s.split_whitespace()
+    if words.len() < 2 {
+        return true
+    }
+    for i in 0..(words.len() - 1) {
+        // `a`: suffix of `w0` after the last byte that is neither digit nor `.`.
+        let last_other_end: u64 = 0
+        let j: u64 = 0
+        while j < words[i].len() {
+            if !is_word_num_byte(words[i].byte(j)) {
+                last_other_end = j + 1
+            }
+            j += 1
+        }
+        let a_len = words[i].len() - last_other_end
+        let a_has_dot = false
+        for k in last_other_end..words[i].len() {
+            if words[i].byte(k) == 46u8 {
+                a_has_dot = true
+            }
+        }
+        // `b`: prefix of `w1` before the first char that is neither digit nor `.`.
+        let bend: u64 = 0
+        while bend < words[i + 1].len() && is_word_num_byte(words[i + 1].byte(bend)) {
+            bend += 1
+        }
+        let bhead_len = bend
+        for k in 0..bend {
+            if words[i + 1].byte(k) == 46u8 {
+                bhead_len = k
+                break
+            }
+        }
+        let ok = a_len == 0 || bend == 0 || (a_len <= 3 && !a_has_dot && bhead_len == 3)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn leap_year(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+priv fn month_len(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+/// Mirrors `Date::parse` for 10-byte candidates so dates like `2027-02-01` are not calculations.
+priv fn is_date10(s: str) -> bool {
+    if s.len() != 10 {
+        return false
+    }
+    let parts = std.text.splitn(s, "-", 3)
+    if parts.len() < 3 || parts[2].len() < 2 {
+        return false
+    }
+    let y = std.num.parse_i64(parts[0]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    let m = std.num.parse_i64(parts[1]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    let d = std.num.parse_i64(parts[2][..2]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    if m < 1 || m > 12 {
+        return false
+    }
+    d >= 1 && d <= month_len(y, m)
+}
+
+/// `comma`: the user writes decimals with one, so `1,500` is one and a half. Everybody else means fifteen hundred.
+/// `points`: and thousands with points. Where they are parted by spaces, as in Polish or French, `1.500` is one and a half too.
+pub fn eval(src: str, comma: bool, points: bool) -> Option<f64> {
+    let trimmed = src.trim().clone()
+    while trimmed.ends_with("=") {
+        trimmed = trimmed[..(trimmed.len() - 1)].clone()
+    }
+    let lower = trimmed.lower()
+    let s = if !comma {
+        ungroup(lower, ",", ".")
+    } else if points {
+        ungroup(lower, ".", ",")
+    } else {
+        lower
+    }
+    let s = s.replace(",", ".").replace("×", "*").replace("÷", "/").replace(" of ", "*").replace(" z ", "*")
+    let has_digit_or_e = false
+    for ch in s.chars() {
+        let u: u32 = ch
+        if is_digit_cp(u) || u == 101 {
+            has_digit_or_e = true
+        }
+    }
+    if !has_digit_or_e && !s.contains("pi") {
+        return .None
+    }
+    let whole = ""
+    for ch in s.chars() {
+        if !std.text.is_whitespace(ch) {
+            let u: u32 = ch
+            std.text.push_scalar(mut whole, u)
+        }
+    }
+    let bare = (try std.num.parse_f64(whole)).is_ok()
+    if whole == "e" || bare || (whole.len() == 10 && is_date10(whole)) || !spaced(s) {
+        return .None
+    }
+    let cps: Vec<u32> = []
+    for ch in whole.chars() {
+        let u: u32 = ch
+        cps.push(u)
+    }
+    let p = P { c: cps, i: 0, depth: 0 }
+    let .Some(v) = p.sum() else { return .None }
+    if p.i == p.c.len() && std.f64.is_finite(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// `comma`: the same as for `eval`, so that a result can be typed or pasted again.
+pub fn show(v: f64, comma: bool) -> str {
+    let av = std.f64.abs(v)
+    if v == std.f64.trunc(v) && av < 1e15 {
+        return std.text.show(v.to_i64())
+    }
+    let raw = if av < 1e-6 {
+        show_small(v, av)
+    } else {
+        let dec_f = std.f64.clamp(14.0 - std.f64.floor(std.f64.log10(av)), 1.0, 10.0)
+        let dec = dec_f.to_u64()
+        let n = round_scaled(av, dec)
+        let digits = std.text.show(n)
+        let s = trim_decimal(place_point(digits, dec))
+        if v < 0.0 { std.text.concat("-", s) } else { s }
+    }
+    if comma {
+        raw.replace(".", ",")
+    } else {
+        raw
+    }
+}
+
+priv fn round_tiny(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-15 { 0.0 } else { v }
+}
+
+priv fn place_point(digits: str, dec: u64) -> str {
+    let out = ""
+    if digits.len() <= dec {
+        out.push("0.")
+        for _ in 0..(dec - digits.len()) {
+            out.push("0")
+        }
+        out.push(digits)
+        return out
+    }
+    let cut = digits.len() - dec
+    out.push(digits[..cut])
+    out.push(".")
+    out.push(digits[cut..])
+    out
+}
+
+priv fn trim_decimal(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 48u8 {
+        end -= 1
+    }
+    if end > 0 && s.byte(end - 1) == 46u8 {
+        end -= 1
+    }
+    s[..end].clone()
+}
+
+priv fn pad6(n: u64) -> str {
+    let digits = std.text.show(n)
+    let out = ""
+    if digits.len() < 6 {
+        for _ in 0..(6 - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+/// Formats non-zero `|v| < 1e-6` like Rust `format!("{v:.6e}")` with trailing zeros and dot trimmed from the mantissa.
+priv fn show_small(v: f64, av: f64) -> str {
+    let neg = v < 0.0
+    let m = av
+    let exp: i64 = 0
+    while m >= 10.0 {
+        m /= 10.0
+        exp += 1
+    }
+    while m < 1.0 {
+        m *= 10.0
+        exp -= 1
+    }
+    let n = round_scaled(m, 6)
+    if n >= 10_000_000 {
+        exp += 1
+        n = 1_000_000
+    }
+    let frac = pad6(n % 1_000_000)
+    let fend = frac.len()
+    while fend > 0 && frac.byte(fend - 1) == 48u8 {
+        fend -= 1
+    }
+    let sign = if neg { "-" } else { "" }
+    let ip = n / 1_000_000
+    if fend == 0 {
+        return "${sign}${ip}e${exp}"
+    }
+    "${sign}${ip}.${frac[..fend]}e${exp}"
+}
+
+priv fn pow5(d: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..d {
+        p *= 5
+    }
+    p
+}
+
+/// Exact round-half-to-even of `x * 10^d` for finite non-negative `x` in our formatting range (result < 1e17).
+/// Works on the exact binary rational `m * 2^e` so decimal halfway cases match Rust float formatting.
+priv fn round_scaled(x: f64, d: u64) -> u64 {
+    if x <= 0.0 || !std.f64.is_finite(x) {
+        return 0
+    }
+    let bits = x.to_bits()
+    let exp_field = (bits >> 52) & 0x7FF
+    if exp_field == 0 {
+        return 0
+    }
+    let m = (bits & 0xFFFFFFFFFFFFFu64) | 0x10000000000000u64
+    let e: i64 = exp_field.to_i64() - 1075
+    let p5 = pow5(d)
+
+    // T = m * 5^d in two u64 limbs: prod_lo + prod_hi * 2^32, normalized into (t_hi, t_lo).
+    let a = m & 0xFFFFFFFFu64
+    let b = m >> 32
+    let prod_lo = a * p5
+    let prod_hi = b * p5
+    let mid = (prod_lo >> 32) + prod_hi
+    let t_lo = (prod_lo & 0xFFFFFFFFu64) | ((mid & 0xFFFFFFFFu64) << 32)
+    let t_hi = mid >> 32
+
+    let shift = e + d.to_i64()
+    if shift >= 0 {
+        return t_lo << shift.to_u64()
+    }
+    let s = (-shift).to_u64()
+    if s >= 128 {
+        return 0
+    }
+    let q = if s >= 64 {
+        if s == 64 { t_hi } else { t_hi >> (s - 64) }
+    } else {
+        (t_lo >> s) | (t_hi << (64 - s))
+    }
+    let up = if s == 1 {
+        (t_lo & 1u64) == 1u64 && (q & 1u64) == 1u64
+    } else if s <= 64 {
+        let half_bit = (t_lo >> (s - 1)) & 1u64
+        let low_mask = (1u64 << (s - 1)) - 1u64
+        let low_nonzero = (t_lo & low_mask) != 0u64
+        half_bit == 1u64 && (low_nonzero || (q & 1u64) == 1u64)
+    } else {
+        let hs = s - 65
+        let half_bit = (t_hi >> hs) & 1u64
+        let low_mask = (1u64 << hs) - 1u64
+        let low_nonzero = t_lo != 0u64 || (t_hi & low_mask) != 0u64
+        half_bit == 1u64 && (low_nonzero || (q & 1u64) == 1u64)
+    }
+    if up { q + 1 } else { q }
+}
+
+priv struct P {
+    c: Vec<u32>
+    i: u64
+    depth: u64
+}
+
+priv fn P.peek(p: P) -> u32 {
+    if p.i < p.c.len() {
+        return p.c[p.i]
+    }
+    NO_CHAR
+}
+
+priv fn P.eat(mut p: P, c: u32) -> bool {
+    if p.peek() == c {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+/// Whether what was read since `from` is only a number with `%`.
+priv fn P.percentage(p: P, from: u64) -> bool {
+    if p.i < from + 2 || p.i > p.c.len() || p.c[p.i - 1] != 37u32 {
+        return false
+    }
+    let first = p.c[from]
+    if !(is_digit_cp(first) || first == 46u32) {
+        return false
+    }
+    for k in from..(p.i - 1) {
+        let u = p.c[k]
+        if !(is_digit_cp(u) || u == 46u32 || u == 101u32 || u == 43u32 || u == 45u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn P.sum(mut p: P) -> Option<f64> {
+    p.depth += 1
+    if p.depth > 64 {
+        return .None
+    }
+    let from = p.i
+    let .Some(v0) = p.product() else { return .None }
+    let v = v0
+    let of_nothing = p.percentage(from)
+    let largest = std.f64.abs(v)
+    while true {
+        let sign: f64 = if p.eat(43) {
+            1.0
+        } else if p.eat(45) {
+            -1.0
+        } else {
+            p.depth -= 1
+            return if std.f64.is_finite(v) { .Some(v) } else { .None }
+        }
+        from = p.i
+        let .Some(by0) = p.product() else { return .None }
+        let by = by0
+        if !p.percentage(from) {
+            of_nothing = false
+        } else if !of_nothing {
+            by *= v
+        }
+        largest = std.f64.max(largest, std.f64.abs(by))
+        v += sign * by
+        // `1-0.9-0.1` is a hair below zero, only because computers count in halves.
+        if std.f64.abs(v) < largest * 1e-14 {
+            v = 0.0
+            largest = 0.0
+        }
+    }
+    .None
+}
+
+priv fn P.product(mut p: P) -> Option<f64> {
+    let .Some(v0) = p.unary() else { return .None }
+    let v = v0
+    while true {
+        if p.eat(42) {
+            let .Some(u) = p.unary() else { return .None }
+            v *= u
+        } else if p.eat(47) {
+            let .Some(u) = p.unary() else { return .None }
+            v /= u
+        } else if p.peek() == 40 {
+            let .Some(u) = p.unary() else { return .None }
+            v *= u
+        } else {
+            return if std.f64.is_finite(v) { .Some(v) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn P.unary(mut p: P) -> Option<f64> {
+    let neg = false
+    while p.peek() == 45 || p.peek() == 43 {
+        if p.peek() == 45 {
+            neg = !neg
+        }
+        p.i += 1
+    }
+    let .Some(v) = p.power() else { return .None }
+    .Some(if neg { -v } else { v })
+}
+
+priv fn P.power(mut p: P) -> Option<f64> {
+    let .Some(a0) = p.atom() else { return .None }
+    if !std.f64.is_finite(a0) {
+        return .None
+    }
+    let b = a0
+    while p.eat(37) {
+        b /= 100.0
+    }
+    if p.eat(94) {
+        p.depth += 1
+        if p.depth > 64 {
+            return .None
+        }
+        let .Some(u) = p.unary() else { return .None }
+        b = std.f64.pow(b, u)
+        p.depth -= 1
+    }
+    if std.f64.is_finite(b) { .Some(b) } else { .None }
+}
+
+priv fn P.atom(mut p: P) -> Option<f64> {
+    if p.eat(40) {
+        let .Some(v) = p.sum() else { return .None }
+        return if p.eat(41) { .Some(v) } else { .None }
+    }
+    let s = p.i
+    while is_digit_cp(p.peek()) || p.peek() == 46 {
+        p.i += 1
+    }
+    if p.i > s {
+        if p.eat(101) {
+            let pk = p.peek()
+            if pk == 43 || pk == 45 {
+                p.i += 1
+            }
+            while is_digit_cp(p.peek()) {
+                p.i += 1
+            }
+        }
+        let txt = cps_str(p.c, s, p.i)
+        return parse_f64_opt(txt)
+    }
+    while is_alpha_cp(p.peek()) {
+        p.i += 1
+    }
+    let name = cps_str(p.c, s, p.i)
+    if name == "pi" {
+        return .Some(std.f64.PI)
+    }
+    if name == "e" {
+        return .Some(std.f64.E)
+    }
+    if !p.eat(40) {
+        return .None
+    }
+    let .Some(v) = p.sum() else { return .None }
+    if !p.eat(41) {
+        return .None
+    }
+    match name {
+        "sqrt" => .Some(std.f64.sqrt(v))
+        "sin" => .Some(round_tiny(std.f64.sin(v)))
+        "cos" => .Some(round_tiny(std.f64.cos(v)))
+        "tan" => .Some(round_tiny(std.f64.tan(v)))
+        "ln" => .Some(std.f64.ln(v))
+        "log" => .Some(std.f64.log10(v))
+        "abs" => .Some(std.f64.abs(v))
+        "round" => .Some(std.f64.round(v))
+        _ => .None
+    }
+}

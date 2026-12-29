@@ -1,0 +1,169 @@
+namespace tidebar.favorites
+
+// Persisted Start favorites for Tidebar (GPL-3.0-only). At most six pinned application
+// paths, stored as versioned JSON at a caller-supplied path with atomic temp+rename
+// writes via `std.sys.Fs.write`, following the conventions of Smooth `crates/core/src/store.rs`
+// (`load`, `save`, `write_atomic`) at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+//
+// - `Favorites.load` returns empty favorites for a blank/missing path or unreadable/malformed
+//   JSON, and never mutates the file it reads. Unknown fields are ignored.
+// - `Favorites.toggle` removes an existing pinned path (case-insensitive, Windows path
+//   semantics) and otherwise appends it when fewer than 6 are pinned. Never launches apps.
+
+pub const FORMAT_VERSION: i64 = 1
+pub const MAX_FAVORITES: u64 = 6
+
+@derive(Eq)
+pub struct Favorites {
+    pub paths: Vec<str> = []
+}
+
+priv fn encode_favorites(f: Favorites) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"format\": \"tidebar.favorites\",\n  \"version\": ")
+    out.push_i64(FORMAT_VERSION)
+    out.push_str(",\n  \"paths\": [")
+    for i in 0..f.paths.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(std.json.encode(f.paths[i]))
+    }
+    out.push_str("]\n}\n")
+    out.into_vec()
+}
+
+/// Atomically writes versioned JSON to `path`, creating parent directories as needed.
+/// Returns false for blank `path` or IO failure.
+pub fn Favorites.save(f: Favorites, path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    let parent: Option<str> = (try std.path.parent_in(std.path.host_flavor(), path)).ok()
+    try {
+        if parent is .Some(dir) {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        std.sys.Fs.write(path, encode_favorites(f))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn decode_favorites(text: str) -> Option<Favorites> {
+    try {
+        let root = std.json.Value.parse(text)?
+        if !root.is_object() {
+            return .None
+        }
+        let .Some(vv) = opt_field(root, "version") else { return .None }
+        let .Some(ver) = vv.as_i64() else { return .None }
+        if ver != FORMAT_VERSION {
+            return .None
+        }
+        if opt_field(root, "format") is .Some(fv) {
+            let .Some(fs) = fv.as_str() else { return .None }
+            if fs != "tidebar.favorites" {
+                return .None
+            }
+        }
+        let f = Favorites {}
+        if opt_field(root, "paths") is .Some(pv) {
+            if !pv.is_array() {
+                return .None
+            }
+            for i in 0..pv.len() {
+                let el = pv.at(i)?
+                let .Some(s) = el.as_str() else { return .None }
+                f.paths.push(s)
+            }
+        }
+        .Some(f)
+    } catch {
+        std.json.Bad { .. } => return .None
+        std.NotFound { .. } => return .None
+    }
+}
+
+priv fn decode_text(bytes: Vec<u8>) -> Option<str> {
+    let n = bytes.len()
+    let start: u64 = if n >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 { 3 } else { 0 }
+    let s = std.text.from_utf8_slice(bytes[start..]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+/// Loads Favorites from `path`: empty favorites when missing, blank, or malformed.
+pub fn Favorites.load(path: str) -> Favorites needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return Favorites {}
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return Favorites {}
+    }
+    let .Some(text) = decode_text(bytes) else { return Favorites {} }
+    decode_favorites(text).unwrap_or(Favorites {})
+}
+
+/// Toggles `app_path` in `f` in place. Removing an already-pinned path always succeeds;
+/// adding fails and returns false when `f` already has 6 items or `app_path` is empty.
+pub fn Favorites.toggle(mut f: Favorites, app_path: str) -> bool {
+    if app_path.is_empty() {
+        return false
+    }
+    let existing: Option<u64> = .None
+    for i in 0..f.paths.len() {
+        if std.text.eq_fold(f.paths[i], app_path) {
+            existing = .Some(i)
+            break
+        }
+    }
+    if existing is .Some(idx) {
+        let next: Vec<str> = []
+        for i in 0..f.paths.len() {
+            if i != idx {
+                next.push(f.paths[i].clone())
+            }
+        }
+        f.paths = next
+        return true
+    }
+    if f.paths.len() >= MAX_FAVORITES {
+        return false
+    }
+    f.paths.push(app_path.clone())
+    true
+}
+
+/// Indices into `catalog` of the pinned apps whose paths are still installed,
+/// matched case-insensitively and returned in the order they were saved.
+pub fn Favorites.indices(f: Favorites, catalog: [tidebar.launcher.Entry]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in f.paths {
+        for i in 0..catalog.len() {
+            if std.text.eq_fold(catalog[i].path, p) {
+                if !out.contains(i) {
+                    out.push(i)
+                }
+                break
+            }
+        }
+    }
+    out
+}
