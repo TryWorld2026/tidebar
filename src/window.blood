@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Port of Smooth crates/shell/src/win.rs (window pair and event forwarding).
+namespace tidebar.main
+
+pub shareable extern service Desktop {
+    priv fn aware(mode: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    priv fn register(c: u64) -> u16 = "RegisterClassExW";
+    priv fn instance(file: u64) -> u64 = "GetModuleHandleW";
+    priv fn cursor(instance: u64, name: u64) -> u64 = "LoadCursorW";
+    priv fn create(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    priv fn destroy(hwnd: u64) -> i32 = "DestroyWindow";
+    priv fn layered(hwnd: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes";
+    priv fn window_region(hwnd: u64, window_region: u64, paint: i32) -> i32 = "SetWindowRgn";
+    priv fn round_rect(x: i32, y: i32, right: i32, bottom: i32, w: i32, h: i32) -> u64 = "CreateRoundRectRgn";
+    priv fn rect(x: i32, y: i32, right: i32, bottom: i32) -> u64 = "CreateRectRgn";
+    priv fn combine(to: u64, a: u64, b: u64, mode: i32) -> i32 = "CombineRgn";
+    priv fn delete(obj: u64) -> i32 = "DeleteObject";
+    priv fn attr(hwnd: u64, kind: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute";
+    priv fn prop(hwnd: u64, key: u64, value: u64) -> i32 = "SetPropW";
+    priv fn place(hwnd: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    priv fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow";
+    priv fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    priv fn params(what: u32, value: u32, data: u64, flags: u32) -> i32 = "SystemParametersInfoW";
+    priv fn get(msg: u64, hwnd: u64, from: u32, to: u32) -> i32 = "GetMessageW";
+    priv fn dispatch(msg: u64) -> i64 = "DispatchMessageW";
+    priv fn translate(msg: u64) -> i32 = "TranslateMessage";
+    priv fn now() -> u64 = "GetTickCount64";
+    priv fn timer(hwnd: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer";
+    priv fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer";
+    priv fn pointer(point: u64) -> i32 = "GetCursorPos";
+    priv fn local_time(time: u64) = "GetLocalTime";
+    priv fn last_error() -> u32 = "GetLastError";
+    priv fn find(class: u64, caption: u64) -> u64 = "FindWindowW";
+    @c_symbol("tb_window") priv fn handler() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+pub shareable extern service Dispatch {
+    priv fn post(hwnd: u64, message: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    priv fn default_proc(hwnd: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+}
+
+// Dispatched calls can re-enter user32. Always change application state from
+// the outer message loop, including requests sent synchronously by other apps.
+@c_fn("tb_window")
+pub fn window_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { Dispatch } {
+        if msg == 0x21 { return 3 }
+        if msg == 0x10 || msg == 0x7e || msg == 0x2e0 || msg == 0x1a {
+            let _ = Dispatch.post(hwnd, 0x8000u32 + msg, w, 0)
+            return 0
+        }
+        Dispatch.default_proc(hwnd, msg, w, l)
+    }
+}
+
+@derive(Copy)
+pub struct Pair { show: u64, input: u64, width: i32, bottom: i32, scale: f32 }
+
+priv fn system_error(name: str) -> NativeError needs { Desktop } {
+    NativeError { call: name.clone(), code: Desktop.last_error().to_i32() }
+}
+
+priv fn make_pair(m: u64) -> Pair needs { Desktop, std.Unsafe } fails { NativeError } {
+    let cls = m + 512
+    let title = m + 768
+    let prop = m + 1024
+    let _ = wide(cls, 128, "Tidebar.Blood.Overlay")
+    let _ = wide(title, 128, "Tidebar")
+    let _ = wide(prop, 128, "NonRudeHWND")
+    if Desktop.find(cls, title) != 0 { fail NativeError { call: "Tidebar is already running", code: 183 } }
+    let instance = Desktop.instance(0)
+    for i in 0..10 { put(m + 8 * i, 0) }
+    set32(m, 80)
+    put(m + 8, Desktop.handler().raw())
+    put(m + 24, instance)
+    put(m + 40, Desktop.cursor(0, 32512))
+    put(m + 64, cls)
+    if Desktop.register(m) == 0 && Desktop.last_error() != 1410 { fail system_error("RegisterClassExW") }
+    let width = Desktop.metric(0)
+    if Desktop.params(48, 0, m, 0) == 0 { fail system_error("SPI_GETWORKAREA") }
+    let bottom = signed(m + 12)
+    // WS_EX_NOREDIRECTIONBITMAP | TOOLWINDOW | NOACTIVATE | TOPMOST
+    let common: u32 = 0x08200088
+    let show = Desktop.create(common | 0x80020, cls, 0, 0x80000000, 0, 0, width, bottom, 0, 0, instance, 0)
+    if show == 0 { fail system_error("CreateWindowExW(display)") }
+    errdefer { let _ = Desktop.destroy(show) }
+    if Desktop.layered(show, 0, 255, 2) == 0 { fail system_error("SetLayeredWindowAttributes") }
+    let input = Desktop.create(common, cls, title, 0x80000000, 0, 0, width, bottom, 0, 0, instance, 0)
+    if input == 0 { fail system_error("CreateWindowExW(input)") }
+    errdefer { let _ = Desktop.destroy(input) }
+    let empty = Desktop.rect(0, 0, 0, 0)
+    if empty == 0 { fail system_error("CreateRectRgn") }
+    if Desktop.window_region(input, empty, 0) == 0 {
+        let _ = Desktop.delete(empty)
+        fail system_error("SetWindowRgn")
+    }
+    set32(m, 1)
+    for hwnd in [show, input] {
+        let _ = Desktop.prop(hwnd, prop, 1)
+        check(Desktop.attr(hwnd, 17, m, 4), "DWMWA_USE_HOSTBACKDROPBRUSH")?
+        let _ = Desktop.attr(hwnd, 12, m, 4)
+    }
+    Pair { show, input, width, bottom, scale: Desktop.dpi(show).to_f32() / 96.0 }
+}
+
+pub fn Pair.close(pair: Pair) needs { Desktop } {
+    let _ = Desktop.destroy(pair.input)
+    let _ = Desktop.destroy(pair.show)
+}
+
+pub fn Pair.show_windows(pair: Pair) needs { Desktop } fails { NativeError } {
+    for h in [pair.show, pair.input] {
+        if Desktop.place(h, -1, 0, 0, pair.width, pair.bottom, 0x50) == 0 { fail system_error("SetWindowPos") }
+    }
+}

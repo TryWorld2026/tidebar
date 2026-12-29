@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/compose/src/{gfx,painter}.rs. Direct2D uses DIPs inside a
+// physical-pixel CompositionDrawingSurface. A surface can move in its atlas.
+namespace tidebar.main
+
+@derive(Copy)
+pub struct Layer { visual: u64, surface: u64, brush: u64, pixels: u64 }
+
+priv fn extent(w: f32, h: f32) -> u64 {
+    std.f32.ceil(w).to_u64() | (std.f32.ceil(h).to_u64() << 32)
+}
+
+priv fn make_layer(mut s: Scope, g: Gfx, parent: u64, w: f32, h: f32) -> Layer needs { Win, std.Unsafe } fails { NativeError } {
+    let size = pair(s.m, std.f32.ceil(w), std.f32.ceil(h))
+    let drawing = s.take(Win.call4(slot(g.device, 6), g.device, size, 87, 1, s.m + 32), "CreateDrawingSurface")?
+    let surface = s.query(drawing, IID_ICompositionDrawingSurfaceInterop)?
+    let source = s.query(drawing, IID_ICompositionSurface)?
+    let brush = s.make(g.compositor, 24, source)?
+    set(brush, 11, 0)?
+    check(Win.scalar(slot(brush, 9), brush, 0.0), "HorizontalAlignmentRatio")?
+    check(Win.scalar(slot(brush, 15), brush, 0.0), "VerticalAlignmentRatio")?
+    let sprite = s.get(g.compositor, 22)?
+    let visual = s.query(sprite, IID_IVisual)?
+    set(visual, 36, size)?
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    paint_brush(mut s, sprite, brush)?
+    if parent != 0 { attach(mut s, parent, sprite)? }
+    Layer { visual, surface, brush, pixels: extent(w, h) }
+}
+
+pub fn Layer.resize(mut layer: Layer, m: u64, w: f32, h: f32) needs { Win, std.Unsafe } fails { NativeError } {
+    let next = extent(w, h)
+    if layer.pixels == next { return }
+    set(layer.surface, 5, next)?
+    set(layer.visual, 36, pair(m, std.f32.ceil(w), std.f32.ceil(h)))?
+    layer.pixels = next
+}
+
+@derive(Copy)
+pub struct Canvas {
+    m: u64, dc: u64, ink: u64, images: u64, writer: u64,
+    c: tidebar.shapes.Palette, w: f32, h: f32
+}
+
+pub fn Layer.begin(layer: Layer, mut s: Scope, g: Gfx, scale: f32, w: f32, h: f32, palette: tidebar.shapes.Palette) -> Canvas needs { Win, std.Unsafe } fails { NativeError } {
+    let m = s.m
+    let interop = layer.surface
+    let hr = Win.call4(slot(interop, 3), interop, 0, guid(m, IID_ID2D1DeviceContext), m + 32, m + 64)
+    let dc = s.take(hr, "BeginDraw")?
+    errdefer { let _ = Win.call(slot(interop, 4), interop) }
+    let dx = signed(m + 64).to_f32()
+    let dy = signed(m + 68).to_f32()
+    Win.dpi(slot(dc, 51), dc, 96.0, 96.0)
+    let _ = pair(m + 80, scale, 0.0)
+    let _ = pair(m + 88, 0.0, scale)
+    let _ = pair(m + 96, dx, dy)
+    Win.clear(slot(dc, 30), dc, m + 80)
+    Win.clear(slot(dc, 47), dc, 0)
+    put(m, 0)
+    put(m + 8, 0)
+    let ink = s.take(Win.call3(slot(dc, 8), dc, m, 0, m + 32), "CreateSolidColorBrush")?
+    Canvas { m, dc, ink, writer: g.writer, images: g.images, c: palette, w, h }
+}
+
+pub fn Layer.end(layer: Layer) needs { Win, std.Unsafe } fails { NativeError } {
+    check(Win.call(slot(layer.surface, 4), layer.surface), "EndDraw")?
+}
+
+priv fn color(p: Canvas, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    let _ = pair(p.m, c.r, c.g)
+    let _ = pair(p.m + 8, c.b, c.a)
+    Win.clear(slot(p.ink, 8), p.ink, p.m)
+}
+
+priv fn rect_arg(m: u64, x: f32, y: f32, w: f32, h: f32) -> u64 needs { std.Unsafe } {
+    let _ = pair(m, x, y)
+    let _ = pair(m + 8, x + w, y + h)
+    m
+}
+
+pub fn Canvas.fill(p: Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if w <= 0.0 || h <= 0.0 { return }
+    color(p, c)
+    let _ = rect_arg(p.m, x, y, w, h)
+    let _ = pair(p.m + 16, r, r)
+    Win.draw(slot(p.dc, 19), p.dc, p.m, p.ink)
+}
+
+pub fn Canvas.dot(p: Canvas, x: f32, y: f32, radius: f32, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    color(p, c)
+    let _ = pair(p.m, x, y)
+    let _ = pair(p.m + 8, radius, radius)
+    Win.draw(slot(p.dc, 21), p.dc, p.m, p.ink)
+}
+
+pub fn Canvas.line(p: Canvas, x: f32, y: f32, right: f32, bottom: f32, width: f32, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    color(p, c)
+    let a = pair(p.m, x, y)
+    let b = pair(p.m, right, bottom)
+    Win.line(slot(p.dc, 15), p.dc, a, b, p.ink, width, 0)
+}
+
+pub fn Canvas.ring(p: Canvas, x: f32, y: f32, radius: f32, width: f32, v: f32, c: tidebar.shapes.Color, track: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    color(p, track)
+    let _ = pair(p.m, x, y)
+    let _ = pair(p.m + 8, radius, radius)
+    Win.stroke(slot(p.dc, 20), p.dc, p.m, p.ink, width, 0)
+    if v <= 0.0 { return }
+    let arc = v * 6.2831853
+    let steps = std.f32.ceil(arc * radius * 1.5).to_u64()
+    let px = x
+    let py = y - radius
+    p.dot(px, py, width * 0.5, c)
+    for i in 0..steps {
+        let (sn, cs) = std.f32.sin_cos(arc * (i + 1).to_f32() / steps.to_f32())
+        let nx = x + radius * sn
+        let ny = y - radius * cs
+        p.line(px, py, nx, ny, width, c)
+        px = nx
+        py = ny
+    }
+    p.dot(px, py, width * 0.5, c)
+}
+
+priv const LEFT: u64 = 0
+priv const RIGHT: u64 = 1
+priv const CENTER: u64 = 2
+priv const ICON: u64 = 3
+
+priv fn font(m: u64, writer: u64, size: f32, weight: u32, align: u64) -> u64 needs { Win, std.Unsafe } {
+    let face = if align == ICON { "Segoe Fluent Icons" } else if size >= 18.0 { "Segoe UI Variable Display" } else { "Segoe UI Variable Text" }
+    let _ = wide(m + 512, 128, face)
+    let _ = wide(m + 768, 128, "zh-CN")
+    let hr = Win.format(slot(writer, 15), writer, m + 512, 0, weight, 0, 5, size, m + 768, m + 32)
+    if hr < 0 { return 0 }
+    let f = load(m + 32)
+    let _ = Win.call1(slot(f, 3), f, if align == ICON { CENTER } else { align })
+    let _ = Win.call1(slot(f, 4), f, 2)
+    let _ = Win.call1(slot(f, 5), f, 1)
+    if align != ICON && Win.call2(slot(writer, 20), writer, f, m + 32) >= 0 {
+        let ellipsis = load(m + 32)
+        put(m, 1)
+        set32(m + 8, 0)
+        let _ = Win.call2(slot(f, 9), f, m, ellipsis)
+        release(ellipsis)
+    }
+    f
+}
+
+priv fn measure(m: u64, writer: u64, label: str, size: f32, weight: u32) -> f32 needs { Win, std.Unsafe } {
+    let f = font(m, writer, size, weight, LEFT)
+    if f == 0 { return 0.0 }
+    defer { release(f) }
+    let n = wide(m + 512, 3840, label)
+    if Win.layout(slot(writer, 18), writer, m + 512, n, f, 100000.0, 100000.0, m + 32) < 0 { return 0.0 }
+    let layout = load(m + 32)
+    defer { release(layout) }
+    if Win.call1(slot(layout, 60), layout, m + 64) < 0 { return 0.0 }
+    std.f32.ceil(std.ffi.Ptr.from_raw<f32>(m + 72).read()) + 1.0
+}
+
+pub fn Canvas.text(p: Canvas, label: str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: u32, align: u64, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if label.is_empty() || w <= 0.0 || h <= 0.0 { return }
+    let f = font(p.m, p.writer, size, weight, align)
+    if f == 0 { return }
+    defer { release(f) }
+    color(p, c)
+    let n = wide(p.m + 512, 3840, label)
+    let box = rect_arg(p.m, x, y, w, h)
+    Win.text(slot(p.dc, 27), p.dc, p.m + 512, n, f, box, p.ink, if align == ICON { 0 } else { 6 }, 0)
+}
+
+pub fn Canvas.glyph(p: Canvas, symbol: str, x: f32, y: f32, size: f32, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    p.text(symbol, x - size, y - size, size * 2.0, size * 2.0, size, 400, ICON, c)
+}
+
+pub fn Canvas.icon(p: Canvas, handle: u64, x: f32, y: f32, size: f32) -> bool needs { Win, std.Unsafe } {
+    if handle == 0 { return false }
+    let out = p.m + 32
+    if Win.call2(slot(p.images, 22), p.images, handle, out) < 0 { return false }
+    let bmp = load(out)
+    defer { release(bmp) }
+    if Win.call1(slot(p.images, 10), p.images, out) < 0 { return false }
+    let converter = load(out)
+    defer { release(converter) }
+    let pbgra = guid(p.m, (0x4bfe4e036fddc324, 0x10c98d76773d85b1))
+    if Win.convert(slot(converter, 8), converter, bmp, pbgra, 0, 0, 0.0, 0) < 0 { return false }
+    if Win.call3(slot(p.dc, 5), p.dc, converter, 0, out) < 0 { return false }
+    let img = load(out)
+    defer { release(img) }
+    let dest = rect_arg(p.m, x - size * 0.5, y - size * 0.5, size, size)
+    Win.bitmap(slot(p.dc, 26), p.dc, img, dest, 1.0, 1, 0)
+    true
+}

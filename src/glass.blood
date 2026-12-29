@@ -1,0 +1,167 @@
+// Smooth crates/compose/src/glass.rs, MIT. All lengths in physical pixels.
+namespace tidebar.main
+
+@derive(Copy)
+pub struct BoxRect { x: f32, y: f32, w: f32, h: f32, r: f32 }
+
+priv fn bounds(x: f32, y: f32, w: f32, h: f32, r: f32) -> BoxRect {
+    BoxRect { x, y, w, h, r }
+}
+
+pub struct Glass {
+    root: u64, content: u64, props: u64,
+    values: Vec<tidebar.motion.Animated>
+}
+
+priv fn component(c: f32) -> u32 { (c * 255.0 + 0.5).to_u32() }
+
+priv fn packed(c: tidebar.shapes.Color) -> u32 {
+    component(c.a) | (component(c.r) << 8) | (component(c.g) << 16) | (component(c.b) << 24)
+}
+
+priv fn gradient(mut s: Scope, g: Gfx, colors: (tidebar.shapes.Color, tidebar.shapes.Color)) -> u64 needs { Win, std.Unsafe } fails { NativeError } {
+    let linear = s.get(g.animation, 8)?
+    set(linear, 9, pair(s.m, 0.0, 0.0))?
+    set(linear, 7, pair(s.m, 0.0, 1.0))?
+    let brush = s.query(linear, IID_ICompositionGradientBrush)?
+    let stops = s.get(brush, 10)?
+    let vector = s.query(stops, IID_CompositionColorGradientStopVector)?
+    for (offset, color) in [(0.0f32, colors.0), (1.0f32, colors.1)] {
+        let hr = Win.color_stop(slot(g.animation, 7), g.animation, offset, packed(color), s.m + 32)
+        let stop = s.take(hr, "CreateColorGradientStop")?
+        set(vector, 13, stop)?
+    }
+    linear
+}
+
+priv fn start_animation(mut s: Scope, obj: u64, property: str, anim: u64) needs { Win, std.Unsafe } fails { NativeError } {
+    let target = s.query(obj, IID_ICompositionObject)?
+    let animation = s.query(anim, IID_ICompositionAnimation)?
+    let name = hstring(s.m, property)?
+    defer { let _ = Win.delete_string(name) }
+    check(Win.call2(slot(target, 9), target, name, animation), "StartAnimation $property")?
+}
+
+priv fn bind(mut s: Scope, g: Gfx, obj: u64, property: str, props: u64, formula: str) needs { Win, std.Unsafe } fails { NativeError } {
+    let expr = hstring(s.m, formula)?
+    defer { let _ = Win.delete_string(expr) }
+    let ref_name = hstring(s.m, "g")?
+    defer { let _ = Win.delete_string(ref_name) }
+    let expression = s.make(g.compositor, 14, expr)?
+    let anim = s.query(expression, IID_ICompositionAnimation)?
+    let source = s.query(props, IID_ICompositionObject)?
+    check(Win.call2(slot(anim, 12), anim, ref_name, source), "SetReferenceParameter")?
+    start_animation(mut s, obj, property, anim)?
+}
+
+priv fn insert_scalar(m: u64, props: u64, key: str, value: f32) needs { Win, std.Unsafe } fails { NativeError } {
+    let name = hstring(m, key)?
+    defer { let _ = Win.delete_string(name) }
+    check(Win.store(slot(props, 10), props, name, value), "InsertScalar $key")?
+}
+
+priv fn box_value(mut s: Scope, g: Gfx, value: f32) -> u64 needs { Win, std.Unsafe } fails { NativeError } {
+    let hr = Win.box_float(slot(g.values, 14), g.values, value, s.m + 32)
+    let box = s.take(hr, "CreateSingle")?
+    s.query(box, IID_FloatReference)?
+}
+
+priv fn spring_to(mut s: Scope, g: Gfx, props: u64, key: str, spring: tidebar.motion.Spring, from: f32, velocity: f32, to: f32) needs { Win, std.Unsafe } fails { NativeError } {
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    let motion = s.get(g.animation, 9)?
+    check(Win.scalar(slot(motion, 7), motion, spring.zeta), "SetDampingRatio")?
+    set(motion, 9, (spring.period() * 10000000.0).to_u64())?
+    let scalar = s.query(motion, IID_IScalarNaturalMotionAnimation)?
+    set(scalar, 7, box_value(mut s, g, to)?)?
+    set(scalar, 9, box_value(mut s, g, from)?)?
+    check(Win.scalar(slot(scalar, 11), scalar, velocity), "SetInitialVelocity")?
+    start_animation(mut s, props, key, motion)?
+}
+
+priv fn geometry(mut s: Scope, g: Gfx, props: u64, border: bool) -> u64 needs { Win, std.Unsafe } fails { NativeError } {
+    let geo = s.get(g.shapes, 20)?
+    let position = if border { "Vector2(g.x - g.w/2 + 0.5, g.y - g.h + 0.5)" } else { "Vector2(g.x - g.w/2, g.y - g.h)" }
+    let size = if border { "Vector2(Max(g.w-1,0),Max(g.h-1,0))" } else { "Vector2(g.w,g.h)" }
+    let radius = if border { "Vector2(Max(g.r-0.5,0), Max(g.r-0.5,0))" } else { "Vector2(g.r,g.r)" }
+    bind(mut s, g, geo, "Offset", props, position)?
+    bind(mut s, g, geo, "Size", props, size)?
+    bind(mut s, g, geo, "CornerRadius", props, radius)?
+    s.query(geo, IID_ICompositionGeometry)?
+}
+
+priv fn rim(mut s: Scope, g: Gfx, props: u64, p: tidebar.shapes.Palette, window: Pair) -> u64 needs { Win, std.Unsafe } fails { NativeError } {
+    let visual = s.get(g.shapes, 21)?
+    let v = s.query(visual, IID_IVisual)?
+    set(v, 36, pair_size(s.m, window))?
+    let line = geometry(mut s, g, props, true)?
+    let shape = s.make(g.shapes, 23, line)?
+    let brush = gradient(mut s, g, p.rim)?
+    set(shape, 13, s.query(brush, IID_ICompositionBrush)?)?
+    check(Win.scalar(slot(shape, 28), shape, 1.0), "SetStrokeThickness")?
+    let shapes = s.get(visual, 6)?
+    let vector = s.query(shapes, IID_CompositionShapeVector)?
+    set(vector, 13, s.query(shape, IID_ICompositionShape)?)?
+    visual
+}
+
+priv fn dimensions(r: BoxRect) -> Vec<f32> {
+    [r.x + r.w * 0.5, r.y + r.h, r.w, r.h, r.r]
+}
+
+priv fn make_glass(mut s: Scope, g: Gfx, window: Pair, p: tidebar.shapes.Palette, shadow: Shadow, rect: BoxRect) -> Glass needs { Win, std.Unsafe } fails { NativeError } {
+    let root = s.get(g.compositor, 9)?
+    let content = s.get(g.compositor, 9)?
+    let props = s.get(g.compositor, 18)?
+    let initial = dimensions(rect)
+    let values: Vec<tidebar.motion.Animated> = []
+    let keys = ["x", "y", "w", "h", "r"]
+    for i in 0..5 {
+        insert_scalar(s.m, props, keys[i], initial[i])?
+        values.push(tidebar.motion.Animated.new(initial[i]))
+    }
+    // Only props, content and root must remain addressable by Blood. Attached
+    // elements and expressions are retained by the compositor's visual tree.
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    add_shadow(mut s, g, root, props, shadow)?
+    let body = s.get(g.compositor, 9)?
+    let geo = geometry(mut s, g, props, false)?
+    let clip = s.make(g.clips, 7, geo)?
+    let v = s.query(body, IID_IVisual)?
+    set(v, 36, pair_size(s.m, window))?
+    set(v, 15, s.query(clip, IID_ICompositionClip)?)?
+    let backdrop = s.get(g.brushes, 6)?
+    let tint = gradient(mut s, g, p.tint)?
+    for brush in [backdrop, tint] {
+        let sprite = s.get(g.compositor, 22)?
+        paint_brush(mut s, sprite, brush)?
+        bind(mut s, g, sprite, "Offset", props, "Vector3(g.x-g.w/2, g.y-g.h, 0)")?
+        bind(mut s, g, sprite, "Size", props, "Vector2(g.w,g.h)")?
+        attach(mut s, body, sprite)?
+    }
+    bind(mut s, g, content, "Offset", props, "Vector3(g.x-g.w/2, g.y-g.h, 0)")?
+    attach(mut s, body, content)?
+    attach(mut s, root, body)?
+    let edge = rim(mut s, g, props, p, window)?
+    attach(mut s, root, edge)?
+    attach(mut s, g.root, root)?
+    Glass { root, content, props, values }
+}
+
+pub fn Glass.move_to(mut island: Glass, mut s: Scope, g: Gfx, rect: BoxRect, now: f32, motion: Option<tidebar.motion.Spring>) needs { Win, std.Unsafe } fails { NativeError } {
+    let next = dimensions(rect)
+    let keys = ["x", "y", "w", "h", "r"]
+    for i in 0..5 {
+        let a = island.values[i]
+        if a.target() == next[i] { continue }
+        let (from, velocity) = a.at(now)
+        let _ = a.go(now, next[i], motion)
+        if motion is .Some(spring) {
+            spring_to(mut s, g, island.props, keys[i], spring, from, velocity, next[i])?
+        } else {
+            insert_scalar(s.m, island.props, keys[i], next[i])?
+        }
+        island.values[i] = a
+    }
+}
