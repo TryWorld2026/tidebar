@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Virtual desktops: Windows writes down for everybody which there are and which one is shown.
+/// To change something there are only its standard Windows shortcuts, as in Smooth.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/desks.rs: `PLACE` (`HKCU\Software\Microsoft\Windows\CurrentVersion\
+///   Explorer\VirtualDesktops`), `guid()` (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` uppercase GUID from
+///   16 LE bytes), `sort_out()` (`VirtualDesktopIDs` 16-byte chunks ignoring trailing partial chunk,
+///   `CurrentVirtualDesktop` position defaulting to 0, per-GUID `Desktops\{id}\Name` registry string
+///   trimmed; always at least one desktop when empty) and `go` / `add` / `close` / `task_view` shortcuts
+///   (`Ctrl+Win+Right/Left` stepped one at a time with 30 ms sleep for |by| > 1, `Ctrl+Win+D`,
+///   `Ctrl+Win+F4`, `Win+Tab`; `go(0)` returns true without sending anything).
+/// - smooth/crates/platform/src/keys.rs: `shortcut` (refuses while `VK_LWIN`/`VK_RWIN`/`VK_SHIFT`/
+///   `VK_CONTROL`/`VK_MENU` physically held via `GetAsyncKeyState < 0`; all `INPUT` events in one
+///   `SendInput` call of 40-byte `INPUT_KEYBOARD` records with `KEYEVENTF_EXTENDEDKEY` on `VK_LEFT`,
+///   `VK_RIGHT`, `VK_LWIN`, `KEYEVENTF_KEYUP` on releases and `dwExtraInfo` OURS `0x534d4f4f`; partial
+///   injection cleaned up with remaining release strokes `all[with.len()+1..]`) and `press`/`strokes`.
+/// - `Desk.name` is the desktop's custom `Name` string (possibly empty, like upstream `Desk.name`; UI
+///   formats unnamed desktops as it wishes). `Desk.active` marks the currently shown desktop.
+/// - Mutating functions (`go` with by != 0, `add`, `close`, `task_view`) are never called by tests.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.desks
+
+priv const DESKS_HKCU: u64 = 0xFFFFFFFF80000001u64
+priv const DESKS_RRF_ANY: u32 = 0xFFFFu32
+priv const DESKS_PLACE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"
+priv const DESKS_ITEMS_SLASH: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops\\"
+
+priv const VK_TAB: u32 = 0x09u32
+priv const VK_SHIFT: u32 = 0x10u32
+priv const VK_CONTROL: u32 = 0x11u32
+priv const VK_MENU: u32 = 0x12u32
+priv const VK_LEFT: u32 = 0x25u32
+priv const VK_RIGHT: u32 = 0x27u32
+priv const VK_LWIN: u32 = 0x5Bu32
+priv const VK_RWIN: u32 = 0x5Cu32
+priv const VK_D: u32 = 0x44u32
+priv const VK_F4: u32 = 0x73u32
+priv const VK_LCONTROL: u32 = 0xA2u32
+
+priv const INPUT_KEYBOARD: u32 = 1u32
+priv const KEYEVENTF_EXTENDEDKEY: u32 = 0x1u32
+priv const KEYEVENTF_KEYUP: u32 = 0x2u32
+priv const INPUT_SIZE: u64 = 40u64
+priv const SMOOTH_INPUT_EXTRA: u64 = 0x534D4F4Fu64
+
+priv const D_SUB: u64 = 0u64
+priv const D_VAL: u64 = 2048u64
+priv const D_COUNT: u64 = 3072u64
+priv const D_DATA: u64 = 3136u64
+
+// --- Local unsafe helpers ---
+
+priv fn d_load8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+priv fn d_load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn d_load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn d_store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn d_store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn d_store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+priv fn d_wide_ascii(buf: u64, cap_units: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    if n + 1u64 > cap_units { return }
+    let i: u64 = 0u64
+    while i < n {
+        d_store16(buf + i * 2u64, s.byte(i).to_u16())
+        i += 1u64
+    }
+    d_store16(buf + n * 2u64, 0u16)
+}
+
+/// `util::utf16`: little-endian u16 pairs (odd trailing byte ignored) up to first zero code unit, owned `str`.
+priv fn utf16_bytes(b: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = b.len()
+    while i + 2u64 <= n {
+        let u = b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 4u64 <= n {
+            let low = b[i + 2u64].to_u32() | (b[i + 3u64].to_u32() << 8u32)
+            if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) * 1024u32) + (low - 0xDC00u32))
+                i += 4u64
+            } else {
+                out.push_scalar(0xFFFDu32)
+                i += 2u64
+            }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+            i += 2u64
+        } else {
+            out.push_scalar(u)
+        }
+        i += 2u64
+    }
+    out
+}
+
+priv fn d_reg_bytes(root: u64, sub_path: str, value_name: str) -> Vec<u8> needs { Workspaces, std.Unsafe } {
+    let out: Vec<u8> = []
+    let scratch = Workspaces.alloc(16384u64)
+    if scratch == 0u64 { return out }
+    defer Workspaces.free(scratch)
+
+    d_wide_ascii(scratch + D_SUB, 1024u64, sub_path)
+    d_wide_ascii(scratch + D_VAL, 512u64, value_name)
+    d_store32(scratch + D_COUNT, 0u32)
+    if Workspaces.reg_get(root, scratch + D_SUB, scratch + D_VAL, DESKS_RRF_ANY, 0u64, 0u64, scratch + D_COUNT) != 0i32 {
+        return out
+    }
+    let n = d_load32(scratch + D_COUNT).to_u64()
+    if n == 0u64 || n > 8192u64 { return out }
+    d_store32(scratch + D_COUNT, n.to_u32())
+    if Workspaces.reg_get(root, scratch + D_SUB, scratch + D_VAL, DESKS_RRF_ANY, 0u64, scratch + D_DATA, scratch + D_COUNT) != 0i32 {
+        return []
+    }
+    let got = d_load32(scratch + D_COUNT).to_u64()
+    let used = if got > 8192u64 { 8192u64 } else { got }
+    let i: u64 = 0u64
+    while i < used {
+        out.push(d_load8(scratch + D_DATA + i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn d_reg_text(root: u64, sub_path: str, value_name: str) -> str needs { Workspaces, std.Unsafe } {
+    utf16_bytes(d_reg_bytes(root, sub_path, value_name))
+}
+
+// --- Pure desktop helpers ---
+
+priv fn hex2_upper(v: u32) -> str {
+    std.text.fmt_hex_u64_upper(v.to_u64(), 2u64)
+}
+
+/// `desks::guid` for the 16 bytes starting at `off` in `b`: `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+priv fn guid_at(b: [u8], off: u64) -> str {
+    let a = b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64) | (b[off + 2u64].to_u64() << 16u64) | (b[off + 3u64].to_u64() << 24u64)
+    let c1 = b[off + 4u64].to_u64() | (b[off + 5u64].to_u64() << 8u64)
+    let c2 = b[off + 6u64].to_u64() | (b[off + 7u64].to_u64() << 8u64)
+    let s = "{"
+    s.push(std.text.fmt_hex_u64_upper(a, 8u64))
+    s.push("-")
+    s.push(std.text.fmt_hex_u64_upper(c1, 4u64))
+    s.push("-")
+    s.push(std.text.fmt_hex_u64_upper(c2, 4u64))
+    s.push("-")
+    s.push(hex2_upper(b[off + 8u64].to_u32()))
+    s.push(hex2_upper(b[off + 9u64].to_u32()))
+    s.push("-")
+    let i: u64 = 10u64
+    while i < 16u64 {
+        s.push(hex2_upper(b[off + i].to_u32()))
+        i += 1u64
+    }
+    s.push("}")
+    s
+}
+
+priv fn chunk_matches(b: [u8], off: u64, shown: [u8]) -> bool {
+    if shown.len() < 16u64 { return false }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if b[off + i] != shown[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// All 16-byte desktop GUIDs in order (half-written tail bytes ignored, as in `as_chunks::<16>()`).
+priv fn desk_guids(ids: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = ids.len() / 16u64
+    let i: u64 = 0u64
+    while i < n {
+        out.push(guid_at(ids, i * 16u64))
+        i += 1u64
+    }
+    out
+}
+
+/// Index of `shown` among the 16-byte `ids` chunks, or 0 when not found / `shown` is not 16 bytes.
+priv fn active_desk_index(ids: [u8], shown: [u8]) -> u64 {
+    if shown.len() != 16u64 { return 0u64 }
+    let n = ids.len() / 16u64
+    let i: u64 = 0u64
+    while i < n {
+        if chunk_matches(ids, i * 16u64, shown) { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Build `Desk` rows from raw `VirtualDesktopIDs`, `CurrentVirtualDesktop` and parallel custom names.
+/// There is always at least one desktop (Smooth `Desks::default()`).
+priv fn build_desks(ids: [u8], shown: [u8], names: [str]) -> Vec<Desk> {
+    let guids = desk_guids(ids)
+    let out: Vec<Desk> = []
+    if guids.is_empty() {
+        out.push(Desk { name: "", active: true })
+        return out
+    }
+    let act = active_desk_index(ids, shown)
+    let i: u64 = 0u64
+    while i < guids.len() {
+        let nm = if i < names.len() { names[i].clone() } else { "" }
+        out.push(Desk { name: nm, active: i == act })
+        i += 1u64
+    }
+    out
+}
+
+// --- Shortcut construction (`keys::press` + `keys::strokes` + `keys::shortcut`) ---
+
+/// The `(vk, keyup)` pair at stroke position `j` for `with` modifiers (`n_with` is 1 or 2) + `key`.
+priv fn stroke_at(j: u32, n_with: u32, w0: u32, w1: u32, key: u32) -> (u32, bool) {
+    if j < n_with { return (if j == 0u32 { w0 } else { w1 }, false) }
+    if j == n_with { return (key, false) }
+    if j == n_with + 1u32 { return (key, true) }
+    let count = 2u32 * n_with + 2u32
+    let rev = count - 1u32 - j
+    (if rev == 0u32 { w0 } else { w1 }, true)
+}
+
+priv fn is_extended_key(vk: u32) -> bool {
+    vk == VK_LEFT || vk == VK_RIGHT || vk == VK_LWIN
+}
+
+/// Fill `count = 2*n_with + 2` `INPUT` records (40 bytes each on x64) at `buf`. Pure memory write.
+priv fn fill_inputs(buf: u64, n_with: u32, w0: u32, w1: u32, key: u32) needs { std.Unsafe } {
+    let count = 2u32 * n_with + 2u32
+    let j: u32 = 0u32
+    while j < count {
+        let s = stroke_at(j, n_with, w0, w1, key)
+        let vk = s.0
+        let up = s.1
+        let rec = buf + j.to_u64() * INPUT_SIZE
+        d_store64(rec, 0u64)
+        d_store64(rec + 8u64, 0u64)
+        d_store64(rec + 16u64, 0u64)
+        d_store64(rec + 24u64, 0u64)
+        d_store64(rec + 32u64, 0u64)
+        d_store32(rec, INPUT_KEYBOARD)
+        d_store16(rec + 8u64, vk.to_u16())
+        d_store16(rec + 10u64, 0u16)
+        let up_flags: u32 = if up { KEYEVENTF_KEYUP } else { 0u32 }
+        let flags = up_flags | (if is_extended_key(vk) { KEYEVENTF_EXTENDEDKEY } else { 0u32 })
+        d_store32(rec + 12u64, flags)
+        d_store32(rec + 16u64, 0u32)
+        d_store64(rec + 24u64, SMOOTH_INPUT_EXTRA)
+        j += 1u32
+    }
+}
+
+priv fn modifiers_held() -> bool needs { Workspaces } {
+    for vk in [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU] {
+        if Workspaces.key_state(vk.to_i32()) < 0i16 { return true }
+    }
+    false
+}
+
+priv fn shortcut(n_with: u32, w0: u32, w1: u32, key: u32) -> bool needs { Workspaces, std.Unsafe } {
+    if modifiers_held() { return false }
+    let work = Workspaces.alloc(256u64)
+    if work == 0u64 { return false }
+    defer Workspaces.free(work)
+    fill_inputs(work, n_with, w0, w1, key)
+    let count = 2u32 * n_with + 2u32
+    let sent = Workspaces.send_input(count, work, INPUT_SIZE.to_i32())
+    if sent >= 1u32 && sent < count {
+        let from = n_with + 1u32
+        let _ = Workspaces.send_input(count - from, work + from.to_u64() * INPUT_SIZE, INPUT_SIZE.to_i32())
+    }
+    sent == count
+}
+
+// --- Public API ---
+
+pub struct Desk {
+    pub name: str = "",
+    pub active: bool = false,
+}
+
+/// All virtual desktops in Windows' order with their custom names (possibly empty) and the shown one
+/// marked `active`. Always returns at least one desktop, like Smooth `Desks`. Read-only.
+pub fn list() -> Vec<Desk> needs { Workspaces, std.Unsafe } {
+    let ids = d_reg_bytes(DESKS_HKCU, DESKS_PLACE, "VirtualDesktopIDs")
+    let shown = d_reg_bytes(DESKS_HKCU, DESKS_PLACE, "CurrentVirtualDesktop")
+    let guids = desk_guids(ids)
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < guids.len() {
+        let sub = std.text.concat(DESKS_ITEMS_SLASH, guids[i])
+        names.push(std.text.trim(d_reg_text(DESKS_HKCU, sub, "Name")))
+        i += 1u64
+    }
+    build_desks(ids, shown, names)
+}
+
+/// So many desktops further to the right, or to the left if `by` < 0. `by == 0` returns true without sending keys.
+/// Returns false if Windows does not take the shortcut (or a modifier key is physically held).
+pub fn go(by: i32) -> bool needs { Workspaces, std.Unsafe } {
+    if by == 0i32 { return true }
+    let dir_key = if by > 0i32 { VK_RIGHT } else { VK_LEFT }
+    if !shortcut(2u32, VK_LCONTROL, VK_LWIN, dir_key) { return false }
+    let mag = if by < 0i32 { -by.to_i64() } else { by.to_i64() }
+    let i: i64 = 1i64
+    while i < mag {
+        Workspaces.sleep(30u32)
+        let _ = shortcut(2u32, VK_LCONTROL, VK_LWIN, dir_key)
+        i += 1i64
+    }
+    true
+}
+
+/// Create a new virtual desktop (`Ctrl+Win+D`) and switch to it.
+pub fn add() -> bool needs { Workspaces, std.Unsafe } {
+    shortcut(2u32, VK_LCONTROL, VK_LWIN, VK_D)
+}
+
+/// Close the shown virtual desktop (`Ctrl+Win+F4`). Its windows move to the one next to it.
+pub fn close() -> bool needs { Workspaces, std.Unsafe } {
+    shortcut(2u32, VK_LCONTROL, VK_LWIN, VK_F4)
+}
+
+/// Open Windows Task View (`Win+Tab`).
+pub fn task_view() -> bool needs { Workspaces, std.Unsafe } {
+    shortcut(1u32, VK_LWIN, 0u32, VK_TAB)
+}
