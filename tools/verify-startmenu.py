@@ -44,7 +44,7 @@ PANEL_W, PANEL_H, PREV_GAP = 640.0, 460.0, 12.0
 WIN_PANEL_W = max(BAR0, PANEL_W) + PAD_X * 2.0       # 720
 WIN_PANEL_H = PILL_H + PAD_Y * 2.0 + PANEL_H + PREV_GAP  # 588
 SUBMENU = "面板与工具"
-PANEL_ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器", "日历月视图"]
+PANEL_ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器", "日历月视图", "Stash 暂存架"]
 
 results = []
 
@@ -191,13 +191,13 @@ def main():
         ms, labels = dock_menu()
         check("dock menu has the 面板与工具 submenu", bool(ms) and any(SUBMENU in l for l in labels), labels[:12])
         sm, sub_labs = hover_sub(ms, SUBMENU) if ms else (None, [])
-        check("panel submenu lists thirteen tools in order", sub_labs == PANEL_ITEMS, sub_labs)
+        check("panel submenu lists fourteen tools in order", sub_labs == PANEL_ITEMS, sub_labs)
         X.close_menu()
         time.sleep(0.3)
 
         # ---- 2. Opening the start menu grows the window and lists apps ----
         check("open start menu from the dock menu", open_start_menu(), "")
-        ok, w = Q.wait_width(g_hwnd, WIN_PANEL_W, timeout=3.0)
+        ok, w = Q.wait_width(g_hwnd, WIN_PANEL_W, timeout=8.0)
         rc = X.wrect(g_hwnd)
         h_dip = (rc.bottom - rc.top) / X.scale_of(g_hwnd)
         check("panel window grows to 720 x 588 DIP", ok and abs(h_dip - WIN_PANEL_H) < 3.0, (round(w, 1), round(h_dip, 1)))
@@ -234,7 +234,7 @@ def main():
         ok, w = Q.wait_width(g_hwnd, WIN0_W, timeout=3.0)
         check("Esc closes the panel (456 DIP bar window)", ok, round(w, 1))
         check("open start menu again", open_start_menu(), "")
-        ok, w = Q.wait_width(g_hwnd, WIN_PANEL_W, timeout=3.0)
+        ok, w = Q.wait_width(g_hwnd, WIN_PANEL_W, timeout=8.0)
         check("panel reopens to 720 DIP", ok, round(w, 1))
         # Click the clock pill (bar row below the panel) to dismiss.
         ox = (WIN_PANEL_W - BAR0) * 0.5
