@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for tidebar.shellbar. Pure guard/ownership/recovery rules plus MemFs note tests and a
+// strictly read-only Explorer enumeration smoke test. Never hides/shows taskbars, never posts
+// WM_COMMAND, never spawns processes, and never opens or restores desktop windows.
+// Smooth by fursonek and contributors, GPL-3.0-only.
+namespace tidebar.shellbar
+
+test "shellbar: guard CLI parsing and early-return exit codes" {
+    assert guard_plan([], 4242) == .Start
+    assert guard_plan(["--home"], 4242) == .Start
+    assert guard_plan(["--try", "--guardish"], 4242) == .Start
+    assert guard_plan(["--restore"], 4242) == .Restore
+    // Extra CLI tokens are ignored, never treated as paths.
+    assert guard_plan(["--restore", "C:\\evil\\taskbar.txt"], 4242) == .Restore
+    assert guard_plan(["--guard", "1234", "D:\\other.txt"], 4242) == .Watch(1234)
+    assert guard_plan(["--watch", "99"], 4242) == .Watch(99)
+
+    assert guard_plan(["--guard"], 4242) == .Invalid
+    assert guard_plan(["--guard", "0"], 4242) == .Invalid
+    assert guard_plan(["--guard", "-1"], 4242) == .Invalid
+    assert guard_plan(["--guard", "+12"], 4242) == .Invalid
+    assert guard_plan(["--guard", "12abc"], 4242) == .Invalid
+    assert guard_plan(["--guard", " 12"], 4242) == .Invalid
+    assert guard_plan(["--guard", "12 "], 4242) == .Invalid
+    assert guard_plan(["--guard", "4294967296"], 4242) == .Invalid
+    assert guard_plan(["--guard", "99999999999999999999999999"], 4242) == .Invalid
+    assert guard_plan(["--guard", "4242"], 4242) == .Invalid
+    assert guard_plan(["--guard", "C:\\foo"], 4242) == .Invalid
+
+    // Public early-call surface: .None/.Some(2) paths do zero syscalls and zero writes.
+    provide { Shell, std.sys.MemFs } {
+        assert guard([], "memdir").is_none()
+        assert guard(["--settings"], "memdir").is_none()
+        assert guard(["--guard"], "memdir") == .Some(2u8)
+        assert guard(["--guard", "0"], "memdir") == .Some(2u8)
+        assert guard(["--guard", "abc"], "memdir") == .Some(2u8)
+        assert guard(["--guard", "-4"], "memdir") == .Some(2u8)
+        assert guard(["--guard", "${Shell.self_pid()}"], "memdir") == .Some(2u8)
+        assert !std.sys.Fs.exists("memdir")?
+        assert !std.sys.Fs.exists("taskbar.txt")?
+    }
+}
+
+test "shellbar: Explorer ownership and foreign shell rules" {
+    assert is_explorer_exe("C:\\Windows\\explorer.exe")
+    assert is_explorer_exe("C:\\WINDOWS\\EXPLORER.EXE")
+    assert !is_explorer_exe("explorer.exe")
+    assert !is_explorer_exe("C:\\tools\\explorer.exe.dll")
+    assert !is_explorer_exe("C:\\Windows\\System32\\notepad.exe")
+    assert !is_explorer_exe("")
+
+    let self_pid: u32 = 500
+    // Our own tray host shares Shell_TrayWnd class and must never be hidden or flagged foreign.
+    assert classify_tray(true, self_pid, self_pid, "C:\\Tidebar\\tidebar.exe") == .OwnTray
+    assert classify_tray(false, self_pid, self_pid, "C:\\Tidebar\\tidebar.exe") == .OwnTray
+    assert classify_tray(true, 777, self_pid, "C:\\Windows\\explorer.exe") == .ExplorerBar
+    assert classify_tray(false, 777, self_pid, "C:\\Windows\\explorer.exe") == .ExplorerBar
+    // Another shell replacement owning Shell_TrayWnd blocks take (fail closed).
+    assert classify_tray(true, 888, self_pid, "C:\\OtherShell\\shell.exe") == .BlockShell
+    assert classify_tray(true, 0, self_pid, "") == .BlockShell
+    assert classify_tray(false, 888, self_pid, "C:\\OtherShell\\secondary.exe") == .Ignore
+
+    let exp_bar = ExplorerBar { hwnd: 0x1000, pid: 777 }
+    let valid: Vec<ExplorerBar> = [exp_bar]
+    let none: Vec<ExplorerBar> = []
+    assert bars_safe_to_take(valid, false)
+    assert !bars_safe_to_take(valid, true)
+    assert !bars_safe_to_take(none, false)
+    assert !bars_safe_to_take(none, true)
+}
+
+test "shellbar: note path, mutex name, exe path and visibility mask pure helpers" {
+    assert note_path("C:\\Tidebar") == "C:\\Tidebar\\taskbar.txt"
+    assert note_path("C:\\Tidebar\\") == "C:\\Tidebar\\taskbar.txt"
+    assert note_path("C:/Tidebar/") == "C:/Tidebar/taskbar.txt"
+    assert note_path("") == "taskbar.txt"
+
+    let m1 = mutex_name("C:\\Tidebar")
+    assert m1 == mutex_name("c:\\tidebar")
+    assert m1 != mutex_name("D:\\Tidebar")
+    assert m1.starts_with(r"Local\Tidebar.Taskbar.")
+    assert m1.len() == r"Local\Tidebar.Taskbar.".len() + 16
+
+    assert absolute_exe_path("C:\\Tidebar\\tidebar.exe")
+    assert absolute_exe_path("c:\\t.exe")
+    assert absolute_exe_path("\\\\server\\share\\tidebar.exe")
+    assert !absolute_exe_path("tidebar.exe")
+    assert !absolute_exe_path("C:tidebar.exe")
+    assert !absolute_exe_path("")
+
+    let bars: Vec<ExplorerBar> = [
+        ExplorerBar { hwnd: 1, pid: 10 },
+        ExplorerBar { hwnd: 2, pid: 10 },
+        ExplorerBar { hwnd: 3, pid: 10 }
+    ]
+    let mask = visibility_mask(bars, [true, false, true])
+    assert bit_set(mask, 0) && !bit_set(mask, 1) && bit_set(mask, 2)
+    assert bit_set(ALL_VISIBLE, 100)
+}
+
+test "shellbar: atomic note persistence, legacy format and corrupt note fallback" {
+    provide { std.sys.MemFs } {
+        let dir = "shellbar-mem"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = note_path(dir)
+        assert !note_exists(path)
+
+        let n1 = SavedNote { state: 1, owner: 4321, visible: 5 }
+        assert store_note(path, n1)
+        assert note_exists(path)
+        assert load_note(path) == n1
+
+        // Atomic replace overwrites an existing note cleanly.
+        let n2 = SavedNote { state: 2, owner: 77, visible: ALL_VISIBLE }
+        assert store_note(path, n2)
+        assert load_note(path) == n2
+        assert format_note(n1) == "1 4321 5\n"
+
+        // Legacy upstream note (decimal AB state only) parses with unknown owner and all-visible.
+        std.sys.Fs.write(path, std.bytes.of_str("2\n"))?
+        let legacy = load_note(path)
+        assert legacy.state == 2u32 && legacy.owner == 0u32 && legacy.visible == ALL_VISIBLE
+
+        // Corrupt note still counts as existing and falls back to visible always-on-top.
+        std.sys.Fs.write(path, std.bytes.of_str("{corrupt"))?
+        let bad = load_note(path)
+        assert bad.state == ABS_ALWAYSONTOP && bad.owner == 0u32 && bad.visible == ALL_VISIBLE
+
+        assert remove_note(path)
+        assert !note_exists(path)
+        assert remove_note(path)
+        assert !note_exists(path)
+    }
+}
+
+test "shellbar: idempotent and race-safe recovery and maintenance transitions" {
+    // No note: idempotent no-op even for force.
+    assert !recovery_should_restore(false, 10, false, 20, false)
+    assert !recovery_should_restore(false, 10, false, 20, true)
+    assert !maintain_should_cover(false, 0, false, 20)
+
+    // Own normal exit or crashed/dead owner (guard case) restores.
+    assert recovery_should_restore(true, 20, true, 20, false)
+    assert recovery_should_restore(true, 10, false, 20, false)
+    assert recovery_should_restore(true, 0, false, 20, false)
+
+    // A newer live owner already took the taskbar: an exiting previous instance must not clobber it.
+    assert !recovery_should_restore(true, 10, true, 20, false)
+    assert !maintain_should_cover(true, 10, true, 20)
+
+    // Explicit --restore (force) always wins; maintain continues while we own it.
+    assert recovery_should_restore(true, 10, true, 20, true)
+    assert maintain_should_cover(true, 20, true, 20)
+    assert maintain_should_cover(true, 10, false, 20)
+    assert maintain_should_cover(true, 0, false, 20)
+}
+
+test "shellbar: read-only Explorer enumeration smoke (no desktop changes)" {
+    provide { Shell } {
+        let start = Shell.tick()
+        let bars = explorer_bars()
+        let elapsed = Shell.tick() - start
+        assert elapsed < 15000u64
+        for b in bars {
+            assert b.hwnd != 0u64
+            assert b.pid != 0u32
+            assert b.pid != Shell.self_pid()
+            assert Shell.is_window(b.hwnd) != 0i32
+            assert is_explorer_exe(process_image_path(b.pid))
+        }
+    }
+}
