@@ -1,0 +1,1500 @@
+namespace tidebar.ai_custom
+
+// PRD-ID: F-01 — Smooth-compatible custom quota schema + user-supplied https URL model.
+//
+// Pure model only: no I/O, no network, no clocks, no FFI. The host reads local JSON files
+// or fetches the configured https URL (via the existing win/net_winhttp.cpp tb_http_get),
+// replaces data at most every interval_s (floor 60 s), and passes raw text + now_sec in.
+//
+// Security / privacy:
+//   * valid_https_url() is the single gate before any custom URL fetch. It accepts ONLY
+//     lowercase "https://" URLs, rejects embedded userinfo (user:pass@), whitespace/control
+//     chars, non-ASCII, backslashes, quotes, bracketed IPv6 literals, single-label hosts,
+//     localhost, and private/loopback/link-local/unspecified IPv4 ranges (SSRF guard).
+//     Public hostnames and public IPv4 literals (including 172.15.x / 172.32.x) are allowed.
+//     Allowing loopback/LAN URLs is deliberately NOT supported (conservative default);
+//     enabling that would require an explicit host-side override.
+//   * should_fetch() also requires error-free privacy_cfg: the HOST must pass
+//     `tidebar.privacy_cfg.is_net_allowed(priv_cfg, tidebar.privacy_cfg.NET_AI_CUSTOM_URL)`
+//     (default false) as `net_allowed`. This module never reads privacy config itself.
+//   * The host must not send cookies or Authorization headers. Note: tb_http_get() accepts
+//     http:// and arbitrary hosts on its own — always validate cfg.url with valid_https_url
+//     and additionally reject http URLs in the host before calling tb_http_get, and open
+//     the WinHTTP request with no cookies (WINHTTP_DISABLE_COOKIES / default no-cookie).
+//
+// Smooth-compatible schema handled by parse_smooth_one / parse_smooth_accounts:
+//   single: {"name": "...", "windows": [
+//               {"label": "Session"|"Tokens"|"Week", "used": 40, "of": 200,
+//                "resets_at": "...", "minutes": 43200}, ...]}
+//   multi:  [ single, ... ]  or  {"accounts": [ single, ... ]}
+//   * `used` with `of`/`limit`/`total`/`max`/`cap`/`quota` is a QUANTITY (ratio -> percent);
+//     `used` without `of` is a PERCENT. Direct percentages also accept used_percent,
+//     used_percentage, used_pct, percent, percentage, usage_percent, usage_pct, pct; and
+//     utilization/ratio (<= 1.0 is treated as a 0..1 fraction, otherwise percent).
+//   * used_pct is clamped to 0..100 (raw used_val/of_val are preserved for display).
+//   * window kind: label/name/window/model containing session/5h/5小时 -> session;
+//     week/weekly/7d/周 -> week; otherwise minutes == 300 -> session, 10080 -> week.
+//     Unrecognized windows (e.g. "Tokens") stay in `windows` with kind WINDOW_OTHER.
+//   * reset keys resets_at/reset_at/resetsAt/resetAt/reset_time/reset_epoch/reset accept
+//     epoch seconds, epoch milliseconds (> 1e12 auto-converted), numeric strings, or
+//     ISO-8601 strings ("YYYY-MM-DDTHH:MM:SSZ", offsets ±HH:MM, optional fraction; no zone
+//     = UTC, system timezone is NEVER consulted). Past reset => reset_min = 0 (refreshable).
+//   * `minutes` is stored as the window duration in minutes (no reset inference from it).
+//
+// Integration with existing AI rows: CustomQuota -> tidebar.ai_usage.AccountUsage via
+// to_account_usage(), and -> tidebar.ai_accounts.AcctEntry via entry_from_quota().
+// merge_custom() merges custom rows into existing rows (by key), appends new rows, and
+// caps to max_rows (max_rows <= 0 = unlimited); it returns (rows, dropped) so the host can
+// honestly show "+N more" when the three-row panel is already full.
+
+pub const SRC_CUSTOM_URL: i32 = 5
+pub const SRC_CUSTOM_JSON: i32 = 6
+
+// Provider id used in AccountUsage / AcctEntry for custom quotas (0 Claude, 1 Codex, 2 T3
+// are taken by tidebar.ai_usage; 3 is not used there and provider_label(3) returns "AI").
+pub const PROVIDER_CUSTOM: i32 = 3
+
+pub const WINDOW_OTHER: i32 = 0
+pub const WINDOW_SESSION: i32 = 1
+pub const WINDOW_WEEK: i32 = 2
+
+pub const DEFAULT_CUSTOM_LABEL: str = "Custom"
+pub const MAX_URL_LEN: u64 = 2048
+pub const MIN_FETCH_INTERVAL_S: i64 = 60
+pub const DEFAULT_FETCH_INTERVAL_S: i64 = 300
+pub const MAX_RESET_MIN: i32 = 99999
+
+// ---- small text helpers -------------------------------------------------------------
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn lower_ascii(s: str) -> str {
+    let n = std.text.len(s)
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(fold_byte(std.text.byte(s, i)))
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn slice_bytes(s: str, from: u64, to: u64) -> str {
+    let n = std.text.len(s)
+    let end = if to > n { n } else { to }
+    let start = if from > end { end } else { from }
+    let cnt = end - start
+    if cnt == 0 { return "".clone() }
+    let b = std.bytes.Bytes.with_capacity(cnt)
+    let i = start
+    while i < end {
+        b.push_byte(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn is_trim_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+// Copy of the UTF-8-trimmed slice (computes byte bounds on the original string; taking
+// std.text.len(trim(s)) and slicing from 0 corrupts leading-space + multibyte strings).
+fn trim_dup(s: str) -> str {
+    let n = std.text.len(s)
+    let mut_s: u64 = 0
+    while mut_s < n && is_trim_ws(std.text.byte(s, mut_s)) { mut_s += 1 }
+    let mut_e = n
+    while mut_e > mut_s && is_trim_ws(std.text.byte(s, mut_e - 1)) { mut_e -= 1 }
+    slice_bytes(s, mut_s, mut_e)
+}
+
+// ---- JSON cursor helpers (std.json.Cursor, same style as tidebar.weather) -----------
+
+fn kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    let k = c.kind() catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(k)
+}
+
+fn is_object_kind(k: std.json.Kind) -> bool {
+    match k {
+        .Object => true,
+        _ => false,
+    }
+}
+
+fn is_array_kind(k: std.json.Kind) -> bool {
+    match k {
+        .Array => true,
+        _ => false,
+    }
+}
+
+fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let o = c.opt_field(key) catch { std.json.Bad { .. } => { return Option.None } }
+    o
+}
+
+fn field_any(c: std.json.Cursor, keys: [str]) -> Option<std.json.Cursor> {
+    let i: u64 = 0
+    while i < keys.len() {
+        let o = field_of(c, keys[i])
+        if o is .Some(f) { return Option.Some(f) }
+        i += 1
+    }
+    Option.None
+}
+
+fn str_of(c: std.json.Cursor) -> Option<str> {
+    let r = c.as_str() catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(r)
+}
+
+fn f64_of(c: std.json.Cursor) -> Option<f64> {
+    let r = c.as_f64() catch { std.json.Bad { .. } => { return Option.None } }
+    Option.Some(r)
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    let t = std.text.trim(s)
+    if std.text.len(t) == 0 { return Option.None }
+    let v = std.num.parse_f64(t) catch { std.Malformed {} => { return Option.None } }
+    if v != v { return Option.None }
+    if v > 1.0e300 || v < -1.0e300 { return Option.None }
+    Option.Some(v)
+}
+
+fn num_of(c: std.json.Cursor) -> Option<f64> {
+    let .Some(k) = kind_of(c) else { return Option.None }
+    match k {
+        .Number => f64_of(c),
+        .Str => {
+            let .Some(s) = str_of(c) else { return Option.None }
+            parse_f64_opt(s)
+        }
+        _ => Option.None,
+    }
+}
+
+fn str_any(c: std.json.Cursor, keys: [str]) -> Option<str> {
+    let i: u64 = 0
+    while i < keys.len() {
+        let o = field_of(c, keys[i])
+        if o is .Some(f) {
+            let s = str_of(f)
+            if s is .Some(v) { return Option.Some(v) }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn num_any(c: std.json.Cursor, keys: [str]) -> Option<f64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        let o = field_of(c, keys[i])
+        if o is .Some(f) {
+            let n = num_of(f)
+            if n is .Some(v) { return Option.Some(v) }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// ---- https URL validation (SSRF / credential-leak guard) ----------------------------
+
+fn find_dot(s: str, from: u64) -> i64 {
+    let n = std.text.len(s)
+    let i = from
+    while i < n {
+        if std.text.byte(s, i) == 46 { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn parse_octet(s: str, from: u64, to: u64) -> i32 {
+    if to <= from { return -1 }
+    let n = to - from
+    if n > 3 { return -1 }
+    if n > 1 && std.text.byte(s, from) == 48 { return -1 }
+    let v: i32 = 0
+    let i = from
+    while i < to {
+        let b = std.text.byte(s, i)
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + (b - 48).to_i32()
+        i += 1
+    }
+    if v > 255 { return -1 }
+    v
+}
+
+fn looks_ipv4_like(h: str) -> bool {
+    let n = std.text.len(h)
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(h, i)
+        if !((b >= 48 && b <= 57) || b == 46) { return false }
+        i += 1
+    }
+    true
+}
+
+// Valid public dotted-quad IPv4 (loopback/private/link-local/unspecified rejected).
+fn ipv4_public(h: str) -> bool {
+    let n = std.text.len(h)
+    let d1 = find_dot(h, 0)
+    if d1 < 0 { return false }
+    let u1 = d1.to_u64()
+    let d2 = find_dot(h, u1 + 1)
+    if d2 < 0 { return false }
+    let u2 = d2.to_u64()
+    let d3 = find_dot(h, u2 + 1)
+    if d3 < 0 { return false }
+    let u3 = d3.to_u64()
+    if find_dot(h, u3 + 1) >= 0 { return false }
+    let a = parse_octet(h, 0, u1)
+    let b = parse_octet(h, u1 + 1, u2)
+    let c = parse_octet(h, u2 + 1, u3)
+    let d = parse_octet(h, u3 + 1, n)
+    if a < 0 || b < 0 || c < 0 || d < 0 { return false }
+    if a == 0 || a == 10 || a == 127 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    true
+}
+
+fn is_host_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+}
+
+fn domain_ok(h: str) -> bool {
+    let n = std.text.len(h)
+    if n == 0 || n > 253 { return false }
+    let labels: i32 = 0
+    let label_len: u64 = 0
+    let first_of_label = true
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(h, i)
+        if b == 46 {
+            if label_len == 0 || label_len > 63 { return false }
+            if std.text.byte(h, i - 1) == 45 { return false }
+            labels += 1
+            label_len = 0
+            first_of_label = true
+        } else {
+            if !is_host_char(b) { return false }
+            if first_of_label {
+                if b == 45 { return false }
+                first_of_label = false
+            }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+        i += 1
+    }
+    if label_len == 0 || label_len > 63 { return false }
+    if std.text.byte(h, n - 1) == 45 { return false }
+    labels += 1
+    if labels < 2 { return false }
+    // Reject a digit-only TLD (also catches odd numeric IPv4 shorthands like 127.1).
+    let mut_ls = n
+    while mut_ls > 0 && std.text.byte(h, mut_ls - 1) != 46 { mut_ls -= 1 }
+    if mut_ls >= n { return false }
+    let all_digits = true
+    let mut_ad = all_digits
+    let j = mut_ls
+    while j < n {
+        let b = std.text.byte(h, j)
+        if b < 48 || b > 57 { mut_ad = false; break }
+        j += 1
+    }
+    !mut_ad
+}
+
+fn valid_host(host: str) -> bool {
+    let lo = lower_ascii(host)
+    let n = std.text.len(lo)
+    if n == 0 || n > 253 { return false }
+    let mut_hl = n
+    if std.text.byte(lo, n - 1) == 46 { mut_hl = n - 1 }
+    if mut_hl == 0 { return false }
+    let h = slice_bytes(lo, 0, mut_hl)
+    if h == "localhost" { return false }
+    if std.text.ends_with(h, ".localhost") { return false }
+    if looks_ipv4_like(h) { return ipv4_public(h) }
+    domain_ok(h)
+}
+
+// Strict https URL gate for custom quota endpoints.
+// Rules (tested): lowercase "https://" only (HTTP:// or HTTPS:// rejected); total length
+// <= MAX_URL_LEN; printable ASCII only (no whitespace/control/non-ASCII); no \ " ' < > ^ `
+// { | } ; authority must not contain '@' (userinfo) or '['/']' (IPv6 literal); host non-empty,
+// validated as public IPv4 or dotted domain (>= 2 labels, no single-label internal hosts);
+// optional port must be digits only in 1..65535.
+pub fn valid_https_url(s: str) -> bool {
+    let n = std.text.len(s)
+    if n < 9 || n > MAX_URL_LEN { return false }
+    if !std.text.starts_with(s, "https://") { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b <= 32 || b >= 127 { return false }
+        if b == 92 || b == 34 || b == 39 || b == 60 || b == 62 || b == 94 || b == 96 || b == 123 || b == 124 || b == 125 { return false }
+        i += 1
+    }
+    let a0: u64 = 8
+    let mut_a1 = n
+    let a: u64 = a0
+    while a < n {
+        let b = std.text.byte(s, a)
+        if b == 47 || b == 63 || b == 35 {
+            mut_a1 = a
+            break
+        }
+        a += 1
+    }
+    if mut_a1 <= a0 { return false }
+    let colon: i64 = -1
+    let mut_colon = colon
+    let j: u64 = a0
+    while j < mut_a1 {
+        let b = std.text.byte(s, j)
+        if b == 64 || b == 91 || b == 93 { return false }
+        if b == 58 {
+            if mut_colon >= 0 { return false }
+            mut_colon = j.to_i64()
+        }
+        j += 1
+    }
+    let host_end = if mut_colon >= 0 { mut_colon.to_u64() } else { mut_a1 }
+    if host_end <= a0 { return false }
+    if mut_colon >= 0 {
+        let ps = mut_colon.to_u64() + 1
+        if ps >= mut_a1 { return false }
+        let plen = mut_a1 - ps
+        if plen > 5 { return false }
+        let pv: i32 = 0
+        let k = ps
+        while k < mut_a1 {
+            let b = std.text.byte(s, k)
+            if b < 48 || b > 57 { return false }
+            pv = pv * 10 + (b - 48).to_i32()
+            k += 1
+        }
+        if pv < 1 || pv > 65535 { return false }
+    }
+    let host = slice_bytes(s, a0, host_end)
+    valid_host(host)
+}
+
+// ---- ISO 8601 (UTC unless explicit offset) -> epoch seconds --------------------------
+
+fn byte_at(s: str, at: u64) -> i32 {
+    if at >= std.text.len(s) { return -1 }
+    std.text.byte(s, at).to_i32()
+}
+
+fn digits_at(s: str, at: u64, count: u64) -> Option<(i64, u64)> {
+    let n = std.text.len(s)
+    if at + count > n { return Option.None }
+    let acc: i64 = 0
+    let i = at
+    while i < at + count {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return Option.None }
+        acc = acc * 10 + (c - 48).to_i64()
+        i += 1
+    }
+    Option.Some((acc, at + count))
+}
+
+fn is_leap_year(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if is_leap_year(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+// Proleptic Gregorian days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Pure ISO-8601 -> epoch seconds. Accepts "YYYY-MM-DD[T|t| ]HH:MM[:SS][.frac][Z|z|±HH:MM|±HHMM]".
+// Missing zone is treated as UTC; no system timezone is ever consulted.
+// Invalid calendar dates (e.g. 2023-02-29, 2024-04-31), invalid times and trailing junk
+// return None.
+pub fn iso8601_to_epoch(s: str) -> Option<i64> {
+    let t = std.text.trim(s)
+    let n = std.text.len(t)
+    if n < 16 { return Option.None }
+    let .Some(yp) = digits_at(t, 0, 4) else { return Option.None }
+    let y = yp.0
+    if byte_at(t, 4) != 45 { return Option.None }
+    let .Some(mp) = digits_at(t, 5, 2) else { return Option.None }
+    let mo = mp.0
+    if byte_at(t, 7) != 45 { return Option.None }
+    let .Some(dp) = digits_at(t, 8, 2) else { return Option.None }
+    let day = dp.0
+    let sep = byte_at(t, 10)
+    if sep != 84 && sep != 116 && sep != 32 { return Option.None }
+    let .Some(hp) = digits_at(t, 11, 2) else { return Option.None }
+    let hh = hp.0
+    if byte_at(t, 13) != 58 { return Option.None }
+    let .Some(np) = digits_at(t, 14, 2) else { return Option.None }
+    let mi = np.0
+    let ss: i64 = 0
+    let mut_at: u64 = 16
+    if byte_at(t, mut_at) == 58 {
+        let .Some(sp) = digits_at(t, 17, 2) else { return Option.None }
+        ss = sp.0
+        mut_at = 19
+    }
+    if byte_at(t, mut_at) == 46 {
+        let j = mut_at + 1
+        let mut_j = j
+        while byte_at(t, mut_j) >= 48 && byte_at(t, mut_j) <= 57 { mut_j += 1 }
+        if mut_j == j { return Option.None }
+        mut_at = mut_j
+    }
+    let off: i64 = 0
+    let mut_off = off
+    let tzc = byte_at(t, mut_at)
+    if tzc == 90 || tzc == 122 {
+        mut_at += 1
+    } else if tzc == 43 || tzc == 45 {
+        let sign: i64 = if tzc == 43 { 1 } else { -1 }
+        let .Some(op) = digits_at(t, mut_at + 1, 2) else { return Option.None }
+        let oh = op.0
+        let j = mut_at + 3
+        let mut_j2 = j
+        if byte_at(t, mut_j2) == 58 { mut_j2 += 1 }
+        let .Some(omp) = digits_at(t, mut_j2, 2) else { return Option.None }
+        let om = omp.0
+        if oh > 23 || om > 59 { return Option.None }
+        mut_at = mut_j2 + 2
+        mut_off = sign * (oh * 3600 + om * 60)
+    }
+    if mut_at != n { return Option.None }
+    if mo < 1 || mo > 12 || day < 1 || day > month_days(y, mo) { return Option.None }
+    if hh > 23 || mi > 59 || ss > 59 { return Option.None }
+    let days = days_from_civil(y, mo, day)
+    Option.Some(days * 86400 + hh * 3600 + mi * 60 + ss - mut_off)
+}
+
+// ---- Smooth schema model -------------------------------------------------------------
+
+pub struct CustomWindow {
+    label: str          // original label/name/window/model text (trimmed), "" if absent
+    kind: i32           // WINDOW_OTHER / WINDOW_SESSION / WINDOW_WEEK
+    used_val: f64       // raw used value (quantity when of_val > 0, otherwise percent)
+    of_val: f64         // raw limit/quantity; 0 means percentage mode
+    used_pct: i32       // used percent clamped 0..100
+    reset_at_sec: i64   // absolute reset epoch seconds, 0 unknown (may be in the past)
+    reset_min: i32      // minutes until reset at parse-time now_sec; -1 unknown; 0 past/due
+    minutes: i64        // window duration minutes from JSON, 0 unknown
+}
+
+pub struct CustomQuota {
+    name: str
+    windows: Vec<CustomWindow>
+    session_pct: i32
+    week_pct: i32
+    reset_session_min: i32
+    reset_week_min: i32
+    reset_session_sec: i64
+    reset_week_sec: i64
+    has_session: bool
+    has_week: bool
+    valid: bool
+}
+
+fn clamp_pct_f64(v: f64) -> i32 {
+    if v <= 0.0 { return 0 }
+    if v >= 100.0 { return 100 }
+    (v + 0.5).to_i32()
+}
+
+fn pct_from_ratio(used: f64, of: f64) -> i32 {
+    if of <= 0.0 || used <= 0.0 { return 0 }
+    clamp_pct_f64(used / of * 100.0)
+}
+
+fn norm_epoch_f64(v: f64) -> i64 {
+    if v <= 0.0 { return 0 }
+    let s = if v > 1000000000000.0 { v / 1000.0 } else { v }
+    if s > 100000000000000.0 { return 0 }
+    s.to_i64()
+}
+
+fn epoch_of(c: std.json.Cursor) -> Option<i64> {
+    let .Some(k) = kind_of(c) else { return Option.None }
+    match k {
+        .Number => {
+            let .Some(v) = f64_of(c) else { return Option.None }
+            Option.Some(norm_epoch_f64(v))
+        }
+        .Str => {
+            let .Some(s) = str_of(c) else { return Option.None }
+            let t = std.text.trim(s)
+            if std.text.len(t) == 0 { return Option.None }
+            let num = parse_f64_opt(t)
+            if num is .Some(v) { return Option.Some(norm_epoch_f64(v)) }
+            iso8601_to_epoch(t)
+        }
+        _ => Option.None,
+    }
+}
+
+fn contains_lower(hay: str, needle: str) -> bool {
+    std.text.contains(hay, needle)
+}
+
+fn classify_window(label: str, minutes: i64) -> i32 {
+    let lo = lower_ascii(label)
+    if contains_lower(lo, "session") || contains_lower(lo, "5h") || contains_lower(lo, "5-hour") || contains_lower(lo, "5_hour") || contains_lower(lo, "5 hour") || contains_lower(lo, "5小时") || contains_lower(lo, "5 小时") || contains_lower(lo, "five_hour") || contains_lower(lo, "five hour") {
+        return WINDOW_SESSION
+    }
+    if contains_lower(lo, "week") || contains_lower(lo, "7d") || contains_lower(lo, "7-day") || contains_lower(lo, "7_day") || contains_lower(lo, "7天") || contains_lower(lo, "周") {
+        return WINDOW_WEEK
+    }
+    if minutes == 300 { return WINDOW_SESSION }
+    if minutes == 10080 { return WINDOW_WEEK }
+    WINDOW_OTHER
+}
+
+fn parse_window(c: std.json.Cursor, now_sec: i64) -> Option<CustomWindow> {
+    let .Some(k) = kind_of(c) else { return Option.None }
+    if !is_object_kind(k) { return Option.None }
+    let mut_label = ""
+    let lo_opt = str_any(c, ["label", "name", "window", "model", "title", "id"])
+    if lo_opt is .Some(v) { mut_label = trim_dup(v) }
+    let mut_minutes: i64 = 0
+    let min_opt = num_any(c, ["minutes", "window_minutes", "windowMinutes", "period_minutes", "duration_minutes", "window_min"])
+    if min_opt is .Some(v) {
+        if v > 0.0 && v < 100000000.0 { mut_minutes = v.to_i64() }
+    }
+    let used_pct: i32 = -1
+    let mut_used_pct = used_pct
+    let mut_used_val: f64 = 0.0
+    let mut_of_val: f64 = 0.0
+    let has_used = false
+    let mut_has_used = has_used
+    let direct_opt = num_any(c, ["used_percent", "used_percentage", "used_pct", "percent", "percentage", "usage_percent", "usage_pct", "pct"])
+    if direct_opt is .Some(v) {
+        mut_used_val = v
+        mut_of_val = 0.0
+        mut_used_pct = clamp_pct_f64(v)
+        mut_has_used = true
+    }
+    if !mut_has_used {
+        let util_opt = num_any(c, ["utilization", "usage_ratio", "used_ratio", "ratio"])
+        if util_opt is .Some(v) {
+            mut_used_val = v
+            mut_of_val = 0.0
+            let pct = if v <= 1.0 { v * 100.0 } else { v }
+            mut_used_pct = clamp_pct_f64(pct)
+            mut_has_used = true
+        }
+    }
+    if !mut_has_used {
+        let used_opt = num_any(c, ["used", "consumed", "spent", "current"])
+        if used_opt is .Some(u) {
+            let of_opt = num_any(c, ["of", "limit", "total", "max", "cap", "quota", "allowance"])
+            if of_opt is .Some(ofv) {
+                mut_used_val = u
+                mut_of_val = ofv
+                mut_used_pct = pct_from_ratio(u, ofv)
+            } else {
+                mut_used_val = u
+                mut_of_val = 0.0
+                mut_used_pct = clamp_pct_f64(u)
+            }
+            mut_has_used = true
+        }
+    }
+    if !mut_has_used { return Option.None }
+    let mut_reset_sec: i64 = 0
+    let mut_reset_min: i32 = -1
+    let reset_opt = field_any(c, ["resets_at", "reset_at", "resetsAt", "resetAt", "reset_time", "reset_epoch", "reset"])
+    if reset_opt is .Some(rc) {
+        let ep_opt = epoch_of(rc)
+        if ep_opt is .Some(ep) {
+            if ep > 0 {
+                mut_reset_sec = ep
+                if ep <= now_sec {
+                    mut_reset_min = 0
+                } else {
+                    let diff = ep - now_sec
+                    let m = (diff + 59) / 60
+                    mut_reset_min = if m > MAX_RESET_MIN.to_i64() { MAX_RESET_MIN } else { m.to_i32() }
+                }
+            }
+        }
+    }
+    let kind = classify_window(mut_label, mut_minutes)
+    Option.Some(CustomWindow {
+        label: mut_label,
+        kind: kind,
+        used_val: mut_used_val,
+        of_val: mut_of_val,
+        used_pct: mut_used_pct,
+        reset_at_sec: mut_reset_sec,
+        reset_min: mut_reset_min,
+        minutes: mut_minutes,
+    })
+}
+
+fn parse_windows_array(arr: std.json.Cursor, now_sec: i64) -> Vec<CustomWindow> fails { std.json.Bad } {
+    let out: Vec<CustomWindow> = Vec.new()
+    let it = arr
+    loop {
+        let e_opt = it.next_elem()?
+        if e_opt is .Some(e) {
+            let w = parse_window(e, now_sec)
+            if w is .Some(win) { out.push(win) }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn parse_account(c: std.json.Cursor, now_sec: i64) -> Option<CustomQuota> fails { std.json.Bad } {
+    let .Some(k) = kind_of(c) else { return Option.None }
+    if !is_object_kind(k) { return Option.None }
+    let win_opt = field_any(c, ["windows", "limits", "quotas", "windowsList", "window_list"])
+    if win_opt is .None { return Option.None }
+    let .Some(wc) = win_opt else { return Option.None }
+    let .Some(wk) = kind_of(wc) else { return Option.None }
+    if !is_array_kind(wk) { return Option.None }
+    let windows = parse_windows_array(wc, now_sec)?
+    if windows.len() == 0 { return Option.None }
+    let mut_name = ""
+    let n_opt = str_any(c, ["name", "account", "account_name", "accountName", "label", "provider", "title", "email"])
+    if n_opt is .Some(v) {
+        let t = trim_dup(v)
+        if std.text.len(t) > 0 { mut_name = t }
+    }
+    let session_pct: i32 = 0
+    let week_pct: i32 = 0
+    let reset_session_min: i32 = -1
+    let reset_week_min: i32 = -1
+    let reset_session_sec: i64 = 0
+    let reset_week_sec: i64 = 0
+    let has_session = false
+    let has_week = false
+    let mut_has_session = has_session
+    let mut_has_week = has_week
+    let wi: u64 = 0
+    while wi < windows.len() {
+        let w = windows[wi]
+        if w.kind == WINDOW_SESSION && !mut_has_session {
+            session_pct = w.used_pct
+            reset_session_min = w.reset_min
+            reset_session_sec = w.reset_at_sec
+            mut_has_session = true
+        } else if w.kind == WINDOW_WEEK && !mut_has_week {
+            week_pct = w.used_pct
+            reset_week_min = w.reset_min
+            reset_week_sec = w.reset_at_sec
+            mut_has_week = true
+        }
+        wi += 1
+    }
+    Option.Some(CustomQuota {
+        name: mut_name,
+        windows: windows,
+        session_pct: session_pct,
+        week_pct: week_pct,
+        reset_session_min: reset_session_min,
+        reset_week_min: reset_week_min,
+        reset_session_sec: reset_session_sec,
+        reset_week_sec: reset_week_sec,
+        has_session: mut_has_session,
+        has_week: mut_has_week,
+        valid: true,
+    })
+}
+
+fn parse_accounts_inner(text: str, now_sec: i64) -> Vec<CustomQuota> fails { std.json.Bad } {
+    let out: Vec<CustomQuota> = Vec.new()
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let .Some(k) = kind_of(root) else { return out }
+    match k {
+        .Array => {
+            let it = root
+            loop {
+                let e_opt = it.next_elem()?
+                if e_opt is .Some(e) {
+                    let q = parse_account(e, now_sec)?
+                    if q is .Some(acc) { out.push(acc) }
+                } else {
+                    break
+                }
+            }
+        }
+        .Object => {
+            let mut_handled = false
+            let acc_opt = field_of(root, "accounts")
+            if acc_opt is .Some(ac) {
+                let .Some(ak) = kind_of(ac) else { return out }
+                if is_array_kind(ak) {
+                    mut_handled = true
+                    let it = ac
+                    loop {
+                        let e_opt = it.next_elem()?
+                        if e_opt is .Some(e) {
+                            let q = parse_account(e, now_sec)?
+                            if q is .Some(acc) { out.push(acc) }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            if !mut_handled {
+                let q = parse_account(root, now_sec)?
+                if q is .Some(acc) { out.push(acc) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// Parses an array of accounts, {"accounts":[...]}, or a single account object.
+// Bad/incomplete accounts are skipped; empty/malformed JSON returns an empty list.
+pub fn parse_smooth_accounts(text: str, now_sec: i64) -> Vec<CustomQuota> {
+    let t = std.text.trim(text)
+    if std.text.len(t) == 0 { return Vec.new<CustomQuota>() }
+    parse_accounts_inner(t, now_sec) catch { std.json.Bad { .. } => { return Vec.new<CustomQuota>() } }
+}
+
+fn clone_window(w: CustomWindow) -> CustomWindow {
+    CustomWindow {
+        label: w.label.clone(),
+        kind: w.kind,
+        used_val: w.used_val,
+        of_val: w.of_val,
+        used_pct: w.used_pct,
+        reset_at_sec: w.reset_at_sec,
+        reset_min: w.reset_min,
+        minutes: w.minutes,
+    }
+}
+
+fn clone_quota(q: CustomQuota) -> CustomQuota {
+    let ws: Vec<CustomWindow> = Vec.new()
+    let i: u64 = 0
+    while i < q.windows.len() {
+        ws.push(clone_window(q.windows[i]))
+        i += 1
+    }
+    CustomQuota {
+        name: q.name.clone(),
+        windows: ws,
+        session_pct: q.session_pct,
+        week_pct: q.week_pct,
+        reset_session_min: q.reset_session_min,
+        reset_week_min: q.reset_week_min,
+        reset_session_sec: q.reset_session_sec,
+        reset_week_sec: q.reset_week_sec,
+        has_session: q.has_session,
+        has_week: q.has_week,
+        valid: q.valid,
+    }
+}
+
+// Parses one Smooth account object (also tolerates an array/accounts wrapper by taking
+// the first valid account). Returns None for bad JSON / no usable windows.
+pub fn parse_smooth_one(text: str, now_sec: i64) -> Option<CustomQuota> {
+    let rows = parse_smooth_accounts(text, now_sec)
+    if rows.len() == 0 { return Option.None }
+    Option.Some(clone_quota(rows[0]))
+}
+
+// ---- Custom URL fetch config / throttle ---------------------------------------------
+
+pub struct CustomUrlCfg {
+    enabled: bool           // DEFAULT false: host makes zero requests while disabled
+    url: str                // must pass valid_https_url
+    interval_s: i64         // seconds between fetches; floor 60 (effective_interval_s)
+    account_label: str      // optional display label override for this URL's account
+}
+
+// Default config: disabled, empty URL, 5-minute interval, no label override.
+pub fn cfg_default() -> CustomUrlCfg {
+    CustomUrlCfg {
+        enabled: false,
+        url: "",
+        interval_s: DEFAULT_FETCH_INTERVAL_S,
+        account_label: "",
+    }
+}
+
+// Effective fetch interval in seconds: floor MIN_FETCH_INTERVAL_S (60 s) so a bad config
+// cannot hammer the remote endpoint.
+pub fn effective_interval_s(interval_s: i64) -> i64 {
+    if interval_s < MIN_FETCH_INTERVAL_S { MIN_FETCH_INTERVAL_S } else { interval_s }
+}
+
+// Fetch gate. Returns true only when ALL of these hold:
+//   cfg.enabled, net_allowed (host-computed via privacy_cfg.is_net_allowed(NET_AI_CUSTOM_URL)),
+//   valid_https_url(cfg.url), and either no previous fetch (last_fetch_sec <= 0) or at least
+//   effective_interval_s(cfg.interval_s) seconds since last_fetch_sec.
+// A backwards clock (now_sec < last_fetch_sec) is treated as not due.
+pub fn should_fetch(cfg: CustomUrlCfg, net_allowed: bool, last_fetch_sec: i64, now_sec: i64) -> bool {
+    if !cfg.enabled { return false }
+    if !net_allowed { return false }
+    if !valid_https_url(cfg.url) { return false }
+    let interval = effective_interval_s(cfg.interval_s)
+    if last_fetch_sec <= 0 { return true }
+    if now_sec < last_fetch_sec { return false }
+    now_sec - last_fetch_sec >= interval
+}
+
+// ---- Merge into existing AI display rows --------------------------------------------
+
+fn display_name_of(q: CustomQuota, label_override: str) -> str {
+    let lo = trim_dup(label_override)
+    if std.text.len(lo) > 0 { return lo }
+    let nm = trim_dup(q.name)
+    if std.text.len(nm) > 0 { return nm }
+    DEFAULT_CUSTOM_LABEL.clone()
+}
+
+// Converts a CustomQuota to the existing AccountUsage struct for panel_ai / ai_remind.
+// provider is PROVIDER_CUSTOM (3; tidebar.ai_usage.provider_label(3) == "AI"); label is
+// label_override when non-blank, else quota.name, else "Custom".
+pub fn to_account_usage(q: CustomQuota, label_override: str) -> tidebar.ai_usage.AccountUsage {
+    tidebar.ai_usage.AccountUsage {
+        provider: PROVIDER_CUSTOM,
+        label: display_name_of(q, label_override),
+        window_5h_pct: q.session_pct,
+        window_week_pct: q.week_pct,
+        reset_5h_min: q.reset_session_min,
+        reset_week_min: q.reset_week_min,
+        valid: true,
+    }
+}
+
+// Converts a CustomQuota to the existing ai_accounts.AcctEntry row.
+// key_str = "custom:<ascii-lower(label)>"; source_kind = SRC_CUSTOM_JSON (host may treat
+// custom URL rows identically; SRC_CUSTOM_URL is provided for host bookkeeping);
+// label = label_override / quota.name / "Custom". Used fields are USED percent 0..100 and
+// reset fields are minutes until reset (-1 unknown), matching ai_accounts semantics.
+pub fn entry_from_quota(q: CustomQuota, label_override: str) -> tidebar.ai_accounts.AcctEntry {
+    let name = display_name_of(q, label_override)
+    tidebar.ai_accounts.AcctEntry {
+        key_str: "custom:${lower_ascii(name)}",
+        label: name,
+        source_kind: SRC_CUSTOM_JSON,
+        provider: PROVIDER_CUSTOM,
+        used_5h: q.session_pct,
+        used_week: q.week_pct,
+        reset_5h: q.reset_session_min,
+        reset_week: q.reset_week_min,
+    }
+}
+
+fn copy_entry(e: tidebar.ai_accounts.AcctEntry) -> tidebar.ai_accounts.AcctEntry {
+    tidebar.ai_accounts.AcctEntry {
+        key_str: e.key_str.clone(),
+        label: e.label.clone(),
+        source_kind: e.source_kind,
+        provider: e.provider,
+        used_5h: e.used_5h,
+        used_week: e.used_week,
+        reset_5h: e.reset_5h,
+        reset_week: e.reset_week,
+    }
+}
+
+fn find_key(rows: Vec<tidebar.ai_accounts.AcctEntry>, key: str) -> i32 {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].key_str == key { return i.to_i32() }
+        i += 1
+    }
+    -1
+}
+
+// Newer quota wins for windows it actually has (pct > 0 or known reset); missing windows
+// keep the base row's values. Key/label/provider/source_kind stay the base row's.
+fn merge_entries(base: tidebar.ai_accounts.AcctEntry, newer: tidebar.ai_accounts.AcctEntry) -> tidebar.ai_accounts.AcctEntry {
+    let has_s = newer.used_5h > 0 || newer.reset_5h >= 0
+    let has_w = newer.used_week > 0 || newer.reset_week >= 0
+    tidebar.ai_accounts.AcctEntry {
+        key_str: base.key_str.clone(),
+        label: base.label.clone(),
+        source_kind: base.source_kind,
+        provider: base.provider,
+        used_5h: if has_s { newer.used_5h } else { base.used_5h },
+        used_week: if has_w { newer.used_week } else { base.used_week },
+        reset_5h: if has_s { newer.reset_5h } else { base.reset_5h },
+        reset_week: if has_w { newer.reset_week } else { base.reset_week },
+    }
+}
+
+// Merges parsed CustomQuota accounts into existing AI display rows.
+// Rules (tested):
+//   * Existing rows are preserved in their original order.
+//   * Each valid quota becomes a row with key "custom:<lower(label)>". If a row with the
+//     same key already exists, it is updated in place: windows present in the newer quota
+//     (pct > 0 or reset >= 0) override that row's window, missing windows keep old values.
+//     New keys are appended in quota order. Invalid quotas (valid == false) are ignored.
+//   * Panel capacity: max_rows > 0 caps the returned list to the first max_rows rows
+//     (existing rows first, then custom rows). The second tuple element is the number of
+//     rows dropped by the cap (0 when max_rows <= 0 or everything fits). Pass max_rows = 0
+//     to get the complete uncapped multi-account list. This is how a full three-row
+//     panel is handled honestly: host can show "+N" or render the uncapped list elsewhere.
+pub fn merge_custom(rows: Vec<tidebar.ai_accounts.AcctEntry>, quotas: Vec<CustomQuota>, max_rows: i32) -> (Vec<tidebar.ai_accounts.AcctEntry>, i32) {
+    let out: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(copy_entry(rows[i]))
+        i += 1
+    }
+    let qi: u64 = 0
+    while qi < quotas.len() {
+        let q = quotas[qi]
+        if q.valid {
+            let e = entry_from_quota(q, "")
+            let idx = find_key(out, e.key_str)
+            if idx >= 0 {
+                let ui = idx.to_u64()
+                let cur = out[ui]
+                out[ui] = merge_entries(cur, e)
+            } else {
+                out.push(e)
+            }
+        }
+        qi += 1
+    }
+    let total = out.len()
+    if max_rows > 0 && total > max_rows.to_u64() {
+        let keep = max_rows.to_u64()
+        let capped: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+        let j: u64 = 0
+        while j < keep {
+            capped.push(copy_entry(out[j]))
+            j += 1
+        }
+        return (capped, (total - keep).to_i32())
+    }
+    (out, 0)
+}
+
+// ---- tests --------------------------------------------------------------------------
+
+fn mk_quota(name: str, sp: i32, wp: i32, rs: i32, rw: i32) -> CustomQuota {
+    CustomQuota {
+        name: name.clone(),
+        windows: Vec.new(),
+        session_pct: sp,
+        week_pct: wp,
+        reset_session_min: rs,
+        reset_week_min: rw,
+        reset_session_sec: 0,
+        reset_week_sec: 0,
+        has_session: true,
+        has_week: true,
+        valid: true,
+    }
+}
+
+fn mk_entry(key: str, label: str, u5: i32, uw: i32, r5: i32, rw: i32) -> tidebar.ai_accounts.AcctEntry {
+    tidebar.ai_accounts.AcctEntry {
+        key_str: key.clone(),
+        label: label.clone(),
+        source_kind: 1,
+        provider: 0,
+        used_5h: u5,
+        used_week: uw,
+        reset_5h: r5,
+        reset_week: rw,
+    }
+}
+
+test "ai_custom valid_https_url accepts safe public https urls" {
+    assert valid_https_url("https://example.com")
+    assert valid_https_url("https://api.t3.chat/v1/limits?x=1#frag")
+    assert valid_https_url("https://sub.domain.example.co.uk:443/path")
+    assert valid_https_url("https://example.com:65535/")
+    assert valid_https_url("https://example.com:8443/a")
+    assert valid_https_url("https://8.8.8.8/quota")
+    assert valid_https_url("https://172.15.0.1/q")
+    assert valid_https_url("https://172.32.0.1/q")
+    assert valid_https_url("https://my-host.example.com")
+}
+
+test "ai_custom valid_https_url rejects http and scheme tricks" {
+    assert !valid_https_url("http://example.com")
+    assert !valid_https_url("HTTP://example.com")
+    assert !valid_https_url("HTTPS://example.com")
+    assert !valid_https_url("Https://example.com")
+    assert !valid_https_url("ftp://example.com")
+    assert !valid_https_url("example.com")
+    assert !valid_https_url(" https://example.com")
+    assert !valid_https_url("https://")
+    assert !valid_https_url("https:///path")
+}
+
+test "ai_custom valid_https_url rejects userinfo credentials" {
+    assert !valid_https_url("https://user:pass@example.com")
+    assert !valid_https_url("https://user@example.com")
+    assert !valid_https_url("https://@example.com")
+    assert !valid_https_url("https://example.com@evil.com/q")
+}
+
+test "ai_custom valid_https_url rejects whitespace control and encoding tricks" {
+    assert !valid_https_url("https://example.com/a b")
+    assert !valid_https_url("https://example.com/\tpath")
+    assert !valid_https_url("https://example.com/\npath")
+    assert !valid_https_url("https://example.com/\rx")
+    assert !valid_https_url("https://example.com\\@evil.com")
+    assert !valid_https_url("https://example.com/\"x\"")
+    assert !valid_https_url("https://example.com/pa|th")
+    assert !valid_https_url("https://例子.测试/")
+    let long = "https://example.com/"
+    let i: i32 = 0
+    while i < 250 { long = "${long}aaaaaaaaaa"; i += 1 }
+    assert std.text.len(long) > MAX_URL_LEN
+    assert !valid_https_url(long)
+}
+
+test "ai_custom valid_https_url rejects localhost loopback and private ranges" {
+    assert !valid_https_url("https://localhost/q")
+    assert !valid_https_url("https://LOCALHOST/q")
+    assert !valid_https_url("https://localhost./q")
+    assert !valid_https_url("https://api.localhost/q")
+    assert !valid_https_url("https://127.0.0.1/q")
+    assert !valid_https_url("https://127.1.2.3:443/q")
+    assert !valid_https_url("https://10.0.0.1/q")
+    assert !valid_https_url("https://192.168.1.10/q")
+    assert !valid_https_url("https://169.254.169.254/latest/meta-data")
+    assert !valid_https_url("https://172.16.0.1/q")
+    assert !valid_https_url("https://172.31.255.255/q")
+    assert !valid_https_url("https://0.0.0.0/q")
+    assert !valid_https_url("https://[::1]/q")
+    assert !valid_https_url("https://[fe80::1]/q")
+}
+
+test "ai_custom valid_https_url rejects malformed hosts ports and numeric shorthands" {
+    assert !valid_https_url("https://2130706433/q")
+    assert !valid_https_url("https://127.1/q")
+    assert !valid_https_url("https://999.1.1.1/q")
+    assert !valid_https_url("https://01.2.3.4/q")
+    assert !valid_https_url("https://intranet/q")
+    assert !valid_https_url("https://example/q")
+    assert !valid_https_url("https://.example.com/q")
+    assert !valid_https_url("https://example..com/q")
+    assert !valid_https_url("https://-bad.example.com/q")
+    assert !valid_https_url("https://bad-.example.com/q")
+    assert !valid_https_url("https://ex_ample.com/q")
+    assert !valid_https_url("https://example.com:0/q")
+    assert !valid_https_url("https://example.com:65536/q")
+    assert !valid_https_url("https://example.com:abc/q")
+    assert !valid_https_url("https://example.com:/q")
+    assert !valid_https_url("https://example.com:443:80/q")
+    assert !valid_https_url("https://1234/q")
+}
+
+test "ai_custom iso8601_to_epoch converts known UTC instants" {
+    assert iso8601_to_epoch("1970-01-01T00:00:00Z") is .Some(a) && a == 0
+    assert iso8601_to_epoch("1970-01-01T00:00:00z") is .Some(a1) && a1 == 0
+    assert iso8601_to_epoch("2000-02-29T00:00:00Z") is .Some(b) && b == 951782400
+    assert iso8601_to_epoch("2000-03-01T00:00:00Z") is .Some(c) && c == 951868800
+    assert iso8601_to_epoch("2024-02-29T12:00:00Z") is .Some(d) && d == 1709208000
+    assert iso8601_to_epoch("2024-03-01T00:00:00Z") is .Some(e) && e == 1709251200
+    assert iso8601_to_epoch("2024-02-29T12:00:00.500Z") is .Some(f) && f == 1709208000
+    assert iso8601_to_epoch("2024-02-29 12:00:00Z") is .Some(g) && g == 1709208000
+}
+
+test "ai_custom iso8601_to_epoch handles offsets and rejects bad dates" {
+    assert iso8601_to_epoch("2024-02-29T12:00:00+02:00") is .Some(a) && a == 1709200800
+    assert iso8601_to_epoch("2024-02-29T12:00:00-0500") is .Some(b) && b == 1709226000
+    assert iso8601_to_epoch("2024-02-29T12:00:00") is .Some(c) && c == 1709208000
+    assert iso8601_to_epoch("2023-02-29T00:00:00Z") is .None
+    assert iso8601_to_epoch("1900-02-29T00:00:00Z") is .None
+    assert iso8601_to_epoch("2024-04-31T00:00:00Z") is .None
+    assert iso8601_to_epoch("2024-13-01T00:00:00Z") is .None
+    assert iso8601_to_epoch("2024-01-01T24:00:00Z") is .None
+    assert iso8601_to_epoch("2024-01-01T12:60:00Z") is .None
+    assert iso8601_to_epoch("2024-01-01T12:00:00Zx") is .None
+    assert iso8601_to_epoch("not-a-date") is .None
+    assert iso8601_to_epoch("") is .None
+}
+
+test "ai_custom parse_smooth_one reads PRD sample schema with used and of" {
+    let src = r#"{"name":"Work","windows":[
+        {"label":"Session","used":40,"of":200,"resets_at":"2024-02-29T12:00:00Z","minutes":300},
+        {"label":"Week","used_percent":65,"resets_at":1709251200}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1709200000)
+    if q0 is .Some(q) {
+        assert q.name == "Work"
+        assert q.valid && q.windows.len() == 2
+        assert q.windows[0].label == "Session" && q.windows[0].kind == WINDOW_SESSION
+        assert q.windows[0].used_val == 40.0 && q.windows[0].of_val == 200.0
+        assert q.windows[0].used_pct == 20 && q.windows[0].minutes == 300
+        assert q.windows[0].reset_at_sec == 1709208000 && q.windows[0].reset_min == 134
+        assert q.windows[1].kind == WINDOW_WEEK && q.windows[1].used_pct == 65
+        assert q.windows[1].used_val == 65.0 && q.windows[1].of_val == 0.0
+        assert q.windows[1].reset_min == 854
+        assert q.session_pct == 20 && q.week_pct == 65
+        assert q.has_session && q.has_week
+        assert q.reset_session_min == 134 && q.reset_week_min == 854
+        assert q.reset_session_sec == 1709208000 && q.reset_week_sec == 1709251200
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one supports percent utilization aliases" {
+    let src = r#"{"name":"Acme","windows":[
+        {"label":"Session","utilization":0.42},
+        {"label":"Week","percent":70}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1000)
+    if q0 is .Some(q) {
+        assert q.session_pct == 42 && q.week_pct == 70
+        assert q.windows[0].used_pct == 42 && q.windows[1].used_pct == 70
+        assert q.windows[0].of_val == 0.0 && q.windows[1].of_val == 0.0
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one derives percent from used and limit aliases" {
+    let src = r#"{"windows":[
+        {"label":"Session","used":1,"limit":3},
+        {"label":"Week","used":30,"used_percent":40}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1000)
+    if q0 is .Some(q) {
+        assert q.windows[0].used_pct == 33
+        assert q.windows[0].used_val == 1.0 && q.windows[0].of_val == 3.0
+        // Direct percent keys take priority over plain used.
+        assert q.session_pct == 33 && q.week_pct == 40
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one treats used without of as percent and clamps bounds" {
+    let src = r#"{"windows":[
+        {"label":"Session","used":40},
+        {"label":"Week","used":250,"of":200}
+    ]}"#
+    let q1 = parse_smooth_one(src, 1000)
+    if q1 is .Some(q) {
+        assert q.session_pct == 40 && q.windows[0].of_val == 0.0
+        assert q.week_pct == 100
+        assert q.windows[1].used_val == 250.0 && q.windows[1].of_val == 200.0
+    } else {
+        assert false
+    }
+    let neg = r#"{"windows":[{"label":"Session","used":-5},{"label":"Week","percent":250}]}"#
+    let q2 = parse_smooth_one(neg, 1000)
+    if q2 is .Some(qn) {
+        assert qn.session_pct == 0 && qn.week_pct == 100
+        assert qn.windows[0].used_pct == 0 && qn.windows[1].used_pct == 100
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one recognizes session and week label variants" {
+    let src = r#"{"windows":[
+        {"name":"5h window","used":10},
+        {"window":"Weekly","used":20},
+        {"model":"七","used":5},
+        {"label":"7天","used":30},
+        {"label":"Tokens","used":7}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1000)
+    if q0 is .Some(q) {
+        assert q.windows.len() == 5
+        assert q.windows[0].kind == WINDOW_SESSION
+        assert q.windows[1].kind == WINDOW_WEEK
+        // "七" is not a week marker; label "7天" is.
+        assert q.windows[2].kind == WINDOW_OTHER
+        assert q.windows[3].kind == WINDOW_WEEK
+        assert q.windows[4].kind == WINDOW_OTHER
+        assert q.has_session && q.has_week
+        // First matching window wins for each slot.
+        assert q.session_pct == 10 && q.week_pct == 20
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one uses minutes fallback when label is missing" {
+    let src = r#"{"windows":[
+        {"minutes":300,"used":15},
+        {"minutes":10080,"used":45}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1000)
+    if q0 is .Some(q) {
+        assert q.windows[0].kind == WINDOW_SESSION && q.windows[1].kind == WINDOW_WEEK
+        assert q.session_pct == 15 && q.week_pct == 45
+        assert q.windows[0].minutes == 300 && q.windows[1].minutes == 10080
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one handles epoch seconds ms strings and past resets" {
+    let src = r#"{"windows":[
+        {"label":"Session","used":10,"resets_at":1700000000000},
+        {"label":"Week","used":20,"reset":"1700003600"}
+    ]}"#
+    let q0 = parse_smooth_one(src, 1700000000)
+    if q0 is .Some(q) {
+        assert q.windows[0].reset_at_sec == 1700000000 && q.windows[0].reset_min == 0
+        assert q.windows[1].reset_at_sec == 1700003600 && q.windows[1].reset_min == 60
+    } else {
+        assert false
+    }
+    let past = r#"{"windows":[{"label":"Session","used":10,"resets_at":1699999999}]}"#
+    let q1 = parse_smooth_one(past, 1700000000)
+    assert q1 is .Some(qp) && qp.reset_session_min == 0 && qp.reset_session_sec == 1699999999
+    let missing = r#"{"windows":[{"label":"Session","used":10}]}"#
+    let q2 = parse_smooth_one(missing, 1000)
+    assert q2 is .Some(qm) && qm.reset_session_min == -1 && qm.reset_session_sec == 0
+    let bad = r#"{"windows":[{"label":"Session","used":10,"resets_at":"garbage"}]}"#
+    let q3 = parse_smooth_one(bad, 1000)
+    assert q3 is .Some(qb) && qb.reset_session_min == -1 && qb.reset_session_sec == 0
+}
+
+test "ai_custom parse_smooth_one reads ISO reset with leap day" {
+    let src = r#"{"windows":[{"label":"Session","used":5,"resets_at":"2024-02-29T12:00:00Z"}]}"#
+    let q0 = parse_smooth_one(src, 1709204400)
+    if q0 is .Some(q) {
+        assert q.windows[0].reset_at_sec == 1709208000
+        assert q.windows[0].reset_min == 60
+    } else {
+        assert false
+    }
+}
+
+test "ai_custom parse_smooth_one accepts name aliases" {
+    let a = parse_smooth_one(r#"{"account":"Work","windows":[{"label":"Session","used":1}]}"#, 1000)
+    assert a is .Some(qa) && qa.name == "Work"
+    let b = parse_smooth_one(r#"{"provider":"Acme","windows":[{"label":"Session","used":1}]}"#, 1000)
+    assert b is .Some(qb) && qb.name == "Acme"
+    let c = parse_smooth_one(r#"{"windows":[{"label":"Session","used":1}]}"#, 1000)
+    assert c is .Some(qc) && qc.name == ""
+}
+
+test "ai_custom parse_smooth_accounts handles arrays and accounts wrapper" {
+    let arr = r#"[
+        {"name":"A","windows":[{"label":"Session","used":10}]},
+        {"name":"B","windows":[{"label":"Week","used":20}]}
+    ]"#
+    let rows = parse_smooth_accounts(arr, 1000)
+    assert rows.len() == 2 && rows[0].name == "A" && rows[1].name == "B"
+    assert rows[0].session_pct == 10 && rows[1].week_pct == 20
+    let wrapped = r#"{"accounts":[
+        {"name":"A","windows":[{"label":"Session","used":10}]},
+        {"name":"B","windows":[{"label":"Week","used":20}]}
+    ]}"#
+    let rows2 = parse_smooth_accounts(wrapped, 1000)
+    assert rows2.len() == 2 && rows2[1].name == "B"
+    let single = r#"{"name":"Solo","windows":[{"label":"Session","used":5}]}"#
+    let rows3 = parse_smooth_accounts(single, 1000)
+    assert rows3.len() == 1 && rows3[0].name == "Solo"
+    let one = parse_smooth_one(arr, 1000)
+    assert one is .Some(first) && first.name == "A"
+}
+
+test "ai_custom parse_smooth_one skips bad entries and returns none on junk" {
+    let mixed = r#"[
+        {"name":"bad","windows":[]},
+        {"name":"no-used","windows":[{"label":"Session"}]},
+        {"name":"good","windows":[{"label":"Session","used":12}]}
+    ]"#
+    let rows = parse_smooth_accounts(mixed, 1000)
+    assert rows.len() == 1 && rows[0].name == "good" && rows[0].session_pct == 12
+    assert parse_smooth_one("", 1000) is .None
+    assert parse_smooth_one("   ", 1000) is .None
+    assert parse_smooth_one("not json", 1000) is .None
+    assert parse_smooth_one("{broken", 1000) is .None
+    assert parse_smooth_one("{}", 1000) is .None
+    assert parse_smooth_one("[]", 1000) is .None
+    assert parse_smooth_one(r#"{"windows":[]}"#, 1000) is .None
+    assert parse_smooth_one(r#"{"windows":{}}"#, 1000) is .None
+    assert parse_smooth_one(r#"{"name":"x"}"#, 1000) is .None
+    assert parse_smooth_accounts("not json", 1000).len() == 0
+}
+
+test "ai_custom custom url cfg defaults off and interval floor is enforced" {
+    let c = cfg_default()
+    assert !c.enabled && c.url == "" && c.account_label == ""
+    assert c.interval_s == DEFAULT_FETCH_INTERVAL_S
+    assert effective_interval_s(30) == 60
+    assert effective_interval_s(0) == 60
+    assert effective_interval_s(-5) == 60
+    assert effective_interval_s(60) == 60
+    assert effective_interval_s(120) == 120
+    assert should_fetch(c, true, 0, 10000) == false
+}
+
+test "ai_custom should_fetch enforces privacy gate and url validation" {
+    let base = CustomUrlCfg { enabled: true, url: "https://example.com/quota", interval_s: 300, account_label: "" }
+    assert should_fetch(base, true, 0, 1000)
+    assert !should_fetch(base, false, 0, 1000)
+    assert !should_fetch(base, false, 0, 999999)
+    let disabled = CustomUrlCfg { enabled: false, url: "https://example.com/quota", interval_s: 300, account_label: "" }
+    assert !should_fetch(disabled, true, 0, 1000)
+    let http = CustomUrlCfg { enabled: true, url: "http://example.com/quota", interval_s: 300, account_label: "" }
+    assert !should_fetch(http, true, 0, 1000)
+    let local = CustomUrlCfg { enabled: true, url: "https://127.0.0.1/quota", interval_s: 300, account_label: "" }
+    assert !should_fetch(local, true, 0, 1000)
+}
+
+test "ai_custom should_fetch throttles by effective interval and rejects clock rollback" {
+    let cfg = CustomUrlCfg { enabled: true, url: "https://example.com/quota", interval_s: 30, account_label: "" }
+    assert should_fetch(cfg, true, 0, 1000)
+    assert !should_fetch(cfg, true, 1000, 1059)
+    assert should_fetch(cfg, true, 1000, 1060)
+    assert should_fetch(cfg, true, 1000, 2000)
+    assert !should_fetch(cfg, true, 2000, 1500)
+    let never = CustomUrlCfg { enabled: true, url: "https://example.com/quota", interval_s: 300, account_label: "" }
+    assert should_fetch(never, true, 0, 0)
+    assert should_fetch(never, true, -1, 0)
+    assert !should_fetch(never, true, 1000, 1299)
+    assert should_fetch(never, true, 1000, 1300)
+}
+
+test "ai_custom to_account_usage maps fields for panel_ai and ai_remind" {
+    let q = mk_quota("Work", 23, 41, 60, 120)
+    let u = to_account_usage(q, "")
+    assert u.provider == PROVIDER_CUSTOM
+    assert u.label == "Work"
+    assert u.window_5h_pct == 23 && u.window_week_pct == 41
+    assert u.reset_5h_min == 60 && u.reset_week_min == 120
+    assert u.valid
+    let q2 = mk_quota("Work", 10, 20, -1, -1)
+    let u2 = to_account_usage(q2, " URL 账户 ")
+    assert u2.label == "URL 账户"
+    let q3 = mk_quota("", 1, 2, -1, -1)
+    let u3 = to_account_usage(q3, "")
+    assert u3.label == DEFAULT_CUSTOM_LABEL
+    assert tidebar.panel_ai.usage_line(u) == "5 小时 23% · 本周 41%"
+}
+
+test "ai_custom entry_from_quota builds custom row key and fields" {
+    let q = mk_quota("Work Account", 23, 41, 60, 120)
+    let e = entry_from_quota(q, "")
+    assert e.key_str == "custom:work account"
+    assert e.label == "Work Account"
+    assert e.source_kind == SRC_CUSTOM_JSON
+    assert e.provider == PROVIDER_CUSTOM
+    assert e.used_5h == 23 && e.used_week == 41
+    assert e.reset_5h == 60 && e.reset_week == 120
+    let q2 = mk_quota("Work", 1, 2, -1, -1)
+    let e2 = entry_from_quota(q2, "Overridden")
+    assert e2.key_str == "custom:overridden" && e2.label == "Overridden"
+    let q3 = mk_quota("", 1, 2, -1, -1)
+    let e3 = entry_from_quota(q3, "")
+    assert e3.key_str == "custom:custom" && e3.label == "Custom"
+}
+
+test "ai_custom merge_custom appends new rows and preserves existing order" {
+    let rows: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    rows.push(mk_entry("0", "Claude Code", 10, 20, 30, 60))
+    let quotas: Vec<CustomQuota> = Vec.new()
+    quotas.push(mk_quota("Work", 23, 41, 60, 120))
+    quotas.push(mk_quota("Personal", 5, 10, -1, -1))
+    let (merged, dropped) = merge_custom(rows, quotas, 0)
+    assert dropped == 0
+    assert merged.len() == 3
+    assert merged[0].key_str == "0" && merged[0].label == "Claude Code"
+    assert merged[1].key_str == "custom:work" && merged[1].used_5h == 23
+    assert merged[2].key_str == "custom:personal" && merged[2].used_week == 10
+}
+
+test "ai_custom merge_custom updates existing custom key and fills windows" {
+    let rows: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    rows.push(mk_entry("0", "Claude Code", 10, 20, 30, 60))
+    rows.push(mk_entry("custom:work", "Work", 40, 0, 10, -1))
+    let quotas: Vec<CustomQuota> = Vec.new()
+    quotas.push(mk_quota("Work", 0, 55, -1, 90))
+    let (merged, dropped) = merge_custom(rows, quotas, 0)
+    assert dropped == 0 && merged.len() == 2
+    // Session absent in the newer quota -> keeps old session values; week updates.
+    assert merged[1].key_str == "custom:work"
+    assert merged[1].used_5h == 40 && merged[1].reset_5h == 10
+    assert merged[1].used_week == 55 && merged[1].reset_week == 90
+}
+
+test "ai_custom merge_custom caps rows and reports dropped count" {
+    let rows: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    rows.push(mk_entry("0", "Claude Code", 10, 20, 30, 60))
+    rows.push(mk_entry("1", "Codex", 15, 25, 30, 60))
+    rows.push(mk_entry("2", "T3 Code", 20, 30, 30, 60))
+    let quotas: Vec<CustomQuota> = Vec.new()
+    quotas.push(mk_quota("Work", 23, 41, 60, 120))
+    quotas.push(mk_quota("Home", 5, 10, -1, -1))
+    let (merged, dropped) = merge_custom(rows, quotas, 3)
+    // Panel has 3 slots already: only the first 3 rows are shown, 2 custom rows dropped.
+    assert merged.len() == 3 && dropped == 2
+    assert merged[0].key_str == "0" && merged[2].key_str == "2"
+    // Uncapped mode returns everything.
+    let (all_rows, none_dropped) = merge_custom(rows, quotas, 0)
+    assert all_rows.len() == 5 && none_dropped == 0
+    assert all_rows[3].key_str == "custom:work" && all_rows[4].key_str == "custom:home"
+    // Filling an empty slot works within the cap.
+    let one_row: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    one_row.push(mk_entry("0", "Claude Code", 10, 20, 30, 60))
+    let (partial, pd) = merge_custom(one_row, quotas, 3)
+    assert partial.len() == 3 && pd == 0
+    assert partial[1].key_str == "custom:work" && partial[2].key_str == "custom:home"
+}
+
+test "ai_custom merge_custom ignores invalid quotas" {
+    let rows: Vec<tidebar.ai_accounts.AcctEntry> = Vec.new()
+    let quotas: Vec<CustomQuota> = Vec.new()
+    let bad = CustomQuota {
+        name: "Bad",
+        windows: Vec.new(),
+        session_pct: 0,
+        week_pct: 0,
+        reset_session_min: -1,
+        reset_week_min: -1,
+        reset_session_sec: 0,
+        reset_week_sec: 0,
+        has_session: false,
+        has_week: false,
+        valid: false,
+    }
+    quotas.push(bad)
+    quotas.push(mk_quota("Good", 10, 20, 5, 10))
+    let (merged, dropped) = merge_custom(rows, quotas, 0)
+    assert merged.len() == 1 && dropped == 0 && merged[0].label == "Good"
+}

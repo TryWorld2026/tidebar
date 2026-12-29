@@ -1,0 +1,450 @@
+namespace tidebar.desk_menu
+
+// PRD-ID: A-07
+// Pure model for the desktop / Dock-blank-area global right-click menu (no I/O, no Win32,
+// no drawing). Every entry carries a unique module-local id in 7001..7099 — these are NOT
+// WM_COMMAND values: Pass 3 maps them onto the menu cmd range assigned in MENU-IDS.md
+// (511..540 is reserved for the remediation wave; do not reuse existing ids).
+//
+// items(dark_mode, taskbar_hidden, survival_mode) returns a flattened MenuSpec list:
+//   * kind 0 = normal item, 1 = separator, 2 = submenu parent;
+//   * parent = 0 for top-level entries, or the submenu parent id for children (children
+//     immediately follow their parent in the list);
+//   * checked maps to MF_CHECKED (only the dark-mode toggle uses it);
+//   * enabled maps to MF_ENABLED (false -> MF_GRAYED). "恢复任务栏" is disabled unless the
+//     native taskbar is actually hidden, to prevent accidental clicks;
+//   * action_of(id) maps to a host action kind + parameter (settings URI, executable, or an
+//     internal Tidebar command token);
+//   * needs_survival_restore(id) is true for "退出" and "恢复任务栏": the host MUST run the
+//     existing survival restore hook before exiting / showing the taskbar again. The model
+//     never executes anything.
+
+// ---- MenuSpec.kind ----
+pub const KIND_NORMAL: i32 = 0
+pub const KIND_SEP: i32 = 1
+pub const KIND_SUBMENU: i32 = 2
+
+// ---- module-local ids (7001..7099; NOT WM_COMMAND ids) ----
+pub const ID_MIN: i32 = 7001
+pub const ID_MAX: i32 = 7099
+pub const ID_DISPLAY: i32 = 7001
+pub const ID_PERSONALIZE: i32 = 7002
+pub const ID_TASKMGR: i32 = 7003
+pub const ID_TERMINAL: i32 = 7004
+pub const ID_EXPLORER: i32 = 7005
+pub const ID_NEW_FOLDER: i32 = 7006
+pub const ID_NEW_TEXTFILE: i32 = 7007
+pub const ID_REFRESH_DESKTOP: i32 = 7008
+pub const ID_SEP_1: i32 = 7009
+pub const ID_TIDEBAR_SETTINGS: i32 = 7010
+pub const ID_DARK_TOGGLE: i32 = 7011
+pub const ID_ISLAND_MENU: i32 = 7012
+pub const ID_ISLAND_DEFAULT: i32 = 7013
+pub const ID_ISLAND_CW: i32 = 7014
+pub const ID_ISLAND_CCW: i32 = 7015
+pub const ID_SEP_2: i32 = 7016
+pub const ID_RESTORE_TASKBAR: i32 = 7017
+pub const ID_RELOAD_CONFIG: i32 = 7018
+pub const ID_SEP_3: i32 = 7019
+pub const ID_ABOUT: i32 = 7020
+pub const ID_EXIT: i32 = 7021
+
+// ---- host action kinds (action_of tuple.0) ----
+pub const ACT_NONE: i32 = 0
+pub const ACT_SETTINGS_URI: i32 = 1 // open target as ms-settings: URI
+pub const ACT_LAUNCH: i32 = 2       // launch target executable (ShellExecute "open")
+pub const ACT_TIDEBAR_CMD: i32 = 3  // dispatch internal command token in target to the host
+
+// ---- internal command tokens (action_of tuple.1 for ACT_TIDEBAR_CMD) ----
+pub const CMD_NEW_FOLDER: str = "desktop.new_folder"
+pub const CMD_NEW_TEXTFILE: str = "desktop.new_textfile"
+pub const CMD_REFRESH_DESKTOP: str = "desktop.refresh"
+pub const CMD_TIDEBAR_SETTINGS: str = "tidebar.settings"
+pub const CMD_TOGGLE_DARK: str = "tidebar.toggle_dark"
+pub const CMD_ISLAND_DEFAULT: str = "island.default"
+pub const CMD_ISLAND_CW: str = "island.rotate_cw"
+pub const CMD_ISLAND_CCW: str = "island.rotate_ccw"
+pub const CMD_RESTORE_TASKBAR: str = "taskbar.restore"
+pub const CMD_RELOAD_CONFIG: str = "tidebar.reload_config"
+pub const CMD_ABOUT: str = "tidebar.about"
+pub const CMD_EXIT: str = "tidebar.exit"
+
+// ---- survival mode values (mirror tidebar.survival.MODE_*) ----
+pub const MODE_COEXIST: i32 = 0
+pub const MODE_REPLACE: i32 = 1
+pub const MODE_TRIAL: i32 = 2
+
+// ---- menu model ----
+
+pub struct MenuSpec {
+    id: i32
+    label: str
+    kind: i32
+    checked: bool
+    enabled: bool
+    parent: i32
+}
+
+priv fn normal(id: i32, label: str, enabled: bool) -> MenuSpec {
+    MenuSpec { id: id, label: label.clone(), kind: KIND_NORMAL, checked: false, enabled: enabled, parent: 0 }
+}
+
+priv fn sep(id: i32) -> MenuSpec {
+    MenuSpec { id: id, label: "", kind: KIND_SEP, checked: false, enabled: false, parent: 0 }
+}
+
+priv fn sub(id: i32, label: str) -> MenuSpec {
+    MenuSpec { id: id, label: label.clone(), kind: KIND_SUBMENU, checked: false, enabled: true, parent: 0 }
+}
+
+priv fn child(id: i32, label: str, parent: i32) -> MenuSpec {
+    MenuSpec { id: id, label: label.clone(), kind: KIND_NORMAL, checked: false, enabled: true, parent: parent }
+}
+
+// Builds the desktop global context menu. `taskbar_hidden` is authoritative for the
+// "恢复原生任务栏" enabled state; `survival_mode` only refines the label (trial countdown).
+pub fn items(dark_mode: bool, taskbar_hidden: bool, survival_mode: i32) -> Vec<MenuSpec> {
+    let out: Vec<MenuSpec> = Vec.new()
+
+    // Windows / shell destinations
+    out.push(normal(ID_DISPLAY, "显示设置", true))
+    out.push(normal(ID_PERSONALIZE, "个性化", true))
+    out.push(normal(ID_TASKMGR, "任务管理器", true))
+    out.push(normal(ID_TERMINAL, "终端", true))
+    out.push(normal(ID_EXPLORER, "文件资源管理器", true))
+    // Desktop file operations (PRD A-07)
+    out.push(normal(ID_NEW_FOLDER, "新建文件夹", true))
+    out.push(normal(ID_NEW_TEXTFILE, "新建文本文档", true))
+    out.push(normal(ID_REFRESH_DESKTOP, "刷新桌面", true))
+
+    out.push(sep(ID_SEP_1))
+
+    // Tidebar integration
+    out.push(normal(ID_TIDEBAR_SETTINGS, "Tidebar 设置", true))
+    out.push(MenuSpec {
+        id: ID_DARK_TOGGLE,
+        label: "深色模式",
+        kind: KIND_NORMAL,
+        checked: dark_mode,
+        enabled: true,
+        parent: 0,
+    })
+    out.push(sub(ID_ISLAND_MENU, "岛顺序"))
+    out.push(child(ID_ISLAND_DEFAULT, "默认顺序（应用·时钟·桌面·系统）", ID_ISLAND_MENU))
+    out.push(child(ID_ISLAND_CW, "顺时针轮换", ID_ISLAND_MENU))
+    out.push(child(ID_ISLAND_CCW, "逆时针轮换", ID_ISLAND_MENU))
+
+    out.push(sep(ID_SEP_2))
+
+    // Native taskbar recovery: never clickable unless the taskbar is actually hidden.
+    let restore_label = if taskbar_hidden {
+        if survival_mode == MODE_TRIAL { "立即恢复任务栏（限时试用中）" } else { "立即恢复任务栏" }
+    } else {
+        "恢复原生任务栏"
+    }
+    out.push(normal(ID_RESTORE_TASKBAR, restore_label, taskbar_hidden))
+    out.push(normal(ID_RELOAD_CONFIG, "重新加载配置", true))
+
+    out.push(sep(ID_SEP_3))
+
+    out.push(normal(ID_ABOUT, "关于 Tidebar", true))
+    out.push(normal(ID_EXIT, "退出 Tidebar", true))
+    out
+}
+
+// Maps a menu id to (host action kind, parameter). Separators, submenu parents and unknown
+// ids return (ACT_NONE, "").
+pub fn action_of(id: i32) -> (i32, str) {
+    if id == ID_DISPLAY { return (ACT_SETTINGS_URI, "ms-settings:display") }
+    if id == ID_PERSONALIZE { return (ACT_SETTINGS_URI, "ms-settings:personalization") }
+    if id == ID_TASKMGR { return (ACT_LAUNCH, "Taskmgr.exe") }
+    if id == ID_TERMINAL { return (ACT_LAUNCH, "wt.exe") }
+    if id == ID_EXPLORER { return (ACT_LAUNCH, "explorer.exe") }
+    if id == ID_NEW_FOLDER { return (ACT_TIDEBAR_CMD, CMD_NEW_FOLDER) }
+    if id == ID_NEW_TEXTFILE { return (ACT_TIDEBAR_CMD, CMD_NEW_TEXTFILE) }
+    if id == ID_REFRESH_DESKTOP { return (ACT_TIDEBAR_CMD, CMD_REFRESH_DESKTOP) }
+    if id == ID_TIDEBAR_SETTINGS { return (ACT_TIDEBAR_CMD, CMD_TIDEBAR_SETTINGS) }
+    if id == ID_DARK_TOGGLE { return (ACT_TIDEBAR_CMD, CMD_TOGGLE_DARK) }
+    if id == ID_ISLAND_DEFAULT { return (ACT_TIDEBAR_CMD, CMD_ISLAND_DEFAULT) }
+    if id == ID_ISLAND_CW { return (ACT_TIDEBAR_CMD, CMD_ISLAND_CW) }
+    if id == ID_ISLAND_CCW { return (ACT_TIDEBAR_CMD, CMD_ISLAND_CCW) }
+    if id == ID_RESTORE_TASKBAR { return (ACT_TIDEBAR_CMD, CMD_RESTORE_TASKBAR) }
+    if id == ID_RELOAD_CONFIG { return (ACT_TIDEBAR_CMD, CMD_RELOAD_CONFIG) }
+    if id == ID_ABOUT { return (ACT_TIDEBAR_CMD, CMD_ABOUT) }
+    if id == ID_EXIT { return (ACT_TIDEBAR_CMD, CMD_EXIT) }
+    (ACT_NONE, "")
+}
+
+// True when the host must run the existing survival restore hook before/for this action:
+// exiting Tidebar and restoring the native taskbar both must fully restore system state.
+pub fn needs_survival_restore(id: i32) -> bool {
+    id == ID_EXIT || id == ID_RESTORE_TASKBAR
+}
+
+// True when every MenuSpec id is unique (separators and submenu children included).
+pub fn ids_unique(items: Vec<MenuSpec>) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        let j = i + 1
+        while j < items.len() {
+            if items[i].id == items[j].id { return false }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+// Index of the first entry with `id`, or -1. Handy for host hit testing / tests.
+pub fn index_of_id(items: Vec<MenuSpec>, id: i32) -> i32 {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id { return i.to_i32() }
+        i += 1
+    }
+    -1
+}
+
+// ---- tests ----
+
+test "desk_menu default items cover the prd desktop menu with unique local ids" {
+    let m = items(false, false, MODE_COEXIST)
+    assert m.len() == 21
+    assert ids_unique(m)
+    assert m[0].id == ID_DISPLAY && m[0].label == "显示设置" && m[0].kind == KIND_NORMAL
+    assert m[1].id == ID_PERSONALIZE && m[1].label == "个性化"
+    assert m[2].id == ID_TASKMGR && m[2].label == "任务管理器"
+    assert m[3].id == ID_TERMINAL && m[3].label == "终端"
+    assert m[4].id == ID_EXPLORER && m[4].label == "文件资源管理器"
+    // all ids live in the module-local range 7001..7099
+    let i: u64 = 0
+    while i < m.len() {
+        assert m[i].id >= ID_MIN && m[i].id <= ID_MAX
+        i += 1
+    }
+}
+
+test "desk_menu includes desktop file operations and separators" {
+    let m = items(false, false, MODE_COEXIST)
+    let fi = index_of_id(m, ID_NEW_FOLDER)
+    let tf = index_of_id(m, ID_NEW_TEXTFILE)
+    let rf = index_of_id(m, ID_REFRESH_DESKTOP)
+    assert fi >= 0 && tf > fi && rf > tf
+    assert m[fi.to_u64()].label == "新建文件夹"
+    assert m[tf.to_u64()].label == "新建文本文档"
+    assert m[rf.to_u64()].label == "刷新桌面"
+    // three separators exist with empty labels and KIND_SEP
+    let s1 = index_of_id(m, ID_SEP_1)
+    let s2 = index_of_id(m, ID_SEP_2)
+    let s3 = index_of_id(m, ID_SEP_3)
+    assert s1 >= 0 && s2 > s1 && s3 > s2
+    assert m[s1.to_u64()].kind == KIND_SEP && m[s1.to_u64()].label == ""
+    assert m[s2.to_u64()].kind == KIND_SEP && m[s2.to_u64()].label == ""
+    assert m[s3.to_u64()].kind == KIND_SEP && m[s3.to_u64()].label == ""
+}
+
+test "desk_menu dark mode toggle reflects state with checked flag" {
+    let light = items(false, false, MODE_COEXIST)
+    let li = index_of_id(light, ID_DARK_TOGGLE)
+    assert li >= 0
+    assert light[li.to_u64()].label == "深色模式"
+    assert light[li.to_u64()].checked == false
+    assert light[li.to_u64()].enabled == true
+    let dark = items(true, false, MODE_COEXIST)
+    let di = index_of_id(dark, ID_DARK_TOGGLE)
+    assert dark[di.to_u64()].checked == true
+    // Only the dark-mode toggle carries checked = true.
+    let c: i32 = 0
+    let k: u64 = 0
+    while k < dark.len() {
+        if dark[k].checked { c += 1 }
+        k += 1
+    }
+    assert c == 1
+    // Same ids regardless of dark state.
+    let i: u64 = 0
+    while i < dark.len() {
+        assert dark[i].id == light[i].id
+        i += 1
+    }
+}
+
+test "desk_menu restore taskbar item is disabled until the taskbar is hidden" {
+    let shown = items(false, false, MODE_COEXIST)
+    let ri = index_of_id(shown, ID_RESTORE_TASKBAR)
+    assert ri >= 0
+    assert shown[ri.to_u64()].enabled == false
+    assert shown[ri.to_u64()].label == "恢复原生任务栏"
+    assert shown[ri.to_u64()].kind == KIND_NORMAL
+    let hidden = items(false, true, MODE_REPLACE)
+    let hi = index_of_id(hidden, ID_RESTORE_TASKBAR)
+    assert hidden[hi.to_u64()].enabled == true
+    assert hidden[hi.to_u64()].label == "立即恢复任务栏"
+    // All other items stay enabled in both states.
+    let k: u64 = 0
+    while k < shown.len() {
+        if shown[k].kind == KIND_NORMAL && shown[k].id != ID_RESTORE_TASKBAR {
+            assert shown[k].enabled == true
+        }
+        k += 1
+    }
+}
+
+test "desk_menu restore label mentions the trial mode while hidden" {
+    let trial = items(false, true, MODE_TRIAL)
+    let ti = index_of_id(trial, ID_RESTORE_TASKBAR)
+    assert trial[ti.to_u64()].enabled == true
+    assert std.text.contains(trial[ti.to_u64()].label, "试用")
+    assert trial[ti.to_u64()].label != "立即恢复任务栏"
+    // survival mode alone never enables the item when the taskbar is visible.
+    let shown_replace = items(false, false, MODE_REPLACE)
+    let si = index_of_id(shown_replace, ID_RESTORE_TASKBAR)
+    assert shown_replace[si.to_u64()].enabled == false
+    // full replacement mode hidden keeps the plain label
+    let hide_replace = items(false, true, MODE_REPLACE)
+    let ri = index_of_id(hide_replace, ID_RESTORE_TASKBAR)
+    assert hide_replace[ri.to_u64()].label == "立即恢复任务栏"
+}
+
+test "desk_menu survival mode constants mirror tidebar.survival" {
+    assert MODE_COEXIST == tidebar.survival.MODE_COEXIST
+    assert MODE_REPLACE == tidebar.survival.MODE_REPLACE
+    assert MODE_TRIAL == tidebar.survival.MODE_TRIAL
+}
+
+test "desk_menu island order submenu has parent and three children" {
+    let m = items(false, false, MODE_COEXIST)
+    let pi = index_of_id(m, ID_ISLAND_MENU)
+    assert pi >= 0
+    assert m[pi.to_u64()].kind == KIND_SUBMENU
+    assert m[pi.to_u64()].label == "岛顺序"
+    assert m[pi.to_u64()].parent == 0
+    // children immediately follow the submenu parent and reference it
+    assert m[(pi + 1).to_u64()].id == ID_ISLAND_DEFAULT && m[(pi + 1).to_u64()].parent == ID_ISLAND_MENU
+    assert m[(pi + 2).to_u64()].id == ID_ISLAND_CW && m[(pi + 2).to_u64()].parent == ID_ISLAND_MENU
+    assert m[(pi + 3).to_u64()].id == ID_ISLAND_CCW && m[(pi + 3).to_u64()].parent == ID_ISLAND_MENU
+    assert m[(pi + 1).to_u64()].kind == KIND_NORMAL && m[(pi + 1).to_u64()].enabled == true
+    // every child parent points at an existing KIND_SUBMENU entry
+    let i: u64 = 0
+    while i < m.len() {
+        let p = m[i].parent
+        if p != 0 {
+            let idx = index_of_id(m, p)
+            assert idx >= 0
+            assert m[idx.to_u64()].kind == KIND_SUBMENU
+            assert m[idx.to_u64()].parent == 0
+        }
+        i += 1
+    }
+}
+
+test "desk_menu action_of maps settings and launch entries" {
+    let d = action_of(ID_DISPLAY)
+    assert d.0 == ACT_SETTINGS_URI && d.1 == "ms-settings:display"
+    let p = action_of(ID_PERSONALIZE)
+    assert p.0 == ACT_SETTINGS_URI && p.1 == "ms-settings:personalization"
+    let t = action_of(ID_TASKMGR)
+    assert t.0 == ACT_LAUNCH && t.1 == "Taskmgr.exe"
+    let term = action_of(ID_TERMINAL)
+    assert term.0 == ACT_LAUNCH && term.1 == "wt.exe"
+    let e = action_of(ID_EXPLORER)
+    assert e.0 == ACT_LAUNCH && e.1 == "explorer.exe"
+}
+
+test "desk_menu action_of maps tidebar internal commands" {
+    let a = action_of(ID_TIDEBAR_SETTINGS)
+    assert a.0 == ACT_TIDEBAR_CMD && a.1 == CMD_TIDEBAR_SETTINGS
+    let b = action_of(ID_DARK_TOGGLE)
+    assert b.0 == ACT_TIDEBAR_CMD && b.1 == CMD_TOGGLE_DARK
+    let c = action_of(ID_RESTORE_TASKBAR)
+    assert c.0 == ACT_TIDEBAR_CMD && c.1 == CMD_RESTORE_TASKBAR
+    let d = action_of(ID_RELOAD_CONFIG)
+    assert d.0 == ACT_TIDEBAR_CMD && d.1 == CMD_RELOAD_CONFIG
+    let e = action_of(ID_ABOUT)
+    assert e.0 == ACT_TIDEBAR_CMD && e.1 == CMD_ABOUT
+    let f = action_of(ID_EXIT)
+    assert f.0 == ACT_TIDEBAR_CMD && f.1 == CMD_EXIT
+    let g = action_of(ID_NEW_FOLDER)
+    assert g.0 == ACT_TIDEBAR_CMD && g.1 == CMD_NEW_FOLDER
+    let h = action_of(ID_NEW_TEXTFILE)
+    assert h.0 == ACT_TIDEBAR_CMD && h.1 == CMD_NEW_TEXTFILE
+    let j = action_of(ID_REFRESH_DESKTOP)
+    assert j.0 == ACT_TIDEBAR_CMD && j.1 == CMD_REFRESH_DESKTOP
+    let k = action_of(ID_ISLAND_DEFAULT)
+    assert k.0 == ACT_TIDEBAR_CMD && k.1 == CMD_ISLAND_DEFAULT
+    let l = action_of(ID_ISLAND_CW)
+    assert l.0 == ACT_TIDEBAR_CMD && l.1 == CMD_ISLAND_CW
+    let n = action_of(ID_ISLAND_CCW)
+    assert n.0 == ACT_TIDEBAR_CMD && n.1 == CMD_ISLAND_CCW
+}
+
+test "desk_menu action_of separators submenu parents and unknown ids are no-ops" {
+    assert action_of(ID_SEP_1).0 == ACT_NONE && action_of(ID_SEP_1).1 == ""
+    assert action_of(ID_SEP_2).0 == ACT_NONE && action_of(ID_SEP_2).1 == ""
+    assert action_of(ID_SEP_3).0 == ACT_NONE && action_of(ID_SEP_3).1 == ""
+    assert action_of(ID_ISLAND_MENU).0 == ACT_NONE && action_of(ID_ISLAND_MENU).1 == ""
+    assert action_of(999).0 == ACT_NONE && action_of(999).1 == ""
+    assert action_of(0).0 == ACT_NONE
+    assert action_of(7000).0 == ACT_NONE
+    assert action_of(7100).0 == ACT_NONE
+}
+
+test "desk_menu every actionable menu entry maps to a known action kind" {
+    let m = items(true, true, MODE_TRIAL)
+    let i: u64 = 0
+    while i < m.len() {
+        let it = m[i]
+        if it.kind == KIND_NORMAL && it.parent == 0 {
+            let a = action_of(it.id)
+            assert a.0 == ACT_SETTINGS_URI || a.0 == ACT_LAUNCH || a.0 == ACT_TIDEBAR_CMD
+            assert std.text.len(a.1) > 0
+        }
+        if it.kind == KIND_SEP || it.kind == KIND_SUBMENU {
+            assert action_of(it.id).0 == ACT_NONE
+        }
+        i += 1
+    }
+}
+
+test "desk_menu exit and restore require the survival restore hook" {
+    assert needs_survival_restore(ID_EXIT)
+    assert needs_survival_restore(ID_RESTORE_TASKBAR)
+    assert needs_survival_restore(ID_ISLAND_CW) == false
+    assert needs_survival_restore(ID_TIDEBAR_SETTINGS) == false
+    assert needs_survival_restore(ID_SEP_2) == false
+    assert needs_survival_restore(999) == false
+    // Exit entry is present, enabled and labelled for the user.
+    let m = items(false, false, MODE_COEXIST)
+    let ei = index_of_id(m, ID_EXIT)
+    assert ei == m.len().to_i32() - 1
+    assert m[ei.to_u64()].label == "退出 Tidebar"
+    assert m[ei.to_u64()].enabled == true
+}
+
+test "desk_menu ids_unique detects duplicate ids" {
+    let m = items(false, false, MODE_COEXIST)
+    assert ids_unique(m)
+    let dup: Vec<MenuSpec> = Vec.new()
+    dup.push(MenuSpec { id: 7001, label: "a", kind: KIND_NORMAL, checked: false, enabled: true, parent: 0 })
+    dup.push(MenuSpec { id: 7002, label: "b", kind: KIND_NORMAL, checked: false, enabled: true, parent: 0 })
+    dup.push(MenuSpec { id: 7001, label: "c", kind: KIND_NORMAL, checked: false, enabled: true, parent: 0 })
+    assert !ids_unique(dup)
+    let empty: Vec<MenuSpec> = Vec.new()
+    assert ids_unique(empty)
+    let one: Vec<MenuSpec> = Vec.new()
+    one.push(MenuSpec { id: 7001, label: "a", kind: KIND_NORMAL, checked: false, enabled: true, parent: 0 })
+    assert ids_unique(one)
+}
+
+test "desk_menu separators are never first or last and never adjacent" {
+    let m = items(false, true, MODE_TRIAL)
+    assert m[0].kind != KIND_SEP
+    assert m[m.len() - 1].kind != KIND_SEP
+    let i: u64 = 1
+    while i < m.len() {
+        if m[i].kind == KIND_SEP {
+            assert m[i - 1].kind != KIND_SEP
+        }
+        i += 1
+    }
+}
