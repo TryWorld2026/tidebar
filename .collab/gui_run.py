@@ -60,6 +60,11 @@ def sweep_targets():
     return found
 
 
+def release_modifiers():
+    for vk in (0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C):
+        u.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+
+
 def release_lock(token: str):
     # Only rename away if it is still OUR lock (token check prevents deleting a new owner's lock).
     try:
@@ -125,6 +130,7 @@ def main():
             time.sleep(5.0)
 
     print(f"[GUI-LOCK] acquired by {owner} after {time.time() - t_start:.0f}s wait", flush=True)
+    release_modifiers()
     stop = threading.Event()
     initially_open = set(sweep_targets())
     stats = {"hb": 0, "min": 0}
@@ -163,6 +169,7 @@ def main():
     finally:
         stop.set()
         th.join(timeout=3)
+        release_modifiers()
         for h in initially_open:
             try:
                 if u.IsWindow(h):

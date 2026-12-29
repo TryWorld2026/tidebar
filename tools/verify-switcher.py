@@ -477,6 +477,12 @@ def main():
         traceback.print_exc()
         check("suite_exception", False, repr(e))
     finally:
+        # Release all modifier keys BEFORE closing Tidebar (so its hooks/overlay see key-up)
+        # and again AFTER closing, so a failure/exception mid-Alt-hold never leaves Alt stuck.
+        for _ in range(2):
+            for vk in (VK_SHIFT, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, VK_MENU, 0xA4, 0xA5, 0x5B, 0x5C):
+                u.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+            time.sleep(0.08)
         X.V.park_mouse()
         if tb is not None and tb.poll() is None:
             try:
@@ -492,6 +498,8 @@ def main():
         for p in dummies:
             if p.poll() is None:
                 p.kill()
+        for vk in (VK_SHIFT, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, VK_MENU, 0xA4, 0xA5, 0x5B, 0x5C):
+            u.keybd_event(vk, 0, 2, 0)
         if os.path.isdir(CFG_DIR):
             shutil.rmtree(CFG_DIR, ignore_errors=True)
         if backup_dir and os.path.isdir(backup_dir):
