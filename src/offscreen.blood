@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offscreen Direct2D rendering to premultiplied WIC bitmaps and transparent PNG export.
+// Ported from Smooth `crates/shell/src/render.rs`, `crates/compose/src/gfx.rs` (`offscreen`)
+// and `crates/platform/src/image.rs` (`save_png`)
+// (upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, https://github.com/fursonek/smooth).
+// Original authors: fursonek and contributors. Upstream license: GPL-3.0-only.
+// This Blood port is part of Tidebar (GPL-3.0-only).
+namespace tidebar.main
+
+/// Extra native ABI entry points for offscreen targets. `D2D1CreateFactory` comes from
+/// `d2d1` (already linked); `call5` dispatches five-argument COM methods (`IWICImagingFactory::CreateBitmap`).
+pub extern service Offscreen {
+    priv fn factory(kind: u32, iid: u64, opts: u64, out: u64) -> i32 = "D2D1CreateFactory";
+    priv fn coinit(res: u64, mode: u32) -> i32 = "CoInitializeEx";
+    priv fn couninit() = "CoUninitialize";
+    priv fn create2(c: u64, outer: u64, flags: u32, id: u64, out: u64) -> i32 = "CoCreateInstance";
+    @indirect priv fn call5(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+}
+
+// GUIDs packed as two little-endian words (x64).
+priv const IID_ID2D1_FACTORY: (u64, u64) = (0x465a6f5006152247, 0x07603bfd8b114592)
+priv const GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA: (u64, u64) = (0x4bfe4e036fddc324, 0x10c98d76773d85b1)
+priv const GUID_WIC_PIXEL_FORMAT_32BPP_BGRA: (u64, u64) = (0x4bfe4e036fddc324, 0x0fc98d76773d85b1)
+priv const GUID_CONTAINER_FORMAT_PNG: (u64, u64) = (0x473c713f1b7cfaf4, 0xafae5f423761cdbb)
+
+// Slot indices verified against Windows SDK 10.0.26100.0 d2d1.h / wincodec.h.
+priv const RT_BEGIN_DRAW: u64 = 48
+priv const RT_END_DRAW: u64 = 49
+priv const FACTORY_CREATE_WIC_RT: u64 = 13
+priv const WIC_FACTORY_CREATE_ENCODER: u64 = 8
+priv const WIC_FACTORY_CREATE_STREAM: u64 = 14
+priv const WIC_FACTORY_CREATE_BITMAP: u64 = 17
+priv const WIC_BITMAP_GET_SIZE: u64 = 3
+priv const WIC_STREAM_INIT_FILENAME: u64 = 15
+priv const WIC_ENCODER_INIT: u64 = 3
+priv const WIC_ENCODER_CREATE_FRAME: u64 = 10
+priv const WIC_ENCODER_COMMIT: u64 = 11
+priv const WIC_FRAME_INIT: u64 = 3
+priv const WIC_FRAME_SET_SIZE: u64 = 4
+priv const WIC_FRAME_SET_PIXEL_FORMAT: u64 = 6
+priv const WIC_FRAME_WRITE_SOURCE: u64 = 11
+priv const WIC_FRAME_COMMIT: u64 = 12
+
+priv const GENERIC_WRITE: u64 = 0x40000000
+priv const WIC_BITMAP_CACHE_ON_LOAD: u64 = 2
+priv const WIC_BITMAP_ENCODER_NO_CACHE: u64 = 2
+priv const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87
+priv const D2D1_ALPHA_MODE_PREMULTIPLIED: u32 = 1
+priv const E_INVALIDARG: i32 = -2147024809
+priv const MAX_OFFSCREEN_DIM: f32 = 16384.0
+
+/// An offscreen surface being drawn into. `p` draws in DIPs at the `scale` passed to
+/// `offscreen`; physical pixels are `ceil(w * scale)` by `ceil(h * scale)`. `bmp` is the
+/// backing premultiplied `IWICBitmap` and stays owned by the caller's `Scope`.
+pub struct Sheet {
+    pub p: Canvas,
+    bmp: u64
+}
+
+priv fn end_draw(dc: u64) needs { Win, std.Unsafe } fails { NativeError } {
+    check(Win.call2(slot(dc, RT_END_DRAW), dc, 0, 0), "ID2D1RenderTarget::EndDraw")?
+}
+
+/// Begin drawing a transparent premultiplied surface of `w`×`h` DIPs at `scale`.
+/// The returned objects are tracked in `s` (caller closes or rewinds `s` after `export_png`).
+priv fn offscreen(mut s: Scope, g: Gfx, scale: f32, w: f32, h: f32, palette: tidebar.shapes.Palette) -> Sheet needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+    if !(scale > 0.0) || !(w > 0.0) || !(h > 0.0) {
+        fail NativeError { call: "offscreen size", code: E_INVALIDARG }
+    }
+    let pwf = w * scale
+    let phf = h * scale
+    if !(pwf > 0.0) || !(phf > 0.0) || pwf > MAX_OFFSCREEN_DIM || phf > MAX_OFFSCREEN_DIM {
+        fail NativeError { call: "offscreen pixel size", code: E_INVALIDARG }
+    }
+    let mark = s.refs.len()
+    errdefer { s.rewind(mark) }
+    let pw = std.f32.ceil(pwf).to_u64()
+    let ph = std.f32.ceil(phf).to_u64()
+    let m = s.m
+    let out = m + 32
+
+    // D2D1_RENDER_TARGET_PROPERTIES (28 bytes, alignment 4).
+    set32(m + 64, 0)
+    set32(m + 68, DXGI_FORMAT_B8G8R8A8_UNORM)
+    set32(m + 72, D2D1_ALPHA_MODE_PREMULTIPLIED)
+    real(m + 76, 96.0)
+    real(m + 80, 96.0)
+    set32(m + 84, 0)
+    set32(m + 88, 0)
+
+    let factory = s.take(Offscreen.factory(0, guid(m, IID_ID2D1_FACTORY), 0, out), "D2D1CreateFactory")?
+    let bmp = s.take(Offscreen.call5(slot(g.images, WIC_FACTORY_CREATE_BITMAP), g.images, pw, ph, guid(m, GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA), WIC_BITMAP_CACHE_ON_LOAD, out), "IWICImagingFactory::CreateBitmap")?
+    let rt = s.take(Win.call3(slot(factory, FACTORY_CREATE_WIC_RT), factory, bmp, m + 64, out), "CreateWicBitmapRenderTarget")?
+
+    Win.dpi(slot(rt, 51), rt, 96.0, 96.0)
+    Win.clear(slot(rt, RT_BEGIN_DRAW), rt, 0)
+    errdefer { let _ = Win.call2(slot(rt, RT_END_DRAW), rt, 0, 0) }
+    let _ = pair(m + 80, scale, 0.0)
+    let _ = pair(m + 88, 0.0, scale)
+    let _ = pair(m + 96, 0.0, 0.0)
+    Win.clear(slot(rt, 30), rt, m + 80)
+    Win.clear(slot(rt, 47), rt, 0)
+    let _ = pair(m, 1.0, 1.0)
+    let _ = pair(m + 8, 1.0, 1.0)
+    let ink = s.take(Win.call3(slot(rt, 8), rt, m, 0, out), "CreateSolidColorBrush")?
+    Sheet { p: Canvas { m, dc: rt, ink, images: g.images, writer: g.writer, c: palette, w, h }, bmp }
+}
+
+/// Finish `sheet` (EndDraw) and encode its pixels as a transparent PNG via WIC.
+/// Must be called before the `Scope` backing `sheet` is rewound or closed.
+priv fn export_png(sheet: Sheet, path: str) needs { Win, std.Unsafe } fails { NativeError } {
+    end_draw(sheet.p.dc)?
+    let s = new_scope()?
+    defer { s.close() }
+    let m = s.m
+    let out = m + 32
+    let wic = sheet.p.images
+
+    check(Win.call2(slot(sheet.bmp, WIC_BITMAP_GET_SIZE), sheet.bmp, m + 96, m + 100), "IWICBitmap::GetSize")?
+    let pw = word(m + 96).to_u64()
+    let ph = word(m + 100).to_u64()
+
+    // Convert premultiplied BGRA to straight BGRA for the PNG encoder (Smooth `save_png`).
+    let conv = s.get(wic, 10)?
+    let bgra = guid(m + 112, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+    check(Win.convert(slot(conv, 8), conv, sheet.bmp, bgra, 0, 0, 0.0, 0), "IWICFormatConverter::Initialize")?
+
+    let stream = s.get(wic, WIC_FACTORY_CREATE_STREAM)?
+    let _ = wide(m + 512, 3840, path)
+    check(Win.call2(slot(stream, WIC_STREAM_INIT_FILENAME), stream, m + 512, GENERIC_WRITE), "IWICStream::InitializeFromFilename")?
+
+    let enc = s.take(Win.call3(slot(wic, WIC_FACTORY_CREATE_ENCODER), wic, guid(m, GUID_CONTAINER_FORMAT_PNG), 0, out), "IWICImagingFactory::CreateEncoder")?
+    check(Win.call2(slot(enc, WIC_ENCODER_INIT), enc, stream, WIC_BITMAP_ENCODER_NO_CACHE), "IWICBitmapEncoder::Initialize")?
+    let frame = s.take(Win.call2(slot(enc, WIC_ENCODER_CREATE_FRAME), enc, out, 0), "IWICBitmapEncoder::CreateNewFrame")?
+    check(Win.call1(slot(frame, WIC_FRAME_INIT), frame, 0), "IWICBitmapFrameEncode::Initialize")?
+    check(Win.call2(slot(frame, WIC_FRAME_SET_SIZE), frame, pw, ph), "IWICBitmapFrameEncode::SetSize")?
+    let fmt = guid(m + 112, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+    check(Win.call1(slot(frame, WIC_FRAME_SET_PIXEL_FORMAT), frame, fmt), "IWICBitmapFrameEncode::SetPixelFormat")?
+    check(Win.call2(slot(frame, WIC_FRAME_WRITE_SOURCE), frame, conv, 0), "IWICBitmapFrameEncode::WriteSource")?
+    check(Win.call(slot(frame, WIC_FRAME_COMMIT), frame), "IWICBitmapFrameEncode::Commit")?
+    check(Win.call(slot(enc, WIC_ENCODER_COMMIT), enc), "IWICBitmapEncoder::Commit")?
+}
