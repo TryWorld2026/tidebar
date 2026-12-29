@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Native read-only system status and user-initiated volume controls for Tidebar.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only (smooth/Cargo.toml):
+/// - smooth/crates/platform/src/stats.rs: `cpu_times` (`GetSystemTimes`, kernel includes idle), busy delta ratio,
+///   `MEMORYSTATUSEX` via `GlobalMemoryStatusEx` (used = total - available), fixed-drive free space via `GetDiskFreeSpaceExW`.
+/// - smooth/crates/platform/src/power.rs: `battery()` via `GetSystemPowerStatus` (`BatteryFlag` 128/255 and percent 255 absent,
+///   flag bit 8 charging).
+/// - smooth/crates/platform/src/audio.rs: default `eRender`/`eMultimedia` endpoint via MMDeviceEnumerator, `IAudioEndpointVolume`
+///   scalar master volume and mute getters/setters (slots 9, 15, 7, 14), all COM references released.
+/// - smooth/crates/platform/src/net.rs: active interface link kind mapped to wired (`IF_TYPE_ETHERNET_CSMACD` 6) vs Wi-Fi
+///   (`IF_TYPE_IEEE80211` 71) from local `GetIfTable2` rows only; no network traffic or internet probe is generated.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.stats
+
+pub shareable extern service Sensors {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn co_create(cls: u64, outer: u64, flags: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn cpu_clock(idle: u64, kernel: u64, user: u64) -> i32 = "GetSystemTimes";
+    priv fn memory_state(p: u64) -> i32 = "GlobalMemoryStatusEx";
+    priv fn power_state(p: u64) -> i32 = "GetSystemPowerStatus";
+    priv fn windows_dir(@ptr mut to: [u16], room: u32) -> u32 = "GetWindowsDirectoryW";
+    priv fn disk_space(@ptr root: [u16], mut avail: u64, mut total: u64, mut total_free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    priv fn if_table(out: u64) -> i32 = "GetIfTable2";
+    priv fn mib_table_free(p: u64) = "FreeMibTable";
+    priv fn sample_bridge(prev: Snapshot, disk: f32, disk_used: u64, disk_total: u64) -> Snapshot = "tb_stats_sample_native";
+    priv fn volume_bridge(value: i32) -> i32 = "tb_stats_set_volume_native";
+    priv fn mute_bridge(muted: bool) -> i32 = "tb_stats_set_mute_native";
+    @indirect priv fn stat_hr0(f: u64, obj: u64) -> i32;
+    @indirect priv fn stat_hr1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn stat_hr2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn stat_hr3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn stat_hr4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn stat_vol_scalar(f: u64, obj: u64, value: f32, context: u64) -> i32;
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Snapshot {
+    pub cpu: f32,
+    pub memory: f32,
+    pub disk: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub battery: i32,
+    pub charging: bool,
+    pub network: i32,
+    pub volume: i32,
+    pub muted: bool,
+    /// Raw `GetSystemTimes` counters kept for the next delta sample.
+    pub cpu_idle: u64 = 0u64,
+    pub cpu_total: u64 = 0u64,
+}
+
+priv fn unknown_snapshot() -> Snapshot {
+    Snapshot {
+        cpu: -1.0, memory: -1.0, disk: -1.0,
+        mem_used: 0u64, mem_total: 0u64,
+        disk_used: 0u64, disk_total: 0u64,
+        battery: -1i32, charging: false, network: -1i32,
+        volume: -1i32, muted: false,
+        cpu_idle: 0u64, cpu_total: 0u64,
+    }
+}
+
+/// Non-idle share of a CPU time delta, or -1 when there is no usable previous baseline. Pure.
+priv fn cpu_delta_fraction(prev_idle: u64, prev_total: u64, idle: u64, total: u64) -> f32 {
+    if prev_total == 0u64 || total <= prev_total { return -1.0 }
+    let dt = total - prev_total
+    let di = if idle >= prev_idle { idle - prev_idle } else { 0u64 }
+    if di >= dt { return 0.0 }
+    let busy = 1.0 - (di.to_f32() / dt.to_f32())
+    if busy < 0.0 { 0.0 } else if busy > 1.0 { 1.0 } else { busy }
+}
+
+/// `used / total` in 0..1, or -1 when `total` is unknown/zero. Pure.
+priv fn used_fraction(used: u64, total: u64) -> f32 {
+    if total == 0u64 { return -1.0 }
+    let f = used.to_f32() / total.to_f32()
+    if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+/// Smooth power.rs `battery` rule -> `(percent or -1, charging)`. Pure.
+priv fn battery_values(flag: u32, percent: u32) -> (i32, bool) {
+    let present = (flag & 128u32) == 0u32 && flag != 255u32 && percent <= 100u32
+    if !present { return (-1i32, false) }
+    (percent.to_i32(), (flag & 8u32) != 0u32)
+}
+
+/// Active non-filter physical interface kind -> 1 wired, 2 Wi-Fi, 0 not a connected wired/Wi-Fi candidate. Pure.
+priv fn interface_network_kind(kind: u32, oper: u32, media: u32, flags: u32) -> i32 {
+    if (flags & 2u32) != 0u32 || kind == 24u32 || kind == 131u32 { return 0i32 }
+    if oper != 1u32 || media == 2u32 { return 0i32 }
+    if kind == 71u32 { return 2i32 }
+    if kind == 6u32 { return 1i32 }
+    0i32
+}
+
+/// Aggregate interface candidates into 1 wired (preferred when both active), 2 Wi-Fi, or 0 disconnected. Pure.
+priv fn choose_network(wired: bool, wifi: bool) -> i32 {
+    if wired { 1i32 } else if wifi { 2i32 } else { 0i32 }
+}
+
+/// Master scalar -> 0..100 rounded percent (-1 if NaN). Pure.
+priv fn volume_percent(scalar: f32) -> i32 {
+    if scalar != scalar { return -1i32 }
+    let s = if scalar < 0.0 { 0.0 } else if scalar > 1.0 { 1.0 } else { scalar }
+    (s * 100.0 + 0.5).to_i32()
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read().to_u32() }
+priv fn load_f32(p: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f32>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+priv fn write_guid(p: u64, a: u64, b: u64) needs { std.Unsafe } {
+    store64(p, a)
+    store64(p + 8u64, b)
+}
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Sensors, std.Unsafe } {
+    if obj != 0u64 { let _ = Sensors.stat_hr0(slot(obj, 2u64), obj) }
+}
+
+/// Owned `IAudioEndpointVolume*` (0 on failure); caller has initialized COM STA and releases via `release_com`.
+priv fn open_volume_endpoint() -> u64 needs { Sensors, std.Unsafe } {
+    let m = Sensors.alloc(64u64)
+    if m == 0u64 { return 0u64 }
+    defer Sensors.free(m)
+    // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+    write_guid(m, 0x467ce52fbcde0395u64, 0x2e69919257c43d8eu64)
+    // IID_IMMDeviceEnumerator {A95664D2-9614-4F35-A746-DE8DB63617E6}
+    write_guid(m + 16u64, 0x4f359614a95664d2u64, 0xe61736b68dde46a7u64)
+    store64(m + 32u64, 0u64)
+    let hr = Sensors.co_create(m, 0u64, 0x17u32, m + 16u64, m + 32u64)
+    let enumerator = load64(m + 32u64)
+    if hr < 0i32 || enumerator == 0u64 { return 0u64 }
+    defer release_com(enumerator)
+
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4), eRender=0, eMultimedia=1.
+    store64(m + 32u64, 0u64)
+    let hr_ep = Sensors.stat_hr3(slot(enumerator, 4u64), enumerator, 0u64, 1u64, m + 32u64)
+    let device = load64(m + 32u64)
+    if hr_ep < 0i32 || device == 0u64 { return 0u64 }
+    defer release_com(device)
+
+    // IID_IAudioEndpointVolume {5CDF2C82-841E-4546-9722-0CF74078229A}; IMMDevice::Activate (slot 3), CLSCTX_ALL.
+    write_guid(m, 0x4546841e5cdf2c82u64, 0x9a227840f70c2297u64)
+    store64(m + 32u64, 0u64)
+    let hr_vol = Sensors.stat_hr4(slot(device, 3u64), device, m, 0x17u64, 0u64, m + 32u64)
+    let volume = load64(m + 32u64)
+    if hr_vol < 0i32 || volume == 0u64 { return 0u64 }
+    volume
+}
+
+priv fn read_audio() -> (i32, bool) needs { Sensors, std.Unsafe } {
+    let ep = open_volume_endpoint()
+    if ep == 0u64 { return (-1i32, false) }
+    defer release_com(ep)
+    let m = Sensors.alloc(32u64)
+    if m == 0u64 { return (-1i32, false) }
+    defer Sensors.free(m)
+    // IAudioEndpointVolume::GetMasterVolumeLevelScalar (slot 9) and GetMute (slot 15).
+    store32(m, 0u32)
+    let hr_v = Sensors.stat_hr1(slot(ep, 9u64), ep, m)
+    let vol = if hr_v >= 0i32 { volume_percent(load_f32(m)) } else { -1i32 }
+    store32(m + 8u64, 0u32)
+    let hr_m = Sensors.stat_hr1(slot(ep, 15u64), ep, m + 8u64)
+    let muted = hr_m >= 0i32 && load32(m + 8u64) != 0u32
+    (vol, muted)
+}
+
+priv fn cpu_sample(prev: Snapshot) -> (f32, u64, u64) needs { Sensors, std.Unsafe } {
+    let m = Sensors.alloc(64u64)
+    if m == 0u64 { return (-1.0, 0u64, 0u64) }
+    defer Sensors.free(m)
+    if Sensors.cpu_clock(m, m + 8u64, m + 16u64) == 0i32 { return (-1.0, 0u64, 0u64) }
+    let idle = load64(m)
+    // Windows kernel time includes idle time (Smooth stats.rs `cpu_times`).
+    let total = load64(m + 8u64) + load64(m + 16u64)
+    (cpu_delta_fraction(prev.cpu_idle, prev.cpu_total, idle, total), idle, total)
+}
+
+priv fn memory_sample() -> (f32, u64, u64) needs { Sensors, std.Unsafe } {
+    let m = Sensors.alloc(64u64)
+    if m == 0u64 { return (-1.0, 0u64, 0u64) }
+    defer Sensors.free(m)
+    // MEMORYSTATUSEX: dwLength at 0, ullTotalPhys at 8, ullAvailPhys at 16 (64 bytes on x64).
+    store32(m, 64u32)
+    if Sensors.memory_state(m) == 0i32 { return (-1.0, 0u64, 0u64) }
+    let total = load64(m + 8u64)
+    let avail = load64(m + 16u64)
+    let used = if total >= avail { total - avail } else { 0u64 }
+    (used_fraction(used, total), used, total)
+}
+
+priv fn battery_sample() -> (i32, bool) needs { Sensors, std.Unsafe } {
+    let m = Sensors.alloc(32u64)
+    if m == 0u64 { return (-1i32, false) }
+    defer Sensors.free(m)
+    if Sensors.power_state(m) == 0i32 { return (-1i32, false) }
+    // SYSTEM_POWER_STATUS: BatteryFlag at 1, BatteryLifePercent at 2.
+    battery_values(load8(m + 1u64), load8(m + 2u64))
+}
+
+/// Local interface table scan (`GetIfTable2`, `FreeMibTable`); never opens sockets or sends packets.
+priv fn network_sample() -> i32 needs { Sensors, std.Unsafe } {
+    let m = Sensors.alloc(16u64)
+    if m == 0u64 { return -1i32 }
+    defer Sensors.free(m)
+    store64(m, 0u64)
+    if Sensors.if_table(m) != 0i32 { return -1i32 }
+    let table = load64(m)
+    if table == 0u64 { return 0i32 }
+    defer Sensors.mib_table_free(table)
+    // MIB_IF_TABLE2: NumEntries u32 at 0, Table aligned at 8; MIB_IF_ROW2 size 1352 on Win64.
+    let count = load32(table).to_u64()
+    let limit = if count > 4096u64 { 4096u64 } else { count }
+    let wired = false
+    let wifi = false
+    for i in 0..limit {
+        let row = table + 8u64 + i * 1352u64
+        // Type at 1128, InterfaceAndOperStatusFlags at 1152, OperStatus at 1156, MediaConnectState at 1164.
+        let k = interface_network_kind(load32(row + 1128u64), load32(row + 1156u64), load32(row + 1164u64), load8(row + 1152u64))
+        if k == 1i32 { wired = true }
+        if k == 2i32 { wifi = true }
+    }
+    choose_network(wired, wifi)
+}
+
+/// System Windows drive root (`C:\` etc.) free/total space -> `(used fraction or -1, used bytes, total bytes)`.
+priv fn disk_sample() -> (f32, u64, u64) needs { Sensors } {
+    let buf = Vec.filled<u16>(64u64, 0u16)
+    let n = Sensors.windows_dir(mut buf, 64u32).to_u64()
+    if n < 2u64 || n >= 64u64 { return (-1.0, 0u64, 0u64) }
+    let root: Vec<u16> = [buf[0], 58u16, 92u16, 0u16]
+    let avail: u64 = 0u64
+    let total: u64 = 0u64
+    let total_free: u64 = 0u64
+    if Sensors.disk_space(root, mut avail, mut total, mut total_free) == 0i32 { return (-1.0, 0u64, 0u64) }
+    let used = if total >= avail { total - avail } else { 0u64 }
+    (used_fraction(used, total), used, total)
+}
+
+// Root-only needs-free C-ABI trampolines encapsulate std.Unsafe and COM vtable dispatch so callers only need Sensors.
+@c_fn("tb_stats_sample_native")
+fn sample_native(prev: Snapshot, disk: f32, disk_used: u64, disk_total: u64) -> Snapshot {
+    provide { std.Unsafe } {
+        provide { Sensors } {
+            let (cpu, cpu_idle, cpu_total) = cpu_sample(prev)
+            let (memory, mem_used, mem_total) = memory_sample()
+            let (battery, charging) = battery_sample()
+            let network = network_sample()
+            let (volume, muted) = read_audio()
+            Snapshot {
+                cpu, memory, disk,
+                mem_used, mem_total,
+                disk_used, disk_total,
+                battery, charging, network,
+                volume, muted,
+                cpu_idle, cpu_total,
+            }
+        }
+    }
+}
+
+@c_fn("tb_stats_set_volume_native")
+fn set_volume_native(value: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sensors } {
+            let ep = open_volume_endpoint()
+            if ep == 0u64 { return 0i32 }
+            defer release_com(ep)
+            let clamped = if value < 0i32 { 0i32 } else if value > 100i32 { 100i32 } else { value }
+            // IAudioEndpointVolume::SetMasterVolumeLevelScalar (slot 7), LPCGUID event context NULL.
+            let hr = Sensors.stat_vol_scalar(slot(ep, 7u64), ep, clamped.to_f32() / 100.0, 0u64)
+            if hr >= 0i32 { 1i32 } else { 0i32 }
+        }
+    }
+}
+
+@c_fn("tb_stats_set_mute_native")
+fn set_mute_native(muted: bool) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sensors } {
+            let ep = open_volume_endpoint()
+            if ep == 0u64 { return 0i32 }
+            defer release_com(ep)
+            let flag = if muted { 1u64 } else { 0u64 }
+            // IAudioEndpointVolume::SetMute (slot 14), LPCGUID event context NULL.
+            if Sensors.stat_hr2(slot(ep, 14u64), ep, flag, 0u64) >= 0i32 { 1i32 } else { 0i32 }
+        }
+    }
+}
+
+/// Sample native CPU (delta against `prev`), memory, system-drive disk, battery, link kind and master audio.
+/// Read-only: never changes volume, mute or any other system state. Caller provides an STA COM apartment (`RoInitialize`).
+pub fn sample(prev: Option<Snapshot>) -> Snapshot needs { Sensors } {
+    let (disk, disk_used, disk_total) = disk_sample()
+    let base = if prev is .Some(p) { p } else { unknown_snapshot() }
+    Sensors.sample_bridge(base, disk, disk_used, disk_total)
+}
+
+/// User-initiated Quick control: set master output scalar volume (clamped 0..100 -> 0..1). Returns true on COM success.
+pub fn set_volume(value: i32) -> bool needs { Sensors } {
+    Sensors.volume_bridge(value) != 0i32
+}
+
+/// User-initiated Quick control: set master output mute. Returns true on COM success.
+pub fn set_mute(muted: bool) -> bool needs { Sensors } {
+    Sensors.mute_bridge(muted) != 0i32
+}
