@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Synthetic pure tests for src/clips.blood (Smooth crates/shell/src/views/clips.rs and
+// crates/core/src/stash.rs at commit 1f8b2cc, GPL-3.0-only).
+// Only in-memory `State` fixtures: never touches the live clipboard or opens any overlay window.
+namespace tidebar.main
+
+priv fn clip_test_state(items: Vec<(str, bool)>) -> State {
+    let shelf = tidebar.stash.Shelf {}
+    let i: u64 = 0
+    for pair in items {
+        shelf.items.push(tidebar.stash.Item { text: pair.0.clone(), pinned: pair.1, when: 1_000_000 - i.to_i64() * 1000 })
+        i += 1
+    }
+    let day = tidebar.date.Date.new(2026, 1, 1)
+    State {
+        shelf: shelf, now: 1_000_000, minute: 0, today: day, day: day,
+        motion: tidebar.motion.Motion.new(.Calm, .Normal, true), dark: false, name: "",
+        timers: tidebar.timer.TimerState.new(), book: tidebar.agenda.Book.new(),
+        stats: tidebar.stats.Snapshot {
+            cpu: 0.0, memory: 0.0, disk: 0.0, mem_used: 0, mem_total: 0, disk_used: 0, disk_total: 0,
+            battery: -1, charging: false, network: 0, volume: 0, muted: false,
+        },
+        apps: [], path: "", prefs: tidebar.prefs.Prefs {}, config_path: "", allow_media: false,
+        selection: (0, 0), favorite_path: "", favorites: tidebar.favorites.Favorites {},
+    }
+}
+
+test "clips: clip_rows fits only complete 56-DIP rows" {
+    assert clip_rows(440.0) == 7
+    assert clip_rows(392.0) == 7
+    assert clip_rows(391.9) == 6
+    assert clip_rows(56.0) == 1
+    assert clip_rows(55.9) == 0
+    assert clip_rows(0.0) == 0
+    assert clip_rows(-100.0) == 0
+}
+
+test "clips: clip_indices returns original shelf indices pinned first and case-insensitive" {
+    let st = clip_test_state([
+        ("Hello World", false),
+        ("pinned Rust notes", true),
+        ("hello again", false),
+        ("HEX #FF8800", false),
+        ("older kept note", true),
+    ])
+    // No query: pinned first in shelf order, then unpinned in shelf order; values are ORIGINAL indices.
+    let all = clip_indices(st)
+    assert all.len() == 5
+    assert all[0] == 1 && all[1] == 4
+    assert all[2] == 0 && all[3] == 2 && all[4] == 3
+
+    // Case-insensitive filter keeps pinned-first ordering and original shelf indices.
+    let q = st.clone()
+    q.draft = "PINNED"
+    let p = clip_indices(q)
+    assert p.len() == 1 && p[0] == 1
+
+    q.draft = "hello"
+    let h = clip_indices(q)
+    assert h.len() == 2 && h[0] == 0 && h[1] == 2
+
+    // Pinned item that does NOT match must not leak into results.
+    q.draft = "world"
+    let w = clip_indices(q)
+    assert w.len() == 1 && w[0] == 0
+
+    // Whitespace-only draft behaves like an empty query.
+    q.draft = "  \n\t "
+    assert clip_indices(q).len() == 5
+}
+
+test "clips: clip_indices multi-word AND, unicode case fold and multibyte query safety" {
+    let st = clip_test_state([
+        ("Alpha beta gamma", false),
+        ("gamma then ALPHA", true),
+        ("alpha only", false),
+        ("Café déjà vu", false),
+        ("Rust 🎉 剪贴板", true),
+    ])
+    let q = st.clone()
+    q.draft = "ALPHA GAMMA"
+    let both = clip_indices(q)
+    assert both.len() == 2 && both[0] == 1 && both[1] == 0
+
+    q.draft = "é"
+    let accent = clip_indices(q)
+    assert accent.len() == 1 && accent[0] == 3
+
+    q.draft = "🎉 剪贴板"
+    let uni = clip_indices(q)
+    assert uni.len() == 1 && uni[0] == 4
+
+    q.draft = "🎉不存在"
+    assert clip_indices(q).is_empty()
+
+    // Long text beyond the search cap must not panic or slice mid-character.
+    let long_text = "${std.text.repeat("汉", 22000)} needle-at-end"
+    let s3 = clip_test_state([(long_text, false)])
+    s3.draft = "needle"
+    assert clip_indices(s3).is_empty()
+    s3.draft = "汉汉汉"
+    assert clip_indices(s3)[0] == 0
+}
+
+test "clips: clip_chosen_pos resolves shelf index or falls back to first filtered ordinal" {
+    let indices: Vec<u64> = [7, 3, 12]
+    assert clip_chosen_pos(indices, .None) == 0
+    assert clip_chosen_pos(indices, .Some(12)) == 2
+    assert clip_chosen_pos(indices, .Some(3)) == 1
+    // Stale chosen index that is filtered out or out of shelf bounds falls back to first result.
+    assert clip_chosen_pos(indices, .Some(99)) == 0
+    let empty: Vec<u64> = []
+    assert clip_chosen_pos(empty, .Some(3)) == 0
+}
+
+test "clips: title, line, about and ago follow Smooth text semantics with bounded output" {
+    assert clip_title("  https://www.Example.com/  ") == "Example.com"
+    assert clip_title("http://example.com/path?q=1") == "example.com/path?q=1"
+    let long_url = "https://example.com/${std.text.repeat("a", 2000)}"
+    assert clip_title(long_url).len() <= 480
+    assert clip_line("  one\n\ttwo\r\n  three  ") == "one two three"
+
+    let para = std.text.repeat("字 ", 200).trim()
+    let line = clip_line(para)
+    let line_chars: u64 = 0
+    for c in line.chars() { let _ = c; line_chars += 1 }
+    assert line_chars <= CLIP_LINE_CHARS
+    assert clip_title(para).len() <= CLIP_LINE_CHARS * 3 + 4
+
+    assert clip_about("short text") == ""
+    assert clip_about("a b c") == ""
+    let sixty = std.text.repeat("字", 60)
+    assert clip_about(sixty) == ""
+    let sixty_one = "${std.text.repeat("字", 61)}   "
+    assert clip_about(sixty_one) == "61 字符"
+    // Links do not show character count, as in Smooth `about`.
+    assert clip_about("https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+
+    assert clip_ago(1_000_000, 1_000_000) == "刚刚"
+    assert clip_ago(1_000_000, 941_000) == "刚刚"
+    assert clip_ago(1_000_000, 910_000) == "1 分钟前"
+    assert clip_ago(1_000_000, 880_000) == "2 分钟前"
+    assert clip_ago(10_000_000, 10_000_000 - 2 * 3600 * 1000) == "2 小时前"
+    assert clip_ago(10_000_000, 10_000_000 - 3 * 86400 * 1000) == "3 天前"
+    // Clock skew (timestamp slightly in the future) never underflows.
+    assert clip_ago(500, 1000) == "刚刚"
+}
+
+test "clips: hex colour parsing and link detection reject near misses" {
+    assert clip_is_link("https://example.com")
+    assert !clip_is_link("http://a b")
+    assert !clip_is_link("ftp://example.com")
+    assert !clip_is_link("https://ab") // len == 10, Smooth requires > 10
+    assert clip_is_link("https://a.c") // len == 11
+
+    if clip_hex_color("#ff8800") is .Some(col) {
+        assert std.f32.round(col.r * 255.0) == 255.0
+        assert std.f32.round(col.g * 255.0) == 136.0
+        assert std.f32.round(col.b * 255.0) == 0.0
+    } else {
+        assert false
+    }
+    assert clip_hex_color("#FF8800").is_some()
+    assert clip_hex_color(" #12ab34\n").is_some()
+    assert clip_hex_color("#fff").is_none()
+    assert clip_hex_color("#gg8800").is_none()
+    assert clip_hex_color("#ff880012").is_none()
+    assert clip_hex_color("颜色 #ff8800").is_none()
+}
