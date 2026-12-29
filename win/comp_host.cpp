@@ -245,6 +245,9 @@ int g_menu_state[23] = {0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0x6366F1, 0
 // A-03/X-11: taskbar relation mode shown as a checkmark in the 安全与任务栏 submenu
 // (0 coexist default, 1 replace/hidden). Never persisted: every launch starts in coexist.
 int g_task_mode = 0;
+// C-06 / S6e: Home card visibility mask (default 191 = all cards except weather, bit6),
+// pushed by Blood via tb_set_home_cards_mask; drives the "Home 卡片显示开关" checkmarks.
+int g_home_cards_mask = 191;
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -2054,6 +2057,11 @@ __declspec(dllexport) void tb_set_taskbar_mode(int32_t mode) {
     g_task_mode = mode == 1 ? 1 : 0;
 }
 
+// C-06 / S6e: mask for the "Home 卡片显示开关" submenu checkmarks (HOME_CARDS mask bits).
+__declspec(dllexport) void tb_set_home_cards_mask(int32_t mask) {
+    g_home_cards_mask = mask;
+}
+
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
 // Returns the chosen command id (0 when dismissed). See bridge.blood / main.blood for ids.
 __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
@@ -2149,6 +2157,7 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpn, MF_STRING, 290, L"系统托盘");
         AppendMenuW(mpn, MF_STRING, 291, L"通知中心");
         AppendMenuW(mpn, MF_STRING, 310, L"音频混音器");
+        AppendMenuW(mpn, MF_STRING, 311, L"日历月视图");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
         // A-03/X-11: safety & taskbar replacement submenu (cmd 300..302). Default coexist;
         // hiding requires an explicit in-app confirmation and writes recovery.json first.
@@ -2157,6 +2166,27 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mtb, MF_STRING | (g_task_mode == 1 ? MF_CHECKED : MF_UNCHECKED), 301, L"隐藏系统任务栏（需确认）");
         AppendMenuW(mtb, MF_STRING, 302, L"立即恢复系统任务栏");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mtb), L"安全与任务栏");
+        // C-06 / S6e: Home card visibility toggles (cmd = 325 + card_id -> 326..333). Top-level
+        // submenu (NOT inside 面板与工具); checked state mirrors g_home_cards_mask (bits match
+        // tidebar.home_cards_cfg.card_mask: 326 week/8, 327 agenda/16, 328 list/4, 329 music/1,
+        // 330 timer/2, 331 notes/32, 332 weather/64, 333 sys/128).
+        {
+            struct { int id; int bit; const wchar_t* name; } hc[] = {
+                {326, 8,   L"日历月视图"},
+                {327, 16,  L"日程列表"},
+                {328, 4,   L"待办事项"},
+                {329, 1,   L"媒体大卡片"},
+                {330, 2,   L"番茄钟与专注"},
+                {331, 32,  L"快捷笔记"},
+                {332, 64,  L"天气"},
+                {333, 128, L"系统状态"},
+            };
+            HMENU mhc = CreatePopupMenu();
+            for (const auto& h : hc) {
+                AppendMenuW(mhc, MF_STRING | ((g_home_cards_mask & h.bit) ? MF_CHECKED : MF_UNCHECKED), h.id, h.name);
+            }
+            AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mhc), L"Home 卡片显示开关");
+        }
         int hidden_n = tbenum::hidden_count();
         std::wstring hidden_label = L"恢复隐藏的应用 (" + std::to_wstring(hidden_n) + L")";
         AppendMenuW(m, MF_STRING | (hidden_n > 0 ? 0 : MF_GRAYED), 180, hidden_label.c_str());

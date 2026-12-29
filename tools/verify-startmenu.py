@@ -44,7 +44,7 @@ PANEL_W, PANEL_H, PREV_GAP = 640.0, 460.0, 12.0
 WIN_PANEL_W = max(BAR0, PANEL_W) + PAD_X * 2.0       # 720
 WIN_PANEL_H = PILL_H + PAD_Y * 2.0 + PANEL_H + PREV_GAP  # 588
 SUBMENU = "面板与工具"
-PANEL_ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器"]
+PANEL_ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器", "日历月视图"]
 
 results = []
 
@@ -191,7 +191,7 @@ def main():
         ms, labels = dock_menu()
         check("dock menu has the 面板与工具 submenu", bool(ms) and any(SUBMENU in l for l in labels), labels[:12])
         sm, sub_labs = hover_sub(ms, SUBMENU) if ms else (None, [])
-        check("panel submenu lists twelve tools in order", sub_labs == PANEL_ITEMS, sub_labs)
+        check("panel submenu lists thirteen tools in order", sub_labs == PANEL_ITEMS, sub_labs)
         X.close_menu()
         time.sleep(0.3)
 
