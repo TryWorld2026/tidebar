@@ -1,6 +1,6 @@
 // Tidebar Start app catalog, icons, launch and ranking, in pure Blood over Win32/COM.
 // Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth):
-// Smooth is MIT OR Apache-2.0 (MIT notice in LICENSE-Smooth-MIT); this port is distributed under GPL-3.0-only.
+// Smooth (including crates/core and crates/platform) and this port are distributed under GPL-3.0-only.
 // Sources:
 // - crates/platform/src/apps.rs: `installed` (FOLDERID_AppsFolder via IShellItem + IEnumShellItems,
 //   SIGDN_NORMALDISPLAY / SIGDN_PARENTRELATIVEPARSING / SIGDN_FILESYSPATH, web/manual filtering),
@@ -99,9 +99,13 @@ pub shareable extern service Launcher {
 
 /// One installed Start application or shortcut. `name` is the display name; `path` is the shortcut/file
 /// path or `shell:AppsFolder\<AUMID>` namespace path used for icons and launching.
+/// `target` is the link target from PKEY_Link_TargetParsingPath and `app_id` the AppsFolder parse id,
+/// both optional for callers that only know name and path.
 pub struct Entry {
     pub name: str,
     pub path: str,
+    pub target: str = "",
+    pub app_id: str = "",
 }
 
 priv fn to_wide(s: str) -> Vec<u16> {
@@ -129,7 +133,9 @@ priv fn ascii_lower(s: str) -> str {
 
 priv fn ends_ci(s: str, suffix: str) -> bool {
     if s.len() < suffix.len() { return false }
-    std.text.eq_fold(s[s.len() - suffix.len()..s.len()], suffix)
+    let start = s.len() - suffix.len()
+    if !s.is_char_boundary(start) { return false }
+    std.text.eq_fold(s[start..s.len()], suffix)
 }
 
 priv fn vfunc(obj: u64, slot: u64) -> u64 needs { Launcher } {
@@ -150,10 +156,17 @@ priv fn release_com(obj: u64) needs { Launcher } {
 priv fn wide_ptr_to_str(p: u64) -> str needs { Launcher } {
     if p == 0u64 { return "" }
     defer Launcher.task_free(p)
-    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
-    let n = Launcher.wide_utf8(65001u32, 0u32, p, -1i32, mut buf[..], 4096i32, 0u64, 0u64)
-    if n <= 0i32 { return "" }
-    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    // With cchWideChar = -1 WideCharToMultiByte includes the terminating NUL in the byte count.
+    let probe: [u8; 1] = [0u8]
+    let cap = Launcher.wide_utf8(65001u32, 0u32, p, -1i32, mut probe[..], 0i32, 0u64, 0u64)
+    if cap <= 1i32 || cap > 4194304i32 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(cap.to_u64(), 0u8)
+    let n = Launcher.wide_utf8(65001u32, 0u32, p, -1i32, mut buf[..], cap, 0u64, 0u64)
+    if n <= 1i32 { return "" }
+    let end: u64 = n.to_u64()
+    while end > 0u64 && buf[end - 1u64] == 0u8 { end = end - 1u64 }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf[0..end])
 }
 
 priv fn item_disp_name(item: u64, sigdn: u32) -> str needs { Launcher } {
@@ -264,13 +277,15 @@ priv fn file_stem(name: str) -> str {
     if dot > 0u64 && dot < name.len() { name[0..dot].clone() } else { name.clone() }
 }
 
+// WIN32_FIND_DATAW: dwFileAttributes at byte 0 (u16 indices 0..2), cFileName[260] at byte offset 44
+// (u16 indices 22..282); reading from 24 dropped the first two characters of every filename.
 priv fn find_data_name(data: [u16]) -> str {
     let out = ""
-    let i: u64 = 24u64
-    while i < 284u64 && data[i] != 0u16 {
+    let i: u64 = 22u64
+    while i < 282u64 && data[i] != 0u16 {
         let c = data[i].to_u32()
         i = i + 1u64
-        if c >= 0xD800u32 && c < 0xDC00u32 && i < 284u64 {
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < 282u64 {
             let low = data[i].to_u32()
             if low >= 0xDC00u32 && low < 0xE000u32 {
                 i = i + 1u64
@@ -281,6 +296,13 @@ priv fn find_data_name(data: [u16]) -> str {
         out.push_scalar(c)
     }
     out
+}
+
+priv fn link_target_of(path: str) -> str needs { Launcher } {
+    let item = open_item(path)
+    if item == 0u64 { return "" }
+    defer release_com(item)
+    item_prop_str(item, PKEY_LINK_TARGET)
 }
 
 priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
@@ -307,11 +329,12 @@ priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Ve
                 let key = ascii_lower(full)
                 if !seen.contains(key) {
                     seen.insert(key, true)
-                    out.push(Entry { name: file_stem(name), path: full })
+                    let target = link_target_of(full)
+                    out.push(Entry { name: file_stem(name), path: full, target: target, app_id: "" })
                 }
             }
         }
-        for i in 0u64..284u64 { data[i] = 0u16 }
+        for i in 0u64..600u64 { data[i] = 0u16 }
         continue(Launcher.find_next(h, mut data[..]) != 0i32)
     }
 }
@@ -336,13 +359,13 @@ pub fn catalog() -> Vec<Entry> needs { Launcher } {
             let target = item_prop_str(one, PKEY_LINK_TARGET)
             release_com(one)
             if !name.is_empty() {
-                let is_pkg = parse.contains("!")
-                let path = if !fspath.is_empty() { fspath } else if !parse.is_empty() && parse.contains(":\\") { parse } else if !parse.is_empty() { "$APPS_FOLDER_PREFIX$parse" } else { "" }
-                if !path.is_empty() && !junk_target(target, if is_pkg { path } else { "" }) {
+                let path = if !fspath.is_empty() { fspath } else if !parse.is_empty() && parse.contains(":\\") { parse.clone() } else if !parse.is_empty() { "$APPS_FOLDER_PREFIX$parse" } else { "" }
+                let app_id = if !parse.is_empty() && !parse.contains(":\\") { parse.clone() } else { "" }
+                if !path.is_empty() && !junk_target(target, parse) {
                     let key = ascii_lower(path)
                     if !seen.contains(key) {
                         seen.insert(key, true)
-                        out.push(Entry { name, path })
+                        out.push(Entry { name, path, target, app_id })
                     }
                 }
             }
@@ -635,11 +658,54 @@ priv fn program_score(query: str, target: str) -> Option<i32> {
         if stem_l == s { return .None }
     }
     let ql = ascii_lower(query)
-    if ql == stem_l || ql == ascii_lower(file) { return .Some(1000i32) }
-    if query.len() > 1u64 && ql.len() <= file.len() && ascii_lower(file)[0..ql.len()] == ql {
+    let file_l = ascii_lower(file)
+    if ql == stem_l || ql == file_l { return .Some(1000i32) }
+    // Rust `file.get(..query.len())` yields None on a non-boundary byte offset; slicing str must check first.
+    if query.len() > 1u64 && ql.len() <= file.len() && file.is_char_boundary(ql.len()) && file_l[0..ql.len()] == ql {
         return .Some(290i32)
     }
     .None
+}
+
+priv fn max_score(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+priv fn byte_index_before(s: str, needle: u8, limit: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < limit {
+        if s.byte(i) == needle { return i }
+        i = i + 1u64
+    }
+    limit
+}
+
+priv fn app_id_of(entry: Entry) -> str {
+    if !entry.app_id.is_empty() { return entry.app_id.clone() }
+    if entry.path.starts_with(APPS_FOLDER_PREFIX) { return entry.path[APPS_FOLDER_PREFIX.len()..entry.path.len()].clone() }
+    ""
+}
+
+// AppsFolder parse ids (e.g. Microsoft.WindowsNotepad_8wekyb3d8bbwe!App) rank by camelCase/dot words and
+// also by the package stem without publisher hash (Microsoft.WindowsNotepad).
+priv fn app_id_score(query: str, id: str) -> Option<i32> {
+    if id.is_empty() { return .None }
+    let full = rank_score(query, id, true)
+    let bang = byte_index_before(id, 33u8, id.len())
+    let under = byte_index_before(id, 95u8, bang)
+    if under > 0u64 && under < bang {
+        let bare = id[0..under]
+        let clean = "${id[0..under]}${id[bang..id.len()]}"
+        let needle = ascii_lower(query.trim())
+        let contains_clean = !needle.is_empty() && (ascii_lower(clean).contains(needle) || ascii_lower(bare).contains(needle))
+        let sub: Option<i32> = if contains_clean { .Some(950i32) } else { .None }
+        return max_score(full, max_score(sub, rank_score(query, bare, true)))
+    }
+    full
 }
 
 priv fn rank_pair_cmp(a: (u64, i32), b: (u64, i32)) -> std.Ordering {
@@ -647,8 +713,8 @@ priv fn rank_pair_cmp(a: (u64, i32), b: (u64, i32)) -> std.Ordering {
     if c == std.Ordering.Equal { a.0.cmp(b.0) } else { c }
 }
 
-/// Indices into `entries` ranked best match first (Smooth `search::score` + `program_score` over name and path).
-/// Blank query returns every index in original order.
+/// Indices into `entries` ranked best match first (Smooth `search::score` + `program_score` over name, path,
+/// link target exe stem and AppsFolder parse id stem). Blank query returns every index in original order.
 pub fn search(entries: [Entry], query: str) -> Vec<u64> {
     let out: Vec<u64> = []
     if query.trim().is_empty() {
@@ -657,14 +723,9 @@ pub fn search(entries: [Entry], query: str) -> Vec<u64> {
     }
     let scored: Vec<(u64, i32)> = []
     for i in 0u64..entries.len() {
-        let s1 = rank_score(query, entries[i].name, true)
-        let s2 = program_score(query, entries[i].path)
-        let best: Option<i32> = match (s1, s2) {
-            (.Some(a), .Some(b)) => .Some(if a > b { a } else { b }),
-            (.Some(a), .None) => .Some(a),
-            (.None, .Some(b)) => .Some(b),
-            (.None, .None) => .None,
-        }
+        let by_text = max_score(rank_score(query, entries[i].name, true), program_score(query, entries[i].path))
+        let by_target = max_score(program_score(query, entries[i].target), app_id_score(query, app_id_of(entries[i])))
+        let best = max_score(by_text, by_target)
         if best is .Some(sc) { scored.push((i, sc)) }
     }
     scored.sort_by(rank_pair_cmp)
