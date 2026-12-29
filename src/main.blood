@@ -55,7 +55,9 @@ pub fn main() -> u8 {
                                                                                             provide { tidebar.bridge_dt.Native } {
                                                                                                 provide { tidebar.bridge_launch_ext.Native } {
                                                                                                     provide { tidebar.bridge_drag.Native } {
-                                                                                                        return run_app()
+                                                                                                        provide { tidebar.bridge_fa.Native } {
+                                                                                                            return run_app()
+                                                                                                        }
                                                                                                     }
                                                                                                 }
                                                                                             }
@@ -502,7 +504,8 @@ priv fn draw_switcher(l: tidebar.switcher.Layout, titles: Vec<str>, filtered: Ve
 
 // Modal Alt+Tab loop: owns the overlay, keyboard capture, mouse selection, DWM thumbnails and
 // rendering until Alt is released (commit), Enter (commit) or Esc (cancel).
-priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32, sel_zeta: f32)
+priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32, sel_zeta: f32,
+                     hk_table: tidebar.hotkey_table.Table) -> bool
     needs { tidebar.bridge.Win, tidebar.bridge_sw.Native, tidebar.bridge_keys.Native, std.mem.Arena } {
     let ww = tidebar.bridge.Win.work_w()
     let wh = tidebar.bridge.Win.work_h()
@@ -524,9 +527,10 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32,
     let done = false
     let commit = false
     let cancel = false
+    let restore_req = false
 
     tidebar.bridge_sw.Native.set_overlay(layout.w, layout.h, 1)
-    let _ = tidebar.bridge_keys.Native.config(75) // win tap 1 | win v 8 | alt+tab 2 | switcher keys 64
+    let _ = tidebar.bridge_keys.Native.config(75 | 128) // win tap | win v | alt+tab | switcher keys | plain table
     tidebar.bridge_sw.Native.clear_thumbs()
 
     while !done {
@@ -545,7 +549,13 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32,
             let hki: u64 = 0
             while hki < hkevs.len() && !done {
                 let he = hkevs[hki]
-                if he.kind == tidebar.hotkeys.EV_ALT_TAB {
+                if he.kind == tidebar.hotkeys.EV_RESTORE || he.kind == tidebar.hotkeys.EV_PLAIN {
+                    // G-01: the emergency chord still fires inside the modal switcher.
+                    if tidebar.hotkey_table.should_handle(hk_table, hk_event_combo(he)) == tidebar.hotkey_table.ACT_RESTORE_ALL {
+                        restore_req = true
+                        done = true
+                    }
+                } else if he.kind == tidebar.hotkeys.EV_ALT_TAB {
                     let delta = if (he.flags & 1) != 0 { -1 } else { 1 }
                     sel = tidebar.switcher.step(sel, delta, cnt)
                     hover = -1
@@ -713,7 +723,7 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32,
     // Cleanup: unregister thumbnails, restore the bar window, hand the hook back.
     tidebar.bridge_sw.Native.clear_thumbs()
     tidebar.bridge_sw.Native.set_overlay(0.0, 0.0, 0)
-    let _ = tidebar.bridge_keys.Native.config(11) // win tap 1 | win v 8 | alt+tab 2
+    hk_apply(hk_table) // restore the per-key allow masks + config computed from hotkey_table
     if commit && sel >= 0 && sel < filtered.len().to_i32() {
         let entry = filtered[sel.to_u64()]
         let _ = tidebar.bridge_sw.Native.activate(entry)
@@ -721,6 +731,7 @@ priv fn switcher_run(p: tidebar.palette.Palette, reduced: bool, sel_period: f32,
         // X-07 / D-01: Esc cancel hands the foreground back to the pre-switcher window.
         let _ = tidebar.bridge_sw.Native.restore_foreground()
     }
+    restore_req
 }
 
 priv fn draw_frame(p: tidebar.palette.Palette, sp: tidebar.layout.SizeSpec, arr: tidebar.layout.Arrangement,
@@ -1057,9 +1068,129 @@ priv fn accent_hash(c: tidebar.palette.Color) -> i32 {
 }
 
 // Write the current shell state + host slot order/pins into %APPDATA%\Tidebar\settings.json.
+// Pass 2C (G-03): push the localized menu label table to the native host so the next tb_menu
+// call builds its popup in the active language. zh-CN (and the default -1) clears the table so
+// the host keeps its built-in Chinese labels verbatim (byte-identical to the pre-i18n menu).
+priv fn push_menu_labels(lang: i32) needs { tidebar.bridge.Win, std.mem.Arena } {
+    if lang == 1 {
+        tidebar.bridge.Win.set_menu_labels(0, 0)
+        return
+    }
+    let text = tidebar.i18n_menu.pack_menu_table(lang)
+    let cs = std.ffi.CStr.from_str(text) catch { std.Malformed {} => c"" }
+    tidebar.bridge.Win.set_menu_labels(cs.as_ptr(), cs.len())
+}
+
+// Pass 2C (G-01): compile the enabled hotkey_table bindings into the hook's per-vk allow
+// masks and config bits. Disabled actions clear their bits -> ll_proc hands the key to Windows.
+priv fn hk_apply(t: tidebar.hotkey_table.Table) needs { tidebar.bridge_keys.Native } {
+    let masks: Vec<i32> = Vec.new()
+    let vi: i32 = 0
+    while vi < 256 {
+        masks.push(0)
+        vi += 1
+    }
+    let any_win = false
+    let any_plain = false
+    let ai: i32 = 0
+    while ai < tidebar.hotkey_table.action_count() {
+        let act = tidebar.hotkey_table.action_at(ai)
+        if tidebar.hotkey_table.is_enabled(t, act) {
+            let c = tidebar.hotkey_table.get_combo(t, act)
+            if !c.tap_only && c.vk > 0 && c.vk < 256 {
+                let extra = c.mods & (tidebar.hotkey_table.M_SHIFT | tidebar.hotkey_table.M_CTRL | tidebar.hotkey_table.M_ALT)
+                let bit = 1 << extra
+                let u = c.vk.to_u64()
+                if (c.mods & tidebar.hotkey_table.M_WIN) != 0 {
+                    masks[u] = masks[u] | (bit << 8)
+                    any_win = true
+                } else if act != tidebar.hotkey_table.ACT_ALTTAB {
+                    // Alt+Tab stays on CFG_ALT_TAB so disabling it hands back to Windows.
+                    masks[u] = masks[u] | bit
+                    any_plain = true
+                }
+            }
+        }
+        ai += 1
+    }
+    vi = 0
+    while vi < 256 {
+        let _ = tidebar.bridge_keys.Native.allow(vi, masks[vi.to_u64()])
+        vi += 1
+    }
+    let sc = tidebar.hotkey_table.get_combo(t, tidebar.hotkey_table.ACT_START)
+    let f0 = if tidebar.hotkey_table.is_enabled(t, tidebar.hotkey_table.ACT_START) && sc.tap_only { 1 } else { 0 }
+    let f1 = if tidebar.hotkey_table.is_enabled(t, tidebar.hotkey_table.ACT_ALTTAB) { 2 } else { 0 }
+    let f4 = if any_win { 16 } else { 0 }
+    let f7 = if any_plain { 128 } else { 0 }
+    let _ = tidebar.bridge_keys.Native.config(f0 | f1 | f4 | f7)
+}
+
+// Pass 2C (G-01): %APPDATA%\Tidebar\hotkeys.json (hotkey_table.to_json / from_json).
+priv fn hk_path() -> str needs { std.sys.Env } {
+    app_tidebar_file("hotkeys.json")
+}
+
+priv fn hk_load() -> tidebar.hotkey_table.Table needs { std.sys.Env, std.sys.Fs } {
+    let p = hk_path()
+    if p == "" { return tidebar.hotkey_table.table_default() }
+    if !(std.sys.Fs.exists(p) ?? false) { return tidebar.hotkey_table.table_default() }
+    tidebar.hotkey_table.from_json(std.sys.Fs.read_text(p) ?? "")
+}
+
+priv fn hk_save(t: tidebar.hotkey_table.Table)
+    needs { std.sys.Env, std.sys.Fs, std.mem.Arena, tidebar.bridge.Win } {
+    let p = hk_path()
+    if p == "" { return }
+    write_file_atomic(app_tidebar_dir(), p, tidebar.hotkey_table.to_json(t))
+}
+
+// Pass 2C (G-01): map a hook event to the KeyCombo used by hotkey_table.
+priv fn hk_event_combo(he: tidebar.hotkeys.HotkeyEvent) -> tidebar.hotkey_table.KeyCombo {
+    if he.kind == tidebar.hotkeys.EV_WIN_TAP { return tidebar.hotkey_table.tap_combo() }
+    if he.kind == tidebar.hotkeys.EV_WIN_COMBO { return tidebar.hotkey_table.combo(he.flags | tidebar.hotkey_table.M_WIN, he.vk) }
+    if he.kind == tidebar.hotkeys.EV_RESTORE || he.kind == tidebar.hotkeys.EV_PLAIN {
+        return tidebar.hotkey_table.combo(he.flags, he.vk)
+    }
+    if he.kind == tidebar.hotkeys.EV_ALT_TAB { return tidebar.hotkey_table.combo(tidebar.hotkey_table.M_ALT, tidebar.hotkeys.VK_TAB) }
+    if he.kind == tidebar.hotkeys.EV_WIN_V { return tidebar.hotkey_table.combo(tidebar.hotkey_table.M_WIN, tidebar.hotkeys.VK_V) }
+    if he.kind == tidebar.hotkeys.EV_SHOT {
+        if he.flags == 0 { return tidebar.hotkey_table.combo(tidebar.hotkey_table.M_ALT | tidebar.hotkey_table.M_SHIFT, tidebar.hotkeys.VK_S) }
+        if he.flags == 1 { return tidebar.hotkey_table.combo(tidebar.hotkey_table.M_WIN | tidebar.hotkey_table.M_SHIFT, tidebar.hotkeys.VK_S) }
+        if he.flags == 2 { return tidebar.hotkey_table.combo(0, tidebar.hotkeys.VK_SNAPSHOT) }
+    }
+    tidebar.hotkey_table.combo(0, 0)
+}
+
+// Pass 2C (C-01/C-03): pill.json holds the capsule mode (0 off / 1 events / 2 always) and the
+// timer chime toggle; defaults keep the pre-2C bar geometry (mode 1 = event-driven).
+priv fn pill_cfg_path() -> str needs { std.sys.Env } {
+    app_tidebar_file("pill.json")
+}
+
+priv fn pill_cfg_load() -> (i32, i32) needs { std.sys.Env, std.sys.Fs } {
+    let p = pill_cfg_path()
+    if p == "" { return (1, 1) }
+    if !(std.sys.Fs.exists(p) ?? false) { return (1, 1) }
+    let raw = std.sys.Fs.read_text(p) ?? ""
+    let t = std.text.replace(std.text.replace(std.text.replace(raw, " ", ""), "\n", ""), "\r", "")
+    let mode: i32 = if std.text.contains(t, "\"mode\":2") { 2 } else if std.text.contains(t, "\"mode\":0") { 0 } else { 1 }
+    let snd: i32 = if std.text.contains(t, "\"sound\":0") { 0 } else { 1 }
+    (mode, snd)
+}
+
+priv fn pill_cfg_save(mode: i32, sound: i32)
+    needs { std.sys.Env, std.sys.Fs, std.mem.Arena, tidebar.bridge.Win } {
+    let p = pill_cfg_path()
+    if p == "" { return }
+    let m: i32 = if mode < 0 { 0 } else if mode > 2 { 2 } else { mode }
+    let s: i32 = if sound != 0 { 1 } else { 0 }
+    write_file_atomic(app_tidebar_dir(), p, "{\"mode\":${m},\"sound\":${s}}")
+}
+
 priv fn persist(preset_id: i32, dark_ov: i32, material: i32, strength: f32, tier: i32, pos_flag: i32,
                 show_clock: bool, use_24h: bool, accent_mode: i32, middle_mode: i32, motion_mode: i32, speed_mode: i32, auto_hide: i32, n: i32,
-                show_apps: bool, xoff: i32, show_desk: bool, radius_dip: i32, gap_dip: i32, imported: bool, show_sys: bool, accent_hex: i32)
+                show_apps: bool, xoff: i32, show_desk: bool, radius_dip: i32, gap_dip: i32, imported: bool, show_sys: bool, accent_hex: i32, cur_lang: i32)
     needs { tidebar.bridge.Win, std.sys.Env, std.sys.Fs, std.mem.Arena } {
     let pins: Vec<u32> = Vec.new()
     let order: Vec<u32> = Vec.new()
@@ -1091,6 +1222,7 @@ priv fn persist(preset_id: i32, dark_ov: i32, material: i32, strength: f32, tier
         sys: show_sys,
         motion: motion_mode,
         speed: speed_mode,
+        lang: cur_lang,
         imported: imported,
         pins: pins,
         order: order,
@@ -2170,7 +2302,7 @@ priv fn wifi_snapshot() -> (Vec<str>, Vec<i32>, Vec<i32>, Vec<i32>)
     (names, sigs, secs, conns)
 }
 
-priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native, tidebar.bridge_na.Native, tidebar.bridge_clip_paste.Native, tidebar.bridge_power.Native, tidebar.bridge_tin.Native, tidebar.bridge_uwp.Native, tidebar.bridge_uninst.Native, tidebar.bridge_procs.Native, tidebar.bridge_dt.Native, tidebar.bridge_launch_ext.Native, tidebar.bridge_drag.Native } {
+priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native, tidebar.bridge_na.Native, tidebar.bridge_clip_paste.Native, tidebar.bridge_power.Native, tidebar.bridge_tin.Native, tidebar.bridge_uwp.Native, tidebar.bridge_uninst.Native, tidebar.bridge_procs.Native, tidebar.bridge_dt.Native, tidebar.bridge_launch_ext.Native, tidebar.bridge_drag.Native, tidebar.bridge_fa.Native } {
     let args = std.os.args()
 
     // ---- A-03 / X-11: survival CLI runs BEFORE the single-instance mutex (tb_init) ----
@@ -2198,6 +2330,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let reset_flag = arg_has(args, "--reset")
     if reset_flag { tidebar.bridge.Win.suppress_ghosts() }
     let cfg = if reset_flag { tidebar.settings.defaults() } else { tidebar.settings.load() }
+    // Pass 2C (G-03): persisted language preference (-1 = follow system, 0..15 explicit).
+    let cur_lang: i32 = cfg.lang
+    // Pass 2C (G-01): persisted hotkey table (%APPDATA%\Tidebar\hotkeys.json).
+    let hk_table = hk_load()
 
     let preset_id: i32 = if arg_has(args, "--preset=0") { 0 } else if arg_has(args, "--preset=1") { 1 } else if arg_has(args, "--preset=2") { 2 } else { cfg.preset }
     let material: i32 = if arg_has(args, "--material=live") || arg_has(args, "--material=0") { 0 } else if arg_has(args, "--material=wallpaper") || arg_has(args, "--material=1") { 1 } else if arg_has(args, "--material=solid") || arg_has(args, "--material=2") { 2 } else { cfg.material }
@@ -2258,7 +2394,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let init_n = tidebar.bridge.Win.refresh_windows()
     apply_saved_order(cfg.order, cfg.pins, init_n)
     if do_import {
-        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, init_n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, init_n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
         cfg_hash = tidebar.settings.raw_hash()
     }
     let dt_ok = false
@@ -2277,7 +2413,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     // B-03/G-01/D-01: global keyboard hook. Win tap (1) + Win+V (8) + Alt+Tab (2) are consumed;
     // the switcher adds bit 64 while open. Screenshot combos (4) stay with Windows for now.
     let _ = tidebar.bridge_keys.Native.install()
-    let _ = tidebar.bridge_keys.Native.config(11)
+    // Pass 2C (G-01): per-key allow masks + config bits compiled from hotkey_table.
+    hk_apply(hk_table)
 
     // ---- A-03 / X-11: taskbar relation mode (coexist default) + trial countdown ----
     // Never persisted: every normal launch starts in coexist. Replace mode is entered only
@@ -2309,6 +2446,26 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let cl_hist = tidebar.clipboard.new_history()
     let cl_seq: i64 = tidebar.bridge_clip.Native.seq()
     let cl_ms: i32 = 0
+
+    // Pass 2C (C-01): central liquid capsule state (surface 13). pill_mode: 0 off,
+    // 1 event-driven (default: no active event -> no window growth, WIN0 unchanged), 2 always.
+    // pill_last_kind remembers the last event kind so the collapse shrinks from its card height.
+    let pill_st = tidebar.pill.pill_new()
+    let pill_last_kind: i32 = 0
+    let pill_hover_on = false
+    let pill_cfg: (i32, i32) = if reset_flag { (1, 1) } else { pill_cfg_load() }
+    let pill_mode: i32 = pill_cfg.0
+    let sound_on: bool = pill_cfg.1 != 0
+    let pill_menu_on: i32 = -1
+    let sound_menu_on: i32 = -1
+    let pill_code_dedup = tidebar.verify_code.new_dedup()
+    let pill_dnd_prev = false
+    // Pass 2C (F-02): local AI usage reminder state (polled every 5 minutes, never per frame).
+    let ai_r_states: Vec<tidebar.ai_remind.AcctAlert> = Vec.new()
+    let ai_r_ms: i32 = 300000
+    let ai_r_notify = true
+    let ai_r_notify_warn = true
+    let ai_r_notify_recover = true
 
     let dark: bool = if dark_ov == 1 {
         true
@@ -2434,6 +2591,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let pan_press_id: i32 = 0
     let pan_press_w: f32 = 0.0
     let pan_press_h: f32 = 0.0
+    // Pass 2C (S5c/X-08): quick settings page (0 = main, 1 = extended tiles); panel_id 2.
+    let quick_page: i32 = 0
 
     // B-01/B-02 start menu state: query text, launcher index, ranked apps, selection/scroll.
     let sm_scanned = false
@@ -2551,6 +2710,9 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let au_scroll: i32 = 0
     let au_hover: i32 = -1
     let au_refresh_ms: i32 = 0
+    // Pass 2C (S5b): default capture endpoint state for the panel_audio.draw2 mic pill.
+    let au_mic_avail: i32 = 0
+    let au_mic_muted: i32 = -1
 
     // C-09 Stash shelf state (panel_id = 14). U-09: session-only by default (stash_persist =
     // false -> stash.json is neither read nor written; an existing file is left untouched).
@@ -2609,11 +2771,16 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let wf_scroll: i32 = 0
     let wf_hover: i32 = -1
 
-    // F-05 settings panel state: active category page, language id, autostart toggle, hover id.
+    // F-05/G-03 settings panel state: active category page, resolved language, autostart.
+    // settings.lang = -1 follows the Windows UI language list; an explicit 0..15 wins.
+    let lang_tags_buf = std.bytes.Bytes.zeroed(256)
+    let lang_tags_n = tidebar.bridge.Win.user_locale(mut lang_tags_buf)
+    let lang_tags = if lang_tags_n > 0 { std.text.from_utf8_lossy(lang_tags_buf.view_range(0, clamp_len(lang_tags_n, 256))) } else { "" }
     let set_page: i32 = 0
-    let set_lang: i32 = 0
+    let set_lang: i32 = tidebar.i18n_store.resolve_lang(cur_lang, lang_tags)
     let set_autostart = false
     let set_hover: i32 = -1
+    push_menu_labels(set_lang)
 
     // E-04 screenshot overlay state (selection in virtual-screen physical px).
     let sh_sel: tidebar.screenshot.Selection = tidebar.screenshot.selection_none()
@@ -2653,12 +2820,39 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         let dt_c = if dt < 0.001 { 0.016 } else if dt > 0.05 { 0.05 } else { dt }
         mono_ms += dt_ms.to_i64()
 
-        // C-03: advance timers/pomodoro; a finish signal repaints the timer panel.
+        // C-03: advance timers/pomodoro; a finish signal repaints the timer panel, pushes a
+        // Timer card on the central pill and (when enabled by cmd 319) plays the chime.
         tidebar.timer.tick(mut tm, mono_ms)
         tidebar.timer.pomo_tick(mut pm, mono_ms)
-        if tidebar.timer.consume_signal(mut tm) != 0 || tidebar.timer.pomo_consume_signal(mut pm) != 0 {
+        let tm_sig = tidebar.timer.consume_signal(mut tm)
+        let pm_sig = tidebar.timer.pomo_consume_signal(mut pm)
+        if tm_sig != 0 || pm_sig != 0 {
             repaint = true
+            if tm_sig != 0 {
+                let tl = tidebar.timer.timer_finished_text(tm.label)
+                let _ = tidebar.pill.pill_push(mut pill_st, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "00:00", tl, 6000))
+            }
+            if pm_sig != 0 {
+                let pl = tidebar.timer.pomo_finished_text(pm.last_done_phase)
+                let _ = tidebar.pill.pill_push(mut pill_st, tidebar.pill.event_new(tidebar.pill.KIND_TIMER, "00:00", pl, 6000))
+            }
+            // focus_aux MessageBeep honours TIDEBAR_SILENT_BEEP / TIDEBAR_TEST_SILENT.
+            if sound_on { let _ = tidebar.bridge_fa.Native.beep(0) }
         }
+
+        // C-01: drive the central capsule. DND follows the pomodoro focus phase: while a
+        // pomodoro runs, ordinary notifications are dropped at admission (Code/Timer pass).
+        let pill_dnd = pm.running
+        if pill_dnd != pill_dnd_prev {
+            pill_dnd_prev = pill_dnd
+            tidebar.pill.pill_set_dnd(mut pill_st, pill_dnd)
+        }
+        if (panel_id != 0 || prev_on || ov_on) && pill_hover_on {
+            pill_hover_on = false
+            tidebar.pill.pill_set_hover(mut pill_st, false)
+        }
+        let pill_bits = tidebar.pill.pill_tick(mut pill_st, dt_ms)
+        if pill_bits != 0 { repaint = true }
 
         // E-01: refresh the system-info capsule once a second; repaint only on change.
         if show_sys {
@@ -2691,7 +2885,24 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             let (cl_seq2, cl_id2) = tidebar.clip_session.poll_and_capture(mut cl_hist, cl_seq, mins, "")
             if cl_seq2 != cl_seq {
                 cl_seq = cl_seq2
-                if cl_id2 != 0 { repaint = true }
+                if cl_id2 != 0 {
+                    repaint = true
+                    // Pass 2C (C-05): one-time login code recognition on the newly captured
+                    // text. The code stays in memory only (never logged, never written to disk);
+                    // Dedup suppresses repeats of the same code within 10 minutes.
+                    let ci = tidebar.clipboard.find_index(cl_hist, cl_id2.to_u64())
+                    if ci >= 0 && ci.to_u64() < cl_hist.items.len() {
+                        let citem = cl_hist.items[ci.to_u64()]
+                        if citem.kind == tidebar.clipboard.KIND_TEXT {
+                            let code = tidebar.verify_code.find_code(citem.text)
+                            if std.text.len(code) > 0 && tidebar.verify_code.should_push(mut pill_code_dedup, code, mins) {
+                                let _ = tidebar.pill.pill_push(mut pill_st,
+                                    tidebar.pill.event_new(tidebar.pill.KIND_CODE, tidebar.verify_code.copy_payload(code), "登录验证码 · 点击复制", 8000))
+                                repaint = true
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2776,7 +2987,9 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             }
         }
 
-        // Global hotkeys: Win tap -> start menu, Win+V -> clipboard panel.
+        // Global hotkeys (G-01): decoded through tidebar.hotkey_table. The C++ hook's
+        // per-vk allow mask already dropped disabled bindings, so should_handle()==ACT_NONE
+        // here only means "not ours" (Windows keeps the key).
         let hk_buf = std.bytes.Bytes.zeroed(128)
         let hk_n = tidebar.bridge_keys.Native.poll(mut hk_buf)
         if hk_n > 0 {
@@ -2784,95 +2997,231 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             let hki: u64 = 0
             while hki < hkevs.len() {
                 let he = hkevs[hki]
-                let hint = tidebar.hotkeys.event_intent(he)
-                match hint {
-                    tidebar.hotkeys.Intent.WinTap => {
-                        if panel_id == 0 {
-                            panel_id = 1
-                            panel_w = tidebar.panel_start.W
-                            panel_h = tidebar.panel_start.H
-                            prev_on = false
-                            ov_on = false
-                            sm_query = ""
-                            sm_sel = 0
-                            sm_scroll = 0
-                            sm_ctx_open = false
-                            sm_ctx_sel = -1
-                            sm_uninst_pending = false
-                            sm_uninst_hover = -1
-                            sm_pin_press = -1
-                            sm_pin_drag = false
-                            if !sm_scanned {
-                                sm_scanned = true
-                                let (ca, cp, cm, wa, ln) = sm_scan_all()
-                                sm_apps = ca
-                                sm_lnk_paths = cp
-                                sm_lnk_n = ln
-                                sm_uwp_map = cm
-                                sm_uwp_aumids = wa
-                                sm_after_scan(mut sm_pins, mut sm_pin_display, sm_apps, sm_lnk_n,
-                                              sm_lnk_paths, sm_uwp_map, sm_uwp_aumids)
-                            }
-                            sm_recent_keys = sm_gated_recent(sm_mru, sm_custom)
-                            let (rr, kk) = sm_rebuild_results(sm_query, sm_apps, mut sm_uninst_apps, mut sm_uninst_loaded)
-                            sm_res = rr
-                            sm_rank = kk
-                            tidebar.bridge.Win.set_key_mode(1)
-                            repaint = true
-                        }
-                    }
-                    tidebar.hotkeys.Intent.AltTab { shift: _ } => {
-                        // D-01/B-04: modal Alt+Tab live-thumbnail switcher. Only when no panel is open
-                        // and no drag is in progress.
-                        if panel_id == 0 && !drag_active {
-                            let swp = tidebar.palette.make(preset_id, dark, accent, strength)
-                            let sw_p = tidebar.switcher.follow_period(speed_mode, reduced)
-                            let sw_z = tidebar.switcher.follow_zeta(motion_mode, reduced)
-                            switcher_run(swp, reduced, sw_p, sw_z)
-                            prev_on = false
-                            ov_on = false
-                            repaint = true
-                        }
-                    }
-                    tidebar.hotkeys.Intent.WinV => {
-                        // X-05: remember the window the user was in before Tidebar takes focus.
-                        // set_key_mode(1) makes Tidebar foreground, so pre_fg == own_fg means
-                        // there is no other window to paste back into (copy-only fallback).
-                        let pre_fg = tidebar.bridge_clip_paste.Native.foreground()
-                        cl_paste = tidebar.clip_session.idle_session()
-                        panel_id = 3
-                        panel_w = tidebar.panel_clipboard.W
-                        panel_h = tidebar.panel_clipboard.H
+                let act = tidebar.hotkey_table.should_handle(hk_table, hk_event_combo(he))
+                if act == tidebar.hotkey_table.ACT_START || act == tidebar.hotkey_table.ACT_START_ESC || act == tidebar.hotkey_table.ACT_SEARCH_S {
+                    if panel_id == 0 {
+                        panel_id = 1
+                        panel_w = tidebar.panel_start.W
+                        panel_h = tidebar.panel_start.H
                         prev_on = false
                         ov_on = false
-                        cl_query = ""
-                        cl_filter = 0
-                        cl_sel = 0
-                        cl_scroll = 0
+                        sm_query = ""
+                        sm_sel = 0
+                        sm_scroll = 0
+                        sm_ctx_open = false
+                        sm_ctx_sel = -1
+                        sm_uninst_pending = false
+                        sm_uninst_hover = -1
+                        sm_pin_press = -1
+                        sm_pin_drag = false
+                        if !sm_scanned {
+                            sm_scanned = true
+                            let (ca, cp, cm, wa, ln) = sm_scan_all()
+                            sm_apps = ca
+                            sm_lnk_paths = cp
+                            sm_lnk_n = ln
+                            sm_uwp_map = cm
+                            sm_uwp_aumids = wa
+                            sm_after_scan(mut sm_pins, mut sm_pin_display, sm_apps, sm_lnk_n,
+                                          sm_lnk_paths, sm_uwp_map, sm_uwp_aumids)
+                        }
+                        sm_recent_keys = sm_gated_recent(sm_mru, sm_custom)
+                        let (rr, kk) = sm_rebuild_results(sm_query, sm_apps, mut sm_uninst_apps, mut sm_uninst_loaded)
+                        sm_res = rr
+                        sm_rank = kk
                         tidebar.bridge.Win.set_key_mode(1)
-                        let own_fg = tidebar.bridge_clip_paste.Native.foreground()
-                        cl_prev_hwnd = if pre_fg != 0 && pre_fg != own_fg { pre_fg } else { 0 }
                         repaint = true
                     }
-                    tidebar.hotkeys.Intent.EmergencyRestore => {
-                        // X-11 / A-03: Ctrl+Alt+Shift+R always restores the taskbar and closes panels.
-                        if task_mode != 0 || task_guard_pid > 0 || surv_markers_present() {
-                            surv_restore_all()
-                            if task_guard_pid > 0 {
-                                let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
-                                task_guard_pid = 0
+                } else if act == tidebar.hotkey_table.ACT_ALTTAB || act == tidebar.hotkey_table.ACT_ALTTAB_ALL {
+                    // D-01/B-04: modal Alt+Tab live-thumbnail switcher (ACT_ALTTAB_ALL uses the
+                    // same full window list until the bar-filter toggle exists).
+                    if panel_id == 0 && !drag_active {
+                        let swp = tidebar.palette.make(preset_id, dark, accent, strength)
+                        let sw_p = tidebar.switcher.follow_period(speed_mode, reduced)
+                        let sw_z = tidebar.switcher.follow_zeta(motion_mode, reduced)
+                        let sw_restore = switcher_run(swp, reduced, sw_p, sw_z, hk_table)
+                        if sw_restore {
+                            if task_mode != 0 || task_guard_pid > 0 || surv_markers_present() {
+                                surv_restore_all()
+                                if task_guard_pid > 0 {
+                                    let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+                                    task_guard_pid = 0
+                                }
                             }
+                            task_mode = 0
+                            panel_id = 0
+                            pan_vis = 0
+                            tidebar.bridge.Win.set_key_mode(0)
+                            if trial_active { trial_exit = true }
                         }
-                        task_mode = 0
-                        panel_id = 0
-                        pan_vis = 0
                         prev_on = false
                         ov_on = false
-                        tidebar.bridge.Win.set_key_mode(0)
-                        if trial_active { trial_exit = true }
                         repaint = true
                     }
-                    _ => {}
+                } else if act == tidebar.hotkey_table.ACT_CLIP {
+                    // X-05: remember the window the user was in before Tidebar takes focus.
+                    // set_key_mode(1) makes Tidebar foreground, so pre_fg == own_fg means
+                    // there is no other window to paste back into (copy-only fallback).
+                    let pre_fg = tidebar.bridge_clip_paste.Native.foreground()
+                    cl_paste = tidebar.clip_session.idle_session()
+                    panel_id = 3
+                    panel_w = tidebar.panel_clipboard.W
+                    panel_h = tidebar.panel_clipboard.H
+                    prev_on = false
+                    ov_on = false
+                    cl_query = ""
+                    cl_filter = 0
+                    cl_sel = 0
+                    cl_scroll = 0
+                    tidebar.bridge.Win.set_key_mode(1)
+                    let own_fg = tidebar.bridge_clip_paste.Native.foreground()
+                    cl_prev_hwnd = if pre_fg != 0 && pre_fg != own_fg { pre_fg } else { 0 }
+                    repaint = true
+                } else if act >= tidebar.hotkey_table.ACT_SLOT_1 && act <= tidebar.hotkey_table.ACT_SLOT_9 {
+                    let si = tidebar.hotkey_table.slot_index(act)
+                    if si >= 0 {
+                        tidebar.bridge.Win.group_action(si, 1)
+                        refresh_ms = 160
+                        repaint = true
+                    }
+                } else if act >= tidebar.hotkey_table.ACT_SLOT_NEW_1 && act <= tidebar.hotkey_table.ACT_SLOT_NEW_9 {
+                    let si = tidebar.hotkey_table.slot_new_index(act)
+                    if si >= 0 {
+                        tidebar.bridge.Win.group_action(si, 6)
+                        refresh_ms = 240
+                        repaint = true
+                    }
+                } else if act == tidebar.hotkey_table.ACT_QUICK {
+                    panel_id = 2
+                    panel_w = tidebar.panel_quick.W
+                    panel_h = tidebar.panel_quick.H
+                    prev_on = false
+                    ov_on = false
+                    quick_page = 0
+                    tidebar.bridge.Win.set_key_mode(0)
+                    repaint = true
+                } else if act == tidebar.hotkey_table.ACT_HOME_NOTIF {
+                    panel_id = 11
+                    panel_w = tidebar.panel_notify.W
+                    panel_h = tidebar.panel_notify.H
+                    prev_on = false
+                    ov_on = false
+                    nt_sel = 0
+                    nt_scroll = 0
+                    nt_hover = -1
+                    nt_req_pending = false
+                    nt_req_ms = 0
+                    nt_status = tidebar.bridge_notify.Native.status()
+                    let (ni, no) = notify_reload(mut nt_sel, mut nt_scroll)
+                    nt_items = ni
+                    nt_order = no
+                    tidebar.bridge.Win.set_key_mode(1)
+                    repaint = true
+                } else if act == tidebar.hotkey_table.ACT_VOLUME_MIX {
+                    let (an, av, am) = audio_fetch_sessions()
+                    au_names = an
+                    au_vols = av
+                    au_mutes = am
+                    let (ao, aos) = audio_fetch_outputs()
+                    au_outs = ao
+                    au_out_sel = aos
+                    au_master = tidebar.bridge_sysext.Native.audio_volume()
+                    au_sel = tidebar.panel_audio.move_sel(0, 0, au_names.len().to_i32())
+                    au_scroll = 0
+                    au_hover = -1
+                    au_refresh_ms = 0
+                    au_mic_avail = tidebar.bridge_na.Native.mic_avail()
+                    au_mic_muted = if au_mic_avail != 0 { tidebar.bridge_na.Native.mic_muted() } else { 0 - 1 }
+                    panel_id = 12
+                    panel_w = tidebar.panel_audio.W
+                    panel_h = tidebar.panel_audio.H
+                    prev_on = false
+                    ov_on = false
+                    tidebar.bridge.Win.set_key_mode(1)
+                    repaint = true
+                } else if act == tidebar.hotkey_table.ACT_TRAY_KB {
+                    tr_avail = tidebar.bridge_tray.Native.avail() != 0
+                    let tn = tidebar.bridge_tray.Native.refresh()
+                    let tnames: Vec<str> = Vec.new()
+                    let tkinds: Vec<i32> = Vec.new()
+                    let ti: i32 = 0
+                    while ti < tn {
+                        let nb = std.bytes.Bytes.zeroed(1024)
+                        let bn = tidebar.bridge_tray.Native.name(ti, mut nb)
+                        tnames.push(std.text.from_utf8_lossy(nb.view_range(0, clamp_len(bn, 1024))))
+                        tkinds.push(tidebar.bridge_tray.Native.kind(ti))
+                        ti += 1
+                    }
+                    tr_names = tnames
+                    tr_kinds = tkinds
+                    tr_order = tidebar.tray.group_order(tr_kinds)
+                    tr_sel = 0
+                    tr_hover = -1
+                    panel_id = 10
+                    panel_w = tidebar.panel_tray.W
+                    panel_h = tidebar.panel_tray.H
+                    prev_on = false
+                    ov_on = false
+                    tidebar.bridge.Win.set_key_mode(1)
+                    repaint = true
+                } else if act == tidebar.hotkey_table.ACT_FOCUS {
+                    panel_id = 4
+                    panel_w = tidebar.panel_timer.W
+                    panel_h = tidebar.panel_timer.H
+                    tm_tab = 1
+                    prev_on = false
+                    ov_on = false
+                    tidebar.bridge.Win.set_key_mode(0)
+                    repaint = true
+                } else if act == tidebar.hotkey_table.ACT_SHOT {
+                    if pan_release_shot {
+                        tidebar.bridge_img.Native.reset()
+                        let _ = tidebar.bridge_shot.Native.release()
+                        pan_release_shot = false
+                    }
+                    if tidebar.bridge_shot.Native.grab() != 0 {
+                        tidebar.bridge_img.Native.reset()
+                        panel_id = 6
+                        panel_w = tidebar.panel_shot.W
+                        panel_h = tidebar.panel_shot.H
+                        prev_on = false
+                        ov_on = false
+                        sh_sel = tidebar.screenshot.selection_none()
+                        sh_src = tidebar.screenshot.Rect { x: 0, y: 0, w: 0, h: 0 }
+                        sh_win = tidebar.screenshot.Rect { x: 0, y: 0, w: 0, h: 0 }
+                        sh_drag = false
+                        sh_hx = -1.0
+                        sh_hy = -1.0
+                        tidebar.bridge.Win.set_key_mode(1)
+                        repaint = true
+                    }
+                } else if act == tidebar.hotkey_table.ACT_EYEDROP {
+                    let picked = tidebar.bridge.Win.pick_screen_color()
+                    if picked >= 0 {
+                        accent_mode = 3
+                        accent_hex = picked
+                        accent = accent_for(accent_mode, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
+                        repaint = true
+                    }
+                } else if act == tidebar.hotkey_table.ACT_RESTORE_ALL {
+                    // X-11 / A-03: Ctrl+Alt+Shift+R always restores the taskbar and closes panels
+                    // (un-disableable; the hook admits it even in modal loops).
+                    if task_mode != 0 || task_guard_pid > 0 || surv_markers_present() {
+                        surv_restore_all()
+                        if task_guard_pid > 0 {
+                            let _ = tidebar.bridge_surv.Native.kill_pid(task_guard_pid)
+                            task_guard_pid = 0
+                        }
+                    }
+                    task_mode = 0
+                    panel_id = 0
+                    pan_vis = 0
+                    prev_on = false
+                    ov_on = false
+                    tidebar.bridge.Win.set_key_mode(0)
+                    if trial_active { trial_exit = true }
+                    repaint = true
                 }
                 hki += 1
             }
@@ -2885,8 +3234,23 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             let fo_ev = tidebar.layout.ov_frame(sp, arr, padx, pady, pos_flag, ov_act_ev, ov_count)
             let f_ev = tidebar.layout.prev_frame(sp, arr, padx, pady, pos_flag, prev_on && prev_count > 0 && !ov_act_ev, prev_count,
                 if prev_group >= 0 && prev_group < n_vis { xs[prev_group.to_u64()].x } else { arr.apps_x })
-            let eff_ox = if fo_ev.active { fo_ev.ox } else { f_ev.ox }
-            let eff_py = if fo_ev.active { fo_ev.pill_y } else { f_ev.pill_y }
+            // Pass 2C (C-01): pill frame for this event. Mirrors the render frame so bar-local
+            // lx/ly and the pill hit rect stay aligned while the window is grown upward.
+            let pill_ev_on = pill_mode != 0 && panel_id == 0 && !fo_ev.active && !f_ev.active && !ov_on
+                && !(prev_on && prev_count > 0) && (pill_mode == 2 || tidebar.panel_pill.should_show(pill_st))
+            let pill_ev_pl = if pill_ev_on {
+                let k_now = tidebar.pill.pill_current(pill_st)
+                let lk = if k_now != tidebar.pill.KIND_IDLE { k_now } else { pill_last_kind }
+                let ch_now = tidebar.panel_pill.latched_card_h(pill_st, lk)
+                let (pw_e, ph_e) = tidebar.panel_pill.target_size_h(pill_st, tidebar.panel_pill.BASE_W, tidebar.panel_pill.BASE_H, tidebar.panel_pill.CARD_W, ch_now)
+                tidebar.panel_pill.placement(pos_flag, padx, pady, sp.pill_h, arr.bar_w, arr.bar_w * 0.5, pw_e, ph_e)
+            } else {
+                tidebar.panel_pill.placement(pos_flag, padx, pady, sp.pill_h, arr.bar_w, arr.bar_w * 0.5, 0.0, 0.0)
+            }
+            let pill_in = pill_ev_on && ev.x >= pill_ev_pl.x && ev.x <= pill_ev_pl.x + pill_ev_pl.w
+                && ev.y >= pill_ev_pl.y && ev.y <= pill_ev_pl.y + pill_ev_pl.h
+            let eff_ox = if fo_ev.active { fo_ev.ox } else if pill_ev_on { pill_ev_pl.ox } else { f_ev.ox }
+            let eff_py = if fo_ev.active { fo_ev.pill_y } else if pill_ev_on { pill_ev_pl.pill_y } else { f_ev.pill_y }
             let lx = ev.x - eff_ox
             let ly = ev.y - eff_py
             let hit = tidebar.layout.hit_test(sp, arr, lx, ly, n_vis)
@@ -2897,7 +3261,55 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             }
             let oh = if fo_ev.active { tidebar.layout.ov_hit(fo_ev, ov_count, ev.x, ev.y) } else { -1 }
             if ev.kind == 1 {
-                if fo_ev.active && oh >= 0 {
+                if pill_ev_on && pill_in {
+                    // Pass 2C (C-01): capsule / card click -> element id -> local dismiss + host action.
+                    let pid = tidebar.panel_pill.hit(ev.x - pill_ev_pl.x, ev.y - pill_ev_pl.y, pill_ev_pl.w, pill_ev_pl.h, pill_st)
+                    let pact = tidebar.panel_pill.click_action(pid, mut pill_st)
+                    if pact == tidebar.panel_pill.ACT_OPEN_HOME {
+                        panel_id = 8
+                        panel_w = tidebar.panel_home.W
+                        panel_h = tidebar.panel_home.H
+                        prev_on = false
+                        ov_on = false
+                        pill_hover_on = false
+                        tidebar.pill.pill_set_hover(mut pill_st, false)
+                        tidebar.bridge.Win.set_key_mode(0)
+                    } else if pact == tidebar.panel_pill.ACT_COPY_TEXT {
+                        let ptxt = tidebar.pill.pill_text(pill_st)
+                        if std.text.len(std.text.trim(ptxt)) > 0 {
+                            let praw = std.bytes.of_str(ptxt.clone())
+                            let _ = tidebar.bridge_clip.Native.write_text(praw.view_of())
+                        }
+                        // C-05: clicking a Code card copies the raw code, dismisses the card and
+                        // releases the hover latch so the bar returns to its exact WIN0 size.
+                        if tidebar.pill.pill_current(pill_st) == tidebar.pill.KIND_CODE {
+                            let _ = tidebar.pill.pill_dismiss(mut pill_st)
+                            pill_hover_on = false
+                            tidebar.pill.pill_set_hover(mut pill_st, false)
+                        }
+                    } else if pact == tidebar.panel_pill.ACT_MEDIA_TOGGLE {
+                        let _ = tidebar.bridge_media.Native.control(tidebar.panel_home.CMD_TOGGLE)
+                    } else if pact == tidebar.panel_pill.ACT_MEDIA_PREV {
+                        let _ = tidebar.bridge_media.Native.control(tidebar.panel_home.CMD_PREV)
+                    } else if pact == tidebar.panel_pill.ACT_MEDIA_NEXT {
+                        let _ = tidebar.bridge_media.Native.control(tidebar.panel_home.CMD_NEXT)
+                    } else if pact == tidebar.panel_pill.ACT_TIMER_PLUS5 {
+                        if pm.phase_done {
+                            tidebar.timer.pomo_skip(mut pm, mono_ms)
+                        } else {
+                            tidebar.timer.add_minutes(mut tm, 5, mono_ms)
+                        }
+                        let _ = tidebar.pill.pill_dismiss(mut pill_st)
+                    }
+                    // Swallow the press so no bar state machine engages; the release is inert.
+                    pressed = tidebar.layout.HIT_NONE
+                    drag_on = false
+                    drag_active = false
+                    body_on = false
+                    body_active = false
+                    prev_press = -1
+                    repaint = true
+                } else if fo_ev.active && oh >= 0 {
                     // Folded item pressed: activate its group like a slot click, then fold the popup.
                     let og = n_vis + oh
                     if !reduced && (tidebar.bridge.Win.group_flags(og) & 2) == 0 {
@@ -3029,14 +3441,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     // Dropped after a reorder: persist the new slot order, never activate.
                     drag_active = false
                     drag_on = false
-                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     refresh_ms = 0
                 } else if body_active {
                     // Dropped after dragging the bar: snap to whole DIPs and persist the offset.
                     body_active = false
                     body_on = false
                     xoff = xoff.to_i32().to_f32()
-                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     refresh_ms = 0
                     repaint = true
                 } else if hit == pressed && hit != tidebar.layout.HIT_NONE && hit != tidebar.layout.HIT_PILL {
@@ -3048,7 +3460,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         preset_id = (preset_id + 1) % 3
                         cur_period = feel_period_of(preset_id, motion_mode, speed_mode, reduced)
                         cur_zeta = feel_zeta_of(preset_id, motion_mode, reduced)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                         repaint = true
                     } else if hit >= 0 && hit < n_vis {
                         if !reduced && (tidebar.bridge.Win.group_flags(hit) & 2) == 0 {
@@ -3069,6 +3481,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 body_on = false
                 repaint = true
             } else if ev.kind == 3 {
+                // Pass 2C (C-01): hovering the pill pauses its countdown / expands the idle detail.
+                if pill_ev_on || pill_hover_on {
+                    if pill_in != pill_hover_on {
+                        pill_hover_on = pill_in
+                        tidebar.pill.pill_set_hover(mut pill_st, pill_in)
+                        repaint = true
+                    }
+                }
                 hover_x = lx
                 hover_y = ly
                 hover_mx = ev.x
@@ -3142,6 +3562,10 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 }
                 repaint = true
             } else if ev.kind == 4 {
+                if pill_hover_on {
+                    pill_hover_on = false
+                    tidebar.pill.pill_set_hover(mut pill_st, false)
+                }
                 hover_on = false
                 hover_x = -9999.0
                 hover_y = -9999.0
@@ -3165,7 +3589,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     repaint = true
                 } else if hit == tidebar.layout.CLOCK_ID {
                     use_24h = !use_24h
-                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     repaint = true
                 }
             } else if ev.kind == 6 {
@@ -3220,7 +3644,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     } else if cmd == 210 {
                         let on: i32 = if tidebar.bridge.Win.group_pinned(rgroup) != 0 { 0 } else { 1 }
                         tidebar.bridge.Win.group_set_pin(rgroup, on)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                         refresh_ms = 240
                     } else if cmd == 211 {
                         tidebar.bridge.Win.group_action(rgroup, 7)
@@ -3257,77 +3681,77 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         preset_id = cmd - 100
                         cur_period = feel_period_of(preset_id, motion_mode, speed_mode, reduced)
                         cur_zeta = feel_zeta_of(preset_id, motion_mode, reduced)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 110 || cmd == 111 || cmd == 112 {
                         material = cmd - 110
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 125 || cmd == 126 || cmd == 127 {
                         dark_ov = cmd - 125
                         dark = if dark_ov == 1 { true } else if dark_ov == 2 { false } else { tidebar.bridge.Win.system_theme() != 0 }
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 121 || cmd == 122 || cmd == 123 {
                         auto_hide = cmd - 121
                         hide_timer_ms = 0
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 130 || cmd == 131 || cmd == 132 || cmd == 133 {
                         tier = cmd - 130
                         sp = styled_for(tier, radius_dip, gap_dip)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 140 || cmd == 141 {
                         pos_flag = cmd - 140
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 150 {
                         show_clock = !show_clock
                         if !show_clock && !show_apps { show_apps = true }
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 151 {
                         use_24h = !use_24h
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 152 {
                         show_apps = !show_apps
                         if !show_apps && !show_clock { show_clock = true }
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 153 {
                         show_desk = !show_desk
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 154 {
                         show_sys = !show_sys
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 170 || cmd == 171 || cmd == 172 || cmd == 173 {
                         radius_dip = if cmd == 170 { 0 } else if cmd == 171 { 8 } else if cmd == 172 { 14 } else { 20 }
                         sp = styled_for(tier, radius_dip, gap_dip)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 175 || cmd == 176 || cmd == 177 {
                         gap_dip = if cmd == 175 { 0 } else if cmd == 176 { 4 } else { 8 }
                         sp = styled_for(tier, radius_dip, gap_dip)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 190 || cmd == 191 {
                         motion_mode = cmd - 190
                         cur_period = feel_period_of(preset_id, motion_mode, speed_mode, reduced)
                         cur_zeta = feel_zeta_of(preset_id, motion_mode, reduced)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 195 || cmd == 196 || cmd == 197 {
                         speed_mode = cmd - 195
                         cur_period = feel_period_of(preset_id, motion_mode, speed_mode, reduced)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 180 {
                         tidebar.bridge.Win.unhide_all()
                         refresh_ms = 240
                     } else if cmd == 230 {
                         accent_mode = 0
                         accent = accent_for(accent_mode, accent_hex)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 231 {
                         accent_mode = 2
                         accent = accent_for(accent_mode, accent_hex)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 232 {
                         let picked = tidebar.bridge.Win.pick_screen_color()
                         if picked >= 0 {
                             accent_mode = 3
                             accent_hex = picked
                             accent = accent_for(accent_mode, accent_hex)
-                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                         }
                     } else if cmd == 233 {
                         let cur_hex = if accent_mode == 4 { accent_hex } else { 0x6366F1 }
@@ -3336,13 +3760,13 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                             accent_mode = 4
                             accent_hex = got
                             accent = accent_for(accent_mode, accent_hex)
-                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                         }
                     } else if cmd >= 240 && cmd <= 245 {
                         accent_hex = if cmd == 240 { 0x6366F1 } else if cmd == 241 { 0x14B8A6 } else if cmd == 242 { 0xF59E0B } else if cmd == 243 { 0xF43F5E } else if cmd == 244 { 0x8B5CF6 } else { 0x10B981 }
                         accent_mode = if cmd == 240 { 1 } else { 4 }
                         accent = accent_for(accent_mode, accent_hex)
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd >= 250 && cmd <= 254 {
                         // F-04 ⑧: wallpaper palette swatch — keep the raw sampled hex in settings,
                         // apply it through vivid() so the accent stays legible.
@@ -3350,12 +3774,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         if accent_hex != 0 {
                             accent_mode = 5
                             accent = accent_for(accent_mode, accent_hex)
-                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                         }
                     } else if cmd >= 260 && cmd <= 264 {
                         // A-01: glass strength presets written straight to settings.json.
                         strength = if cmd == 260 { 0.35 } else if cmd == 261 { 0.48 } else if cmd == 262 { 0.64 } else if cmd == 263 { 0.80 } else { 0.92 }
-                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                        persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                     } else if cmd == 300 {
                         // A-03: coexist mode (default). Restores if currently hidden.
                         if task_mode != 0 || task_guard_pid > 0 {
@@ -3426,6 +3850,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         panel_h = tidebar.panel_quick.H
                         prev_on = false
                         ov_on = false
+                        quick_page = 0
                         tidebar.bridge.Win.set_key_mode(0)
                         repaint = true
                     } else if cmd == 282 {
@@ -3630,6 +4055,22 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         ov_on = false
                         tidebar.bridge.Win.set_key_mode(1)
                         repaint = true
+                    } else if cmd == 313 {
+                        // Pass 2C (C-01): central capsule 3-state cycle: 1 events (default) ->
+                        // 2 always (minimal capsule visible when idle) -> 0 off -> 1. Persisted
+                        // to pill.json; the menu checkmark shows "capsule enabled".
+                        pill_mode = if pill_mode == 1 { 2 } else if pill_mode == 2 { 0 } else { 1 }
+                        pill_hover_on = false
+                        tidebar.pill.pill_set_hover(mut pill_st, false)
+                        pill_cfg_save(pill_mode, if sound_on { 1 } else { 0 })
+                        tidebar.bridge.Win.set_pill_menu_checked(if pill_mode != 0 { 1 } else { 0 })
+                        repaint = true
+                    } else if cmd == 319 {
+                        // Pass 2C (C-03/B6c): timer-finished chime toggle (default on).
+                        sound_on = !sound_on
+                        pill_cfg_save(pill_mode, if sound_on { 1 } else { 0 })
+                        tidebar.bridge.Win.set_sound_menu_checked(if sound_on { 1 } else { 0 })
+                        repaint = true
                     } else if cmd == 511 {
                         // U-09: Stash cross-restart persistence toggle (default off).
                         // Enabling merges the existing stash.json into the session (never
@@ -3687,12 +4128,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         au_scroll = 0
                         au_hover = -1
                         au_refresh_ms = 0
+                        au_mic_avail = tidebar.bridge_na.Native.mic_avail()
+                        au_mic_muted = if au_mic_avail != 0 { tidebar.bridge_na.Native.mic_muted() } else { 0 - 1 }
                         panel_id = 12
                         panel_w = tidebar.panel_audio.W
                         panel_h = tidebar.panel_audio.H
                         prev_on = false
                         ov_on = false
-                        tidebar.bridge.Win.set_key_mode(0)
+                        tidebar.bridge.Win.set_key_mode(1)
                         repaint = true
                     } else if cmd >= 350 && cmd <= 354 {
                         // S3: dock "电源" submenu — 350 lock, 351 sleep, 352 restart, 353 shutdown,
@@ -3715,7 +4158,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 repaint = true
             }
             // ---- pop-up panels: Esc closes, a click outside the panel closes it ----
-            if panel_id != 0 {
+            if panel_id != 0 && !(pill_ev_on && pill_in && ev.kind == 1) {
                 let pf_ev = tidebar.layout.panel_frame(sp, arr, padx, pady, pos_flag, true, panel_w, panel_h, arr.bar_w * 0.5)
                 let in_panel = tidebar.layout.panel_hit(pf_ev, ev.x, ev.y)
                 if ev.kind == 1 {
@@ -3997,7 +4440,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     }
                 } else if panel_id == 2 {
                     if ev.kind == 1 && in_panel {
-                        let qid = tidebar.panel_quick.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+                        let qid = tidebar.panel_quick.hit_page(quick_page, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
                         if qid == 900 {
                             panel_id = 3
                             panel_w = tidebar.panel_clipboard.W
@@ -4045,6 +4488,61 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                             ov_on = false
                             set_hover = -1
                             tidebar.bridge.Win.set_key_mode(0)
+                            repaint = true
+                        } else if qid == tidebar.panel_quick.ID_MORE {
+                            // Pass 2C (S5c/X-08): page 2 = extended system tiles.
+                            quick_page = 1
+                            repaint = true
+                        } else if qid == tidebar.panel_quick.ID_BACK {
+                            quick_page = 0
+                            repaint = true
+                        } else if qid >= tidebar.panel_quick.EXT_QID_BASE && qid < tidebar.panel_quick.EXT_QID_BASE + tidebar.quick_ext.tile_count() {
+                            let slot = qid - tidebar.panel_quick.EXT_QID_BASE
+                            let k = tidebar.quick_ext.tile_action_kind(slot)
+                            if k == tidebar.quick_ext.QEA_MIC_TOGGLE {
+                                let m = tidebar.bridge_na.Native.mic_muted()
+                                if m >= 0 {
+                                    let _ = tidebar.bridge_na.Native.mic_set_mute(if m > 0 { 0 } else { 1 })
+                                }
+                            } else if k == tidebar.quick_ext.QEA_OPEN_PANEL_AUDIO {
+                                let (an, av, am) = audio_fetch_sessions()
+                                au_names = an
+                                au_vols = av
+                                au_mutes = am
+                                let (ao, aos) = audio_fetch_outputs()
+                                au_outs = ao
+                                au_out_sel = aos
+                                au_master = tidebar.bridge_sysext.Native.audio_volume()
+                                au_sel = tidebar.panel_audio.move_sel(0, 0, au_names.len().to_i32())
+                                au_scroll = 0
+                                au_hover = -1
+                                au_refresh_ms = 0
+                                au_mic_avail = tidebar.bridge_na.Native.mic_avail()
+                                au_mic_muted = if au_mic_avail != 0 { tidebar.bridge_na.Native.mic_muted() } else { 0 - 1 }
+                                panel_id = 12
+                                panel_w = tidebar.panel_audio.W
+                                panel_h = tidebar.panel_audio.H
+                                prev_on = false
+                                ov_on = false
+                                tidebar.bridge.Win.set_key_mode(1)
+                            } else if k == tidebar.quick_ext.QEA_CYCLE_OUTPUT {
+                                let oc = tidebar.bridge_na.Native.output_count()
+                                if oc > 1 && tidebar.bridge_na.Native.output_switch_supported() != 0 {
+                                    let cur = tidebar.bridge_na.Native.output_default()
+                                    let base = if cur < 0 { 0 } else { cur }
+                                    let _ = tidebar.bridge_na.Native.output_set_default((base + 1) % oc)
+                                } else {
+                                    let _ = tidebar.bridge_launcher.open_target(tidebar.quick_ext.tile_uri(slot))
+                                }
+                            } else if k == tidebar.quick_ext.QEA_OPEN_SETTINGS_URI {
+                                let _ = tidebar.bridge_launcher.open_target(tidebar.quick_ext.tile_uri(slot))
+                            } else if k == tidebar.quick_ext.QEA_CYCLE_DARK {
+                                dark_ov = if dark_ov == 1 { 2 } else { 1 }
+                                dark = if dark_ov == 1 { true } else if dark_ov == 2 { false } else { tidebar.bridge.Win.system_theme() != 0 }
+                                persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
+                            } else if k == tidebar.quick_ext.QEA_EYEDROPPER {
+                                let _ = tidebar.bridge.Win.pick_screen_color()
+                            }
                             repaint = true
                         } else if qid >= 0 {
                             let _ = tidebar.panel_quick.click(qid)
@@ -4379,6 +4877,96 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         nt_scroll = tidebar.notify.clamp_scroll(nt_scroll + (if ev.wheel < 0 { 1 } else { -1 }), nt_n)
                         repaint = true
                     }
+                } else if panel_id == 12 {
+                    // Pass 2C (S5b D-02/X-08): audio mixer panel — hover, mic mute pill (240),
+                    // output default switching, master volume, per-row volume/mute, Esc close.
+                    let an12 = au_names.len().to_i32()
+                    let aon12 = au_outs.len().to_i32()
+                    if ev.kind == 3 {
+                        let hov = if in_panel {
+                            tidebar.panel_audio.hit2(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y, an12, au_scroll, aon12, au_mic_avail)
+                        } else { -1 }
+                        if hov != au_hover {
+                            au_hover = hov
+                            repaint = true
+                        }
+                    } else if ev.kind == 4 {
+                        if au_hover != -1 {
+                            au_hover = -1
+                            repaint = true
+                        }
+                    } else if ev.kind == 8 {
+                        let vk = ev.pad
+                        if vk == 27 {
+                            sm_close = true
+                        } else if vk == 38 || vk == 40 {
+                            au_sel = tidebar.panel_audio.move_sel(au_sel, if vk == 38 { -1 } else { 1 }, an12)
+                            au_scroll = tidebar.panel_audio.scroll_for(au_sel, au_scroll, an12)
+                            repaint = true
+                        } else if vk == 77 && au_sel >= 0 && au_sel < an12 {
+                            // M: toggle mute on the selected app row (never touches a live
+                            // session unless the user presses it; automated tests avoid M).
+                            let cur = au_mutes[au_sel.to_u64()]
+                            let tgt = if cur != 0 { 0 } else { 1 }
+                            if tidebar.bridge_na.Native.session_set_mute(au_sel, tgt) != 0 {
+                                au_mutes[au_sel.to_u64()] = if tidebar.bridge_na.Native.session_mute(au_sel) > 0 { 1 } else { 0 }
+                            }
+                            repaint = true
+                        }
+                    } else if ev.kind == 1 && in_panel {
+                        let aid = tidebar.panel_audio.hit2(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y, an12, au_scroll, aon12, au_mic_avail)
+                        if aid >= 0 {
+                            let act = tidebar.panel_audio.decode_action(aid)
+                            if act.kind == tidebar.panel_audio.ACT_CLOSE {
+                                sm_close = true
+                            } else if act.kind == tidebar.panel_audio.ACT_MIC_TOGGLE {
+                                if au_mic_avail != 0 {
+                                    let target = if au_mic_muted > 0 { 0 } else { 1 }
+                                    if tidebar.bridge_na.Native.mic_set_mute(target) != 0 {
+                                        au_mic_muted = tidebar.bridge_na.Native.mic_muted()
+                                    }
+                                }
+                            } else if act.kind == tidebar.panel_audio.ACT_OUT_PREV || act.kind == tidebar.panel_audio.ACT_OUT_NEXT {
+                                if aon12 > 1 && tidebar.bridge_na.Native.output_switch_supported() != 0 {
+                                    let d = if act.kind == tidebar.panel_audio.ACT_OUT_NEXT { 1 } else { aon12 - 1 }
+                                    let base = if au_out_sel < 0 { 0 } else { au_out_sel }
+                                    let nxt = (base + d) % aon12
+                                    if tidebar.bridge_na.Native.output_set_default(nxt) != 0 {
+                                        au_out_sel = tidebar.bridge_na.Native.output_default()
+                                        let (an2, av2, am2) = audio_fetch_sessions()
+                                        au_names = an2
+                                        au_vols = av2
+                                        au_mutes = am2
+                                    }
+                                } else {
+                                    let _ = tidebar.bridge_launcher.open_target("ms-settings:sound")
+                                }
+                            } else if act.kind == tidebar.panel_audio.ACT_OUT_SETTINGS {
+                                let _ = tidebar.bridge_launcher.open_target("ms-settings:sound")
+                            } else if act.kind == tidebar.panel_audio.ACT_MASTER_SET {
+                                if tidebar.bridge_sysext.Native.audio_set_volume(act.value) != 0 {
+                                    au_master = act.value
+                                }
+                            } else if act.kind == tidebar.panel_audio.ACT_ROW_VOL_SET {
+                                let abs = au_scroll + act.row
+                                if abs >= 0 && abs < an12 && tidebar.bridge_na.Native.session_set_vol(abs, act.value) != 0 {
+                                    au_vols[abs.to_u64()] = tidebar.bridge_na.Native.session_vol(abs)
+                                    au_sel = abs
+                                }
+                            } else if act.kind == tidebar.panel_audio.ACT_ROW_MUTE {
+                                let abs = au_scroll + act.row
+                                if abs >= 0 && abs < an12 {
+                                    let cur = au_mutes[abs.to_u64()]
+                                    let tgt = if cur != 0 { 0 } else { 1 }
+                                    if tidebar.bridge_na.Native.session_set_mute(abs, tgt) != 0 {
+                                        au_mutes[abs.to_u64()] = if tidebar.bridge_na.Native.session_mute(abs) > 0 { 1 } else { 0 }
+                                    }
+                                    au_sel = abs
+                                }
+                            }
+                            repaint = true
+                        }
+                    }
                 } else if panel_id == 13 {
                     // S1/S1b (C-06/C-07): calendar month panel — F2/Enter opens the native add
                     // dialog anchored on the selected day; arrows move the selected day and
@@ -4678,8 +5266,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                             let c = tidebar.panel_settings.click(sid, set_lang)
                             if c != 0 { repaint = true }
                         } else if sid >= 2000 && sid < 2016 {
-                            // 16 种语言格子：与旧 300+i 行为一致（运行时切换，不写入 settings.json）
+                            // 16 language cells: apply immediately, persist to settings.json and
+                            // push the localized menu labels to the native host (G-03).
                             set_lang = sid - 2000
+                            cur_lang = set_lang
+                            push_menu_labels(set_lang)
+                            persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                             repaint = true
                         } else {
                             let item = tidebar.settings_map.item_of_hit(sid)
@@ -4777,7 +5369,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                                         middle_mode = nv
                                         tidebar.bridge.Win.set_middle_mode(middle_mode)
                                     }
-                                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex)
+                                    persist(preset_id, dark_ov, material, strength, tier, pos_flag, show_clock, use_24h, accent_mode, middle_mode, motion_mode, speed_mode, auto_hide, n, show_apps, xoff.to_i32(), show_desk, radius_dip, gap_dip, imported_flag, show_sys, accent_hex, cur_lang)
                                 }
                                 repaint = true
                             }
@@ -4882,6 +5474,7 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     // retracts into the bar; it is released once the panel has collapsed (or on
                     // the next open). panel_id returns to 0 right away so no closed-panel input fires.
                     if panel_id == 6 { pan_release_shot = true }
+                    quick_page = 0
                     if panel_id == 1 {
                         sm_ctx_open = false
                         sm_ctx_sel = -1
@@ -5133,6 +5726,11 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 cfg_hash = h
                 // load() migrates older files, quarantines corrupt ones and falls back to defaults.
                 let c = tidebar.settings.load()
+                if c.lang != cur_lang {
+                    cur_lang = c.lang
+                    set_lang = tidebar.i18n_store.resolve_lang(cur_lang, lang_tags)
+                    push_menu_labels(set_lang)
+                }
                 if !o_preset {
                     preset_id = c.preset
                 }
@@ -5228,6 +5826,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 au_outs = ao3
                 au_out_sel = aos3
                 au_master = tidebar.bridge_sysext.Native.audio_volume()
+                au_mic_avail = tidebar.bridge_na.Native.mic_avail()
+                au_mic_muted = if au_mic_avail != 0 { tidebar.bridge_na.Native.mic_muted() } else { 0 - 1 }
                 let au_n3 = au_names.len().to_i32()
                 au_sel = tidebar.panel_audio.move_sel(au_sel, 0, au_n3)
                 au_scroll = tidebar.panel_audio.scroll_for(au_sel, au_scroll, au_n3)
@@ -5295,8 +5895,8 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             }
         }
         // E-02: low-battery alert (20% / 10%) checked once a minute; battery_alert keeps the
-        // one-shot arm state so each level fires once per discharge. No intrusive window yet:
-        // the level is cached for the screen-time panel / a future C-01 pill integration.
+        // one-shot arm state so each level fires once per discharge. A desktop / healthy
+        // battery never reaches the threshold, so no random popup appears in tests.
         bat_ms += dt_ms
         if bat_ms >= 60000 {
             bat_ms = 0
@@ -5307,7 +5907,58 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             let lvl = tidebar.battery_alert.check(mut bat_st, bp, bpr, bc)
             if lvl != tidebar.battery_alert.ALERT_NONE {
                 bat_alert_lvl = lvl
+                // C-01/E-02: Timer-priority card so DND never drops the low-battery warning.
+                let _ = tidebar.pill.pill_push(mut pill_st,
+                    tidebar.pill.event_new(tidebar.pill.KIND_TIMER,
+                        tidebar.battery_alert.alert_title(lvl), tidebar.battery_alert.alert_sub(lvl), 8000))
                 repaint = true
+            }
+        }
+
+        // F-02: poll local AI usage every 5 minutes (3 local reads, zero network) and feed
+        // tidebar.ai_remind (warn 85 / exhausted 100 / recover < 75, 60 s throttle).
+        ai_r_ms += dt_ms
+        if ai_r_ms >= 300000 {
+            ai_r_ms = 0
+            let ai_now_s = tidebar.bridge.Win.unix_now()
+            let ai_keys: Vec<u32> = Vec.new()
+            let ai_p5: Vec<i32> = Vec.new()
+            let ai_pw: Vec<i32> = Vec.new()
+            let ai_labels: Vec<str> = Vec.new()
+            let ai_pi: i32 = 0
+            while ai_pi < 3 {
+                match tidebar.ai_usage.load_local(ai_pi, ai_now_s) {
+                    .Some(u) => {
+                        if u.valid {
+                            let alabel = tidebar.panel_ai.provider_title(u.provider, u.label)
+                            ai_keys.push(tidebar.ai_remind.acct_key_of(alabel))
+                            ai_p5.push(u.window_5h_pct)
+                            ai_pw.push(u.window_week_pct)
+                            ai_labels.push(alabel)
+                        }
+                    }
+                    .None => {}
+                }
+                ai_pi += 1
+            }
+            if ai_keys.len() > 0 {
+                let (ai_ns, ai_evs) = tidebar.ai_remind.update_all(ai_r_states, ai_keys, ai_p5, ai_pw, ai_now_s * 1000)
+                ai_r_states = ai_ns
+                let ai_ri: u64 = 0
+                while ai_ri < ai_evs.len() {
+                    let akind = ai_evs[ai_ri]
+                    if akind != tidebar.ai_remind.ACT_NONE {
+                        let apct = tidebar.ai_remind.effective_pct(ai_p5[ai_ri], ai_pw[ai_ri])
+                        let (atitle, abody) = tidebar.ai_remind.alert_text(akind, ai_labels[ai_ri], apct)
+                        let aallow = if akind == tidebar.ai_remind.ACT_RECOVER { ai_r_notify_recover } else { ai_r_notify_warn }
+                        if ai_r_notify && aallow {
+                            let _ = tidebar.pill.pill_push(mut pill_st,
+                                tidebar.pill.event_new(tidebar.pill.KIND_NOTIFICATION, atitle, abody, 6000))
+                        }
+                        repaint = true
+                    }
+                    ai_ri += 1
+                }
             }
         }
 
@@ -5333,6 +5984,18 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             menu_spct = spct
             pal_dirty = 0
             tidebar.bridge.Win.set_menu_state(preset_id, dark_ov, material, tier, pos_flag, auto_hide, if show_clock { 1 } else { 0 }, if use_24h { 1 } else { 0 }, if show_apps { 1 } else { 0 }, if show_desk { 1 } else { 0 }, radius_dip, gap_dip, motion_mode, speed_mode, accent_mode, accent_hex, pal0, pal1, pal2, pal3, pal4, spct, if show_sys { 1 } else { 0 })
+        }
+        // Pass 2C: independent menu checkmarks for the cmd 313 capsule and cmd 319 chime toggles
+        // (set_menu_state keeps its original 23-argument signature).
+        let pm_i: i32 = if pill_mode != 0 { 1 } else { 0 }
+        if pm_i != pill_menu_on {
+            pill_menu_on = pm_i
+            tidebar.bridge.Win.set_pill_menu_checked(pm_i)
+        }
+        let sm_i: i32 = if sound_on { 1 } else { 0 }
+        if sm_i != sound_menu_on {
+            sound_menu_on = sm_i
+            tidebar.bridge.Win.set_sound_menu_checked(sm_i)
         }
 
         // ---- G3: panel open/close spring + bar glass island hover lift ----
@@ -5438,6 +6101,22 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         lv_prev = lv
 
         // ---- window + surfaces ----
+        // Pass 2C (C-01): floating capsule frame. Event-driven by default (mode 1): with no
+        // active event should_show() is false, so the window keeps the exact WIN0 bar size.
+        // It yields the extra space to panels, hover previews and the overflow popup.
+        let pill_vis_on = pill_mode != 0 && panel_id == 0 && pan_vis == 0 && !prev_on && !ov_on
+            && (pill_mode == 2 || tidebar.panel_pill.should_show(pill_st))
+        let pill_kind_now = tidebar.pill.pill_current(pill_st)
+        if pill_kind_now != tidebar.pill.KIND_IDLE { pill_last_kind = pill_kind_now }
+        let pill_cur_ch = tidebar.panel_pill.latched_card_h(pill_st, pill_last_kind)
+        let (pill_cur_w, pill_cur_h) = tidebar.panel_pill.target_size_h(pill_st, tidebar.panel_pill.BASE_W, tidebar.panel_pill.BASE_H, tidebar.panel_pill.CARD_W, pill_cur_ch)
+        let pill_pl = tidebar.panel_pill.placement(pos_flag, padx, pady, sp.pill_h, arr.bar_w, arr.bar_w * 0.5, pill_cur_w, pill_cur_h)
+        if pill_vis_on {
+            // Keep repainting while visible (countdown ring / progress drain).
+            repaint = true
+            let pe = tidebar.pill.pill_expand(pill_st)
+            if pe > 0.0 && pe < 1.0 { animating = true }
+        }
         let pan_draw = pan_vis != 0
         let pf_vis = tidebar.layout.panel_frame(sp, arr, padx, pady, pos_flag, pan_draw, pan_pw, pan_ph, arr.bar_w * 0.5)
         let pfa = if pan_draw {
@@ -5455,6 +6134,9 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 grid_x: 0.0, grid_y: 0.0, grid_w: 0.0, grid_h: 0.0 }
         } else if pfa.active {
             tidebar.layout.PrevFrame { active: false, extra_h: pfa.extra_h, win_w: pfa.win_w, ox: pfa.ox, pill_y: pfa.pill_y,
+                grid_x: 0.0, grid_y: 0.0, grid_w: 0.0, grid_h: 0.0 }
+        } else if pill_vis_on {
+            tidebar.layout.PrevFrame { active: false, extra_h: pill_pl.extra_h, win_w: pill_pl.win_w, ox: pill_pl.ox, pill_y: pill_pl.pill_y,
                 grid_x: 0.0, grid_y: 0.0, grid_w: 0.0, grid_h: 0.0 }
         } else {
             f
@@ -5496,6 +6178,13 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
         } else {
             tidebar.bridge.Win.set_surface(11, 0.0, 0.0, 0.0, 0.0, 18.0, 0)
             tidebar.bridge.Win.set_surface_bounds(11, 0.0, 0.0, 0.0, 0.0, 0)
+        }
+        // Pass 2C (C-01): surface 13 = floating liquid capsule / card (radius follows height).
+        if pill_vis_on {
+            tidebar.bridge.Win.set_surface(13, pill_pl.x, pill_pl.y, pill_pl.w, pill_pl.h,
+                tidebar.panel_pill.current_radius(pill_pl.w, pill_pl.h), 1)
+        } else {
+            tidebar.bridge.Win.set_surface(13, 0.0, 0.0, 0.0, 0.0, 22.0, 0)
         }
         let si: i32 = 0
         while si < tidebar.layout.PREV_MAX {
@@ -5654,11 +6343,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         sm_draw_confirm(pf_vis.rect.x, pf_vis.rect.y, p, sm_uninst_name, sm_uninst_hover)
                     }
                 } else if pan_vis == 2 {
-                    tidebar.panel_quick.draw(pf_vis.rect.x, pf_vis.rect.y, p)
+                    let qmic = if quick_page != 0 { tidebar.bridge_na.Native.mic_muted() } else { 0 - 1 }
+                    tidebar.panel_quick.draw_page_lang(pf_vis.rect.x, pf_vis.rect.y, p, quick_page, qmic, dark, set_lang)
                 } else if pan_vis == 3 {
                     tidebar.panel_clipboard.draw2(pf_vis.rect.x, pf_vis.rect.y, p, cl_hist, cl_query, cl_filter, mins, cl_sel, cl_scroll)
                 } else if pan_vis == 4 {
-                    tidebar.panel_timer.draw(pf_vis.rect.x, pf_vis.rect.y, p, tm_tab, tm, pm, mono_ms)
+                    tidebar.panel_timer.draw_lang(pf_vis.rect.x, pf_vis.rect.y, p, tm_tab, tm, pm, mono_ms, set_lang)
                 } else if pan_vis == 7 {
                     tidebar.panel_media.draw(pf_vis.rect.x, pf_vis.rect.y, p, md_frame)
                 } else if pan_vis == 8 {
@@ -5668,23 +6358,24 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     // lang -1 keeps the original Chinese copy.
                     tidebar.panel_home.home_draw_cfg(pf_vis.rect.x, pf_vis.rect.y, p, home_state, home_board, today_day,
                         mins, home_timer_label(tm, pm, mono_ms), hc, he,
-                        tidebar.home_cards_cfg.mask_for(home_cards_st), -1)
+                        tidebar.home_cards_cfg.mask_for(home_cards_st), set_lang)
                 } else if pan_vis == 9 {
                     let now_s = tidebar.bridge.Win.unix_now()
-                    tidebar.panel_ai.draw(pf_vis.rect.x, pf_vis.rect.y, p,
-                        tidebar.ai_usage.load_local(0, now_s), tidebar.ai_usage.load_local(1, now_s), tidebar.ai_usage.load_local(2, now_s))
+                    tidebar.panel_ai.draw_lang(pf_vis.rect.x, pf_vis.rect.y, p,
+                        tidebar.ai_usage.load_local(0, now_s), tidebar.ai_usage.load_local(1, now_s), tidebar.ai_usage.load_local(2, now_s), set_lang)
                 } else if pan_vis == 10 {
                     tidebar.panel_tray.draw2(pf_vis.rect.x, pf_vis.rect.y, p, tr_names, tr_kinds, tr_order,
                                              tr_sel, tr_hover, tr_avail)
                 } else if pan_vis == 11 {
-                    tidebar.panel_notify.draw(pf_vis.rect.x, pf_vis.rect.y, p, nt_status, nt_items,
-                                              nt_sel, nt_scroll, nt_hover)
+                    tidebar.panel_notify.draw_lang(pf_vis.rect.x, pf_vis.rect.y, p, nt_status, nt_items,
+                                                   nt_sel, nt_scroll, nt_hover, set_lang)
                 } else if pan_vis == 13 {
                     tidebar.panel_calendar.draw_with_hover(pf_vis.rect.x, pf_vis.rect.y, p, cal_state, today_day,
                                                            cal_occs, cal_hover)
                 } else if pan_vis == 12 {
-                    tidebar.panel_audio.draw(pf_vis.rect.x, pf_vis.rect.y, p, au_names, au_vols,
-                        au_mutes, au_outs, au_out_sel, au_master, au_sel, au_scroll, au_hover)
+                    tidebar.panel_audio.draw2(pf_vis.rect.x, pf_vis.rect.y, p, au_names, au_vols,
+                        au_mutes, au_outs, au_out_sel, au_master, au_mic_avail, au_mic_muted,
+                        au_sel, au_scroll, au_hover)
                 } else if pan_vis == 14 {
                     // C-09 Stash shelf; drop_ready reflects bridge_dt.attach_found() success.
                     tidebar.panel_stash.draw(pf_vis.rect.x, pf_vis.rect.y, p, sa_stash, sa_scroll, sa_hover, dt_ok)
@@ -5749,8 +6440,14 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     }
                 }
             }
+            // Pass 2C (C-01): paint the pill on surface 13 (only while it is on screen).
+            if pill_vis_on {
+                let pill_playing = tidebar.media.is_playing(tidebar.bridge_media.Native.status())
+                tidebar.panel_pill.draw_state(pill_pl.x, pill_pl.y, pill_pl.w, pill_pl.h, p, pill_st, mins, 0,
+                    pill_playing)
+            }
             tidebar.bridge.Win.draw_end()
-            repaint = animating
+            repaint = animating || pill_vis_on
         }
 
         // Media panel keeps a ~30 fps waveform animation; timer panel repaints while running.
@@ -5943,4 +6640,94 @@ test "pass2b show_most_used gates the Recent MRU rows" {
     }
     let keys_off = sm_gated_recent(m, off)
     assert keys_off.len() == 0
+}
+
+// ---- Pass 2C pure-logic tests (no GUI, no FFI) ----
+
+test "pass2c hotkey_table restore key cannot be disabled and hotkeys.json honours it" {
+    let t = tidebar.hotkey_table.table_default()
+    assert tidebar.hotkey_table.is_enabled(t, tidebar.hotkey_table.ACT_RESTORE_ALL)
+    let ok = tidebar.hotkey_table.set_enabled(mut t, tidebar.hotkey_table.ACT_RESTORE_ALL, false)
+    assert !ok
+    assert tidebar.hotkey_table.is_enabled(t, tidebar.hotkey_table.ACT_RESTORE_ALL)
+    // A hand-edited hotkeys.json can disable ACT_FOCUS (37) but never ACT_RESTORE_ALL (40).
+    let f = tidebar.hotkey_table.from_json("{\"version\":1,\"bindings\":[{\"act\":40,\"enabled\":0,\"mods\":7,\"vk\":82,\"tap\":0},{\"act\":37,\"enabled\":0,\"mods\":6,\"vk\":70,\"tap\":0}]}")
+    assert tidebar.hotkey_table.is_enabled(f, tidebar.hotkey_table.ACT_RESTORE_ALL)
+    assert !tidebar.hotkey_table.is_enabled(f, tidebar.hotkey_table.ACT_FOCUS)
+    assert tidebar.hotkey_table.should_handle(f, tidebar.hotkey_table.combo(7, 0x52)) == tidebar.hotkey_table.ACT_RESTORE_ALL
+    assert tidebar.hotkey_table.should_handle(f, tidebar.hotkey_table.combo(6, 0x46)) == tidebar.hotkey_table.ACT_NONE
+    assert tidebar.hotkey_table.should_handle(f, tidebar.hotkey_table.combo(8, 0x56)) == tidebar.hotkey_table.ACT_CLIP
+    // Hook event decoding: plain combo (kind 10) and restore (kind 9) both use flags + vk.
+    let evp = tidebar.hotkeys.HotkeyEvent { kind: tidebar.hotkeys.EV_PLAIN, vk: 0x46, flags: 6, ts_ms: 1 }
+    assert tidebar.hotkey_table.should_handle(f, hk_event_combo(evp)) == tidebar.hotkey_table.ACT_NONE
+    let evr = tidebar.hotkeys.HotkeyEvent { kind: tidebar.hotkeys.EV_RESTORE, vk: 0x52, flags: 7, ts_ms: 1 }
+    assert tidebar.hotkey_table.should_handle(f, hk_event_combo(evr)) == tidebar.hotkey_table.ACT_RESTORE_ALL
+    let evw = tidebar.hotkeys.HotkeyEvent { kind: tidebar.hotkeys.EV_WIN_TAP, vk: 0x5B, flags: 0, ts_ms: 1 }
+    assert tidebar.hotkey_table.should_handle(f, hk_event_combo(evw)) == tidebar.hotkey_table.ACT_START
+}
+
+test "pass2c ai_remind warns once, throttles and recovers via simulated percentages" {
+    let st = tidebar.ai_remind.alert_new(tidebar.ai_remind.acct_key_of("Claude Code"))
+    assert tidebar.ai_remind.check(mut st, 84, 40, 1000) == tidebar.ai_remind.ACT_NONE
+    assert tidebar.ai_remind.check(mut st, 86, 40, 2000) == tidebar.ai_remind.ACT_WARN
+    assert tidebar.ai_remind.check(mut st, 88, 40, 3000) == tidebar.ai_remind.ACT_NONE
+    // recover before the 60 s throttle stays pending; after 60 s it fires exactly once
+    assert tidebar.ai_remind.check(mut st, 74, 40, 4000) == tidebar.ai_remind.ACT_NONE
+    assert tidebar.ai_remind.check(mut st, 74, 40, 62000) == tidebar.ai_remind.ACT_RECOVER
+    assert tidebar.ai_remind.check(mut st, 74, 40, 63000) == tidebar.ai_remind.ACT_NONE
+    let (t1, b1) = tidebar.ai_remind.alert_text(1, "Claude Code", 86)
+    assert t1 == "AI 额度提醒" && std.text.contains(b1, "86%")
+    let st2 = tidebar.ai_remind.alert_new(tidebar.ai_remind.acct_key_of("Codex"))
+    assert tidebar.ai_remind.check(mut st2, 100, 20, 1000) == tidebar.ai_remind.ACT_EXHAUSTED
+}
+
+test "pass2c verify_code rejects phone/order/long digits and dedups repeats" {
+    assert tidebar.verify_code.find_code("Your login code is 482913") == "482913"
+    assert tidebar.verify_code.find_code("手机号 13800138000 请联系") == ""
+    assert tidebar.verify_code.find_code("订单号 202612290001234") == ""
+    assert tidebar.verify_code.find_code("金额 1234.56 元") == ""
+    assert tidebar.verify_code.find_code("验证码 482913，订单号 9876543210") == "482913"
+    let dd = tidebar.verify_code.new_dedup()
+    assert tidebar.verify_code.should_push(mut dd, "482913", 100)
+    assert !tidebar.verify_code.should_push(mut dd, "482913", 105)
+    assert tidebar.verify_code.should_push(mut dd, "482913", 111)
+    assert tidebar.verify_code.should_push(mut dd, "119284", 112)
+}
+
+test "pass2c pill code card carries raw code, copies and dismisses to idle" {
+    let p = tidebar.pill.pill_new()
+    assert tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_MUSIC, "song", "artist", 4000)) == tidebar.pill.PUSH_STARTED
+    assert tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "登录验证码 · 点击复制", 8000)) == tidebar.pill.PUSH_QUEUED
+    // Code outranks Music at the next transition; the raw code text is what the host copies.
+    assert tidebar.pill.pill_dismiss(mut p) == tidebar.pill.KIND_CODE
+    assert tidebar.pill.pill_text(p) == "482913"
+    assert tidebar.pill.pill_dismiss(mut p) == tidebar.pill.KIND_IDLE
+    let q = tidebar.pill.pill_new()
+    let _ = tidebar.pill.pill_push(mut q, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "x", 8000))
+    let w = tidebar.panel_pill.CARD_W
+    let h = tidebar.panel_pill.CARD_H_CODE
+    let id = tidebar.panel_pill.hit(297.0, 101.0, w, h, q)
+    assert id == tidebar.panel_pill.ID_COPY
+    assert tidebar.panel_pill.click_action(id, mut q) == tidebar.panel_pill.ACT_COPY_TEXT
+}
+
+test "pass2c pill placement leaves the bar frame alone when hidden and grows upward on events" {
+    // No event: should_show is false, so the render frame keeps the plain WIN0 geometry.
+    let p = tidebar.pill.pill_new()
+    assert !tidebar.panel_pill.should_show(p)
+    // Code event at full expansion: 380 x 132 surface above the 376 DIP bar (pady 30 + 12 gap).
+    let _ = tidebar.pill.pill_push(mut p, tidebar.pill.event_new(tidebar.pill.KIND_CODE, "482913", "x", 8000))
+    tidebar.pill.pill_tick(mut p, 180)
+    assert tidebar.panel_pill.should_show(p)
+    let (pw, ph) = tidebar.panel_pill.target_size_h(p, tidebar.panel_pill.BASE_W, tidebar.panel_pill.BASE_H, tidebar.panel_pill.CARD_W, tidebar.panel_pill.CARD_H_CODE)
+    let pl = tidebar.panel_pill.placement(0, 40.0, 30.0, 56.0, 376.0, 188.0, pw, ph)
+    assert pw == 380.0 && ph == 132.0
+    assert pl.extra_h == 144.0
+    assert pl.y == 30.0
+    assert pl.pill_y == 174.0
+    assert pl.win_w == 460.0
+    assert pl.x == 40.0
+    // Hidden size: placement with 0,0 only matters for hit alignment; render uses f_draw = f.
+    let ph0 = tidebar.panel_pill.placement(0, 40.0, 30.0, 56.0, 376.0, 188.0, 0.0, 0.0)
+    assert ph0.win_w == 456.0 && ph0.ox == 40.0 && ph0.pill_y == 42.0
 }
