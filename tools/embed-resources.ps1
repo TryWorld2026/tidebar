@@ -1,5 +1,7 @@
 # Embed Tidebar icon, manifest and version info with LLVM rc + Win32 UpdateResource.
-# Aligns with Smooth crates/shell/build.rs; icon/manifest are GPL-3.0-only (Smooth contributors).
+# Aligns with Smooth crates/shell/build.rs (GPL-3.0-only, Smooth contributors).
+# res/smooth.ico reuses upstream crates/shell/res/smooth.ico byte-for-byte (GPL-3.0-only).
+# res/tidebar.manifest is adapted from upstream crates/shell/res/smooth.manifest (GPL-3.0-only).
 [CmdletBinding()]
 param(
     [string]$ExePath
@@ -19,7 +21,7 @@ $manifestText = Get-Content -LiteralPath (Join-Path $root 'package.blood') -Raw
 $vm = [regex]::Match($manifestText, '(?m)^\s*version\s*:\s*"([^"]+)"')
 if (-not $vm.Success) { throw 'Cannot find version in package.blood' }
 $version = $vm.Groups[1].Value
-if ($version -notmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') {
+if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
     throw "Unsupported version in package.blood: $version"
 }
 $coreParts = $version.Split('-')[0].Split('+')[0].Split('.')
@@ -39,19 +41,20 @@ if (-not (Test-Path -LiteralPath $tplManifestPath)) { throw "Missing manifest: $
 
 $buildDir = Join-Path $root 'build'
 $null = New-Item -ItemType Directory -Force -Path $buildDir
+$buildIcon = Join-Path $buildDir 'tidebar-icon.ico'
 $outManifest = Join-Path $buildDir 'tidebar.manifest'
 $resOut = Join-Path $buildDir 'tidebar.res'
 $rcPath = Join-Path $buildDir 'tidebar.rc'
+Copy-Item -LiteralPath $iconPath -Destination $buildIcon -Force
 
 $manifestOutText = (Get-Content -LiteralPath $tplManifestPath -Raw) -replace '(<assemblyIdentity\b[^>]*\bname="Tidebar"[^>]*\bversion=")[^"]*(")', ('${1}' + $fileVersionDot + '${2}')
 if ($manifestOutText -notmatch 'name="Tidebar"') { throw 'res/tidebar.manifest must keep assemblyIdentity name="Tidebar"' }
 [IO.File]::WriteAllText($outManifest, $manifestOutText, (New-Object System.Text.UTF8Encoding($false)))
 
-function ConvertTo-RcPath([string]$p) {
-    return ([IO.Path]::GetFullPath($p)).Replace('\', '\\')
-}
-$iconRc = ConvertTo-RcPath $iconPath
-$manifestRc = ConvertTo-RcPath $outManifest
+# Keep resource references relative ASCII names and run llvm-rc inside $buildDir so
+# non-ASCII checkout paths (for example Chinese directories) never enter the .rc file.
+$iconRc = 'tidebar-icon.ico'
+$manifestRc = 'tidebar.manifest'
 $rcText = @"
 // Generated from package.blood version $version. GPL-3.0-only.
 1 ICON "$iconRc"
@@ -88,8 +91,13 @@ END
 [IO.File]::WriteAllText($rcPath, $rcText, [System.Text.Encoding]::ASCII)
 
 $rcCompiler = (Get-Command llvm-rc -CommandType Application -ErrorAction Stop).Source
-& $rcCompiler /fo $resOut $rcPath
-if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed with exit code $LASTEXITCODE" }
+Push-Location -LiteralPath $buildDir
+try {
+    & $rcCompiler /fo tidebar.res tidebar.rc
+    if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
 
 if (-not ('TidebarResourceNative' -as [type])) {
     Add-Type -TypeDefinition @'

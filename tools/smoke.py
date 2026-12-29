@@ -307,7 +307,7 @@ def rounded_corner_verdict(
     background_phase_matched: bool = True,
     radius_dip: float = 23.0,
 ) -> dict[str, Any]:
-    """Average same-phase corner diffs with unchanged region flags and +5.0 threshold."""
+    """Require every fixed corner pair to beat its outside diff by >5, with unchanged region flags."""
     if not outside_diffs or len(outside_diffs) != len(inside_diffs):
         raise ValueError("outside/inside diff lists must be non-empty and equal length")
     diff_out = round(sum(outside_diffs) / len(outside_diffs), 4)
@@ -316,7 +316,7 @@ def rounded_corner_verdict(
         outside_region_excluded
         and inside_region_included
         and background_phase_matched
-        and diff_in > diff_out + 5.0
+        and all(i_d > o_d + 5.0 for o_d, i_d in zip(outside_diffs, inside_diffs))
     )
     return {
         "outside_region_excluded": bool(outside_region_excluded),
@@ -1131,7 +1131,7 @@ def run_smoke(
         # probes avoid the deep bottom drop shadow. Inside probes shift by one
         # integer stripe period so each pair shares identical background phase.
         # Probe geometry and region checks are pre-determined, never chosen by
-        # diff outcomes; two corner diffs are averaged for diff_in > diff_out + 5.
+        # diff outcomes; each fixed corner must satisfy diff_in > diff_out + 5.
         stripe_period = 2 * max(6, int(round(6.0 * backdrop.scale)))
         out_l_pt, out_r_pt, in_l_pt, in_r_pt = top_corner_probe_points(l, r_, t, k, stripe_period)
         probe_pts = (out_l_pt, out_r_pt, in_l_pt, in_r_pt)
@@ -1536,8 +1536,11 @@ def run_self_tests() -> list[str]:
         check(not rounded_corner_verdict([1.0], [30.0], False, True)["ok"])
         check(not rounded_corner_verdict([1.0], [30.0], True, False)["ok"])
         check(not rounded_corner_verdict([1.0], [30.0], True, True, False)["ok"])
-        # Averaging is used, never best-corner selection (left alone passes, mean fails).
+        # Both fixed corners must pass individually, never best-corner or mean-only selection.
         check(not rounded_corner_verdict([2.0, 30.0], [12.0, 12.0], True, True)["ok"])
+        # One square corner must not pass by averaging with the other rounded corner.
+        check(not rounded_corner_verdict([50.0, 1.0], [52.0, 30.0], True, True)["ok"])
+        check(not rounded_corner_verdict([1.0, 50.0], [30.0, 52.0], True, True)["ok"])
 
         def hex_rgb(value: str) -> tuple[int, int, int]:
             h = value.lstrip("#")
