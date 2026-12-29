@@ -36,7 +36,7 @@ priv fn encode_favorites(f: Favorites) -> Vec<u8> {
 
 /// Atomically writes versioned JSON to `path`, creating parent directories as needed.
 /// Returns false for blank `path` or IO failure.
-pub fn Favorites.save(f: Favorites, path: str) -> bool needs { std.sys.Fs } {
+priv fn write_store(bytes: Vec<u8>, path: str) -> bool needs { std.sys.Fs } {
     if path.trim().is_empty() {
         return false
     }
@@ -47,11 +47,15 @@ pub fn Favorites.save(f: Favorites, path: str) -> bool needs { std.sys.Fs } {
                 std.sys.Fs.make_dir_all(dir)?
             }
         }
-        std.sys.Fs.write(path, encode_favorites(f))?
+        std.sys.Fs.write(path, bytes)?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+pub fn Favorites.save(f: Favorites, path: str) -> bool needs { std.sys.Fs } {
+    write_store(encode_favorites(f), path)
 }
 
 priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -166,4 +170,138 @@ pub fn Favorites.indices(f: Favorites, catalog: [tidebar.launcher.Entry]) -> Vec
         }
     }
     out
+}
+
+// Rich Start pin layout persisted alongside `paths` in the same version-1 JSON document:
+// `"paths"` stays the flat list of every pinned app (expanded in display order) so older
+// readers and `Favorites.load` keep working, and `"pins"` preserves folders and their order
+// (a string entry is a `Pin.App` path; an object is `{ "id", "name", "apps" }`, matching
+// Smooth's untagged `Pin` shape). `Favorites.save` (used for taskbar.json) is unchanged.
+
+priv fn valid_store_root(text: str) -> Option<std.json.Value> {
+    try {
+        let root = std.json.Value.parse(text)?
+        if !root.is_object() { return .None }
+        let .Some(vv) = opt_field(root, "version") else { return .None }
+        let .Some(ver) = vv.as_i64() else { return .None }
+        if ver != FORMAT_VERSION { return .None }
+        if opt_field(root, "format") is .Some(fv) {
+            let .Some(fs) = fv.as_str() else { return .None }
+            if fs != "tidebar.favorites" { return .None }
+        }
+        .Some(root)
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+}
+
+priv fn decode_pin_el(el: std.json.Value) -> Option<tidebar.startpins.Pin> {
+    try {
+        if el.is_str() {
+            let .Some(s) = el.as_str() else { return .None }
+            return .Some(.App(s))
+        }
+        if !el.is_object() { return .None }
+        let id: u64 = if opt_field(el, "id") is .Some(iv) {
+            let .Some(n) = iv.as_u64() else { return .None }
+            if n > std.u32.MAX.to_u64() { return .None }
+            n
+        } else { 0u64 }
+        let name: str = if opt_field(el, "name") is .Some(nv) {
+            let .Some(s) = nv.as_str() else { return .None }
+            s
+        } else { "文件夹" }
+        let apps: Vec<str> = []
+        if opt_field(el, "apps") is .Some(av) {
+            if !av.is_array() { return .None }
+            for i in 0..av.len() {
+                let item = av.at(i)?
+                let .Some(s) = item.as_str() else { return .None }
+                apps.push(s)
+            }
+        }
+        let title = if name.trim().is_empty() { "文件夹" } else { name }
+        .Some(.Folder(tidebar.startpins.Folder { id: id.to_u32(), name: title, apps }))
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+}
+
+priv fn decode_start(text: str) -> Option<tidebar.startpins.StartPins> {
+    try {
+        let .Some(root) = valid_store_root(text) else { return .None }
+        if opt_field(root, "pins") is .Some(pv) {
+            if !pv.is_array() { return .None }
+            let p = tidebar.startpins.StartPins {}
+            for i in 0..pv.len() {
+                let .Some(pin) = decode_pin_el(pv.at(i)?) else { return .None }
+                p.items.push(pin)
+            }
+            p.repair()
+            return .Some(p)
+        }
+        let paths: Vec<str> = []
+        if opt_field(root, "paths") is .Some(pv) {
+            if !pv.is_array() { return .None }
+            for i in 0..pv.len() {
+                let el = pv.at(i)?
+                let .Some(s) = el.as_str() else { return .None }
+                paths.push(s)
+            }
+        }
+        .Some(tidebar.startpins.StartPins.of_paths(paths))
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+}
+
+/// Reads Start pins from `path`. Missing, blank or malformed files yield empty pins and
+/// are never rewritten by loading. Legacy `{"version":1,"paths":[...]}` loads as root apps.
+pub fn load_start(path: str) -> tidebar.startpins.StartPins needs { std.sys.Fs } {
+    if path.trim().is_empty() { return tidebar.startpins.StartPins {} }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return tidebar.startpins.StartPins {}
+    }
+    let .Some(text) = decode_text(bytes) else { return tidebar.startpins.StartPins {} }
+    decode_start(text).unwrap_or(tidebar.startpins.StartPins {})
+}
+
+priv fn encode_start(p: tidebar.startpins.StartPins) -> Vec<u8> {
+    let clean = p.clone()
+    clean.repair()
+    let paths = clean.all_paths()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"format\": \"tidebar.favorites\",\n  \"version\": ")
+    out.push_i64(FORMAT_VERSION)
+    out.push_str(",\n  \"paths\": [")
+    for i in 0..paths.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(std.json.encode(paths[i]))
+    }
+    out.push_str("],\n  \"pins\": [")
+    for i in 0..clean.items.len() {
+        if i > 0 { out.push_str(", ") }
+        match clean.items[i] {
+            .App(a) => out.push_str(std.json.encode(a))
+            .Folder(f) => {
+                out.push_str("{\"id\": ")
+                out.push_u64(f.id.to_u64())
+                out.push_str(", \"name\": ")
+                out.push_str(std.json.encode(f.name))
+                out.push_str(", \"apps\": [")
+                for j in 0..f.apps.len() {
+                    if j > 0 { out.push_str(", ") }
+                    out.push_str(std.json.encode(f.apps[j]))
+                }
+                out.push_str("]}")
+            }
+        }
+    }
+    out.push_str("]\n}\n")
+    out.into_vec()
+}
+
+/// Writes Start pins with both flat `paths` and structured `pins`. Never touches `taskbar.json`.
+pub fn save_start(p: tidebar.startpins.StartPins, path: str) -> bool needs { std.sys.Fs } {
+    write_store(encode_start(p), path)
 }

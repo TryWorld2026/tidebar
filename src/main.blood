@@ -51,7 +51,8 @@ priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs {
     timers.timer = prefs.restore_timer(utc(m), now)
     let agenda_path = "$path/agenda.json"
     let favorite_path = "$path/favorites.json"
-    let favorites = tidebar.favorites.Favorites.load(favorite_path)
+    let start_pins = tidebar.favorites.load_start(favorite_path)
+    let favorites = tidebar.favorites.Favorites { paths: start_pins.all_paths() }
     let stats = tidebar.stats.sample(.None)
     let apps = tidebar.apps.list()
     let loads: Vec<f32> = []
@@ -60,7 +61,7 @@ priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs {
         wall: utc(m), folder: path.clone(), sources: load_sources("$path/sources.json"),
         trial: args.contains("--try"), name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
         today, day: today, minute, now, apps, timers, stats, loads,
-        selection: (0, 0), favorite_path, favorites, config_path, prefs, allow_media: !args.contains("--no-media"),
+        selection: (0, 0), favorite_path, favorites, start_pins, config_path, prefs, allow_media: !args.contains("--no-media"),
         book: tidebar.agenda.Book.load(agenda_path), path: agenda_path
     }
 }
@@ -126,6 +127,11 @@ priv fn navigate(mut st: State, next: Panel) {
     st.file_results.clear()
     st.show_letters = false
     st.open_folder = ""
+    st.pin_drag = .None
+    st.pin_menu = .None
+    st.start_pin_folder = .None
+    st.pin_focus = .None
+    st.pin_scroll = 0
     if next == .Layouts { st.layouts.clear() }
     if next == .Desks { st.desktops.clear() }
     if next == .Clips { st.field = .Clips; filter_clips(mut st) }
@@ -156,6 +162,9 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
         .FoldersToggle => { folders_toggle(mut st) }
         .FolderBack => { folder_back(mut st) }
         .OpenFolder(at) => { let _ = folder_open_row(mut st, at) }
+        .PinApp(_) | .PinFolder(_) | .PinBack | .PinUngroup(_) | .PinMoveOut(_, _) | .PinUnpin(_) | .PinGroupTo(_, _) | .PinPairNew(_) | .PinAppMenu(_) | .PinFolderMenu(_) | .PinMenuClose | .PinScroll(_) => {
+            let _ = run_pin_act(mut st, act, 604.0)
+        }
         .WebResult | .FileHit(_) | .Tool(_) => launch_result(mut st, act)
         .Check(i) => {
             let book = st.book.clone()
@@ -455,6 +464,9 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
     let pressed = false
     let hover = Hover {}
     let press = Press {}
+    let pin_press: Act = .None
+    let pin_press_x: f32 = 0.0
+    let pin_press_y: f32 = 0.0
     let touch = Contact {}
     let payload: Option<Transfer> = .None
     let transferring = false
@@ -787,13 +799,30 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Filter && wp >= 49 && wp <= 57 && st.draft.is_empty() {
             if wp - 49 < sources.len() { click(mut st, s.m, .Window(sources[wp - 49]), 0.0) }
             dirty = true
-        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Search && (wp == 38 || wp == 40 || ((wp == 37 || wp == 39) && st.chosen.is_some() && st.draft.is_empty())) {
+        } else if dest == input && input != 0 && msg == 0x100 && st.pin_menu.is_some() && (wp == 38 || wp == 40 || wp == 9 || wp == 13) {
+            if pin_menu_key(mut st, wp, room) { dirty = true }
+            repaint = bit(APPS)
+        } else if dest == input && input != 0 && msg == 0x100 && Desktop.key_state(17) < 0 && pin_ctrl_arrow_focus(st, wp) {
+            if pin_shift_focused(mut st, wp, room) { dirty = true }
+            repaint = bit(APPS)
+        } else if dest == input && input != 0 && msg == 0x100 && (wp == 93 || (wp == 121 && Desktop.key_state(16) < 0)) && pin_context_key_available(st) {
+            if pin_menu_for_focus(mut st, room) { dirty = true }
+            repaint = bit(APPS)
+        } else if dest == input && input != 0 && msg == 0x100 && wp == 9 && pin_tab_available(st) {
+            if pin_tab_focus(mut st, room) { dirty = true }
+            repaint = bit(APPS)
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Search && st.pin_menu.is_none() && (wp == 38 || wp == 40 || ((wp == 37 || wp == 39) && (st.chosen.is_some() || pin_focus_active(st)) && st.draft.is_empty())) {
             repaint = bit(APPS)
             select_app(mut st, wp, room)
             dirty = true
         } else if dest == input && input != 0 && msg == 0x100 && (wp == 13 || wp == 27) {
             if wp == 27 {
+                let had_pin_drag = st.pin_drag.is_some() || pin_press != .None
                 if !back_start_view(mut st) { navigate(mut st, .Closed) }
+                if had_pin_drag {
+                    pin_press = .None
+                    if Desktop.captured() == win.input { let _ = Desktop.release_capture() }
+                }
             } else {
                 let current = read_editor(input)
                 if current != st.draft {
@@ -829,6 +858,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
         } else if msg == 0x113 && wp == 2 {
             repaint = bit(owner(st.panel))
+            if tick_pin_group(mut st) { dirty = true }
             if input != 0 {
                 let selected = selection(input, st.draft)
                 if selected != st.selection { st.selection = selected; dirty = true }
@@ -852,11 +882,25 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             let (act, f) = target(screens[active], x, y)
             st.hot = act
             if msg == 0x201 {
+                let pin_tile_press = st.panel == .Start && pin_is_tile_act(act)
+                if pin_tile_press {
+                    pin_press = act
+                    pin_press_x = x
+                    pin_press_y = y
+                    let (_, lx, ly) = start_local_point(screens[active], x, y)
+                    st.pin_drag_x = lx
+                    st.pin_drag_y = ly
+                    st.pin_drag = .None
+                } else {
+                    pin_press = .None
+                    pin_press_x = x
+                    pin_press_y = y
+                }
                 press = pressed_tile(screens[active], x, y, act)
                 let moving = touch.speed != 0.0
                 if moving { let _ = Desktop.kill_timer(win.input, 9) }
                 touch = Contact {}
-                if Desktop.message_extra() & 0xffffff80 == 0xff515780 {
+                if Desktop.message_extra() & 0xffffff80 == 0xff515780 && !pin_tile_press {
                     let under = touch_under(st, act, screens[active].upright, moving)
                     touch.finger = .Some(tidebar.finger.Finger.down(under, (x/scale, y/scale), st.now))
                     touch.origin = lp
@@ -865,9 +909,47 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                     continue
                 }
                 payload = if clip_source(act) is .Some(index) { transfer(st, index) } else { .None }
-                if press.kind != 0 || press.action != .None { let _ = Desktop.capture(win.input) }
+                if press.kind != 0 || press.action != .None || pin_press != .None { let _ = Desktop.capture(win.input) }
             } else if msg == 0x200 || msg == 0x202 {
-                if touch.finger is .Some(bound_finger) {
+                if pin_press != .None || st.pin_drag.is_some() {
+                    if msg == 0x200 {
+                        if Desktop.captured() != win.input {
+                            st.pin_drag = .None
+                            pin_press = .None
+                            press = Press {}
+                            act = .None
+                        } else {
+                            let (in_panel, lx, ly) = start_local_point(screens[active], x, y)
+                            st.pin_drag_x = lx
+                            st.pin_drag_y = ly
+                            if st.pin_drag.is_none() && (std.f32.abs(x - pin_press_x) > 5.0 * scale || std.f32.abs(y - pin_press_y) > 5.0 * scale) {
+                                let _ = pin_drag_begin(mut st, pin_press)
+                            }
+                            if st.pin_drag.is_some() {
+                                let (pw, ph) = panel_size(st, room)
+                                pin_drag_point(mut st, lx, ly, pw, ph, in_panel)
+                            }
+                            st.hot = .None
+                            act = .None
+                            dirty = true
+                        }
+                    } else {
+                        if st.pin_drag.is_some() {
+                            let (in_panel, lx, ly) = start_local_point(screens[active], x, y)
+                            let (pw, ph) = panel_size(st, room)
+                            pin_drag_point(mut st, lx, ly, pw, ph, in_panel)
+                            let _ = pin_drag_drop(mut st)
+                            act = .None
+                        } else if act != pin_press {
+                            act = .None
+                        }
+                        if Desktop.captured() == win.input { let _ = Desktop.release_capture() }
+                        pin_press = .None
+                        press = Press {}
+                        st.hot = .None
+                        dirty = true
+                    }
+                } else if touch.finger is .Some(bound_finger) {
                     let finger = bound_finger
                     if Desktop.captured() != win.input {
                         touch = Contact {}
@@ -1004,6 +1086,9 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             } else if msg == 0x205 {
                 if act is .TrayItem(_) { control_action(mut st, controls, act, true, f) }
                 else if act == .Open(.Start) { navigate(mut st, .Switcher) }
+                else if act is .PinApp(slot) { let _ = run_pin_act(mut st, .PinAppMenu(slot), room) }
+                else if act is .PinFolder(id) { let _ = run_pin_act(mut st, .PinFolderMenu(id), room) }
+                else if act == .PinMenuClose { st.pin_menu = .None }
                 else if act is .Launch(index) { pin(mut st, index) }
                 else if act is .Pinned(index) { task_pin(mut st, index) }
                 else if act is .App(hwnd) {
@@ -1038,6 +1123,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if (st.panel == .Group || st.panel == .Peek) && running_count(st) == 0 { navigate(mut st, .Closed); dirty = true }
         }
         if before != st.panel {
+            if st.panel != .Start { pin_press = .None }
             if touch.speed != 0.0 { touch.speed = 0.0; let _ = Desktop.kill_timer(win.input, 9) }
             if payload.is_some() {
                 if Desktop.captured() == win.input { let _ = Desktop.release_capture() }

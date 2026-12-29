@@ -1,0 +1,396 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Pure/MemFs tests for Smooth Start pinned-grid integration in Tidebar (GPL-3.0-only,
+// Smooth by fursonek and contributors). No app launches, real files, UIA clients or GUI.
+namespace tidebar.main
+
+priv fn pin_test_state(n: u64) -> State {
+    let st = render_state(false)
+    st.panel = .Start
+    st.field = .Search
+    st.catalog = []
+    st.icons = []
+    st.matches = []
+    for i in 0..n {
+        st.catalog.push(tidebar.launcher.Entry { name: "App${i}", path: "C:\\Apps\\App${i}.lnk" })
+        st.icons.push(0)
+        st.matches.push(i)
+    }
+    st.favorite_path = "favorites.json"
+    st.folder = "."
+    let paths: Vec<str> = []
+    for i in 0..std.num.min(6u64, n) { paths.push(st.catalog[i].path.clone()) }
+    apply_pins(mut st, tidebar.startpins.StartPins.of_paths(paths))
+    st
+}
+
+priv fn pin_test_path(st: State, i: u64) -> str { st.catalog[i].path.clone() }
+
+test "pinboard: root pin height budget and grid zone geometry stay non-overlapping" {
+    let st = pin_test_state(13)
+    apply_pins(mut st, tidebar.startpins.StartPins.of_paths([
+        pin_test_path(st, 0), pin_test_path(st, 1), pin_test_path(st, 2),
+        pin_test_path(st, 3), pin_test_path(st, 4), pin_test_path(st, 5)
+    ]))
+    let h = 604.0f32
+    assert pin_height(st, h) == 126.0
+    assert pin_root_rows_cap(h) == 2
+
+    apply_pins(mut st, tidebar.startpins.StartPins.of_paths([
+        pin_test_path(st, 0), pin_test_path(st, 1), pin_test_path(st, 2), pin_test_path(st, 3),
+        pin_test_path(st, 4), pin_test_path(st, 5), pin_test_path(st, 6), pin_test_path(st, 7),
+        pin_test_path(st, 8), pin_test_path(st, 9), pin_test_path(st, 10), pin_test_path(st, 11)
+    ]))
+    assert pin_height(st, h) == 218.0
+    assert pin_max_scroll(st, h) == 0
+    assert pin_slot_visible(st, h, 11) && !pin_slot_visible(st, h, 12)
+
+    let more = tidebar.startpins.StartPins.of_paths([
+        pin_test_path(st, 0), pin_test_path(st, 1), pin_test_path(st, 2), pin_test_path(st, 3),
+        pin_test_path(st, 4), pin_test_path(st, 5), pin_test_path(st, 6), pin_test_path(st, 7),
+        pin_test_path(st, 8), pin_test_path(st, 9), pin_test_path(st, 10), pin_test_path(st, 11),
+        pin_test_path(st, 12)
+    ])
+    apply_pins(mut st, more)
+    assert pin_max_scroll(st, h) == 1
+    assert !pin_slot_visible(st, h, 12)
+    st.pin_scroll = 1
+    assert pin_scroll_cur(st, h) == 1
+    assert pin_slot_visible(st, h, 12)
+    assert !pin_slot_visible(st, h, 0)
+
+    st.pin_scroll = 0
+    st.prefs.recent = true
+    st.recent = recent_sample(6)
+    let extra = pin_height(st, h)
+    let last_recent_bottom = 115.0 + extra + recent_row_count(st, h).to_f32() * 48.0
+    let all_header = 78.0 + extra + recent_offset(st, h)
+    assert all_header >= last_recent_bottom + 4.0
+    assert 115.0 + extra + recent_offset(st, h) + grid_rows(st, h).to_f32() * 92.0 <= h - 71.0
+
+    let (x0, y0, cw0, _) = pin_cell_rect(640.0, 0, 0)
+    let (zone0, out0) = pin_zone_at(st, 640.0, h, x0 + cw0 / 2.0, y0 + 46.0)
+    assert zone0 == .Some(tidebar.startpins.Zone.Over(0)) && !out0
+    let (edge0, _) = pin_zone_at(st, 640.0, h, x0 + 2.0, y0 + 46.0)
+    assert edge0 == .Some(tidebar.startpins.Zone.Between(0))
+    let (below, below_out) = pin_zone_at(st, 640.0, h, 320.0, 400.0)
+    assert below.is_none() && !below_out
+}
+
+test "pinboard: path-slot acts and tile positions stay aligned when folders mix with apps" {
+    let st = pin_test_state(6)
+    let next = tidebar.startpins.StartPins {}
+    next.set_pin(pin_test_path(st, 0), true)
+    next.set_pin(pin_test_path(st, 1), true)
+    assert next.group(.App(pin_test_path(st, 1)), .App(pin_test_path(st, 0)), "工具") // folder of App0,App1
+    next.set_pin(pin_test_path(st, 2), true)
+    next.set_pin(pin_test_path(st, 3), true)
+    let ids = next.folder_ids()
+    assert ids.len() == 1
+    apply_pins(mut st, next)
+    // Root items: [Folder(id), App(App2), App(App3)]; all_paths expands folder first.
+    assert pin_view_tiles(st).len() == 3
+    assert st.favorites.paths.len() == 4
+    assert st.pinned.len() == 4
+    assert st.start_pins.contains(pin_test_path(st, 0))
+    assert pin_act_tile(st, .PinApp(0)) == .Some(tidebar.startpins.Tile.App(pin_test_path(st, 0)))
+    // Root tile index 1 is App2, whose path-slot in expanded favorites.paths is 2.
+    assert pin_slot_act(st, 1) == .PinApp(2)
+    assert pin_act_slot(st, .PinApp(2)) == .Some(1u64)
+    let folder_act = pin_slot_act(st, 0)
+    assert folder_act == .PinFolder(ids[0])
+}
+
+test "pinboard: Ctrl+Arrow reorders and persists, guarded while typing or menu open" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        assert save_pins(mut st, st.start_pins.clone())
+        st.pin_focus = .Some(1u64)
+        assert pin_ctrl_arrow_focus(st, 39)
+        assert !pin_ctrl_arrow_focus(st, 13)
+        assert pin_shift_focused(mut st, 39, 1080.0)
+        let expected = tidebar.startpins.StartPins.of_paths([
+            pin_test_path(st, 0), pin_test_path(st, 2), pin_test_path(st, 1),
+            pin_test_path(st, 3), pin_test_path(st, 4), pin_test_path(st, 5)
+        ])
+        assert st.start_pins == expected
+        assert st.pin_focus == .Some(2u64)
+        assert tidebar.favorites.load_start(st.favorite_path) == expected
+        assert tidebar.favorites.Favorites.load(st.favorite_path) == tidebar.favorites.Favorites { paths: expected.all_paths() }
+
+        st.pin_focus = .Some(0u64)
+        assert pin_shift_focused(mut st, 37, 1080.0)
+        assert st.start_pins == expected // first item cannot move further left
+
+        st.draft = "calc"
+        assert !pin_ctrl_arrow_focus(st, 39)
+        assert !pin_shift_focused(mut st, 39, 1080.0)
+        assert st.start_pins == expected
+        st.draft = ""
+        st.pin_menu = .Some(PinMenu { folder: 0, app: 0, is_folder: false })
+        assert !pin_ctrl_arrow_focus(st, 39)
+    }
+}
+
+test "pinboard: 220ms hover arms group preview, drop persists, immediate drop also groups" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        st.now = 1000
+        assert pin_drag_begin(mut st, pin_slot_act(st, 0))
+        let (_, cy, cw, _) = pin_cell_rect(640.0, 1, 0)
+        let cx = 18.0 + cw + cw / 2.0
+        pin_drag_point(mut st, cx, cy + 46.0, 640.0, 604.0, true)
+        if st.pin_drag is .Some(d) { assert d.target == .Wait(1) } else { assert false }
+        st.now = 1200
+        assert !tick_pin_group(mut st)
+        if st.pin_drag is .Some(d) { assert d.target == .Wait(1) && d.preview(1).is_none() } else { assert false }
+        st.now = 1220
+        assert tick_pin_group(mut st)
+        if st.pin_drag is .Some(d) { assert d.target == .Group(1) && d.preview(1) == .Some(pin_test_path(st, 0)) } else { assert false }
+        assert pin_drag_drop(mut st)
+        assert st.pin_drag.is_none()
+        let ids = st.start_pins.folder_ids()
+        assert ids.len() == 1
+        let f = st.start_pins.folder(ids[0]) ?? tidebar.startpins.Folder {}
+        assert f.apps == [pin_test_path(st, 1), pin_test_path(st, 0)]
+        assert pin_view_tiles(st).len() == 5
+        assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+
+        let fresh = pin_test_state(6)
+        assert pin_drag_begin(mut fresh, pin_slot_act(fresh, 0))
+        pin_drag_point(mut fresh, cx, cy + 46.0, 640.0, 604.0, true)
+        assert pin_drag_drop(mut fresh) // immediate release before timer fires still groups
+        assert fresh.start_pins.folder_ids().len() == 1
+    }
+}
+
+test "pinboard: Escape cancels active drag without writing disk or changing pins" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        assert save_pins(mut st, st.start_pins.clone())
+        let before = tidebar.favorites.load_start(st.favorite_path)
+        assert pin_drag_begin(mut st, pin_slot_act(st, 2))
+        pin_drag_point(mut st, 18.0 + 2.0, PIN_TOP + 46.0, 640.0, 604.0, true)
+        if st.pin_drag is .Some(d) { assert d.target == .Insert } else { assert false }
+        assert back_start_view(mut st)
+        assert st.pin_drag.is_none()
+        assert st.start_pins == before && tidebar.favorites.load_start(st.favorite_path) == before
+
+        st.pin_focus = .Some(2u64)
+        assert back_start_view(mut st)
+        assert st.pin_focus.is_none()
+        assert !back_start_view(mut st) // falls back to existing Esc-to-close handling
+    }
+}
+
+test "pinboard: folder open, keyboard menu, move out, dissolve and unpin persist" {
+    provide { std.Unsafe } {
+        provide { tidebar.launcher.Launcher } {
+            provide { std.sys.MemFs } {
+                let st = pin_test_state(6)
+                let next = st.start_pins.clone()
+                assert next.group(.App(pin_test_path(st, 0)), .App(pin_test_path(st, 1)), "组")
+                let g0 = next.folder_ids()[0]
+                assert next.group_into(pin_test_path(st, 2), g0)
+                apply_pins(mut st, next)
+                assert save_pins(mut st, st.start_pins.clone())
+                let fid = st.start_pins.folder_ids()[0]
+
+                assert run_pin_act(mut st, .PinFolder(fid), 1080.0)
+                assert st.start_pin_folder == .Some(fid)
+                assert st.pin_focus == .Some(0u64)
+                st.pin_focus = .Some(2u64)
+                assert start_enter_action(mut st, 1080.0) == pin_slot_act(st, 2)
+                st.pin_focus = .Some(1u64)
+                assert back_start_view(mut st)
+                assert st.start_pin_folder.is_none()
+
+                assert run_pin_act(mut st, .PinFolder(fid), 1080.0)
+                st.pin_focus = .Some(0u64)
+                assert pin_menu_for_focus(mut st, 1080.0)
+                assert st.pin_menu.is_some()
+                let items = pin_menu_items(st)
+                assert items.len() == 3
+                // Select "移出文件夹" (index 0) and press Enter.
+                assert items[0].0 == "移出文件夹"
+                st.pin_menu_sel = 0
+                assert pin_menu_key(mut st, 13, 1080.0)
+                assert st.pin_menu.is_none()
+                // Folder children were [App1, App0, App2] (group puts target first), so child 0 is App1.
+                assert st.start_pins.folder_of(pin_test_path(st, 1)).is_none()
+                assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+                let f_left = st.start_pins.folder(fid) ?? tidebar.startpins.Folder {}
+                assert f_left.apps.len() == 2
+                assert st.start_pins.items[1] == .App(pin_test_path(st, 1)) // moved right after the folder
+
+                // Dissolve via keyboard menu: Down moves from 0 to "解散文件夹" (index 1), Enter runs it.
+                assert st.start_pins.folder_ids().len() == 1
+                assert run_pin_act(mut st, .PinFolderMenu(fid), 1080.0)
+                assert pin_menu_key(mut st, 40, 1080.0)
+                assert st.pin_menu_sel == 1
+                assert pin_menu_key(mut st, 13, 1080.0)
+                assert st.start_pins.folder_ids().is_empty()
+                assert st.start_pin_folder.is_none()
+                assert st.start_pins.all_paths().len() == 6
+                assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+
+                // Unpin removes a root app from rich pins and legacy flat list alike.
+                let slot2 = pin_path_slot(st.favorites.paths, pin_test_path(st, 2)) ?? 99u64
+                assert slot2 < 6
+                assert run_pin_act(mut st, .PinUnpin(slot2), 1080.0)
+                assert !st.start_pins.contains(pin_test_path(st, 2))
+                assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+                assert tidebar.favorites.Favorites.load(st.favorite_path).paths == st.favorites.paths
+            }
+        }
+    }
+}
+
+test "pinboard: dragging folder child outside grid moves it out on drop" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        let next = st.start_pins.clone()
+        assert next.group(.App(pin_test_path(st, 0)), .App(pin_test_path(st, 1)), "组")
+        let new_fid = next.folder_ids()[0]
+        assert next.group_into(pin_test_path(st, 2), new_fid)
+        apply_pins(mut st, next)
+        let fid = st.start_pins.folder_ids()[0]
+        st.start_pin_folder = .Some(fid)
+        let ps = pin_path_slot(st.favorites.paths, pin_test_path(st, 0)) ?? 0u64
+        assert pin_drag_begin(mut st, .PinApp(ps))
+        pin_drag_point(mut st, 320.0, 500.0, 640.0, 604.0, false)
+        if st.pin_drag is .Some(d) { assert d.target == .Out } else { assert false }
+        assert pin_drag_drop(mut st)
+        assert st.start_pins.folder_of(pin_test_path(st, 0)).is_none()
+        assert st.start_pins.folder(fid).is_some()
+        let f = st.start_pins.folder(fid) ?? tidebar.startpins.Folder {}
+        assert f.apps.len() == 2
+        assert st.start_pins.items[0] == .Folder(f)
+        assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+    }
+}
+
+test "pinboard: failed persistence leaves in-memory pins untouched and sets error" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        st.favorite_path = ""
+        st.pin_focus = .Some(1u64)
+        let before = st.start_pins.clone()
+        assert pin_shift_focused(mut st, 39, 1080.0)
+        assert st.start_pins == before
+        assert st.error == "固定应用保存失败"
+        assert tidebar.favorites.load_start("").items.is_empty()
+    }
+}
+
+test "pinboard: new pin actions expose bounded Chinese UIA labels without raw ids" {
+    let acts: Vec<Act> = [
+        .PinApp(123456), .PinFolder(77), .PinBack, .PinUngroup(77), .PinMoveOut(77, 123456),
+        .PinUnpin(123456), .PinGroupTo(123456, 77), .PinPairNew(123456), .PinAppMenu(123456),
+        .PinFolderMenu(77), .PinMenuClose, .PinScroll(1)
+    ]
+    for act in acts {
+        let name = act_a11y_name(act)
+        assert name.len() >= 6
+        assert !name.contains("123456") && !name.contains("77")
+        assert !name.contains("C:")
+    }
+}
+
+test "pinboard: dropping app onto folder previews immediately and root insert reorders" {
+    provide { std.sys.MemFs } {
+        let st = pin_test_state(6)
+        let next = st.start_pins.clone()
+        // Root tiles become [App0, Folder(App1,App2), App3, App4, App5].
+        assert next.group(.App(pin_test_path(st, 2)), .App(pin_test_path(st, 1)), "组")
+        apply_pins(mut st, next)
+        assert save_pins(mut st, st.start_pins.clone())
+        assert pin_view_tiles(st).len() == 5
+
+        assert pin_drag_begin(mut st, pin_slot_act(st, 0)) // hold App0 (root tile 0)
+        let (tx, ty, cw, _) = pin_cell_rect(640.0, 1, 0)
+        pin_drag_point(mut st, tx + cw / 2.0, ty + 46.0, 640.0, 604.0, true)
+        if st.pin_drag is .Some(d) { assert d.target == .Group(1) } else { assert false } // folders group without waiting
+        assert !tick_pin_group(mut st)
+        assert pin_drag_drop(mut st)
+        let fid = st.start_pins.folder_ids()[0]
+        let f = st.start_pins.folder(fid) ?? tidebar.startpins.Folder {}
+        assert f.apps == [pin_test_path(st, 1), pin_test_path(st, 2), pin_test_path(st, 0)]
+        assert pin_view_tiles(st).len() == 4
+
+        // Root insert drag: move last root tile (index 3) to the left gutter of tile 0.
+        assert pin_drag_begin(mut st, pin_slot_act(st, 3))
+        pin_drag_point(mut st, 19.0, PIN_TOP + 46.0, 640.0, 604.0, true)
+        if st.pin_drag is .Some(d) { assert d.target == .Insert && d.gap == 0u64 } else { assert false }
+        assert pin_drag_drop(mut st)
+        assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+        assert st.start_pins.items.len() == 4
+        assert st.start_pins.items[0] is .App(_)
+
+        // Drop outside the root panel cancels without changes.
+        let before = st.start_pins.clone()
+        assert pin_drag_begin(mut st, pin_slot_act(st, 0))
+        pin_drag_point(mut st, -40.0, -40.0, 640.0, 604.0, false)
+        assert !pin_drag_drop(mut st)
+        assert st.start_pins == before
+    }
+}
+
+test "pinboard: Esc unwinds menu, folder, then pin focus in order without closing panel" {
+    let st = pin_test_state(6)
+    let next = st.start_pins.clone()
+    assert next.group(.App(pin_test_path(st, 0)), .App(pin_test_path(st, 1)), "组")
+    apply_pins(mut st, next)
+    let fid = st.start_pins.folder_ids()[0]
+    st.start_pin_folder = .Some(fid)
+    st.pin_focus = .Some(1u64)
+    st.pin_menu = .Some(PinMenu { folder: fid, app: 0, is_folder: true })
+    assert back_start_view(mut st)
+    assert st.pin_menu.is_none() && st.start_pin_folder == .Some(fid) && st.pin_focus == .Some(1u64)
+    assert back_start_view(mut st)
+    assert st.start_pin_folder.is_none() && st.pin_focus.is_none()
+    st.pin_focus = .Some(2u64)
+    assert back_start_view(mut st)
+    assert st.pin_focus.is_none()
+    assert !back_start_view(mut st)
+}
+
+test "pinboard: Up/Down bridges All apps and pinned grid, Tab cycles and pair menu groups" {
+    provide { std.Unsafe } {
+        provide { tidebar.launcher.Launcher } {
+            provide { std.sys.MemFs } {
+                let st = pin_test_state(6)
+                st.chosen = .Some(1u64)
+                assert pin_tab_available(st)
+                select_app(mut st, 38, 1080.0) // Up from first All apps row into pinned row
+                assert st.pin_focus == .Some(1u64) && st.chosen.is_none()
+                assert pin_tab_available(st)
+                assert start_enter_action(mut st, 1080.0) == pin_slot_act(st, 1)
+                select_app(mut st, 40, 1080.0) // Down from single pinned row returns to All apps
+                assert st.pin_focus.is_none() && st.chosen == .Some(1u64)
+
+                assert pin_tab_focus(mut st, 1080.0)
+                assert st.pin_focus == .Some(0u64)
+                st.pin_menu = .Some(PinMenu { folder: 0, app: 0, is_folder: false })
+                assert !pin_tab_available(st)
+                st.pin_menu = .None
+
+                // Root context menu pairs with neighbour to create a folder.
+                assert run_pin_act(mut st, .PinAppMenu(0), 1080.0)
+                let items = pin_menu_items(st)
+                let idx: i64 = -1
+                for i in 0..items.len() {
+                    if items[i].1 == .PinPairNew(0) { idx = i.to_i64() }
+                }
+                assert idx >= 0
+                assert run_pin_act(mut st, .PinMenuClose, 1080.0)
+                assert st.pin_menu.is_none()
+                assert run_pin_act(mut st, .PinAppMenu(0), 1080.0)
+                st.pin_menu_sel = idx.to_u64()
+                assert pin_menu_key(mut st, 13, 1080.0)
+                assert st.pin_menu.is_none()
+                assert st.start_pins.folder_ids().len() == 1
+                assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+            }
+        }
+    }
+}

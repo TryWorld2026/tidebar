@@ -32,6 +32,8 @@ priv fn search(mut st: State) {
     st.file_results.clear()
     st.file_at = 0
     st.duration = 0
+    st.pin_menu = .None
+    if !st.draft.trim().is_empty() { st.pin_focus = .None }
     if tidebar.agenda.timer(st.draft) is .Some(seconds) {
         st.duration = seconds
         st.answer = "开始计时  ${tidebar.date.exact(seconds)}"
@@ -93,16 +95,17 @@ priv fn rank_apps(mut st: State) {
 
 priv fn pin(mut st: State, i: u64) needs { std.sys.Fs } {
     if i >= st.catalog.len() { return }
-    let favorites = st.favorites.clone()
-    if !favorites.toggle(st.catalog[i].path) { st.error = "最多固定 6 个应用"; return }
-    if !favorites.save(st.favorite_path) { st.error = "固定应用保存失败"; return }
-    st.favorites = favorites
-    st.pinned = st.favorites.indices(st.catalog)
-    st.error = ""
+    let next = st.start_pins.clone()
+    next.set_pin(st.catalog[i].path, !next.contains(st.catalog[i].path))
+    let _ = save_pins(mut st, move next)
 }
 
 priv fn pin_height(st: State, h: f32) -> f32 {
-    if !st.folders_mode && st.open_folder.is_empty() && st.draft.trim().is_empty() && !st.pinned.is_empty() && h >= 412.0 { 126.0 } else { 0.0 }
+    if st.folders_mode || !st.open_folder.is_empty() || !st.draft.trim().is_empty() || st.show_letters || h < 412.0 { return 0.0 }
+    let count = pin_root_count(st)
+    if count == 0 { return 0.0 }
+    let rows = std.num.min((count + 5) / 6, pin_root_rows_cap(h))
+    34.0 + rows.to_f32() * 92.0
 }
 
 priv fn grid_rows(st: State, h: f32) -> u64 {
@@ -111,6 +114,7 @@ priv fn grid_rows(st: State, h: f32) -> u64 {
 
 priv fn sync_start_choice(mut st: State, height: f32, reset: bool) {
     if st.panel != .Start || st.show_letters { return }
+    if st.start_pin_folder.is_some() { st.chosen = .None; return }
     if !st.draft.trim().is_empty() {
         let count = result_count(st)
         if count == 0 { st.chosen = .None; st.scroll = 0; return }
@@ -150,6 +154,23 @@ priv fn select_app(mut st: State, key: u64, room: f32) {
     if st.panel == .Start && st.show_letters { return }
     if !st.draft.trim().is_empty() { choose_result(mut st, key, room); return }
     if st.folders_mode || !st.open_folder.is_empty() { folders_select_key(mut st, key, room); return }
+    if st.start_pin_folder.is_some() || st.pin_focus.is_some() {
+        pin_move_focus(mut st, key, room)
+        return
+    }
+    if key == 38 {
+        let h = panel_size(st, room).1
+        let cur = st.chosen ?? (st.scroll * 6)
+        if pin_height(st, h) > 0.0 && cur / 6 == st.scroll && !pin_view_tiles(st).is_empty() {
+            let tiles = pin_view_tiles(st)
+            let vis_rows = std.num.min((tiles.len() + 5) / 6, pin_rows_cap(st, h))
+            let row = pin_scroll_cur(st, h) + vis_rows - 1
+            st.pin_focus = .Some(std.num.min(row * 6 + cur % 6, tiles.len() - 1))
+            st.chosen = .None
+            pin_keep_focus_visible(mut st, h)
+            return
+        }
+    }
     if st.matches.is_empty() { return }
     let step: i64 = match key { 37 => -1, 38 => -6, 39 => 1, _ => 6 }
     let next = if st.chosen is .Some(i) { i.to_i64() + step } else { (st.scroll * 6).to_i64() }
@@ -244,6 +265,15 @@ priv fn icon_batch(st: State, room: f32) -> Vec<(u64, tidebar.launcher.Entry)> {
     if st.panel != .Start { return batch }
     let height = panel_size(st, room).1
     if st.draft.trim().is_empty() && st.show_letters { return batch }
+    if st.draft.trim().is_empty() && st.start_pin_folder.is_some() {
+        let tiles = pin_view_tiles(st)
+        let first = pin_scroll_cur(st, height) * 6
+        let end = std.num.min(first + 6 * pin_rows_cap(st, height), tiles.len())
+        for at in first..end {
+            if tiles[at] is .App(path) { queue_pin_app_icon(st, path, mut queued, mut batch) }
+        }
+        return batch
+    }
     if st.draft.trim().is_empty() && (st.folders_mode || !st.open_folder.is_empty()) {
         if st.open_folder.is_empty() {
             let rows = folder_list_rows(height)
@@ -271,6 +301,19 @@ priv fn icon_batch(st: State, room: f32) -> Vec<(u64, tidebar.launcher.Entry)> {
     }
     if pin_height(st, height) > 0.0 {
         for id in st.pinned { queue_icon(st, id, mut queued, mut batch) }
+        let root_tiles = st.start_pins.tiles(.None) ?? []
+        let first_pin = pin_scroll_cur(st, height) * 6
+        let end_pin = std.num.min(first_pin + 6 * pin_rows_cap(st, height), root_tiles.len())
+        for at in first_pin..end_pin {
+            match root_tiles[at] {
+                .App(path) => queue_pin_app_icon(st, path, mut queued, mut batch)
+                .Folder(id) => {
+                    if st.start_pins.folder(id) is .Some(f) {
+                        for a in f.apps { queue_pin_app_icon(st, a, mut queued, mut batch) }
+                    }
+                }
+            }
+        }
     }
     let first = st.scroll * 6
     let end = std.num.min(first + 6 * grid_rows(st, height), st.matches.len())
@@ -403,10 +446,17 @@ priv fn start_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         start_footer(mut ui, st)
         return
     }
+    if st.start_pin_folder.is_some() {
+        pin_menu_register(mut ui, st)
+        let _ = start_pin_folder_panel(mut ui, st)
+        start_footer(mut ui, st)
+        pin_menu_paint(mut ui, st)
+        return
+    }
     let extra = pin_height(st, p.h)
+    if extra > 0.0 { pin_menu_register(mut ui, st) }
     if extra > 0.0 {
-        p.text("已固定", 24.0, 78.0, 200.0, 32.0, 13.0, 600, LEFT, c.dim)
-        for i in 0..st.pinned.len() { app_cell(mut ui, st, st.pinned[i], i, 115.0, false) }
+        start_pins_section(mut ui, st)
     }
     let rec_rows = recent_row_count(st, p.h)
     if rec_rows > 0 { recent_section(mut ui, st, rec_rows) }
@@ -434,4 +484,5 @@ priv fn start_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         app_cell(mut ui, st, st.matches[at], i % 6, 115.0+shift+(i/6).to_f32()*92.0, st.chosen == .Some(at))
     }
     start_footer(mut ui, st)
+    if extra > 0.0 { pin_menu_paint(mut ui, st) }
 }

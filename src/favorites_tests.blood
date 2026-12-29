@@ -166,3 +166,55 @@ test "favorites: real filesystem atomic roundtrip in ignored build folder" {
         assert std.sys.Fs.list(tmp.join("sub")?)?.len() == 1
     }
 }
+
+test "startpins store: legacy paths load, rich folder roundtrip and flat paths fallback" {
+    provide { std.sys.MemFs } {
+        let path = "store/favorites.json"
+        std.sys.Fs.make_dir_all("store")?
+        std.sys.Fs.write(path, std.bytes.of_str("{\"format\":\"tidebar.favorites\",\"version\":1,\"paths\":[\"C:\\\\A.lnk\",\"C:\\\\B.lnk\",\"C:\\\\C.lnk\"]}"))?
+        let legacy = load_start(path)
+        assert legacy.items.len() == 3
+        assert legacy.all_paths() == ["C:\\A.lnk", "C:\\B.lnk", "C:\\C.lnk"]
+
+        let rich = legacy
+        assert rich.group(.App("C:\\A.lnk"), .App("C:\\C.lnk"), "工具 \"组\"") // target slot 2 replaced by [C, A], slot 0 removed -> [B, Folder(1)]
+        assert save_start(rich, path)
+        let raw = std.text.from_utf8(std.sys.Fs.read(path)?)?
+        assert raw.contains("\"paths\"") && raw.contains("\"pins\"")
+        assert load_start(path) == rich
+
+        // Legacy readers and taskbar Favorites still read flat `paths` and ignore `pins`.
+        let flat = Favorites.load(path)
+        assert flat.paths == ["C:\\B.lnk", "C:\\C.lnk", "C:\\A.lnk"]
+
+        // BOM and unknown fields tolerated; Favorites.save leaves version 1 and no pins.
+        assert Favorites.save(Favorites { paths: ["C:\\Taskbar.lnk"] }, "store/taskbar.json")
+        assert !load_start("store/taskbar.json").items.is_empty()
+        assert Favorites.load("store/taskbar.json").paths == ["C:\\Taskbar.lnk"]
+    }
+}
+
+test "startpins store: malformed rich pins, repair and missing file conventions" {
+    provide { std.sys.MemFs } {
+        let path = "favorites.json"
+        assert load_start(path).items.is_empty()
+        assert load_start("").items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":2,\"paths\":[\"a\"]}"))?
+        assert load_start(path).items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":[42]}"))?
+        assert load_start(path).items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":\"bad\"}"))?
+        assert load_start(path).items.is_empty()
+
+        // Duplicate ids and duplicate case-insensitive paths are repaired; 1-item folders dissolve.
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":[\"A\",{\"id\":3,\"name\":\"甲\",\"apps\":[\"a\",\"B\",\"D\"]},{\"id\":3,\"name\":\"乙\",\"apps\":[\"C\"]}],\"extra\":1}"))?
+        let repaired = load_start(path)
+        assert repaired.folder_ids().len() == 1
+        assert repaired.folder_ids()[0] == 3u32 // first keeps id 3, duplicate moved off 3 dissolves as singleton C
+        assert repaired.folder(3) == .Some(tidebar.startpins.Folder { id: 3u32, name: "甲", apps: ["B", "D"] })
+        assert repaired.all_paths() == ["A", "B", "D", "C"]
+    }
+}
+
+priv fn var_layout_check(mut p: tidebar.startpins.StartPins) {
+}
