@@ -43,3 +43,7 @@
 ## 四、纯工程实现选择（不改变验收标准）
 
 - **静态 CRT 零 VC 运行时 DLL 方案**：`package.blood` `c_flags` 保持 Blood 白名单允许的 `-std=c++20 -O2 -DNDEBUG -DWINRT_LEAN_AND_MEAN`（Blood 默认 MSVC 风格 `md` 动态 CRT 链接 `-lmsvcrt -lucrt -lvcruntime`），在首个 C++ 编译单元（`win/comp_host.cpp`）前置 `#pragma comment(linker, "/nodefaultlib:msvcprt...")`、`/nodefaultlib:vcruntime...` 与 `/DEFAULTLIB:libvcruntime.lib`（`package.blood` `libs` 亦含 `libvcruntime`），并在 `win/comp_host.cpp` 顶部实现最小 CRT 兼容符号（`crtimpl_xlength_error`/`crtimpl_xout_of_range` 通过 `/alternatename` 映射、`std::_Xbad_alloc`、`__std_find_last_*` 内部符号 shim，以及 `_HAS_CXX20=0` 预包含 `<chrono>` 阻断其 C++20 分支引入 `<format>`/`<locale>`）；源码不使用 `std::to_wstring`（手写整数转宽字符避免 `<locale>` 符号），`win/crt_min.cpp` 仅保留占位编译单元。实测 `dist/tidebar.exe` 导入表零 `VCRUNTIME140` / `MSVCP140` 导入，所有运行时依赖均为 Windows 11 系统自带 DLL。
+
+## 协调者冲刺期统一口径（2026-12-29，详见 `.collab/prd-wave/DECISIONS-APPLIED.md`）
+
+- Stash 持久化默认关（`stash_persist=false`，符合 PRD「默认仅会话保留」）；联网扩展全部默认关零请求（GitHub Atom host 锁 `github.com`、F-01 自定义 URL 仅 HTTPS GET 无自定义 Header）；X-04 音量键接管默认关实验性且不宣称抑制系统 OSD；E-04 截图历史/涂鸦先补齐闭环；多屏本版采用单主 HWND + 移到下一显示器 + 每屏覆盖策略（待用户最终确认 U-07）；A-03 Trial 在用户确认前保持现有安全行为不隐藏真实任务栏（待用户确认 U-08）；配置主文件名统一以实际 `settings.json` 记录；B-04 更正为「开始菜单自定义与固定/卸载/右键」、F-03 更正为「T3 Code Agents 状态联动」。
