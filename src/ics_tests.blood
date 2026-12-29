@@ -1,0 +1,545 @@
+namespace tidebar.ics
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth `crates/core/src/ics.rs` (`mod tests`) at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus local/https loader and panic-safety cases.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+// All tests are local and offline: never contact a network host.
+
+priv fn ny_zone() -> str {
+    "BEGIN:VTIMEZONE\nTZID:America/New_York\nBEGIN:DAYLIGHT\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nDTSTART:19700308T020000\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\nBEGIN:STANDARD\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nDTSTART:19701101T020000\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nEND:VTIMEZONE"
+}
+
+priv fn dt_str(s: i64) -> str {
+    "${tidebar.date.Date.of(s).key()} ${tidebar.date.clock(tidebar.date.minutes(s), true)}"
+}
+
+priv fn list_full(body: str, from: tidebar.date.Date, days: i64, offset_min: i64) -> Vec<Event> {
+    let t = "BEGIN:VCALENDAR\r\n${body.replace("\n", "\r\n")}\r\nEND:VCALENDAR"
+    parse(t, from, from.add(days - 1), offset_min)
+}
+
+priv fn list(body: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in list_full(body, from, days, 60) {
+        out.push("${e.title} ${dt_str(e.start)}")
+    }
+    out
+}
+
+priv fn times(body: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in list_full(body, from, days, 60) { out.push(dt_str(e.start)) }
+    out
+}
+
+priv fn days_of(body: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in list_full(body, from, days, 60) { out.push(tidebar.date.Date.of(e.start).key()) }
+    out
+}
+
+priv fn clock_str(secs: i64) -> str {
+    tidebar.date.clock(tidebar.date.minutes(secs), true)
+}
+
+priv fn wrap_event(body: str) -> str {
+    "BEGIN:VEVENT\n${body}\nEND:VEVENT"
+}
+
+priv fn with_ny(body: str) -> str {
+    "${ny_zone()}\nBEGIN:VEVENT\nUID:a\nSUMMARY:x\n${body}\nEND:VEVENT"
+}
+
+priv fn link_of(line: str) -> str {
+    let day = tidebar.date.Date.new(2026, 12, 24)
+    let all = parse(wrap_event("SUMMARY:x\nDTSTART:20261224T100000\n${line}"), day, day, 0)
+    if all.is_empty() { return "" }
+    all[0].url.clone()
+}
+
+priv fn rule_times(rule: str, start: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    times(wrap_event("SUMMARY:x\nDTSTART:${start}\nRRULE:${rule}"), from, days)
+}
+
+priv fn rule_days(rule: str, start: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    days_of(wrap_event("SUMMARY:x\nDTSTART:${start}\nRRULE:${rule}"), from, days)
+}
+
+test "ics: local_calendars_saved_with_a_unicode_bom_are_read" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("build/tidebar-ics-test")?
+        let base = std.sys.Fs.resolve("build/tidebar-ics-test")?
+        let tmp = std.r#test.TempDir.new_in(base, "bom")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("cal.ics")?
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test\r\nSUMMARY:Lịch 🗓️\r\nDTSTAMP:20261220T080000Z\r\nDTSTART:20261224T130000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let u8raw = std.bytes.of_str(text)
+        let b_u8: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        let u16le: Vec<u8> = [0xFFu8, 0xFEu8]
+        let u16be: Vec<u8> = [0xFEu8, 0xFFu8]
+        for i in 0..text.len() { b_u8.push(text.byte(i)) }
+        for c in text.chars() {
+            if c < 0x10000u32 {
+                let u = c.to_u16()
+                u16le.push((u % 256u16).to_u8())
+                u16le.push((u / 256u16).to_u8())
+                u16be.push((u / 256u16).to_u8())
+                u16be.push((u % 256u16).to_u8())
+            } else {
+                let v = c - 0x10000u32
+                let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+                u16le.push((hi % 256u16).to_u8())
+                u16le.push((hi / 256u16).to_u8())
+                u16be.push((hi / 256u16).to_u8())
+                u16be.push((hi % 256u16).to_u8())
+                u16le.push((lo % 256u16).to_u8())
+                u16le.push((lo / 256u16).to_u8())
+                u16be.push((lo / 256u16).to_u8())
+                u16be.push((lo % 256u16).to_u8())
+            }
+        }
+        let day = tidebar.date.Date.new(2026, 12, 24)
+        let all_bytes = [u8raw, b_u8, u16le, u16be]
+        for bytes in all_bytes {
+            std.sys.Fs.write(path, bytes)?
+            let text_opt = read_file(path, 1 << 20)
+            assert text_opt.is_some()
+            let found = parse(text_opt ?? "", day, day, 0)
+            assert found.len() == 1
+            assert found[0].title == "Lịch 🗓️"
+            assert found[0].start == day.days() * DAY + 13 * 3600
+            assert found[0].date == day
+            assert found[0].minutes == .Some(13 * 60)
+            assert !found[0].all_day
+            provide { tidebar.feeds.Web } {
+                assert load(path, day, day, 0).len() == 1
+                let fwd = path.replace("\\", "/")
+                assert load("file:///${fwd}", day, day, 0).len() == 1
+            }
+        }
+    }
+}
+
+test "ics: bad_or_oversized_local_calendars_are_not_partially_read" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("build/tidebar-ics-test")?
+        let base = std.sys.Fs.resolve("build/tidebar-ics-test")?
+        let tmp = std.r#test.TempDir.new_in(base, "bad")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("bad.ics")?
+        let cases: Vec<Vec<u8>> = [
+            [0xFFu8, 0xFEu8, 65u8],
+            [0xFEu8, 0xFFu8, 0xD8u8, 0x00u8],
+            [0xFEu8, 0xFFu8, 0xDCu8, 0x00u8],
+            [0xFFu8, 0xFFu8]
+        ]
+        for bytes in cases {
+            std.sys.Fs.write(path, bytes)?
+            assert read_file(path, 32) == .None
+        }
+        std.sys.Fs.write(path, std.bytes.of_str("123456789"))?
+        assert read_file(path, 8) == .None
+        assert read_file(path, 9) == .Some("123456789")
+        assert read_file("${path}.missing", 9) == .None
+    }
+}
+
+test "ics: finds_the_address_of_a_video_call" {
+    assert meeting("Join: https://us02web.zoom.us/j/123?pwd=a, or call") == .Some("https://us02web.zoom.us/j/123?pwd=a")
+    assert meeting("https://example.com <https://meet.google.com/abc-defg-hij>") == .Some("https://meet.google.com/abc-defg-hij")
+    for no in ["https://example.com/zoom.us", "https://zoom.us.example.com/j/1", "https://notzoom.us/j/1", "https://a@zoom.us@example.com", "https://x@.zoom.us/", "http://zoom.us/j/1", "https://"] {
+        assert meeting(no) == .None
+    }
+    assert link_of("DESCRIPTION:Hi\\n\\nhttps://teams.microsoft.com/l/1\\nBye") == "https://teams.microsoft.com/l/1"
+    assert link_of("LOCATION:https://meet.jit.si/a") == "https://meet.jit.si/a"
+    assert link_of("LOCATION:Room 2") == ""
+    // Panic/boundary regression: C1 control byte inside UTF-8 must not cut a multibyte char.
+    assert meeting("https://zoom.us/j/\u{85}") == .Some("https://zoom.us/j/")
+    assert meeting("https://zoom.us/j/abc\u{85}def") == .Some("https://zoom.us/j/abc")
+    let day = tidebar.date.Date.new(2026, 12, 24)
+    let padded = parse(wrap_event("DTSTART:20261224T100000\nSUMMARY:   padded title   "), day, day, 0)
+    assert padded.len() == 1 && padded[0].title == "padded title"
+}
+
+test "ics: signs_with_a_backslash" {
+    let day = tidebar.date.Date.new(2026, 12, 24)
+    let p1 = r"\\\\srv\\new\\notes"
+    let p2 = r"Room 1\, left\; up\nBring tea\NThanks"
+    let p3 = r"a\\, b"
+    let p4 = r"C:\temp"
+    let pairs = [
+        ("SUMMARY:${p1}", r"\\srv\new\notes"),
+        ("SUMMARY:${p2}", "Room 1, left; up Bring tea Thanks"),
+        ("SUMMARY:${p3}", r"a\, b"),
+        ("SUMMARY:${p4}", r"C:\temp"),
+        ("SUMMARY:end\\", "end\\")
+    ]
+    for (written, meant) in pairs {
+        let all = parse(wrap_event("DTSTART:20261224T100000\n${written}"), day, day.add(1), 0)
+        assert all.len() == 1
+        assert all[0].title == meant
+    }
+}
+
+test "ics: an_unbalanced_alarm_does_not_hide_the_next_event" {
+    for alarm in ["BEGIN:VALARM", "END:VALARM"] {
+        let first = "BEGIN:VEVENT\n${alarm}\nEND:VEVENT"
+        let next = "BEGIN:VEVENT\nSUMMARY:Lunch\nDTSTART:20261224T120000\nEND:VEVENT"
+        let r = list("${first}\n${next}", tidebar.date.Date.new(2026, 12, 24), 1)
+        assert r == ["Lunch 2026-12-24 12:00"]
+    }
+}
+
+test "ics: parts_in_any_capitals" {
+    let z = ny_zone()
+    for upper in [true, false] {
+        let zone_lines: Vec<str> = []
+        for l in z.lines() {
+            if l.starts_with("BEGIN") || l.starts_with("END") {
+                zone_lines.push(if upper { std.text.ascii_upper_str(l) } else { l.lower() })
+            } else {
+                zone_lines.push(l.clone())
+            }
+        }
+        let zone = std.text.join(zone_lines, "\n")
+        let event = "SUMMARY:x\nDTSTART;TZID=America/New_York:20261207T093000"
+        let b1 = if upper { "BEGIN:VEVENT" } else { "begin:vevent" }
+        let b2 = if upper { "END:VEVENT" } else { "end:vevent" }
+        let r = list("${zone}\n${b1}\n${event}\n${b2}", tidebar.date.Date.new(2026, 12, 7), 1)
+        assert r == ["x 2026-12-07 15:30"]
+    }
+}
+
+test "ics: utc_suffix_is_case_insensitive" {
+    let day = tidebar.date.Date.new(2026, 12, 28)
+    let cases: Vec<(str, i64)> = [("Z", 870), ("z", 870), ("", 540)]
+    for (suffix, minutes) in cases {
+        let text = "BEGIN:VEVENT\nDTSTART:20261228T090000${suffix}\nDTEND:20261228T100000${suffix}\nEND:VEVENT"
+        let found = parse(text, day, day, 330)
+        assert found.len() == 1
+        assert found[0].start == day.at(minutes)
+        assert found[0].end == day.at(minutes + 60)
+    }
+}
+
+test "ics: single_folded_and_utc" {
+    let r = list("BEGIN:VEVENT\nSUMMARY:Design\\, rev\n iew\nDTSTART:20261224T130000Z\nDTEND:20261224T140000Z\nBEGIN:VALARM\nSUMMARY:no\nEND:VEVENT", tidebar.date.Date.new(2026, 12, 24), 1)
+    assert r == ["Design, review 2026-12-24 14:00"]
+}
+
+test "ics: other_time_zones" {
+    let standup = "DTSTART;TZID=America/New_York:20261207T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO"
+    assert times(with_ny(standup), tidebar.date.Date.new(2026, 12, 21), 7) == ["2026-12-21 15:30"]
+    assert times(with_ny(standup), tidebar.date.Date.new(2027, 3, 8), 14) == ["2027-03-08 15:30", "2027-03-15 14:30"]
+    assert times(with_ny("DTSTART;TZID=America/New_York:20261204T200000\nRRULE:FREQ=WEEKLY;BYDAY=FR"), tidebar.date.Date.new(2026, 12, 12), 7) == ["2026-12-12 2:00"]
+    assert times(with_ny("DTSTART;TZID=America/New_York:20261207T093000\nRRULE:FREQ=DAILY;UNTIL=20261211T143000Z\nEXDATE;TZID=America/New_York:20261208T093000\nEXDATE:20261209T143000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nRECURRENCE-ID;TZID=America/New_York:20261210T093000\nDTSTART;TZID=America/New_York:20261210T110000"), tidebar.date.Date.new(2026, 12, 7), 7) == [
+        "2026-12-07 15:30", "2026-12-10 17:00", "2026-12-11 15:30"
+    ]
+    assert times(with_ny("DTSTART;VALUE=DATE;TZID=America/New_York:20261224"), tidebar.date.Date.new(2026, 12, 24), 1) == ["2026-12-24 0:00"]
+    assert times(with_ny("DTSTART;TZID=Nowhere:20261224T093000"), tidebar.date.Date.new(2026, 12, 24), 1) == ["2026-12-24 9:30"]
+}
+
+test "ics: time_zones_of_outlook" {
+    let zone = "BEGIN:VTIMEZONE\nTZID:(UTC-05:00) Eastern Time\\, US\nBEGIN:STANDARD\nDTSTART:16010101T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:16010101T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3\nEND:DAYLIGHT\nEND:VTIMEZONE"
+    let r = times("${zone}\nBEGIN:VEVENT\nSUMMARY:x\nDTSTART;TZID=\"(UTC-05:00) Eastern Time, US\":20260601T093000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1\nEND:VEVENT", tidebar.date.Date.new(2026, 10, 15), 60)
+    assert r == ["2026-11-01 15:30", "2026-12-01 15:30"]
+}
+
+test "ics: clocks_that_change_rfc5545" {
+    let t1 = "${ny_zone()}\n${wrap_event("DTSTART;TZID=America/New_York:20071104T013000")}"
+    let t2 = "${ny_zone()}\n${wrap_event("DTSTART;TZID=America/New_York:20070311T023000")}"
+    let r1 = parse(t1, tidebar.date.Date.new(2007, 11, 3), tidebar.date.Date.new(2007, 11, 6), 0)
+    let r2 = parse(t2, tidebar.date.Date.new(2007, 3, 10), tidebar.date.Date.new(2007, 3, 13), 0)
+    assert r1.len() == 1
+    assert r2.len() == 1
+    assert clock_str(r1[0].start) == "5:30"
+    assert clock_str(r2[0].start) == "7:30"
+}
+
+test "ics: utc_repeats_stay_on_utc_clock" {
+    let t = "BEGIN:VEVENT\nDTSTART:20261019T130000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT"
+    let found = parse(t, tidebar.date.Date.new(2026, 10, 19), tidebar.date.Date.new(2026, 11, 1), 120)
+    assert found.len() == 2
+    assert clock_str(found[0].start) == "15:00"
+    assert clock_str(found[1].start) == "15:00"
+}
+
+test "ics: zone_event_durations_and_dst" {
+    let all = parse(wrap_event("DTSTART:20260328T003000Z\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=3"), tidebar.date.Date.new(2026, 3, 27), tidebar.date.Date.new(2026, 3, 31), 60)
+    assert all.len() == 3
+    assert (all[1].end - all[1].start) == 3600
+    let ny = "${ny_zone()}\n${wrap_event("DTSTART;TZID=America/New_York:20260307T120000\nDURATION:P1D")}"
+    let got = parse(ny, tidebar.date.Date.new(2026, 3, 7), tidebar.date.Date.new(2026, 3, 9), 0)
+    assert got.len() == 1
+    assert got[0].end - got[0].start == 24 * 3600
+}
+
+test "ics: rules_that_name_months_and_days" {
+    let d1 = tidebar.date.Date.new(2026, 11, 1)
+    assert rule_days("FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", "20251127T090000", d1, 400) == ["2026-11-26", "2027-11-25"]
+    assert rule_days("FREQ=YEARLY;BYMONTH=12,11;BYMONTHDAY=24", "20251124T090000", d1, 60) == ["2026-11-24", "2026-12-24"]
+    assert rule_days("FREQ=MONTHLY;BYMONTHDAY=1,-1", "20251101T090000", d1, 61) == ["2026-11-01", "2026-11-30", "2026-12-01", "2026-12-31"]
+    assert rule_days("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30", "20260101T090000", d1, 400).is_empty()
+}
+
+test "ics: mixed_case_rules_keep_the_weekdays_and_count" {
+    let text = "BEGIN:VEVENT\nSUMMARY:Team Sync\nDTSTART:20261207T090000\nrrule:freq=Weekly;ByDay=mo,We;count=2\nEND:VEVENT"
+    assert list(text, tidebar.date.Date.new(2026, 12, 1), 31) == ["Team Sync 2026-12-07 9:00", "Team Sync 2026-12-09 9:00"]
+}
+
+test "ics: a_calendar_that_was_cut_off" {
+    let t = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert whole(t)
+    assert whole(t.lower())
+    assert whole("${t}<!-- cached -->")
+    assert !whole(t[0..t.len() - 5])
+    assert !whole("<html>")
+    assert !whole("")
+    assert !whole("${t}BEGIN:VCALENDAR\r\n")
+}
+
+test "ics: weeks_begin_where_the_rule_says" {
+    assert rule_days("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", "19970805T090000", tidebar.date.Date.new(1997, 8, 1), 31) == ["1997-08-05", "1997-08-10", "1997-08-19", "1997-08-24"]
+    assert rule_days("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", "19970805T090000", tidebar.date.Date.new(1997, 8, 1), 31) == ["1997-08-05", "1997-08-17", "1997-08-19", "1997-08-31"]
+    assert rule_days("FREQ=WEEKLY;WKST=SU;INTERVAL=2;BYDAY=SU,WE", "20261206T090000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-06", "2026-12-09", "2026-12-20", "2026-12-23"]
+}
+
+test "ics: weekly_positions_count_only_the_selected_days" {
+    assert rule_times("FREQ=WEEKLY;COUNT=2;BYDAY=FR,MO,WE;BYSETPOS=-1", "20261204T090000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-04 9:00", "2026-12-11 9:00"]
+    assert rule_times("FREQ=WEEKLY;COUNT=2;WKST=SU;BYDAY=MO,SU;BYSETPOS=1", "20261206T090000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-06 9:00", "2026-12-13 9:00"]
+    assert rule_times("FREQ=WEEKLY;COUNT=2;BYMONTH=12;BYDAY=MO,TU;BYSETPOS=1", "20261201T090000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-01 9:00", "2026-12-07 9:00"]
+}
+
+test "ics: weekly_with_exceptions_and_moves" {
+    let r = list(
+        "BEGIN:VEVENT\nUID:a\nSUMMARY:Standup\nDTSTART;TZID=Europe/Warsaw:20261130T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR\nEXDATE;TZID=Europe/Warsaw:20261225T093000\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nRECURRENCE-ID:20261223T093000\nSUMMARY:Standup late\nDTSTART:20261223T110000\nEND:VEVENT",
+        tidebar.date.Date.new(2026, 12, 21), 7)
+    assert r == ["Standup 2026-12-21 9:30", "Standup late 2026-12-23 11:00"]
+}
+
+test "ics: every_rule_keeps_to_its_months" {
+    let d1 = tidebar.date.Date.new(2026, 1, 1)
+    assert rule_days("FREQ=DAILY;BYMONTHDAY=31,-1;COUNT=3", "20260131T090000", d1, 365) == ["2026-01-31", "2026-02-28", "2026-03-31"]
+    assert rule_days("FREQ=DAILY;BYMONTHDAY=1;BYDAY=SU;BYMONTH=2,4,11;COUNT=2", "20260201T090000", d1, 365) == ["2026-02-01", "2026-11-01"]
+    assert rule_days("FREQ=MONTHLY;BYMONTH=1,4,7,10;BYMONTHDAY=1", "20260101T090000", d1, 365) == ["2026-01-01", "2026-04-01", "2026-07-01", "2026-10-01"]
+    assert rule_days("FREQ=WEEKLY;BYDAY=MO;BYMONTH=11", "20261116T090000", d1, 365) == ["2026-11-16", "2026-11-23", "2026-11-30"]
+    assert rule_days("FREQ=DAILY;INTERVAL=10;BYMONTH=2,3;COUNT=4", "20260210T090000", d1, 365) == ["2026-02-10", "2026-02-20", "2026-03-02", "2026-03-12"]
+    assert rule_days("FREQ=DAILY;BYMONTH=1;COUNT=32", "20260101T090000", tidebar.date.Date.new(2027, 1, 1), 31) == ["2027-01-01"]
+}
+
+test "ics: rules" {
+    let d0 = tidebar.date.Date.new(2026, 12, 20)
+    assert rule_times("FREQ=DAILY;COUNT=3", "20261224T100000", d0, 30).len() == 3
+    assert rule_times("FREQ=DAILY;INTERVAL=2;UNTIL=20261230", "20261224T100000", d0, 30).len() == 4
+    assert rule_times("FREQ=MONTHLY;BYDAY=-1FR", "20261127T100000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-25 10:00"]
+    assert rule_times("FREQ=MONTHLY;BYDAY=2TU", "20261110T100000", tidebar.date.Date.new(2026, 12, 1), 31) == ["2026-12-08 10:00"]
+    assert rule_times("FREQ=MONTHLY", "20260131T100000", tidebar.date.Date.new(2026, 3, 1), 31) == ["2026-03-31 10:00"]
+    assert rule_times("FREQ=YEARLY", "19900315", tidebar.date.Date.new(2027, 3, 1), 31) == ["2027-03-15 0:00"]
+    assert rule_times("FREQ=SECONDLY", "20261224T100000", tidebar.date.Date.new(2026, 12, 24), 1).len() == 1
+}
+
+test "ics: dates_that_were_added" {
+    let d1 = tidebar.date.Date.new(2026, 12, 1)
+    assert times(with_ny("DTSTART:20261201T090000\nRDATE:20261209T100000,20261217T090000\nRDATE:20261203T090000"), d1, 31) == ["2026-12-01 9:00", "2026-12-03 9:00", "2026-12-09 10:00", "2026-12-17 9:00"]
+    assert times(with_ny("DTSTART:20261201T090000\nRRULE:FREQ=WEEKLY;COUNT=2\nRDATE:20261208T090000,20261210T090000"), d1, 31) == ["2026-12-01 9:00", "2026-12-08 9:00", "2026-12-10 9:00"]
+    assert times(with_ny("DTSTART;TZID=America/New_York:20261201T093000\nRDATE;TZID=America/New_York:20261202T093000\nRDATE;VALUE=PERIOD:20261203T143000Z/PT1H"), d1, 31) == ["2026-12-01 15:30", "2026-12-02 15:30", "2026-12-03 15:30"]
+    assert times(with_ny("DTSTART;VALUE=DATE:20261224\nRDATE;VALUE=DATE:20261231"), d1, 31) == ["2026-12-24 0:00", "2026-12-31 0:00"]
+    assert times(with_ny("DTSTART:20261201T090000\nRDATE:20261209T090000,20261210T090000\nEXDATE:20261209T090000"), d1, 31) == ["2026-12-01 9:00", "2026-12-10 9:00"]
+}
+
+test "ics: extra_dates_keep_their_own_lengths" {
+    let event = "BEGIN:VEVENT\nDTSTART:20261201T090000Z\nDTEND:20261201T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nRDATE;VALUE=PERIOD:20261202T090000Z/20261202T113000Z,20261203T090000Z/PT30M,20261205T090000Z/PT2H\nRDATE:20261202T090000Z\nEXDATE:20261205T090000Z\nEND:VEVENT"
+    let day = tidebar.date.Date.new(2026, 12, 1)
+    let evs = parse(event, day, day.add(4), 60)
+    let got: Vec<str> = []
+    for e in evs { got.push("${e.date.key()}:${(e.end - e.start) / 60}") }
+    assert got == ["2026-12-01:60", "2026-12-02:150", "2026-12-03:30", "2026-12-04:60"]
+}
+
+test "ics: an_extra_period_can_reach_the_calendar_from_the_day_before" {
+    let event = "BEGIN:VEVENT\nDTSTART:20261201T090000\nDURATION:PT1H\nRDATE;VALUE=PERIOD:20261209T220000/20261210T020000\nEND:VEVENT"
+    let day = tidebar.date.Date.new(2026, 12, 10)
+    let all = parse(event, day, day, 0)
+    assert all.len() == 1
+    assert all[0].start == day.add(-1).at(22 * 60)
+    assert all[0].end == day.at(120)
+}
+
+test "ics: an_extra_period_uses_its_time_zone_and_duration_units" {
+    let event = "${ny_zone()}\nBEGIN:VEVENT\nDTSTART;TZID=America/New_York:20260307T120000\nDURATION:PT1H\nRDATE;TZID=America/New_York;VALUE=PERIOD:20260307T120000/P1D,20260308T013000/PT2H\nEND:VEVENT"
+    let day = tidebar.date.Date.new(2026, 3, 7)
+    let evs = parse(event, day, day.add(2), 0)
+    assert evs.len() == 2
+    assert evs[0].start == day.at(17 * 60) && evs[0].end == day.add(1).at(16 * 60)
+    assert evs[1].start == day.add(1).at(6 * 60 + 30) && evs[1].end == day.add(1).at(8 * 60 + 30)
+}
+
+test "ics: a_period_ending_beyond_the_window_uses_the_later_offset" {
+    let event = "${ny_zone()}\nBEGIN:VEVENT\nDTSTART;TZID=America/New_York:20260301T120000\nRDATE;TZID=America/New_York;VALUE=PERIOD:20260301T120000/20260315T120000\nEND:VEVENT"
+    let day = tidebar.date.Date.new(2026, 3, 1)
+    let all = parse(event, day, day, 0)
+    assert all.len() == 1
+    assert all[0].start == day.at(17 * 60) && all[0].end == day.add(14).at(16 * 60)
+}
+
+test "ics: bad_periods_do_not_make_extra_events" {
+    let event = "BEGIN:VEVENT\nDTSTART:20261201T090000\nDURATION:PT1H\nRDATE;VALUE=PERIOD:20261202T090000/PT0S,20261203T090000/-PT1H,20261204T090000/20261204T080000,20261205T090000/garbage,20261206/20261207\nRDATE:20261207T090000\nEND:VEVENT"
+    let day = tidebar.date.Date.new(2026, 12, 1)
+    let evs = parse(event, day, day.add(6), 0)
+    assert evs.len() == 2
+    assert evs[0].date == day && evs[1].date == day.add(6)
+}
+
+test "ics: monthly_rules_group" {
+    assert rule_times("FREQ=MONTHLY;BYDAY=MO;COUNT=5", "20261207T090000", tidebar.date.Date.new(2026, 12, 1), 50) == [
+        "2026-12-07 9:00", "2026-12-14 9:00", "2026-12-21 9:00", "2026-12-28 9:00", "2027-01-04 9:00"
+    ]
+    assert rule_times("FREQ=MONTHLY;BYDAY=-1FR,1MO;COUNT=3", "20261207T090000", tidebar.date.Date.new(2026, 12, 1), 62) == [
+        "2026-12-07 9:00", "2026-12-25 9:00", "2027-01-04 9:00"
+    ]
+    assert list(wrap_event("SUMMARY:x\nDTSTART:20260803T090000\nRRULE:FREQ=MONTHLY;BYDAY=1MO,-5MO;COUNT=3\nEXDATE:20260907T090000"), tidebar.date.Date.new(2026, 8, 1), 92) == [
+        "x 2026-08-03 9:00", "x 2026-10-05 9:00"
+    ]
+    assert rule_times("FREQ=MONTHLY;BYDAY=WE,MO;UNTIL=20270104T090000", "20261209T090000", tidebar.date.Date.new(2026, 12, 1), 45) == [
+        "2026-12-09 9:00", "2026-12-14 9:00", "2026-12-16 9:00", "2026-12-21 9:00", "2026-12-23 9:00", "2026-12-28 9:00", "2026-12-30 9:00", "2027-01-04 9:00"
+    ]
+    assert rule_days("FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2", "20261201T090000", tidebar.date.Date.new(2026, 12, 1), 62) == ["2026-12-08", "2027-01-12"]
+    assert rule_days("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "20261201T090000", tidebar.date.Date.new(2026, 12, 1), 62) == ["2026-12-31", "2027-01-29"]
+    assert rule_days("FREQ=MONTHLY;BYDAY=SA,SU;BYSETPOS=1,-1;COUNT=3", "20261201T090000", tidebar.date.Date.new(2026, 12, 1), 62) == ["2026-12-05", "2026-12-27", "2027-01-02"]
+}
+
+test "ics: daily_keeps_to_its_weekdays" {
+    let r = list(wrap_event("SUMMARY:x\nDTSTART:20261221T090000\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=7"), tidebar.date.Date.new(2026, 12, 21), 14)
+    assert r == ["x 2026-12-21 9:00", "x 2026-12-22 9:00", "x 2026-12-23 9:00", "x 2026-12-24 9:00", "x 2026-12-25 9:00", "x 2026-12-28 9:00", "x 2026-12-29 9:00"]
+}
+
+test "ics: length_from_duration" {
+    let cases: Vec<(str, i64)> = [
+        ("DTSTART:20261222T090000\nDURATION:PT1H30M", 90),
+        ("DTSTART;VALUE=DATE:20261222\nDURATION:P2D", 2 * 24 * 60),
+        ("DTSTART:20261222T090000\nDURATION:P1W", 7 * 24 * 60),
+        ("DTSTART:20261222T090000\nDTEND:20261222T100000\nDURATION:PT5H", 60),
+        ("DTSTART:20261222T090000\nDURATION:P1M", 0),
+        ("DTSTART:20261222T090000\nDURATION:PT", 0),
+        ("DTSTART:20261222T090000\nDURATION:P", 0),
+        ("DTSTART:20261222T090000\nDURATION:-PT1H", 0),
+        ("DTSTART:20261222T090000\nDURATION:PT1H5", 0),
+        ("DTSTART:20261222T090000\nDURATION:PTXH", 0)
+    ]
+    for (body, want_min) in cases {
+        let all = list_full(wrap_event(body), tidebar.date.Date.new(2026, 12, 20), 11, 0)
+        assert all.len() == 1
+        assert (all[0].end - all[0].start) / 60 == want_min
+    }
+}
+
+test "ics: times_that_do_not_exist" {
+    let day = tidebar.date.Date.new(2026, 12, 22)
+    assert times(wrap_event("SUMMARY:x\nDTSTART:20261222T093000"), tidebar.date.Date.new(2026, 12, 20), 10) == ["2026-12-22 9:30"]
+    assert times(wrap_event("SUMMARY:x\nDTSTART:20261222T240000"), tidebar.date.Date.new(2026, 12, 20), 10) == ["2026-12-23 0:00"]
+    for bad in ["250000", "097500", "093099", "-10000", "09-100"] {
+        assert times(wrap_event("SUMMARY:x\nDTSTART:20261222T${bad}"), tidebar.date.Date.new(2026, 12, 20), 10).is_empty()
+    }
+    let forever = "BEGIN:VEVENT\nDTSTART:20261222T090000\nDURATION:PT${i64.MAX}S\nEND:VEVENT"
+    let e = parse(forever, day, day.add(8), 0)
+    assert e.len() == 1
+    assert e[0].end - e[0].start == 36525 * DAY
+}
+
+test "ics: garbage_is_harmless" {
+    let t = "BEGIN:VEVENT\nDTSTART:2026\nDTSTART:ąąąąąąąąąąąą\nRRULE:FREQ=WEEKLY;BYDAY=X\nRRULE:FREQ=WEEKLY;BYDAY=€\nEND:VEVENT"
+    assert parse(t, tidebar.date.Date.new(2026, 1, 1), tidebar.date.Date.new(2026, 2, 1), 0).is_empty()
+    assert parse("SUMMARY:🎉🎉🎉:🎉:a\"b:c\r\n\tfolded", tidebar.date.Date.new(2020, 1, 1), tidebar.date.Date.new(2030, 1, 1), -480).is_empty()
+}
+
+test "ics: yearly_weekdays_without_a_month_are_counted_across_the_year" {
+    let from = tidebar.date.Date.new(2026, 1, 1)
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYDAY=1MO", "20260105T090000", from, 1100) == ["2026-01-05", "2027-01-04", "2028-01-03"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYDAY=-1FR", "20261225T090000", from, 1100) == ["2026-12-25", "2027-12-31", "2028-12-29"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYMONTHDAY=-1", "20260131T090000", from, 1100) == ["2026-01-31", "2026-02-28", "2026-03-31"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYDAY=MO;BYSETPOS=1", "20260105T090000", from, 1100) == ["2026-01-05", "2027-01-04", "2028-01-03"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYMONTH=1,2;BYDAY=1MO", "20260105T090000", from, 1100) == ["2026-01-05", "2026-02-02", "2027-01-04"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYDAY=20MO", "20260518T090000", from, 1100) == ["2026-05-18", "2027-05-17", "2028-05-15"]
+    assert rule_days("FREQ=YEARLY;COUNT=3;BYDAY=FR;BYMONTHDAY=13", "20260213T090000", from, 1100) == ["2026-02-13", "2026-03-13", "2026-11-13"]
+    assert rule_days("FREQ=YEARLY;COUNT=3", "20260105T090000", from, 1100) == ["2026-01-05", "2027-01-05", "2028-01-05"]
+}
+
+test "ics: status_cancelled_recurrence_override_and_location" {
+    let body = "BEGIN:VEVENT\nUID:x\nSUMMARY:Standup\nLOCATION:Room 1\\, A\nDTSTART:20261220T090000\nRRULE:FREQ=DAILY;COUNT=4\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VEVENT\nUID:y\nSUMMARY:OK\nDTSTART:20261220T100000\nRRULE:FREQ=DAILY;COUNT=3\nEXDATE:20261221T100000\nEND:VEVENT\nBEGIN:VEVENT\nUID:y\nRECURRENCE-ID:20261222T100000\nSUMMARY:Moved\nDTSTART:20261222T150000\nURL:https://zoom.us/j/42\nEND:VEVENT"
+    let all = parse(body, tidebar.date.Date.new(2026, 12, 20), tidebar.date.Date.new(2026, 12, 23), 0)
+    assert all.len() == 2
+    assert all[0].title == "OK" && all[0].minutes == .Some(600)
+    assert all[1].title == "Moved" && all[1].url == "https://zoom.us/j/42" && all[1].location == ""
+}
+
+test "ics: a_calendar_that_never_ends" {
+    let from = tidebar.date.Date.new(2026, 12, 1)
+    let long = std.text.repeat("x", 5000)
+    let many_title = parse(std.text.repeat("BEGIN:VEVENT\nUID:a\nSUMMARY:${long}\nLOCATION:${long}\nDTSTART:19000101T100000\nRRULE:FREQ=DAILY\nEND:VEVENT\n", 5000), from, from.add(429), 0)
+    assert many_title.len() == 20_000
+    assert many_title[0].title.len() == 300
+    assert many_title[0].location.len() == 1000
+
+    let byday = std.text.repeat("MO,", 5000)
+    let evil_byday = parse(std.text.repeat("BEGIN:VEVENT\nUID:a\nDTSTART:19000101T100000\nRRULE:FREQ=MONTHLY;BYDAY=${byday}1MO;BYSETPOS=9\nEND:VEVENT\n", 2000), from, from.add(429), 0)
+    assert evil_byday.is_empty()
+
+    let ex_one = std.bytes.Bytes.new()
+    for d in 1..=31 {
+        let ds = if d < 10 { "0${d}" } else { "${d}" }
+        ex_one.push_str("202612${ds}T100000,")
+    }
+    let ex = std.text.repeat(ex_one.to_str() ?? "", 300)
+    let ex_evs = parse(std.text.repeat("BEGIN:VEVENT\nUID:a\nDTSTART:20261201T100000\nRRULE:FREQ=DAILY;UNTIL=20261231\nEXDATE:${ex}\nEND:VEVENT\n", 20), from, from.add(429), 0)
+    assert ex_evs.is_empty()
+
+    assert parse(wrap_event("DTSTART:19500102T100000\nRRULE:FREQ=DAILY;INTERVAL=2"), from, from.add(429), 0).len() == 215
+    assert parse(wrap_event("DTSTART:19500102T100000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,MO,TH"), from, from.add(429), 0).len() == 62
+}
+
+test "ics: a_full_calendar_keeps_the_first_days" {
+    let b = std.bytes.Bytes.new()
+    for n in 0..60 {
+        let h = n % 24
+        let hs = if h < 10 { "0${h}" } else { "${h}" }
+        b.push_str("BEGIN:VEVENT\nUID:${n}\nSUMMARY:${n}\nDTSTART:20260101T${hs}0000\nRRULE:FREQ=DAILY\nEND:VEVENT\n")
+    }
+    let t = b.into_str() ?? ""
+    let from = tidebar.date.Date.new(2026, 12, 1)
+    let all = parse(t, from, from.add(429), 0)
+    assert all.len() == 20_000
+    let first_titles = Set.new<str>()
+    for e in all {
+        if tidebar.date.Date.of(e.start) == from { first_titles.insert(e.title.clone()) }
+    }
+    assert first_titles.len() == 60
+    let sorted = true
+    for i in 1..all.len() {
+        if all[i - 1].start > all[i].start { sorted = false }
+    }
+    assert sorted
+    assert tidebar.date.Date.of(all[all.len() - 1].start).days() < from.add(340).days()
+}
+
+test "ics: a_long_past_leaves_room_for_today" {
+    let today = tidebar.date.Date.new(2026, 12, 24)
+    let old_block = std.text.repeat("BEGIN:VEVENT\nSUMMARY:20161224\nDTSTART:20161224T100000\nEND:VEVENT\n", 100_000)
+    let fut_block = std.text.repeat("BEGIN:VEVENT\nSUMMARY:20270101\nDTSTART:20270101T100000\nEND:VEVENT\n", 100_000)
+    let today_block = "BEGIN:VEVENT\nSUMMARY:20261224\nDTSTART:20261224T100000\nEND:VEVENT\n"
+    assert parse("${old_block}${today_block}", today, today, 0).len() == 1
+    assert parse("${fut_block}${today_block}", today, today, 0).len() == 0
+}
+
+test "ics: loader_offline_rejects_non_https_and_bad_urls" {
+    provide { std.sys.Host } {
+        provide { tidebar.feeds.Web } {
+            assert fetch_url("http://example.com/cal.ics") == .None
+            assert fetch_url("webcal://") == .None
+            assert fetch_url("https://") == .None
+            assert fetch_url("https://user:pw@example.com/cal.ics") == .None
+            assert load("http://example.com/cal.ics", tidebar.date.Date.new(2026, 12, 1), tidebar.date.Date.new(2026, 12, 2), 0).is_empty()
+        }
+    }
+}
