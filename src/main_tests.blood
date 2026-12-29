@@ -64,3 +64,128 @@ test "three consecutive current failures hide the audio endpoint until it return
     let _ = sync_stats(mut st, sample, 1)
     assert st.stats.volume == 25 && st.failed_audio_reads == 0
 }
+
+priv fn media_sample_test_track(elapsed: i64, playing: bool) -> tidebar.media.Track {
+    tidebar.media.Track { title: "Song", artist: "Singer", elapsed, duration: 100, playing }
+}
+
+priv fn media_sample_test_state(reduced: bool) -> State {
+    let st = render_state(true)
+    st.prefs.media = true
+    st.prefs.reduced = reduced
+    st.allow_media = true
+    st.panel = .Closed
+    st.prefs.side = 0
+    st.prefs.floating = false
+    st.motion.reduced = reduced
+    st.captions = tidebar.lyrics.parse("[00:01.00]First\n[00:10.00]Second\n[00:20.00]Third")
+    st.caption_track = "Song"
+    st.caption_artist = "Singer"
+    st.track = .Some(media_sample_test_track(12, true))
+    st
+}
+
+test "media playing refresh dirties closed capsule only when lyric line or cover changes" {
+    let st = media_sample_test_state(false)
+    let same_line = media_sample_test_track(16, true)
+    let next_line = media_sample_test_track(22, true)
+    assert media_view_lyric_line(st, media_sample_test_track(12, true)) == .Some(1u64)
+    assert media_view_lyric_line(st, same_line) == .Some(1u64)
+    assert media_view_lyric_line(st, next_line) == .Some(2u64)
+    assert !media_playing_dirty(st, .Some(same_line.clone()), false)
+    assert media_playing_dirty(st, .Some(next_line.clone()), false)
+    // Accepted new cover (including a 0 clear handle signalled by the worker) refreshes immediately.
+    assert media_playing_dirty(st, .Some(same_line.clone()), true)
+
+    // Track identity and pause transitions keep their original behaviour.
+    let paused_same = media_sample_test_track(12, false)
+    assert media_playing_dirty(st, .Some(paused_same), false)
+    let renamed = tidebar.media.Track { title: "Next Song", artist: "Singer", elapsed: 0, duration: 100, playing: true }
+    assert media_playing_dirty(st, .Some(renamed), false)
+    assert media_playing_dirty(st, .None, false)
+
+    // Paused samples do not use the playing-capsule lyric/cover shortcut.
+    let paused_st = media_sample_test_state(false)
+    paused_st.track = .Some(media_sample_test_track(12, false))
+    assert !media_playing_dirty(paused_st, .Some(media_sample_test_track(22, false)), true)
+
+    // Captions for another song are not treated as a visible line change.
+    let mismatch = media_sample_test_state(false)
+    mismatch.caption_track = "Other"
+    assert !media_playing_dirty(mismatch, .Some(next_line.clone()), false)
+    assert media_playing_dirty(mismatch, .Some(same_line.clone()), true)
+}
+
+test "media playing lyric refresh respects real capsule visibility and never skips reduced motion" {
+    let next_line = media_sample_test_track(22, true)
+    for reduced in [false, true] {
+        let st = media_sample_test_state(reduced)
+        assert media_pill_capsule_closed(st)
+        assert media_playing_dirty(st, .Some(next_line.clone()), false)
+        assert !media_playing_dirty(st, .Some(media_sample_test_track(14, true)), false)
+        let words = media_view_subtitle(st, next_line, false)
+        assert words == "Third"
+
+        // Non-PILL panel open still draws the closed capsule alongside it.
+        let start_open = st.clone()
+        start_open.panel = .Start
+        assert media_pill_capsule_closed(start_open)
+        assert media_playing_dirty(start_open, .Some(next_line.clone()), false)
+
+        // Switcher is centred on APPS; scene.render hides PILL completely in centre mode.
+        let switcher = st.clone()
+        switcher.panel = .Switcher
+        assert !media_pill_capsule_closed(switcher)
+        assert !media_playing_dirty(switcher, .Some(next_line.clone()), true)
+
+        // Non-floating PILL-owned panel replaces the capsule; .Usage has no Home elapsed dirty rule.
+        let usage_open = st.clone()
+        usage_open.panel = .Usage
+        assert !media_pill_capsule_closed(usage_open)
+        assert !media_playing_dirty(usage_open, .Some(next_line.clone()), true)
+
+        // Floating Home keeps the closed capsule visible beside the flyout.
+        let floating_home = st.clone()
+        floating_home.panel = .Home
+        floating_home.prefs.floating = true
+        assert media_pill_capsule_closed(floating_home)
+        assert media_playing_dirty(floating_home, .Some(next_line.clone()), false)
+
+        // Welcome is centred on PILL (floating flag does not keep a capsule there).
+        let welcome = st.clone()
+        welcome.panel = .Welcome(0)
+        welcome.prefs.floating = true
+        assert !media_pill_capsule_closed(welcome)
+        assert !media_playing_dirty(welcome, .Some(next_line.clone()), true)
+
+        // Upright bar with a PILL panel open also keeps drawing the closed capsule.
+        let upright = st.clone()
+        upright.panel = .Home
+        upright.prefs.side = 1
+        assert media_pill_capsule_closed(upright)
+        assert media_playing_dirty(upright, .Some(next_line.clone()), false)
+
+        // Media disabled never requests this extra refresh.
+        let disabled = st.clone()
+        disabled.prefs.media = false
+        assert !media_playing_dirty(disabled, .Some(next_line.clone()), true)
+        let disallowed = st.clone()
+        disallowed.allow_media = false
+        assert !media_playing_dirty(disallowed, .Some(next_line.clone()), true)
+
+        // Home panel open keeps its existing elapsed-driven refresh.
+        let home = st.clone()
+        home.panel = .Home
+        assert media_playing_dirty(home, .Some(media_sample_test_track(13, true)), false)
+    }
+}
+
+test "media playing dirty compares rendered verse text without repeating identical text lines" {
+    let st = media_sample_test_state(false)
+    st.captions = tidebar.lyrics.parse("[00:01.00]Same\n[00:20.00]Same")
+    let next = media_sample_test_track(22, true)
+    assert media_view_lyric_line(st, media_sample_test_track(12, true)) == .Some(0u64)
+    assert media_view_lyric_line(st, next) == .Some(1u64)
+    assert media_pill_verse_text(st, media_sample_test_track(12, true)) == media_pill_verse_text(st, next)
+    assert !media_playing_dirty(st, .Some(next), false)
+}

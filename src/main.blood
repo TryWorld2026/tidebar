@@ -241,6 +241,12 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
             }
         }
         .Meter(bit) => { st.prefs.meters = st.prefs.meters ^ bit }
+        .BarIslandToggle(kind) => {
+            st.prefs = bar_island_toggle_pref(st.prefs, kind)
+            if kind == BAR_GITHUB && st.prefs.bar_github && !st.sources.github.is_empty() && st.heatmap.is_empty() {
+                st.refresh_data = true
+            }
+        }
         .Magnify => { st.prefs.magnify = !st.prefs.magnify }
         .Brightness => {}
         .Style => {
@@ -313,6 +319,34 @@ priv fn free_icons(icons: [u64]) needs { tidebar.launcher.Launcher } {
     for icon in icons { tidebar.launcher.release(icon) }
 }
 
+// Whether the PILL island is drawn as a closed capsule (matching `scene.render`'s `opened` rule):
+// non-owner panels leave the capsule visible, while non-floating PILL-owned panels expand into it.
+priv fn media_pill_capsule_closed(st: State) -> bool {
+    if st.panel == .Switcher || st.panel is .Welcome(_) { return false }
+    let floating = st.prefs.floating || bar_edge(st.prefs).upright() || st.panel == .Peek
+    if !floating && owner(st.panel) == PILL { return false }
+    true
+}
+
+// Pure `.Playing` repaint decision evaluated before `st.track = track`. Alongside the existing
+// track/visibility transitions, a visible closed capsule refreshes when its sung verse or
+// accepted cover changes. Independent of `motion.reduced`: Canvas draws the static line directly.
+priv fn media_playing_dirty(st: State, next: Option<tidebar.media.Track>, cover_changed: bool) -> bool {
+    if !st.prefs.media || !st.allow_media { return false }
+    let base = match (st.track, next) {
+        (.None, .None) => false
+        (.Some(old), .Some(n)) => old.title != n.title || old.artist != n.artist || old.playing != n.playing || (st.panel == .Home && (old.elapsed != n.elapsed || old.duration != n.duration))
+        _ => true
+    }
+    if base { return true }
+    if !media_pill_capsule_closed(st) { return false }
+    let .Some(n) = next else { return false }
+    if !n.playing { return false }
+    if cover_changed { return true }
+    let old_verse = if st.track is .Some(old) { media_pill_verse_text(st, old) } else { "" }
+    old_verse != media_pill_verse_text(st, n)
+}
+
 priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, ConnectOs, tidebar.incoming.Drop, tidebar.access.Access, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.launcher.RecentFiles, SessionNative, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.jumps.Destinations, tidebar.notify.Notifications, tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, tidebar.wlan.Wlan, tidebar.desks.Workspaces, tidebar.perf.Counters, tidebar.privacy.Indicators, tidebar.downloads.Downloads, tidebar.take.Drag, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.stash.Clipboard, tidebar.startup.Login, tidebar.night.Light, tidebar.picker.Picker, std.tasks.Tasks } fails { NativeError } {
     let _ = Desktop.aware(-4)
     let s = new_scope()?
@@ -350,7 +384,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
     let screens = make_screens(mut s, g, win, monitors, st)?
     let primary = 0u64
     for i in 0..monitors.len() { if monitors[i].primary { primary = i } }
-    paint_screens(mut screens, primary, mut s, g, mut st, ALL_TILES)?
+    paint_screens(mut screens, primary, mut s, g, mut st, bar_full_repaint())?
     connect_drop_sync(win.input, st.prefs.stash)
     connect_after_paint(win.input, screens, st.field)
     win.show_windows()?
@@ -505,7 +539,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         let previous = st.prefs
         let timers = st.timers
         let dirty = false
-        let repaint = ALL_TILES
+        let repaint = bar_full_repaint()
         let resized = false
         if msg == 0x8010 || msg == 0x10 { break }
         let switched = false
@@ -565,6 +599,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 repaint |= bit(PILL)
             }
             if clock_changed || timers.timer.is_some() || st.timers.timer.is_some() { repaint |= bit(PILL) }
+            if clock_changed { repaint |= bit(BAR_AI) | bit(BAR_GITHUB) }
             if st.prefs.stash && !listening && clipboard_update(mut st, win.input) { repaint |= bit(PILL) }
             if st.panel == .Widget(CPU) && tick % 2 == 0 && devices_ready && !detail_pending {
                 detail_pending = devices.try_send(.Detail) is .Ok(_)
@@ -656,12 +691,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                     }
                     .Action(reply) => {
                         action_result(mut st, reply)
-                        repaint = bit(PILL) | bit(STATUS) | bit(APPS)
-                        dirty = st.panel != .Closed
+                        repaint = bit(PILL) | bit(STATUS) | bit(APPS) | bit(BAR_AI)
+                        dirty = st.panel != .Closed || st.prefs.bar_ai
                     }
                     .Data(reply) => {
                         apply_data(mut st, reply)
-                        repaint = bit(PILL) | bit(STATUS)
+                        repaint = bit(PILL) | bit(STATUS) | bit(BAR_GITHUB)
                         dirty = true
                     }
                     .Pinned(entries, icons) => {
@@ -754,18 +789,17 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                     .Playing(track, sample, cover, player) => {
                         repaint = bit(PILL)
                         if sample { st.sample_pending = false }
+                        let cover_changed = false
                         if cover is .Some(handle) {
                             if st.prefs.media && st.allow_media {
                                 tidebar.launcher.release(st.cover)
                                 st.cover = handle
+                                cover_changed = true
                             } else { tidebar.launcher.release(handle) }
                         }
                         if st.prefs.media && st.allow_media {
-                            dirty = match (st.track, track) {
-                                (.None, .None) => false
-                                (.Some(old), .Some(next)) => old.title != next.title || old.artist != next.artist || old.playing != next.playing || (st.panel == .Home && (old.elapsed != next.elapsed || old.duration != next.duration))
-                                _ => true
-                            }
+                            // Must read the previous lyric line before replacing `st.track`.
+                            dirty = dirty || media_playing_dirty(st, track, cover_changed)
                             st.player = player
                             st.track = track
                         }
@@ -1147,7 +1181,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 st.detail = tidebar.perf.Reading {}
             }
             wheel = Wheel { lines: wheel.lines }
-            repaint = ALL_TILES
+            repaint = bar_full_repaint()
             ask_stats = st.panel == .Quick || st.panel is .Widget(_)
         }
         // AppsFolder may block inside a shell extension. Start after the
@@ -1194,7 +1228,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if st.prefs.hide == 0 { let _ = Desktop.kill_timer(win.input, 6) }
             else { let _ = Desktop.timer(win.input, 6, 65, 0) }
         }
-        if st.panel != .Closed && screens[active].concealed { screens[active].concealed = false; repaint = ALL_TILES }
+        if st.panel != .Closed && screens[active].concealed { screens[active].concealed = false; repaint = bar_full_repaint() }
         if previous.takeover != st.prefs.takeover && !st.trial {
             if st.prefs.takeover {
                 st.shell_active = tidebar.shellbar.take(path)
@@ -1227,6 +1261,10 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         if timers != st.timers {
             st.prefs.timer = if st.timers.timer is .Some(t) { .Some(tidebar.timer.KeptTimer.of(t, st.now, utc(s.m))) } else { .None }
         }
+        if previous.bar_ai != st.prefs.bar_ai || previous.bar_github != st.prefs.bar_github || previous.bar_wallpaper != st.prefs.bar_wallpaper {
+            repaint |= bar_island_mask()
+            dirty = true
+        }
         if previous != st.prefs && !st.prefs.save(st.config_path) { st.error = "设置保存失败" }
         if st.prefs.all_screens != previous.all_screens || previous.takeover != st.prefs.takeover {
             monitors = displays(s.m, st.prefs.all_screens, st.shell_active)?
@@ -1241,7 +1279,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             set(g.root, 36, pair_size(s.m, win))?
             screens = make_screens(mut s, g, win, monitors, st)?
             if active >= screens.len() { active = 0 }
-            repaint = ALL_TILES
+            repaint = bar_full_repaint()
             if resized { win.show_windows()? }
             dirty = true
         }

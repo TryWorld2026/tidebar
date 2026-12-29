@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth crates/shell/src/views/bar.rs (`Island::Ai`, `Island::Github`,
+// `Island::Wallpaper`, `whole`, `limit_rings`, `level_color`, `load_color`, `week`)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (https://github.com/fursonek/smooth).
+// Original authors: fursonek and contributors. Smooth and this port are GPL-3.0-only.
+//
+// Pure width/tier budget, frame geometry, settings chip geometry and explicit offscreen
+// fixtures. Live data comes only from State (heatmap, quotas, sources); fixture sample
+// numbers are filled solely when a caller explicitly invokes `bar_island_fixture` or
+// `apply_bar_island_args` on the offline `--render` path.
+namespace tidebar.main
+
+priv const BAR_TIER_MIN: i32 = 0
+priv const BAR_TIER_COMPACT: i32 = 1
+priv const BAR_TIER_FULL: i32 = 2
+priv const BAR_WALL_FULL: f32 = 84.0
+priv const BAR_CODE_ICON: str = "\u{E943}"
+priv const BAR_BOLT_ICON: str = "\u{E945}"
+
+priv fn bar_island_kind(kind: i32) -> bool {
+    kind == BAR_AI || kind == BAR_GITHUB || kind == BAR_WALLPAPER
+}
+
+priv fn bar_island_enabled(prefs: tidebar.prefs.Prefs, kind: i32) -> bool {
+    if kind == BAR_AI { return prefs.bar_ai }
+    if kind == BAR_GITHUB { return prefs.bar_github }
+    if kind == BAR_WALLPAPER { return prefs.bar_wallpaper }
+    false
+}
+
+priv fn bar_island_set_enabled(prefs: tidebar.prefs.Prefs, kind: i32, on: bool) -> tidebar.prefs.Prefs {
+    let out = prefs
+    if kind == BAR_AI { out.bar_ai = on }
+    else if kind == BAR_GITHUB { out.bar_github = on }
+    else if kind == BAR_WALLPAPER { out.bar_wallpaper = on }
+    out
+}
+
+priv fn bar_island_toggle_pref(prefs: tidebar.prefs.Prefs, kind: i32) -> tidebar.prefs.Prefs {
+    bar_island_set_enabled(prefs, kind, !bar_island_enabled(prefs, kind))
+}
+
+priv fn bar_island_slug(kind: i32) -> str {
+    if kind == BAR_AI { return "ai" }
+    if kind == BAR_GITHUB { return "github" }
+    if kind == BAR_WALLPAPER { return "wallpaper" }
+    ""
+}
+
+priv fn bar_island_mask() -> u32 {
+    bit(BAR_AI) | bit(BAR_GITHUB) | bit(BAR_WALLPAPER)
+}
+
+priv fn bar_full_repaint() -> u32 {
+    ALL_TILES | bar_island_mask()
+}
+
+// Reuse Tidebar's real entry points. None of these open .Widget(BAR_*), which has no widget view.
+priv fn bar_island_spot_act(kind: i32) -> Act {
+    if kind == BAR_AI { return .Open(.Usage) }
+    if kind == BAR_GITHUB { return .Open(.Contributions) }
+    if kind == BAR_WALLPAPER { return .PickFile(0) }
+    .None
+}
+
+priv fn bar_island_level_color(c: tidebar.shapes.Palette, level: u8) -> tidebar.shapes.Color {
+    if level == 0 { return c.track }
+    let alphas: [f32; 4] = [0.35f32, 0.55, 0.78, 1.0]
+    let index = std.num.min(level.to_u64(), 4) - 1
+    c.accent.alpha(alphas[index])
+}
+
+priv fn bar_island_spot_name(kind: i32) -> str {
+    if kind == BAR_AI { return "AI 额度" }
+    if kind == BAR_GITHUB { return "GitHub" }
+    if kind == BAR_WALLPAPER { return "壁纸" }
+    ""
+}
+
+// Upstream `week`: today count plus seven levels ending today. Missing readings are never invented.
+priv fn bar_github_today(st: State) -> (bool, u32, [u8; 7]) {
+    let week: [u8; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let count = 0u32
+    for (date, level, n) in st.heatmap {
+        if date == st.today { count = n }
+        for i in 0..7 {
+            if date == st.today.add(i.to_i64() - 6) { week[i] = level }
+        }
+    }
+    (!st.heatmap.is_empty(), count, week)
+}
+
+priv fn bar_github_count_text(has_data: bool, count: u32) -> str {
+    if has_data { "${count}" } else { "–" }
+}
+
+// Upstream zh-cn `tr("AI limits")` and `tr("today")`: `metrics` measures these exact strings.
+priv fn bar_ai_label() -> str { "AI 额度" }
+
+priv fn bar_github_today_label() -> str { "今天" }
+
+// Horizontal GitHub geometry from Smooth `Flow`: before 10, icon 16, gap 8, number, gap 5,
+// label, gap 9, 7x10 cells with 6x3 gaps, after 14. Narrow tiers drop label/week first so the
+// draw coordinates and the `arrange` width come from the same values.
+@derive(Copy)
+priv struct BarGithubGeom {
+    num_x: f32, num_w: f32, today_x: f32, today_w: f32, cells_x: f32, along: f32,
+    has_today: bool, has_week: bool
+}
+
+priv fn bar_github_geom(q: Metrics, tier: i32) -> BarGithubGeom {
+    let num_x = 34.0f32
+    let num_w = std.f32.max(q.gh_num, 1.0)
+    if tier == BAR_TIER_FULL {
+        let today_x = num_x + num_w + 5.0
+        let today_w = std.f32.max(q.gh_today, 1.0)
+        let cells_x = today_x + today_w + 9.0
+        return BarGithubGeom {
+            num_x, num_w, today_x, today_w, cells_x,
+            along: (cells_x + 88.0 + 14.0).ceil(), has_today: true, has_week: true
+        }
+    }
+    if tier == BAR_TIER_COMPACT {
+        let cells_x = num_x + num_w + 8.0
+        return BarGithubGeom {
+            num_x, num_w, today_x: 0.0, today_w: 0.0, cells_x,
+            along: (cells_x + 88.0 + 12.0).ceil(), has_today: false, has_week: true
+        }
+    }
+    BarGithubGeom {
+        num_x, num_w, today_x: 0.0, today_w: 0.0, cells_x: 0.0,
+        along: (num_x + num_w + 8.0).ceil(), has_today: false, has_week: false
+    }
+}
+
+// One representative main window per plan (up to `limit`), matching upstream outer-to-inner ring order.
+priv fn bar_ai_windows(st: State, limit: u64) -> Vec<tidebar.usage.Window> {
+    let out: Vec<tidebar.usage.Window> = []
+    for plan in st.quotas {
+        if out.len() >= limit { break }
+        if plan.main(.Fullest, st.wall) is .Some(w) { out.push(w) }
+    }
+    out
+}
+
+priv fn bar_island_along_size(st: State, q: Metrics, kind: i32, tier: i32, upright: bool) -> f32 {
+    if kind == BAR_AI {
+        if !bar_ai_windows(st, 3).is_empty() { return 40.0 }
+        // Empty upstream Flow: upright 8 + 24 + 9 = 41; horizontal 10 + icon 16 + 7 + label + after 14.
+        if upright { return 41.0 }
+        return if tier == BAR_TIER_MIN { 40.0 } else { (47.0 + q.ai_label).ceil() }
+    }
+    if kind == BAR_WALLPAPER {
+        if upright { return 40.0 }
+        return if tier == BAR_TIER_FULL { BAR_WALL_FULL } else { 40.0 }
+    }
+    if kind == BAR_GITHUB {
+        // Upstream down Flow: before 8 + gap 3 + icon 16 + gap 2 + count line 16 + gap 4 + bars 10 + gap 4 + after 9 = 72.
+        if upright { return 72.0 }
+        return bar_github_geom(q, tier).along
+    }
+    40.0
+}
+
+priv fn bar_island_tier_for_width(q: Metrics, kind: i32, width: f32) -> i32 {
+    if kind == BAR_AI {
+        return if width >= (47.0 + q.ai_label).ceil() - 0.5 { BAR_TIER_FULL } else { BAR_TIER_MIN }
+    }
+    if kind == BAR_GITHUB {
+        if width >= bar_github_geom(q, BAR_TIER_FULL).along - 0.5 { return BAR_TIER_FULL }
+        if width >= bar_github_geom(q, BAR_TIER_COMPACT).along - 0.5 { return BAR_TIER_COMPACT }
+        return BAR_TIER_MIN
+    }
+    if kind == BAR_WALLPAPER {
+        return if width >= BAR_WALL_FULL - 0.5 { BAR_TIER_FULL } else { BAR_TIER_MIN }
+    }
+    BAR_TIER_FULL
+}
+
+// Enabled optional island `Item` widths in `prefs.full_order()` for `arrange`'s single layout pass.
+// `room` is the budget left after legacy non-app items. Narrow horizontal bars step tiers down
+// before `fit_apps`; upright items keep their full vertical Flow lengths.
+priv fn bar_island_items(st: State, q: Metrics, room: f32) -> Vec<tidebar.layout.Item> {
+    let kinds: Vec<i32> = []
+    for kind in st.prefs.full_order() {
+        if bar_island_kind(kind) && bar_island_enabled(st.prefs, kind) { kinds.push(kind) }
+    }
+    if kinds.is_empty() { return [] }
+    if st.prefs.side != 0 {
+        let items: Vec<tidebar.layout.Item> = []
+        for i in 0..kinds.len() {
+            let kind = kinds[i]
+            let w = bar_island_along_size(st, q, kind, BAR_TIER_FULL, true)
+            items.push(tidebar.layout.Item { kind: kind, w: w })
+        }
+        return items
+    }
+    let reserve = if st.dock.is_empty() { 0.0 } else { 94.0 }
+    let tiers = [BAR_TIER_FULL, BAR_TIER_COMPACT, BAR_TIER_MIN]
+    for t in 0..tiers.len() {
+        let tier = tiers[t]
+        let used_w = 0.0f32
+        for i in 0..kinds.len() { used_w += bar_island_along_size(st, q, kinds[i], tier, false) + 8.0 }
+        if tier == BAR_TIER_MIN || used_w <= room - reserve {
+            let items: Vec<tidebar.layout.Item> = []
+            for i in 0..kinds.len() {
+                let kind = kinds[i]
+                items.push(tidebar.layout.Item { kind: kind, w: bar_island_along_size(st, q, kind, tier, false) })
+            }
+            return items
+        }
+    }
+    []
+}
+
+@derive(Copy)
+priv struct BarIslandRing {
+    x: f32, y: f32, radius: f32, width: f32, v: f32,
+    col: tidebar.shapes.Color, track: tidebar.shapes.Color
+}
+
+@derive(Copy)
+priv struct BarIslandBox { r: tidebar.shapes.Rect, radius: f32, col: tidebar.shapes.Color }
+
+priv struct BarIslandText {
+    text: str, r: tidebar.shapes.Rect, size: f32, weight: u32, align: u64, col: tidebar.shapes.Color
+}
+
+priv struct BarIslandGlyph { glyph: str, x: f32, y: f32, size: f32, col: tidebar.shapes.Color }
+
+priv struct BarIslandFrame {
+    kind: i32, w: f32, h: f32, act: Act,
+    rings: Vec<BarIslandRing> = [],
+    boxes: Vec<BarIslandBox> = [],
+    texts: Vec<BarIslandText> = [],
+    glyphs: Vec<BarIslandGlyph> = []
+}
+
+priv fn bar_island_ai_frame(mut frame: BarIslandFrame, st: State, palette: tidebar.shapes.Palette, tier: i32) {
+    let windows = bar_ai_windows(st, 3)
+    if windows.is_empty() {
+        if frame.h > frame.w {
+            frame.glyphs.push(BarIslandGlyph { glyph: BAR_BOLT_ICON, x: frame.w / 2.0, y: 20.0, size: 15.0, col: palette.dim })
+        } else if tier == BAR_TIER_MIN {
+            frame.glyphs.push(BarIslandGlyph { glyph: BAR_BOLT_ICON, x: frame.w / 2.0, y: 20.0, size: 14.0, col: palette.dim })
+        } else {
+            frame.glyphs.push(BarIslandGlyph { glyph: BAR_BOLT_ICON, x: 18.0, y: 20.0, size: 14.0, col: palette.dim })
+            frame.texts.push(BarIslandText {
+                text: bar_ai_label(), r: tidebar.shapes.rect(33.0, 0.0, frame.w - 47.0, 40.0),
+                size: 12.5, weight: 400, align: LEFT, col: palette.dim
+            })
+        }
+        return
+    }
+    // Smooth limit_rings: default Count::Left shows remaining (1-used); colour and track react to used.
+    for i in 0..windows.len() {
+        let used = std.f32.clamp(windows[i].used, 0.0, 1.0)
+        let hot = used > 0.8
+        let col = if hot { load_color(palette, used) } else { palette.dim }
+        let track = if hot { col.alpha(0.3) } else { palette.track }
+        frame.rings.push(BarIslandRing {
+            x: frame.w / 2.0, y: frame.h / 2.0,
+            radius: 10.6 - 3.7 * i.to_f32(), width: 2.3,
+            v: std.f32.clamp(1.0 - used, 0.0, 1.0), col: col, track: track
+        })
+    }
+}
+
+priv fn bar_island_github_frame(mut frame: BarIslandFrame, q: Metrics, st: State, palette: tidebar.shapes.Palette, tier: i32, upright: bool) {
+    let (has_data, count, week) = bar_github_today(st)
+    let label = bar_github_count_text(has_data, count)
+    let text_col = if has_data { palette.text } else { palette.dim }
+    if upright {
+        frame.glyphs.push(BarIslandGlyph { glyph: BAR_CODE_ICON, x: frame.w / 2.0, y: 19.0, size: 14.0, col: palette.dim })
+        let fit = std.f32.min(1.0, (frame.w - 7.0) / std.f32.max(q.gh_num - 1.0, 1.0))
+        let size = std.f32.max(8.0, std.f32.floor(13.0 * fit * 4.0) / 4.0)
+        frame.texts.push(BarIslandText {
+            text: label, r: tidebar.shapes.rect(0.0, 29.0, frame.w, 16.0),
+            size: size, weight: 600, align: CENTER, col: text_col
+        })
+        for i in 0..7 {
+            let bx = frame.w / 2.0 - 16.5 + i.to_f32() * 5.0
+            frame.boxes.push(BarIslandBox { r: tidebar.shapes.rect(bx, 49.0, 3.0, 10.0), radius: 1.5, col: bar_island_level_color(palette, week[i]) })
+        }
+        return
+    }
+    let geom = bar_github_geom(q, tier)
+    frame.glyphs.push(BarIslandGlyph { glyph: BAR_CODE_ICON, x: 18.0, y: 20.0, size: 14.0, col: palette.dim })
+    frame.texts.push(BarIslandText {
+        text: label, r: tidebar.shapes.rect(geom.num_x, 0.0, geom.num_w, 40.0),
+        size: 13.0, weight: 600, align: LEFT, col: text_col
+    })
+    if geom.has_today {
+        frame.texts.push(BarIslandText {
+            text: bar_github_today_label(), r: tidebar.shapes.rect(geom.today_x, 0.0, geom.today_w, 40.0),
+            size: 12.5, weight: 400, align: LEFT, col: palette.dim
+        })
+    }
+    if geom.has_week {
+        for i in 0..7 {
+            frame.boxes.push(BarIslandBox {
+                r: tidebar.shapes.rect(geom.cells_x + i.to_f32() * 13.0, 15.0, 10.0, 10.0),
+                radius: 3.0, col: bar_island_level_color(palette, week[i])
+            })
+        }
+    }
+}
+
+priv fn bar_island_wall_frame(mut frame: BarIslandFrame, palette: tidebar.shapes.Palette, upright: bool) {
+    // Upstream `Wallpaper` branch and reference layer: 5px inset, 74x30 (or 30x30 upright/compact) track, radius 15.
+    let tw = if upright { frame.w - 10.0 } else if frame.w >= BAR_WALL_FULL - 0.5 { 74.0 } else { frame.w - 10.0 }
+    frame.boxes.push(BarIslandBox { r: tidebar.shapes.rect(5.0, 5.0, tw, 30.0), radius: 15.0, col: palette.track })
+}
+
+priv fn bar_island_frame(st: State, q: Metrics, palette: tidebar.shapes.Palette, kind: i32, tier: i32, upright: bool) -> BarIslandFrame {
+    let along = bar_island_along_size(st, q, kind, tier, upright)
+    let w = if upright { 40.0 } else { along }
+    let h = if upright { along } else { 40.0 }
+    let frame = BarIslandFrame { kind: kind, w: w, h: h, act: bar_island_spot_act(kind) }
+    if kind == BAR_AI { bar_island_ai_frame(mut frame, st, palette, tier) }
+    else if kind == BAR_GITHUB { bar_island_github_frame(mut frame, q, st, palette, tier, upright) }
+    else if kind == BAR_WALLPAPER { bar_island_wall_frame(mut frame, palette, upright) }
+    frame
+}
+
+// Drawn from `bar()` for all live and layer-export paths. `q` is the same measured `Metrics`
+// passed to `arrange`, so text slots and island widths always match.
+priv fn bar_island_draw(mut ui: Ui, kind: i32, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    if !bar_island_kind(kind) { return }
+    let upright = st.prefs.side != 0
+    let tier = if upright { BAR_TIER_FULL } else { bar_island_tier_for_width(q, kind, ui.p.w) }
+    let frame = bar_island_frame(st, q, ui.p.c, kind, tier, upright)
+    let p = ui.p
+    ui.button(0.0, 0.0, p.w, p.h, 20.0, frame.act)
+    for i in 0..frame.boxes.len() {
+        let b = frame.boxes[i]
+        p.fill(b.r.x, b.r.y, b.r.w, b.r.h, b.radius, b.col)
+    }
+    for i in 0..frame.rings.len() {
+        let r = frame.rings[i]
+        p.ring(r.x, r.y, r.radius, r.width, r.v, r.col, r.track)
+    }
+    for i in 0..frame.glyphs.len() {
+        let g = frame.glyphs[i]
+        p.glyph(g.glyph, g.x, g.y, g.size, g.col)
+    }
+    for i in 0..frame.texts.len() {
+        let t = frame.texts[i]
+        p.text(t.text, t.r.x, t.r.y, t.r.w, t.r.h, t.size, t.weight, t.align, t.col)
+    }
+}
+
+priv struct BarIslandChip {
+    kind: i32, act: Act, on: bool, label: str, r: tidebar.shapes.Rect
+}
+
+// Three independent toggle buttons inside one settings card (mirrors pick_three geometry).
+// Short labels keep every chip legible on narrow preference panels without touching existing rows.
+priv fn bar_island_setting_chips(p_w: f32, y: f32, left: f32, cfg: tidebar.prefs.Prefs) -> Vec<BarIslandChip> {
+    let chip_w = std.f32.clamp((p_w - left - 170.0) / 3.0, 40.0, 104.0)
+    let gap = 8.0
+    let span = 3.0 * chip_w + 2.0 * gap
+    let start_x = (p_w - 40.0) - span
+    let kinds = [BAR_AI, BAR_GITHUB, BAR_WALLPAPER]
+    let labels = ["AI", "GitHub", "壁纸"]
+    let out: Vec<BarIslandChip> = []
+    for i in 0..3 {
+        let kind = kinds[i]
+        out.push(BarIslandChip {
+            kind: kind,
+            act: .BarIslandToggle(kind),
+            on: bar_island_enabled(cfg, kind),
+            label: labels[i].clone(),
+            r: tidebar.shapes.rect(start_x + i.to_f32() * (chip_w + gap), y + 13.0, chip_w, 36.0)
+        })
+    }
+    out
+}
+
+// Explicit offscreen fixture only. Never called by new_state or render_state by default.
+// `spec`: comma/`+`-separated `ai`, `github`, `wallpaper` or `all` / `bar-islands`.
+priv fn bar_island_fixture(mut st: State, spec: str) -> bool {
+    let normalized = spec.trim().lower().replace("+", ",")
+    let want_ai = false
+    let want_gh = false
+    let want_wp = false
+    let parts = normalized.split(",")
+    for raw in parts {
+        let token = raw.trim()
+        if token == "all" || token == "bar-islands" { want_ai = true; want_gh = true; want_wp = true }
+        else if token == "ai" { want_ai = true }
+        else if token == "github" || token == "gh" { want_gh = true }
+        else if token == "wallpaper" { want_wp = true }
+    }
+    if !want_ai && !want_gh && !want_wp { return false }
+    if want_ai {
+        st.prefs.bar_ai = true
+        if st.quotas.is_empty() {
+            st.quotas = [
+                tidebar.usage.Plan { name: "Fixture Outer", windows: [
+                    tidebar.usage.Window { label: "Session", used: 0.28, reset: st.wall + 9600, length: 18000 }
+                ] },
+                tidebar.usage.Plan { name: "Fixture Inner", windows: [
+                    tidebar.usage.Window { label: "Week", used: 0.84, reset: st.wall + 176000, length: 604800 }
+                ] }
+            ]
+        }
+    }
+    if want_gh {
+        st.prefs.bar_github = true
+        if st.heatmap.is_empty() {
+            let levels: [u8; 7] = [0, 2, 3, 0, 1, 4, 2]
+            let counts: [u32; 7] = [0, 3, 8, 0, 2, 12, 4]
+            let rows: Vec<(tidebar.date.Date, u8, u32)> = []
+            for i in 0..7 {
+                rows.push((st.today.add(i.to_i64() - 6), levels[i], counts[i]))
+            }
+            st.heatmap = rows
+        }
+    }
+    if want_wp { st.prefs.bar_wallpaper = true }
+    true
+}
+
+// Recognizes `--render ... bar-islands` or `bar-islands=ai,github,wallpaper`.
+priv fn apply_bar_island_args(mut st: State, args: [str]) -> bool {
+    let changed = false
+    for arg in args {
+        if arg == "bar-islands" {
+            if bar_island_fixture(mut st, "all") { changed = true }
+        } else if arg.starts_with("bar-islands=") {
+            if bar_island_fixture(mut st, arg[12..]) { changed = true }
+        }
+    }
+    changed
+}

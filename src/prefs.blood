@@ -53,11 +53,18 @@ pub struct Prefs {
     pub shortcuts: bool = false
     pub takeover: bool = false
     pub show_desktop: bool = false
+    pub bar_ai: bool = false
+    pub bar_github: bool = false
+    pub bar_wallpaper: bool = false
     pub paste: bool = true
     pub side: i32 = 0
     pub hide: i32 = 0
     pub meters: u32 = 7
     pub order: [i32; 6] = [1, 2, 3, 4, 5, 6]
+    // Interleaving of optional bar islands (9, 10, 11) among `order`'s six legacy items.
+    // `island_slots[j]` counts legacy items preceding `island_order[j]` (non-decreasing).
+    pub island_order: [i32; 3] = [9, 10, 11]
+    pub island_slots: [i32; 3] = [6, 6, 6]
     pub timer: Option<tidebar.timer.KeptTimer> = .None
 }
 
@@ -67,6 +74,83 @@ priv fn valid_speed(speed: i32) -> bool {
 
 priv fn valid_opacity(opacity: f32) -> bool {
     opacity >= 0.0 && opacity <= 1.0
+}
+
+priv fn valid_order_kind(n: i64) -> bool {
+    (n >= 1 && n <= 6) || n == 9 || n == 10 || n == 11
+}
+
+priv fn valid_legacy_order(order: [i32; 6]) -> bool {
+    for i in 0..6 {
+        if order[i] < 1 || order[i] > 6 { return false }
+        for j in 0..i { if order[j] == order[i] { return false } }
+    }
+    true
+}
+
+priv fn valid_island_order(islands: [i32; 3]) -> bool {
+    for i in 0..3 {
+        if islands[i] < 9 || islands[i] > 11 { return false }
+        for j in 0..i { if islands[j] == islands[i] { return false } }
+    }
+    true
+}
+
+priv fn valid_island_slots(slots: [i32; 3]) -> bool {
+    for i in 0..3 {
+        if slots[i] < 0 || slots[i] > 6 { return false }
+        if i > 0 && slots[i] < slots[i - 1] { return false }
+    }
+    true
+}
+
+priv fn valid_order(p: Prefs) -> bool {
+    valid_legacy_order(p.order) && valid_island_order(p.island_order) && valid_island_slots(p.island_slots)
+}
+
+// Full 9-item sequence (legacy DISK..APPS plus BAR_AI, BAR_GITHUB, BAR_WALLPAPER) used by bar layout and drag reorder.
+pub fn Prefs.full_order(p: Prefs) -> [i32; 9] {
+    let out: [i32; 9] = [1, 2, 3, 4, 5, 6, 9, 10, 11]
+    let n = 0u64
+    for k in 0..7 {
+        for j in 0..3 {
+            let slot = std.num.min(std.num.max(p.island_slots[j], 0), 6).to_u64()
+            if slot == k { out[n] = p.island_order[j]; n += 1 }
+        }
+        if k < 6u64 { out[n] = p.order[k]; n += 1 }
+    }
+    out
+}
+
+// Splits a permutation of 1..6 and 9..11 back into legacy order plus island interleaving.
+// Invalid permutations leave `p` unchanged.
+pub fn Prefs.set_full_order(p: Prefs, seq: [i32; 9]) -> Prefs {
+    let order: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    let islands: [i32; 3] = [0, 0, 0]
+    let slots: [i32; 3] = [0, 0, 0]
+    let ln = 0u64
+    let ii = 0u64
+    for v in seq {
+        if v >= 1 && v <= 6 {
+            if ln >= 6u64 { return p }
+            order[ln] = v
+            ln += 1
+        } else if v >= 9 && v <= 11 {
+            if ii >= 3u64 { return p }
+            islands[ii] = v
+            slots[ii] = ln.to_i32()
+            ii += 1
+        } else {
+            return p
+        }
+    }
+    if ln != 6u64 || ii != 3u64 { return p }
+    if !valid_legacy_order(order) || !valid_island_order(islands) { return p }
+    let out = p
+    out.order = order
+    out.island_order = islands
+    out.island_slots = slots
+    out
 }
 
 priv fn push_bool(mut out: std.bytes.Bytes, key: str, value: bool) {
@@ -146,6 +230,12 @@ priv fn encode_prefs(p: Prefs) -> Vec<u8> {
     out.push_str(",\n  ")
     push_bool(mut out, "show_desktop", p.show_desktop)
     out.push_str(",\n  ")
+    push_bool(mut out, "bar_ai", p.bar_ai)
+    out.push_str(",\n  ")
+    push_bool(mut out, "bar_github", p.bar_github)
+    out.push_str(",\n  ")
+    push_bool(mut out, "bar_wallpaper", p.bar_wallpaper)
+    out.push_str(",\n  ")
     push_bool(mut out, "paste", p.paste)
     out.push_str(",\n  \"side\": ")
     out.push_i64(p.side.to_i64())
@@ -154,9 +244,10 @@ priv fn encode_prefs(p: Prefs) -> Vec<u8> {
     out.push_str(",\n  \"meters\": ")
     out.push_u64(p.meters.to_u64())
     out.push_str(",\n  \"order\": [")
-    for i in 0..6 {
+    let full = p.full_order()
+    for i in 0..9 {
         if i > 0 { out.push_str(", ") }
-        out.push_i64(p.order[i].to_i64())
+        out.push_i64(full[i].to_i64())
     }
     out.push_str("]")
     out.push_str(",\n  \"timer\": ")
@@ -176,6 +267,7 @@ pub fn Prefs.save(p: Prefs, path: str) -> bool needs { std.sys.Fs } {
         return false
     }
     if p.side < 0 || p.side > 2 || p.hide < 0 || p.hide > 2 { return false }
+    if !valid_order(p) { return false }
     let parent: Option<str> = (try std.path.parent_in(std.path.host_flavor(), path)).ok()
     try {
         if parent is .Some(dir) {
@@ -274,6 +366,9 @@ priv fn decode_root(text: str) -> Option<Prefs> {
     let .Some(shortcuts) = field_bool(root, "shortcuts", p.shortcuts) else { return .None }
     let .Some(takeover) = field_bool(root, "takeover", p.takeover) else { return .None }
     let .Some(show_desktop) = field_bool(root, "show_desktop", p.show_desktop) else { return .None }
+    let .Some(bar_ai) = field_bool(root, "bar_ai", p.bar_ai) else { return .None }
+    let .Some(bar_github) = field_bool(root, "bar_github", p.bar_github) else { return .None }
+    let .Some(bar_wallpaper) = field_bool(root, "bar_wallpaper", p.bar_wallpaper) else { return .None }
     let .Some(paste) = field_bool(root, "paste", p.paste) else { return .None }
     let .Some(side) = field_i64(root, "side", 0) else { return .None }
     if side < 0 || side > 2 { return .None }
@@ -292,17 +387,29 @@ priv fn decode_root(text: str) -> Option<Prefs> {
     let .Some(downloads) = field_bool(root, "downloads", p.downloads) else { return .None }
     let .Some(meters) = field_u64(root, "meters", p.meters.to_u64()) else { return .None }
     if meters > 7 { return .None }
-    let order = p.order
+    let seq_order: [i32; 9] = [1, 2, 3, 4, 5, 6, 9, 10, 11]
+    let order_len = 9u64
     if opt_field(root, "order") is .Some(array) {
-        if !array.is_array() || array.len() != 6 { return .None }
-        for i in 0..6 {
+        // Legacy files store six ids [1..=6]; keep their exact relative order and append new islands.
+        if !array.is_array() || (array.len() != 6 && array.len() != 9) { return .None }
+        order_len = array.len()
+        for i in 0..array.len() {
             let .Some(element) = (try array.at(i)).ok() else { return .None }
             let .Some(n) = element.as_i64() else { return .None }
-            if n < 1 || n > 6 { return .None }
-            for j in 0..i { if order[j] == n.to_i32() { return .None } }
-            order[i] = n.to_i32()
+            if !valid_order_kind(n) { return .None }
+            if array.len() == 6 && n > 6 { return .None }
+            for j in 0..i { if seq_order[j] == n.to_i32() { return .None } }
+            seq_order[i] = n.to_i32()
         }
     }
+    if order_len == 6u64 {
+        seq_order[6] = 9; seq_order[7] = 10; seq_order[8] = 11
+    }
+    let ordered_prefs = Prefs {}.set_full_order(seq_order)
+    if !valid_order(ordered_prefs) { return .None }
+    let order = ordered_prefs.order
+    let island_order = ordered_prefs.island_order
+    let island_slots = ordered_prefs.island_slots
     let timer: Option<tidebar.timer.KeptTimer> = if opt_field(root, "timer") is .Some(tv) {
         if tv.is_null() {
             .None
@@ -323,12 +430,13 @@ priv fn decode_root(text: str) -> Option<Prefs> {
         media: media,
         stash: stash,
         all_screens, floating, shortcuts, takeover, show_desktop, paste, side: side.to_i32(), hide: hide.to_i32(),
+        bar_ai, bar_github, bar_wallpaper,
         notifications,
         peek, habits, files, recent,
         system_theme,
         seconds, twelve, indicators, language,
         downloads,
-        top: top, magnify, meters: meters.to_u32(), order,
+        top: top, magnify, meters: meters.to_u32(), order, island_order, island_slots,
         timer: timer
     })
 }
