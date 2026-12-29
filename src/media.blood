@@ -7,6 +7,8 @@
 ///   playback age clamped 0..6h added only when playing), media properties `Title`/`Artist`, transport
 ///   `TrySkipPreviousAsync` / `TryTogglePlayPauseAsync` / `TrySkipNextAsync` boolean results, `Cmd::Seek` (`TryChangePlaybackPositionAsync`
 ///   TimeSpan = seconds * 1e7 100-ns ticks), and `cover()` / `read()` (`Thumbnail` -> `OpenReadAsync`).
+/// - smooth/crates/platform/src/media.rs: multi-player session enumeration (`GetSessions` -> `IVectorView` `Size`/`GetAt`),
+///   `SourceAppUserModelId` as `Player.name`, `PlaybackStatus == Playing` for `Player.playing`, and per-player track/transport/seek/cover.
 /// Cover art uses `IRandomAccessStreamReference.OpenReadAsync` -> `CreateStreamOverRandomAccessStream` (the `shcore` export behind
 /// `SHCreateStreamOverRandomAccessStream`) -> WIC decoder / 32bppBGRA format converter / scaler -> `CreateIconIndirect`.
 /// Vtable slots and GUIDs verified against `windows` crate 0.62.2 (`IGlobalSystemMediaTransportControlsSession` slot 24 seek,
@@ -15,7 +17,9 @@
 /// from an RoInitialize'd apartment thread (UI calls from MTA): every `IAsyncOperation` poll is bounded by short deadlines and calls
 /// `IAsyncInfo::Cancel` on timeout so a hung player cannot block the UI thread indefinitely.
 /// `cover` returns a NEW owned HICON (or 0) with no caching here: callers cache by song and release via `tidebar.launcher.release`.
-/// Only local GSMTC metadata/transport APIs are used; `current`/`cover` never touch playback, seek, or volume.
+/// Only local GSMTC metadata/transport APIs are used; read paths (`current`/`selected`/`players`/`cover`/`cover_player`) never touch playback, seek, or volume.
+/// Per-player functions take `id` from `players()` (empty `id` selects the default current session, matching `current`/`control`/`seek`/`cover`).
+/// Sessions run on the caller's RoInitialize'd MTA thread (same apartment contract as `connect`/`current`).
 /// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.media
 
@@ -284,6 +288,106 @@ priv fn transport_slot(action: i32) -> u64 {
     if action == -1i32 { 17u64 } else if action == 0i32 { 20u64 } else if action == 1i32 { 16u64 } else { 0u64 }
 }
 
+/// Maximum number of GSMTC sessions enumerated in one snapshot (bounds work and scratch loops).
+priv const MAX_SESSIONS: u64 = 64u64
+
+/// A selectable GSMTC player entry. `id` is an opaque selection key (`""` is reserved for the default current session);
+/// `name` is the session's `SourceAppUserModelId`; `playing` is whether its PlaybackStatus is Playing.
+/// Plain data only. Ported selection semantics from Smooth `media.rs` (`GetSessions`, `name(s)`).
+pub struct Player {
+    pub id: str,
+    pub name: str,
+    pub playing: bool,
+}
+
+/// Build unique opaque `Player.id` values from session app names. Pure and deterministic for a snapshot:
+/// a non-empty name that occurs once is its own id; duplicate or empty names get `"<index>:<name>"` so no id is ever `""`.
+priv fn player_ids(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (i: u64 = 0u64) {
+        if i >= names.len() { break }
+        let base = names[i]
+        let count: u64 = 0u64
+        loop (j: u64 = 0u64) {
+            if j >= names.len() { break }
+            if names[j] == base { count += 1u64 }
+            continue(j + 1u64)
+        }
+        if !base.is_empty() && count == 1u64 {
+            out.push(base.clone())
+        } else {
+            out.push("${i}:${base}")
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// Owned references to up to `MAX_SESSIONS` sessions from `IGlobalSystemMediaTransportControlsSessionManager::GetSessions`
+/// (slot 7 -> `IVectorView` with `Size` slot 7, `GetAt` slot 6). Caller releases every pointer in the returned `Vec<u64>`.
+priv fn session_list(manager: u64, scratch: u64) -> Vec<u64> needs { Media, std.Unsafe } {
+    let out: Vec<u64> = []
+    if manager == 0u64 { return out }
+    let view = get_obj(manager, 7u64, scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+
+    store32(scratch + 16u64, 0u32)
+    let hr_sz = Media.call1(slot(view, 7u64), view, scratch + 16u64)
+    if hr_sz < 0i32 { return out }
+    let raw_n = load32(scratch + 16u64).to_u64()
+    let n = if raw_n > MAX_SESSIONS { MAX_SESSIONS } else { raw_n }
+
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        store64(scratch + 8u64, 0u64)
+        let hr_at = Media.call2(slot(view, 6u64), view, i, scratch + 8u64)
+        let s = load64(scratch + 8u64)
+        if hr_at >= 0i32 && s != 0u64 {
+            out.push(s)
+        } else {
+            release_com(s)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// `Session::SourceAppUserModelId` (slot 6, owned HSTRING) decoded to UTF-8; `""` on failure. Smooth `name(s)`.
+priv fn source_app_id(session: u64, scratch: u64) -> str needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(session, 6u64), session, scratch)
+    if hr < 0i32 { return "" }
+    take_hstring(load64(scratch))
+}
+
+/// Resolve `id` to one owned session reference (caller releases). Empty `id` selects the default current session
+/// (`GetCurrentSession` slot 6, identical to `current`). Non-empty `id` matches the opaque ids returned by `players`;
+/// unknown or stale ids return 0 without controlling anything. `scratch` needs 128 writable bytes.
+priv fn session_for_id(manager: u64, id: str, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if manager == 0u64 { return 0u64 }
+    if id.is_empty() { return get_obj(manager, 6u64, scratch) }
+
+    let list = session_list(manager, scratch)
+    if list.is_empty() { return 0u64 }
+    let names: Vec<str> = []
+    for s in list {
+        names.push(source_app_id(s, scratch))
+    }
+    let ids = player_ids(names)
+    let chosen: u64 = 0u64
+    loop (k: u64 = 0u64) {
+        if k >= list.len() { break }
+        if chosen == 0u64 && ids[k] == id {
+            chosen = list[k]
+        } else {
+            release_com(list[k])
+        }
+        continue(k + 1u64)
+    }
+    chosen
+}
+
 /// Acquire an owned `GlobalSystemMediaTransportControlsSessionManager` reference (0 unavailable).
 /// Caller must have initialized the current thread as STA (`RoInitialize`) and must call `close(manager)` when done.
 pub fn connect() -> u64 needs { Media, std.Unsafe } {
@@ -329,20 +433,8 @@ pub fn connect() -> u64 needs { Media, std.Unsafe } {
     manager
 }
 
-/// Read the current GSMTC session's track (title, artist, playing flag, elapsed/duration seconds).
-/// Returns `.None` when `manager` is 0, Windows reports no current session, the media properties read times out,
-/// or the session has an empty title (Smooth `media.rs` `!t.title.is_empty()` filter).
-pub fn current(manager: u64) -> Option<Track> needs { Media, std.Unsafe } {
-    if manager == 0u64 { return .None }
-    let scratch = Media.alloc(128u64)
-    if scratch == 0u64 { return .None }
-    defer Media.free(scratch)
-
-    // IGlobalSystemMediaTransportControlsSessionManager::GetCurrentSession (slot 6).
-    let session = get_obj(manager, 6u64, scratch)
-    if session == 0u64 { return .None }
-    defer release_com(session)
-
+/// Read `session` track metadata/timeline into a `Track`; caller holds a reference to `session` and passes `scratch` >= 128 bytes.
+priv fn track_for_session(session: u64, scratch: u64) -> Option<Track> needs { Media, std.Unsafe } {
     let playing = playback_playing(session, scratch)
     let (elapsed, duration) = timeline_for_session(session, playing, scratch)
 
@@ -359,6 +451,50 @@ pub fn current(manager: u64) -> Option<Track> needs { Media, std.Unsafe } {
     let artist = read_prop_string(props, 9u64, scratch)
 
     .Some(Track { title, artist, playing, elapsed, duration })
+}
+
+/// Read the current (default) GSMTC session's track. Equivalent to `selected(manager, "")`.
+pub fn current(manager: u64) -> Option<Track> needs { Media, std.Unsafe } {
+    selected(manager, "")
+}
+
+/// List all GSMTC sessions as selectable `Player` plain data (Smooth `GetSessions` + `name(s)` + playback status).
+/// Returns an empty vector when `manager == 0` or sessions cannot be enumerated. Read-only: never controls playback.
+pub fn players(manager: u64) -> Vec<Player> needs { Media, std.Unsafe } {
+    let out: Vec<Player> = []
+    if manager == 0u64 { return out }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return out }
+    defer Media.free(scratch)
+
+    let list = session_list(manager, scratch)
+    let names: Vec<str> = []
+    let flags: Vec<bool> = []
+    for s in list {
+        names.push(source_app_id(s, scratch))
+        flags.push(playback_playing(s, scratch))
+    }
+    let ids = player_ids(names)
+    loop (k: u64 = 0u64) {
+        if k >= list.len() { break }
+        out.push(Player { id: ids[k].clone(), name: names[k].clone(), playing: flags[k] })
+        release_com(list[k])
+        continue(k + 1u64)
+    }
+    out
+}
+
+/// Read the track of the session identified by `id` (empty `id` = default current session). Returns `.None` for
+/// `manager == 0`, missing/unknown session, empty title, or timed-out metadata, and never controls playback.
+pub fn selected(manager: u64, id: str) -> Option<Track> needs { Media, std.Unsafe } {
+    if manager == 0u64 { return .None }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return .None }
+    defer Media.free(scratch)
+    let session = session_for_id(manager, id, scratch)
+    if session == 0u64 { return .None }
+    defer release_com(session)
+    track_for_session(session, scratch)
 }
 
 priv fn read_prop_string(props: u64, index: u64, scratch: u64) -> str needs { Media, std.Unsafe } {
@@ -402,17 +538,23 @@ priv fn timeline_value(timeline: u64, index: u64, out_slot: u64) -> u64 needs { 
     load64(out_slot)
 }
 
-/// Send a transport command to the current session: action -1 = previous, 0 = toggle play/pause, 1 = next.
-/// Returns true only when the player accepted the command (`Try*Async` boolean result is true) within the bounded
-/// deadline. Returns false for any other `action` without sending anything. Never touches global media state on read paths.
+/// Send a transport command to the default current session. Equivalent to `control_player(manager, "", action)`.
 pub fn control(manager: u64, action: i32) -> bool needs { Media, std.Unsafe } {
+    control_player(manager, "", action)
+}
+
+/// Send a transport command to the session identified by `id` (empty `id` = default current session):
+/// action -1 = previous, 0 = toggle play/pause, 1 = next (Smooth `Cmd::Prev`/`Toggle`/`Next`).
+/// Returns true only when the player accepted the command (`Try*Async` boolean result) within `CONTROL_TIMEOUT_MS`.
+/// Invalid `action`, `manager == 0`, or unknown `id` returns false without sending anything.
+pub fn control_player(manager: u64, id: str, action: i32) -> bool needs { Media, std.Unsafe } {
     let slot_index = transport_slot(action)
     if manager == 0u64 || slot_index == 0u64 { return false }
     let scratch = Media.alloc(128u64)
     if scratch == 0u64 { return false }
     defer Media.free(scratch)
 
-    let session = get_obj(manager, 6u64, scratch)
+    let session = session_for_id(manager, id, scratch)
     if session == 0u64 { return false }
     defer release_com(session)
 
@@ -421,18 +563,22 @@ pub fn control(manager: u64, action: i32) -> bool needs { Media, std.Unsafe } {
     await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
 }
 
-/// Seek the current GSMTC session to an absolute position `seconds` from the start
-/// (`TryChangePlaybackPositionAsync` slot 24, TimeSpan in 100-ns ticks = seconds * 1e7, Smooth `Cmd::Seek`).
-/// Returns true only when the player accepted the seek within `CONTROL_TIMEOUT_MS`. Rejects `manager == 0`,
-/// negative `seconds`, and i64 tick overflow without sending anything. Does not change volume or play state.
+/// Seek the default current GSMTC session. Equivalent to `seek_player(manager, "", seconds)`.
 pub fn seek(manager: u64, seconds: i64) -> bool needs { Media, std.Unsafe } {
+    seek_player(manager, "", seconds)
+}
+
+/// Seek the session identified by `id` (empty `id` = default current session) to absolute position `seconds`
+/// (`TryChangePlaybackPositionAsync` slot 24, TimeSpan in 100-ns ticks, Smooth `Cmd::Seek`). Rejects `manager == 0`,
+/// negative `seconds`, i64 tick overflow, and unknown `id` before sending anything. Does not change volume or play state.
+pub fn seek_player(manager: u64, id: str, seconds: i64) -> bool needs { Media, std.Unsafe } {
     let ticks = seek_ticks(seconds)
     if manager == 0u64 || ticks < 0i64 { return false }
     let scratch = Media.alloc(128u64)
     if scratch == 0u64 { return false }
     defer Media.free(scratch)
 
-    let session = get_obj(manager, 6u64, scratch)
+    let session = session_for_id(manager, id, scratch)
     if session == 0u64 { return false }
     defer release_com(session)
 
@@ -456,12 +602,19 @@ priv fn seek_ticks(seconds: i64) -> i64 {
 /// size 0, no session, missing thumbnail, timeout, or codec/GDI failure). Callers cache by song and release non-zero handles
 /// via `tidebar.launcher.release` (DestroyIcon). Never plays, pauses, seeks, or changes volume.
 pub fn cover(manager: u64, size: u32) -> u64 needs { Media, std.Unsafe } {
+    cover_player(manager, "", size)
+}
+
+/// New owned square HICON from the session identified by `id` (empty `id` = default current session).
+/// Same size clamp (1..=512 px) and lifetime rules as `cover` (`DestroyIcon` for non-zero handles); returns 0 for invalid
+/// size 0, `manager == 0`, unknown `id`, no thumbnail, timeout, or codec/GDI failure. Never plays, pauses, or seeks.
+pub fn cover_player(manager: u64, id: str, size: u32) -> u64 needs { Media, std.Unsafe } {
     if manager == 0u64 || size == 0u32 { return 0u64 }
     let scratch = Media.alloc(256u64)
     if scratch == 0u64 { return 0u64 }
     defer Media.free(scratch)
 
-    let session = get_obj(manager, 6u64, scratch)
+    let session = session_for_id(manager, id, scratch)
     if session == 0u64 { return 0u64 }
     defer release_com(session)
 
