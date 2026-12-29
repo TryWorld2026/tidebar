@@ -28,7 +28,7 @@
 
 ### 2. F-01 自定义 HTTPS URL / Smooth schema（`src/ai_custom.blood`）
 - 默认关闭，受 `privacy_cfg` 联网权限与 Pass 2D 的统一联网门禁/总闸双重约束；设置开关菜单 **cmd 513**（登记用途：F-01 AI 自定义 HTTPS 额度源开关，默认关）或 AI 面板内开关。
-- **HTTP 层安全修正**：W1 发现 `win/net_winhttp.cpp` 的旧 `tb_http_get` 接受 `http://` 且未显式禁 Cookie。**不要改变旧 `tb_http_get` 行为影响现有调用方**；新建一个小型自包含 TU `win/http_clean.cpp` 导出 `tb_httpc_get_https`（只用 `winhttp`（已在 libs）：强制 `https://` 443、禁 Cookie/凭据（`WinHttpSetOption` 或手动请求不加 `WINHTTP_OPTION_COOKIES` 自动 Cookie——查 WinHTTP 文档：默认 WinHTTP 不启用 Cookie jar，显式不加任何 Cookie 头即可，并禁用自动跨 host 重定向返回 3xx 错误）、超时 ≤3s、响应 ≤256KB），配新文件 `src/http_clean_bridge.blood`（命名空间照项目 bridge 惯例，不 import 进纯模型测试）接入 `provide`。先用 `ai_custom.valid_https_url(url)` 校验（拒绝 `http://`、user:pass@、localhost/内网 IP）再允许发起请求。
+- **HTTP 层安全修正**：W1 发现 `win/net_winhttp.cpp` 的旧 `tb_http_get` 接受 `http://` 且未显式禁 Cookie。**不要改变旧 `tb_http_get` 行为影响现有调用方**；新建一个小型自包含 TU `win/http_clean.cpp` 导出 `tb_httpc_get_https`（只用 `winhttp`（已在 libs）：强制 `https://` 443、禁 Cookie/凭据（`WinHttpSetOption` 或手动请求不加 `WINHTTP_OPTION_COOKIES` 自动 Cookie——查 WinHTTP 文档：默认 WinHTTP 不启用 Cookie jar，显式不加任何 Cookie 头即可，并禁用自动跨 host 重定向返回 3xx 错误）、超时 ≤3s、响应 ≤256KB），配新文件 `src/http_clean_bridge.blood`（命名空间照项目 bridge 惯例，不 import 进纯模型测试）接入 `provide`。先用 `ai_custom.valid_https_url(url)` 校验（拒绝 `http://`、内嵌 `user:pass@` 凭据、localhost/内网 IP）再允许发起请求。
 - **自动测试零外网**：测试用本地 JSON fixture 字符串直接喂 `ai_custom.parse_smooth_one` / 合并函数验证 Smooth schema（多窗口百分比、ISO8601 重置时间）与 `panel_ai` 展示合并；验证 `http://` / `127.0.0.1` / 总闸关闭时 `should_fetch` 返回 false 不发请求；对 `tb_httpc_get_https` 只测非法非 HTTPS 参数直接返回负错误码（不触网）或离线参数校验，不访问真实外网 URL。
 
 ### 3. X-10 GitHub 公开活动 feed（`src/github_feed.blood` + `win/github_feed.cpp`）
