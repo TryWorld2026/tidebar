@@ -1,0 +1,673 @@
+// Tidebar Start app catalog, icons, launch and ranking, in pure Blood over Win32/COM.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth):
+// Smooth is MIT OR Apache-2.0 (MIT notice in LICENSE-Smooth-MIT); this port is distributed under GPL-3.0-only.
+// Sources:
+// - crates/platform/src/apps.rs: `installed` (FOLDERID_AppsFolder via IShellItem + IEnumShellItems,
+//   SIGDN_NORMALDISPLAY / SIGDN_PARENTRELATIVEPARSING / SIGDN_FILESYSPATH, web/manual filtering),
+//   `item` (direct parsing path or `shell:AppsFolder\`), `sort_into_folders` walk (user/common Programs,
+//   skipping Startup, depth < 5), `icon`/`drawn`/`in_file` (IExtractIconW via BHID_SFUIObject,
+//   SHDefExtractIconW, multi-size Extract, IShellItemImageFactory fallback returning an owned HICON),
+//   `launch`/`util::run` (IApplicationActivationManager for AUMIDs, ShellExecuteW "open" otherwise).
+// - crates/core/src/search.rs: `fold`, `plain`, `score`/`rank` (exact, initials, bounded-gap subsequence,
+//   single-slip prefix), `word_score`, `slipped`/`slip`, `program_score`.
+// - crates/core/src/applist.rs: folded key matching.
+namespace tidebar.launcher
+
+@repr(C)
+@derive(Copy)
+priv struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct PropKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+priv const IID_ISHELL_ITEM: Guid = Guid { d1: 0x43826D1Eu32, d2: 0xE718u16, d3: 0x42EEu16, b0: 0xBCu8, b1: 0x55u8, b2: 0xA1u8, b3: 0xE2u8, b4: 0x61u8, b5: 0xC3u8, b6: 0x7Bu8, b7: 0xFEu8 }
+priv const IID_ISHELL_ITEM2: Guid = Guid { d1: 0x7E9FB0D3u32, d2: 0x919Fu16, d3: 0x4307u16, b0: 0xABu8, b1: 0x2Eu8, b2: 0x9Bu8, b3: 0x18u8, b4: 0x60u8, b5: 0x31u8, b6: 0x0Cu8, b7: 0x93u8 }
+priv const IID_ENUM_SHELL_ITEMS: Guid = Guid { d1: 0x70629033u32, d2: 0xE363u16, d3: 0x4A28u16, b0: 0xA5u8, b1: 0x67u8, b2: 0x0Du8, b3: 0xB7u8, b4: 0x80u8, b5: 0x06u8, b6: 0xE6u8, b7: 0xD7u8 }
+priv const IID_ISHELL_IMAGE_FACTORY: Guid = Guid { d1: 0xBCC18B79u32, d2: 0xBA16u16, d3: 0x442Fu16, b0: 0x80u8, b1: 0xC4u8, b2: 0x8Au8, b3: 0x59u8, b4: 0xC3u8, b5: 0x0Cu8, b6: 0x46u8, b7: 0x3Bu8 }
+priv const IID_IEXTRACT_ICON_W: Guid = Guid { d1: 0x000214FAu32, d2: 0u16, d3: 0u16, b0: 0xC0u8, b1: 0u8, b2: 0u8, b3: 0u8, b4: 0u8, b5: 0u8, b6: 0u8, b7: 0x46u8 }
+priv const IID_APP_ACTIVATE_MGR: Guid = Guid { d1: 0x2E941141u32, d2: 0x7F97u16, d3: 0x4756u16, b0: 0xBAu8, b1: 0x1Du8, b2: 0x9Du8, b3: 0xECu8, b4: 0xDEu8, b5: 0x89u8, b6: 0x4Au8, b7: 0x3Du8 }
+priv const CLSID_APP_ACTIVATE_MGR: Guid = Guid { d1: 0x45BA127Du32, d2: 0x10A8u16, d3: 0x46EAu16, b0: 0x8Au8, b1: 0xB7u8, b2: 0x56u8, b3: 0xEAu8, b4: 0x90u8, b5: 0x79u8, b6: 0x43u8, b7: 0xCu8 }
+
+priv const BHID_ENUM_ITEMS: Guid = Guid { d1: 0x94F60519u32, d2: 0x2850u16, d3: 0x4924u16, b0: 0xAAu8, b1: 0x5Au8, b2: 0xD1u8, b3: 0x5Eu8, b4: 0x84u8, b5: 0x86u8, b6: 0x80u8, b7: 0x39u8 }
+priv const BHID_SFUI_OBJECT: Guid = Guid { d1: 0x3981E225u32, d2: 0xF559u16, d3: 0x11D3u16, b0: 0x8Eu8, b1: 0x3Au8, b2: 0x00u8, b3: 0xC0u8, b4: 0x4Fu8, b5: 0x68u8, b6: 0x37u8, b7: 0xD5u8 }
+
+priv const PKEY_LINK_TARGET: PropKey = PropKey { fmtid: Guid { d1: 0xB9B4B3FCu32, d2: 0x2B51u16, d3: 0x4A42u16, b0: 0xB5u8, b1: 0xD8u8, b2: 0x32u8, b3: 0x41u8, b4: 0x46u8, b5: 0xAFu8, b6: 0xCFu8, b7: 0x25u8 }, pid: 2u32 }
+
+priv const FOLDERID_PROGRAMS: Guid = Guid { d1: 0xA77F5D77u32, d2: 0x2E2Bu16, d3: 0x44C3u16, b0: 0xA6u8, b1: 0xA2u8, b2: 0xABu8, b3: 0xA6u8, b4: 0x01u8, b5: 0x05u8, b6: 0x4Au8, b7: 0x51u8 }
+priv const FOLDERID_COMMON_PROGRAMS: Guid = Guid { d1: 0x0139D44Eu32, d2: 0x6AFEu16, d3: 0x49F2u16, b0: 0x86u8, b1: 0x90u8, b2: 0x3Du8, b3: 0xAFu8, b4: 0xCAu8, b5: 0xE6u8, b6: 0xFFu8, b7: 0xB8u8 }
+priv const FOLDERID_STARTUP: Guid = Guid { d1: 0xB97D20BBu32, d2: 0xF46Au16, d3: 0x4C97u16, b0: 0xBAu8, b1: 0x10u8, b2: 0x5Eu8, b3: 0x36u8, b4: 0x08u8, b5: 0x43u8, b6: 0x08u8, b7: 0x54u8 }
+priv const FOLDERID_COMMON_STARTUP: Guid = Guid { d1: 0x82A5EA35u32, d2: 0xD9CDu16, d3: 0x47C5u16, b0: 0x96u8, b1: 0x29u8, b2: 0xE1u8, b3: 0x5Du8, b4: 0x2Fu8, b5: 0x71u8, b6: 0x4Eu8, b7: 0x6Eu8 }
+priv const FOLDERID_APPS_FOLDER: Guid = Guid { d1: 0x1E87508Du32, d2: 0x89C2u16, d3: 0x42F0u16, b0: 0x8Au8, b1: 0x7Eu8, b2: 0x64u8, b3: 0x5Au8, b4: 0x0Fu8, b5: 0x50u8, b6: 0xCAu8, b7: 0x58u8 }
+
+priv const SIGDN_NORMALDISPLAY: u32 = 0u32
+priv const SIGDN_PARENTRELATIVEPARSING: u32 = 0x80018001u32
+priv const SIGDN_FILESYSPATH: u32 = 0x80058000u32
+priv const GIL_FORSHELL: u32 = 0x0002u32
+priv const GIL_NOTFILENAME: u32 = 0x0008u32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400u32
+priv const APPS_FOLDER_PREFIX: str = "shell:AppsFolder\\"
+
+pub shareable extern service Launcher {
+    fn make_item(@ptr path: [u16], pbc: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+    fn known_item(id: Guid, flags: u32, token: u64, iid: Guid, mut out: u64) -> i32 = "SHGetKnownFolderItem";
+    fn folder_path(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
+    fn task_free(p: u64) = "CoTaskMemFree";
+    fn co_create(rclsid: Guid, outer: u64, ctx: u32, riid: Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    fn ro_uninit() = "RoUninitialize";
+    fn shell_exec(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> i64 = "ShellExecuteW";
+    fn move_mem(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memmove";
+    fn wide_utf8(cp: u32, flags: u32, src: u64, src_len: i32, @ptr mut dst: [u8], dst_len: i32, def_char: u64, used_def: u64) -> i32 = "WideCharToMultiByte";
+    fn icon_free(h: u64) -> i32 = "DestroyIcon";
+    fn extract_file_icon(@ptr path: [u16], index: i32, flags: u32, mut large: u64, small: u64, size: u32) -> i32 = "SHDefExtractIconW";
+    fn file_info(@ptr path: [u16], attr: u32, @ptr mut buf: [u64], cb: u32, flags: u32) -> u64 = "SHGetFileInfoW";
+    fn obj_delete(h: u64) -> i32 = "DeleteObject";
+    fn bmp_make(w: i32, h: i32, planes: u32, bpp: u32, bits: u64) -> u64 = "CreateBitmap";
+    fn obj_info(h: u64, n: i32, @ptr mut buf: [u64]) -> i32 = "GetObjectW";
+    fn icon_create(@ptr info: [u64]) -> u64 = "CreateIconIndirect";
+    fn find_first(@ptr path: [u16], @ptr mut data: [u16]) -> u64 = "FindFirstFileW";
+    fn find_next(h: u64, @ptr mut data: [u16]) -> i32 = "FindNextFileW";
+    fn find_close(h: u64) -> i32 = "FindClose";
+    @indirect fn vt_qi(fp: u64, this: u64, riid: Guid, mut out: u64) -> i32;
+    @indirect fn vt_u32_1(fp: u64, this: u64) -> u32;
+    @indirect fn vt_hr_bind(fp: u64, this: u64, pbc: u64, bhid: Guid, riid: Guid, mut out: u64) -> i32;
+    @indirect fn vt_hr_disp(fp: u64, this: u64, sigdn: u32, mut out: u64) -> i32;
+    @indirect fn vt_hr_next(fp: u64, this: u64, celt: u32, mut item: u64, mut fetched: u32) -> i32;
+    @indirect fn vt_hr_str(fp: u64, this: u64, key: PropKey, mut out: u64) -> i32;
+    @indirect fn vt_hr_iconloc(fp: u64, this: u64, flags: u32, @ptr mut buf: [u16], cch: u32, mut idx: i32, mut out_flags: u32) -> i32;
+    @indirect fn vt_hr_extract(fp: u64, this: u64, @ptr file: [u16], idx: u32, mut large: u64, small: u64, size: u32) -> i32;
+    @indirect fn vt_hr_image(fp: u64, this: u64, size: u64, flags: u32, mut hbm: u64) -> i32;
+    @indirect fn vt_hr_activate(fp: u64, this: u64, @ptr appid: [u16], args: u64, opts: u32, mut pid: u32) -> i32;
+}
+
+/// One installed Start application or shortcut. `name` is the display name; `path` is the shortcut/file
+/// path or `shell:AppsFolder\<AUMID>` namespace path used for icons and launching.
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+}
+
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 { out.push(c.to_u16()) }
+        else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 65u32 && u <= 90u32 { out.push_scalar(u + 32u32) } else { out.push_scalar(u) }
+    }
+    out
+}
+
+priv fn ends_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    std.text.eq_fold(s[s.len() - suffix.len()..s.len()], suffix)
+}
+
+priv fn vfunc(obj: u64, slot: u64) -> u64 needs { Launcher } {
+    let a: [u64; 1] = [0u64]
+    Launcher.move_mem(mut a[..], obj, 8u64)
+    let vt = a[0]
+    let b: [u64; 1] = [0u64]
+    Launcher.move_mem(mut b[..], vt + slot * 8u64, 8u64)
+    b[0]
+}
+
+priv fn release_com(obj: u64) needs { Launcher } {
+    if obj != 0u64 {
+        let _ = Launcher.vt_u32_1(vfunc(obj, 2u64), obj)
+    }
+}
+
+priv fn wide_ptr_to_str(p: u64) -> str needs { Launcher } {
+    if p == 0u64 { return "" }
+    defer Launcher.task_free(p)
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let n = Launcher.wide_utf8(65001u32, 0u32, p, -1i32, mut buf[..], 4096i32, 0u64, 0u64)
+    if n <= 0i32 { return "" }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+priv fn item_disp_name(item: u64, sigdn: u32) -> str needs { Launcher } {
+    let p: u64 = 0u64
+    let hr = Launcher.vt_hr_disp(vfunc(item, 5u64), item, sigdn, mut p)
+    if hr < 0i32 || p == 0u64 { return "" }
+    wide_ptr_to_str(p)
+}
+
+priv fn item_prop_str(item: u64, key: PropKey) -> str needs { Launcher } {
+    let i2: u64 = 0u64
+    let hr = Launcher.vt_qi(vfunc(item, 0u64), item, IID_ISHELL_ITEM2, mut i2)
+    if hr < 0i32 || i2 == 0u64 { return "" }
+    defer release_com(i2)
+    let p: u64 = 0u64
+    let hr2 = Launcher.vt_hr_str(vfunc(i2, 17u64), i2, key, mut p)
+    if hr2 < 0i32 || p == 0u64 { return "" }
+    wide_ptr_to_str(p)
+}
+
+priv fn extract_item_icon(item: u64, want: u32) -> u64 needs { Launcher } {
+    let px = if want == 0u32 { 32u32 } else { want }
+    let ex: u64 = 0u64
+    let hr = Launcher.vt_hr_bind(vfunc(item, 3u64), item, 0u64, BHID_SFUI_OBJECT, IID_IEXTRACT_ICON_W, mut ex)
+    if hr >= 0i32 && ex != 0u64 {
+        defer release_com(ex)
+        let buf: Vec<u16> = Vec.filled<u16>(1024u64, 0u16)
+        let idx: i32 = 0i32
+        let flags: u32 = 0u32
+        if Launcher.vt_hr_iconloc(vfunc(ex, 3u64), ex, GIL_FORSHELL, mut buf[..], 1024u32, mut idx, mut flags) >= 0i32 {
+            if flags & GIL_NOTFILENAME == 0u32 {
+                let h: u64 = 0u64
+                let hr3 = Launcher.extract_file_icon(buf[..], idx, 0u32, mut h, 0u64, px)
+                if hr3 >= 0i32 && h != 0u64 { return h }
+                if h != 0u64 { Launcher.icon_free(h) }
+            }
+            let sizes: [u32; 5] = [px, 128u32, 64u32, 48u32, 32u32]
+            for s in sizes {
+                let h: u64 = 0u64
+                let hr3 = Launcher.vt_hr_extract(vfunc(ex, 4u64), ex, buf[..], idx.to_u32(), mut h, 0u64, s)
+                if hr3 >= 0i32 && h != 0u64 { return h }
+                if h != 0u64 { Launcher.icon_free(h) }
+            }
+        }
+    }
+    image_factory_icon(item, px)
+}
+
+priv fn image_factory_icon(item: u64, px: u32) -> u64 needs { Launcher } {
+    let fac: u64 = 0u64
+    let hr = Launcher.vt_qi(vfunc(item, 0u64), item, IID_ISHELL_IMAGE_FACTORY, mut fac)
+    if hr < 0i32 || fac == 0u64 { return 0u64 }
+    defer release_com(fac)
+    let hbm: u64 = 0u64
+    let sz: u64 = px.to_u64() | (px.to_u64() << 32u32)
+    let first_ok = Launcher.vt_hr_image(vfunc(fac, 3u64), fac, sz, 4u32, mut hbm) >= 0i32 && hbm != 0u64
+    let ok = if first_ok { true } else { Launcher.vt_hr_image(vfunc(fac, 3u64), fac, sz, 0u32, mut hbm) >= 0i32 && hbm != 0u64 }
+    if !ok {
+        if hbm != 0u64 { let _ = Launcher.obj_delete(hbm) }
+        return 0u64
+    }
+    defer { let _ = Launcher.obj_delete(hbm) }
+    let b: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let got = Launcher.obj_info(hbm, 32i32, mut b[..])
+    let w: i32 = if got >= 16i32 { ((b[0] >> 32u32) & 0xFFFFFFFFu64).to_i32() } else { px.to_i32() }
+    let ht: i32 = if got >= 16i32 { (b[1] & 0xFFFFFFFFu64).to_i32() } else { px.to_i32() }
+    if w <= 0i32 || ht <= 0i32 { return 0u64 }
+    let mask = Launcher.bmp_make(w, ht, 1u32, 1u32, 0u64)
+    if mask == 0u64 { return 0u64 }
+    defer { let _ = Launcher.obj_delete(mask) }
+    let info: [u64; 4] = [1u64, 0u64, mask, hbm]
+    Launcher.icon_create(info[..])
+}
+
+priv fn open_item(path: str) -> u64 needs { Launcher } {
+    if path.is_empty() { return 0u64 }
+    let direct = path.contains(":\\") || path.starts_with("\\\\") || path.starts_with("::") || path.starts_with("shell:")
+    let full = if direct { path } else { "$APPS_FOLDER_PREFIX$path" }
+    let w = to_wide(full)
+    let item: u64 = 0u64
+    let hr = Launcher.make_item(w, 0u64, IID_ISHELL_ITEM, mut item)
+    if hr < 0i32 || item == 0u64 { return 0u64 }
+    item
+}
+
+priv fn known_dir(id: Guid) -> str needs { Launcher } {
+    let p: u64 = 0u64
+    if Launcher.folder_path(id, 0u32, 0u64, mut p) < 0i32 || p == 0u64 { return "" }
+    wide_ptr_to_str(p)
+}
+
+priv fn junk_target(target: str, id: str) -> bool {
+    if target.is_empty() { return id.starts_with("http") }
+    let t = ascii_lower(target)
+    t.starts_with("http") || id.starts_with("http") || t.ends_with(".url") || t.ends_with(".chm") || t.ends_with(".txt") || t.ends_with(".pdf") || t.ends_with(".html") || t.ends_with(".htm") || t.ends_with(".rtf")
+}
+
+priv fn last_byte(s: str, b: u8) -> u64 {
+    loop (i: u64 = s.len()) {
+        if i == 0u64 { break s.len() }
+        if s.byte(i - 1u64) == b { break i - 1u64 }
+        continue(i - 1u64)
+    }
+}
+
+priv fn file_stem(name: str) -> str {
+    let dot = last_byte(name, 46u8)
+    if dot > 0u64 && dot < name.len() { name[0..dot].clone() } else { name.clone() }
+}
+
+priv fn find_data_name(data: [u16]) -> str {
+    let out = ""
+    let i: u64 = 24u64
+    while i < 284u64 && data[i] != 0u16 {
+        let c = data[i].to_u32()
+        i = i + 1u64
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < 284u64 {
+            let low = data[i].to_u32()
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                i = i + 1u64
+                out.push_scalar(0x10000u32 + ((c - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+                continue
+            }
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
+    if depth >= 5u64 { return }
+    let pattern = to_wide("$dir\\*")
+    let data: Vec<u16> = Vec.filled<u16>(600u64, 0u16)
+    let h = Launcher.find_first(pattern, mut data[..])
+    if h == std.u64.MAX { return }
+    defer { let _ = Launcher.find_close(h) }
+    loop (go: bool = true) {
+        if !go { break }
+        let attr = data[0].to_u32() | (data[1].to_u32() << 16u32)
+        let name = find_data_name(data)
+        if name != "." && name != ".." && !name.is_empty() {
+            let full = "$dir\\$name"
+            if attr & FILE_ATTRIBUTE_DIRECTORY != 0u32 {
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 {
+                    let lf = ascii_lower(full)
+                    if lf != ascii_lower(skip1) && lf != ascii_lower(skip2) {
+                        walk_shortcuts(full, depth + 1u64, skip1, skip2, mut out, mut seen)
+                    }
+                }
+            } else if ends_ci(name, ".lnk") || ends_ci(name, ".appref-ms") {
+                let key = ascii_lower(full)
+                if !seen.contains(key) {
+                    seen.insert(key, true)
+                    out.push(Entry { name: file_stem(name), path: full })
+                }
+            }
+        }
+        for i in 0u64..284u64 { data[i] = 0u16 }
+        continue(Launcher.find_next(h, mut data[..]) != 0i32)
+    }
+}
+
+/// Installed Start applications: Windows' `shell:AppsFolder` list (UWP and Win32, as in Smooth `installed`)
+/// merged with recursive `.lnk` shortcuts from user and common Start Menu Programs directories.
+pub fn catalog() -> Vec<Entry> needs { Launcher } {
+    let out: Vec<Entry> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let en = apps_folder_enum()
+    if en != 0u64 {
+        defer release_com(en)
+        loop (n: u64 = 0) {
+            if n >= 10000u64 { break }
+            let one: u64 = 0u64
+            let got: u32 = 0u32
+            let hr = Launcher.vt_hr_next(vfunc(en, 3u64), en, 1u32, mut one, mut got)
+            if hr < 0i32 || got == 0u32 || one == 0u64 { break }
+            let name = item_disp_name(one, SIGDN_NORMALDISPLAY)
+            let parse = item_disp_name(one, SIGDN_PARENTRELATIVEPARSING)
+            let fspath = item_disp_name(one, SIGDN_FILESYSPATH)
+            let target = item_prop_str(one, PKEY_LINK_TARGET)
+            release_com(one)
+            if !name.is_empty() {
+                let is_pkg = parse.contains("!")
+                let path = if !fspath.is_empty() { fspath } else if !parse.is_empty() && parse.contains(":\\") { parse } else if !parse.is_empty() { "$APPS_FOLDER_PREFIX$parse" } else { "" }
+                if !path.is_empty() && !junk_target(target, if is_pkg { path } else { "" }) {
+                    let key = ascii_lower(path)
+                    if !seen.contains(key) {
+                        seen.insert(key, true)
+                        out.push(Entry { name, path })
+                    }
+                }
+            }
+            continue(n + 1u64)
+        }
+    }
+    let s1 = known_dir(FOLDERID_STARTUP)
+    let s2 = known_dir(FOLDERID_COMMON_STARTUP)
+    let p1 = known_dir(FOLDERID_PROGRAMS)
+    if !p1.is_empty() { walk_shortcuts(p1, 0u64, s1, s2, mut out, mut seen) }
+    let p2 = known_dir(FOLDERID_COMMON_PROGRAMS)
+    if !p2.is_empty() { walk_shortcuts(p2, 0u64, s1, s2, mut out, mut seen) }
+    out
+}
+
+priv fn apps_folder_enum() -> u64 needs { Launcher } {
+    let item: u64 = 0u64
+    if Launcher.known_item(FOLDERID_APPS_FOLDER, 0u32, 0u64, IID_ISHELL_ITEM, mut item) < 0i32 || item == 0u64 { return 0u64 }
+    let en: u64 = 0u64
+    let hr = Launcher.vt_hr_bind(vfunc(item, 3u64), item, 0u64, BHID_ENUM_ITEMS, IID_ENUM_SHELL_ITEMS, mut en)
+    release_com(item)
+    if hr < 0i32 || en == 0u64 { return 0u64 }
+    en
+}
+
+/// Owned HICON for `entry` at `px` pixels (0 on failure); release with `release`.
+pub fn icon(entry: Entry, px: u32) -> u64 needs { Launcher } {
+    let item = open_item(entry.path)
+    if item == 0u64 { return 0u64 }
+    defer release_com(item)
+    let h = extract_item_icon(item, px)
+    if h != 0u64 { return h }
+    file_info_icon(entry.path)
+}
+
+priv fn file_info_icon(path: str) -> u64 needs { Launcher } {
+    if !path.contains(":\\") { return 0u64 }
+    let w = to_wide(path)
+    let b: Vec<u64> = Vec.filled<u64>(100u64, 0u64)
+    let ok = Launcher.file_info(w[..], 0u32, mut b[..], 696u32, 0x100u32)
+    if ok == 0u64 { return 0u64 }
+    b[0]
+}
+
+/// Destroy an HICON returned by `icon` (safe on 0).
+pub fn release(icon: u64) needs { Launcher } {
+    if icon != 0u64 { let _ = Launcher.icon_free(icon) }
+}
+
+/// Launch an installed app or shortcut directly (no shell interpreters). AUMID entries activate via
+/// IApplicationActivationManager with ShellExecuteW fallback; file/shortcut paths use ShellExecuteW "open".
+pub fn open(entry: Entry) -> bool needs { Launcher } {
+    let p = entry.path
+    if p.is_empty() { return false }
+    let lower = ascii_lower(p)
+    if lower.starts_with("shell:appsfolder\\") || (p.contains("!") && !p.contains(":\\")) {
+        let aumid = if lower.starts_with("shell:appsfolder\\") { p[APPS_FOLDER_PREFIX.len()..p.len()] } else { p }
+        if aumid.is_empty() { return false }
+        if activate_aumid(aumid) { return true }
+    }
+    let open_verb = to_wide("open")
+    let file = to_wide(p)
+    Launcher.shell_exec(0u64, open_verb[..], file[..], 0u64, 0u64, 1i32) > 32i64
+}
+
+priv fn activate_aumid(aumid: str) -> bool needs { Launcher } {
+    let mgr: u64 = 0u64
+    if Launcher.co_create(CLSID_APP_ACTIVATE_MGR, 0u64, 23u32, IID_APP_ACTIVATE_MGR, mut mgr) < 0i32 || mgr == 0u64 { return false }
+    defer release_com(mgr)
+    let id = to_wide(aumid)
+    let pid: u32 = 0u32
+    Launcher.vt_hr_activate(vfunc(mgr, 3u64), mgr, id[..], 0u64, 0u32, mut pid) >= 0i32
+}
+
+// ---- Accent-blind, forgiving ranking ported from crates/core/src/search.rs ----
+
+priv fn fold_char(c: std.text.Char) -> u32 {
+    let cu: u32 = c
+    if cu < 128u32 {
+        if cu >= 65u32 && cu <= 90u32 { return cu + 32u32 }
+        return cu
+    }
+    let low: u32 = std.text.lower_char(c)
+    match low {
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ả' | 'ạ' => 'a',
+        'ằ' | 'ẳ' | 'ẵ' | 'ắ' | 'ặ' | 'ầ' | 'ẩ' | 'ẫ' | 'ấ' | 'ậ' => 'a',
+        'ć' | 'ç' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
+        'ğ' => 'g',
+        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ł' | 'ľ' | 'ĺ' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ỏ' | 'ọ' => 'o',
+        'ồ' | 'ổ' | 'ỗ' | 'ố' | 'ộ' | 'ơ' | 'ờ' | 'ở' | 'ỡ' | 'ớ' | 'ợ' => 'o',
+        'ř' | 'ŕ' => 'r',
+        'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
+        'ť' | 'ț' | 'ţ' => 't',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ủ' | 'ũ' | 'ụ' => 'u',
+        'ư' | 'ừ' | 'ử' | 'ữ' | 'ứ' | 'ự' => 'u',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'ё' => 'е',
+        _ => low,
+    }
+}
+
+priv fn orig_letters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 0x300u32 && u <= 0x36Fu32 { continue }
+        if u == 0xDFu32 || u == 0x1E9Eu32 {
+            out.push(115u32)
+            out.push(115u32)
+        } else if u == 0xE6u32 || u == 0xC6u32 {
+            out.push(97u32)
+            out.push(101u32)
+        } else if u == 0x153u32 || u == 0x152u32 {
+            out.push(111u32)
+            out.push(101u32)
+        } else {
+            out.push(u)
+        }
+    }
+    out
+}
+
+priv fn folded(text: str) -> Vec<u32> {
+    let orig = orig_letters(text)
+    let out: Vec<u32> = []
+    for u in orig {
+        match std.text.Char.check(u) {
+            .Some(ch) => out.push(fold_char(ch)),
+            .None => out.push(u),
+        }
+    }
+    out
+}
+
+priv fn alnum(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+    }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.is_alphanumeric(ch),
+        .None => false,
+    }
+}
+
+priv fn is_upper(c: u32) -> bool {
+    if c >= 65u32 && c <= 90u32 { return true }
+    if c < 128u32 { return false }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.upper_char(ch) == ch && std.text.lower_char(ch) != ch,
+        .None => false,
+    }
+}
+
+priv fn is_lower(c: u32) -> bool {
+    if c >= 97u32 && c <= 122u32 { return true }
+    if c < 128u32 { return false }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.lower_char(ch) == ch && std.text.upper_char(ch) != ch,
+        .None => false,
+    }
+}
+
+priv fn start_at(low: [u32], orig: [u32], i: u64) -> bool {
+    if i == 0u64 { return true }
+    let prev = low[i - 1u64]
+    let cur = low[i]
+    if !alnum(prev) { return true }
+    if i < orig.len() && is_upper(orig[i]) && is_lower(orig[i - 1u64]) { return true }
+    cur >= 48u32 && cur <= 57u32 && !(prev >= 48u32 && prev <= 57u32)
+}
+
+priv fn slip(q: [u32], qi: u64, name: [u32], ni: u64, spare: bool) -> bool {
+    let ql = q.len() - qi
+    let nl = name.len() - ni
+    if ql == 0u64 { return true }
+    if ql == 1u64 && nl == 0u64 { return spare }
+    if nl == 0u64 { return false }
+    if q[qi] == name[ni] { return slip(q, qi + 1u64, name, ni + 1u64, spare) }
+    if !spare { return false }
+    if slip(q, qi + 1u64, name, ni + 1u64, false) { return true }
+    if slip(q, qi + 1u64, name, ni, false) { return true }
+    if slip(q, qi, name, ni + 1u64, false) { return true }
+    ql > 1u64 && nl > 1u64 && q[qi] == name[ni + 1u64] && q[qi + 1u64] == name[ni] && slip(q, qi + 2u64, name, ni + 2u64, false)
+}
+
+priv fn slipped(q: [u32], low: [u32], orig: [u32]) -> bool {
+    if q.len() < 4u64 { return false }
+    for i in 0u64..low.len() {
+        if low[i] == q[0] && start_at(low, orig, i) && slip(q, 1u64, low, i + 1u64, true) { return true }
+    }
+    false
+}
+
+priv fn sub_eq(q: [u32], low: [u32], start: u64, n: u64) -> bool {
+    for j in 0u64..n {
+        if low[start + j] != q[j] { return false }
+    }
+    true
+}
+
+priv fn word_score(q: [u32], low: [u32], orig: [u32]) -> Option<i32> {
+    let n = q.len()
+    if n > low.len() { return .None }
+    let best: i32 = -1i32
+    let has_best = false
+    for i in 0u64..(low.len() - n + 1u64) {
+        if sub_eq(q, low, i, n) {
+            let base: i32 = if i == 0u64 && n == low.len() { 1000i32 } else if i == 0u64 { 800i32 } else if start_at(low, orig, i) { 600i32 } else { 300i32 - (if i > 40u64 { 40u64 } else { i }).to_i32() }
+            let s = base + n.to_i32() * 4i32
+            if s > best {
+                best = s
+                has_best = true
+            }
+        }
+    }
+    if has_best { return .Some(best) }
+    let init: Vec<u32> = []
+    for i in 0u64..low.len() {
+        if alnum(low[i]) && start_at(low, orig, i) { init.push(low[i]) }
+    }
+    if n >= 2u64 && init.len() >= n && sub_eq(q, init, 0u64, n) {
+        return .Some(500i32 + n.to_i32() * 4i32)
+    }
+    if n < 3u64 { return .None }
+    let best_sub: i32 = -1i32
+    let has_sub = false
+    for s in 0u64..low.len() {
+        if low[s] != q[0] || !start_at(low, orig, s) { continue }
+        let at = s
+        let gaps: i32 = 0i32
+        let ok = for j in 1u64..n {
+            let k = at + 1u64
+            while k < low.len() && low[k] != q[j] {
+                k = k + 1u64
+            }
+            if k >= low.len() { break false }
+            gaps = gaps + (k - (at + 1u64)).to_i32()
+            at = k
+        } else { true }
+        if ok && gaps <= n.to_i32() {
+            let sc = 200i32 - gaps * 15i32
+            if sc > best_sub {
+                best_sub = sc
+                has_sub = true
+            }
+        }
+    }
+    if has_sub { .Some(best_sub) } else { .None }
+}
+
+priv fn rank_score(query: str, name: str, slips: bool) -> Option<i32> {
+    let orig = orig_letters(name)
+    let low = folded(name)
+    let total: i32 = 0i32
+    let any = false
+    for w in std.text.split_whitespace(query) {
+        let q = folded(w)
+        if q.is_empty() { continue }
+        any = true
+        match word_score(q, low, orig) {
+            .Some(s) => { total = total + s },
+            .None => {
+                if slips && slipped(q, low, orig) { total = total + 80i32 } else { return .None }
+            },
+        }
+    }
+    if any { .Some(total - low.len().to_i32() / 4i32) } else { .None }
+}
+
+priv fn program_score(query: str, target: str) -> Option<i32> {
+    let start: u64 = 0u64
+    for i in 0u64..target.len() {
+        let b = target.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    let file = target[start..target.len()]
+    let dot = last_byte(file, 46u8)
+    if dot == file.len() || dot == 0u64 { return .None }
+    let ext_l = ascii_lower(file[dot + 1u64..file.len()])
+    if ext_l != "exe" && ext_l != "msc" && ext_l != "cpl" { return .None }
+    let stem_l = ascii_lower(file[0..dot])
+    let starters: [str; 11] = ["update", "launcher", "rundll32", "msiexec", "java", "javaw", "wscript", "cscript", "conhost", "chrome_proxy", "msedge_proxy"]
+    for s in starters {
+        if stem_l == s { return .None }
+    }
+    let ql = ascii_lower(query)
+    if ql == stem_l || ql == ascii_lower(file) { return .Some(1000i32) }
+    if query.len() > 1u64 && ql.len() <= file.len() && ascii_lower(file)[0..ql.len()] == ql {
+        return .Some(290i32)
+    }
+    .None
+}
+
+priv fn rank_pair_cmp(a: (u64, i32), b: (u64, i32)) -> std.Ordering {
+    let c = b.1.cmp(a.1)
+    if c == std.Ordering.Equal { a.0.cmp(b.0) } else { c }
+}
+
+/// Indices into `entries` ranked best match first (Smooth `search::score` + `program_score` over name and path).
+/// Blank query returns every index in original order.
+pub fn search(entries: [Entry], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if query.trim().is_empty() {
+        for i in 0u64..entries.len() { out.push(i) }
+        return out
+    }
+    let scored: Vec<(u64, i32)> = []
+    for i in 0u64..entries.len() {
+        let s1 = rank_score(query, entries[i].name, true)
+        let s2 = program_score(query, entries[i].path)
+        let best: Option<i32> = match (s1, s2) {
+            (.Some(a), .Some(b)) => .Some(if a > b { a } else { b }),
+            (.Some(a), .None) => .Some(a),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
+        }
+        if best is .Some(sc) { scored.push((i, sc)) }
+    }
+    scored.sort_by(rank_pair_cmp)
+    for p in scored { out.push(p.0) }
+    out
+}
