@@ -16,6 +16,7 @@ try {
     $header = [BitConverter]::ToInt32($pe, 0x3c)
     if ([BitConverter]::ToUInt16($pe, $header + 92) -ne 2) { throw 'Expected Windows GUI subsystem' }
     Copy-Item -LiteralPath 'build/Tidebar-gui.exe' -Destination 'dist/Tidebar.exe' -Force
+    & (Join-Path $PSScriptRoot 'embed-resources.ps1') -ExePath (Join-Path $root 'dist/Tidebar.exe')
     Copy-Item -LiteralPath 'LICENSE', 'LICENSE-Smooth-MIT', 'NOTICE.md', 'UPSTREAM' -Destination 'dist' -Force
     Write-Output (Join-Path $root 'dist/Tidebar.exe')
 } finally {
