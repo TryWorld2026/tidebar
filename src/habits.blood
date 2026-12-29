@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tidebar learned habits: which app path was chosen for what was typed.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth):
+// - crates/core/src/habits.rs: `Pick`, `Habits` (`MOST`, `LONGEST`, `same`, `learn`, `lifts`).
+// - crates/shell/src/search.rs: habit lift added to result score (`s + habit`).
+// - crates/shell/src/acts.rs: `chose` (`habits.learn(&typed, what, now)`).
+// Smooth (including crates/core and crates/shell) and this port are GPL-3.0-only.
+// Persistence uses Smooth-compatible JSON `{"picks":[{"typed","what","times","last"}]}`
+// via caller-supplied path and `needs { std.sys.Fs }` only. Habits are opt-in: callers
+// only invoke `rank`/`record` when the user enabled habits.
+namespace tidebar.habits
+
+const MOST: u64 = 400u64
+const LONGEST: u64 = 260u64
+
+/// One remembered choice (`Pick` in upstream `habits.rs`).
+pub struct Pick {
+    pub typed: str = ""
+    pub what: str = ""
+    pub times: u32 = 1u32
+    /// Unix seconds.
+    pub last: i64 = 0i64
+}
+
+/// Learned choices. `last_query` remembers the query from the latest `rank` call so
+/// `record(path, now)` can learn what was picked without re-passing the typed text.
+pub struct Habits {
+    pub picks: Vec<Pick> = []
+    pub last_query: str = ""
+}
+
+/// Typed the same way whatever the capitals, accents and spaces.
+priv fn same(typed: str) -> str {
+    let parts: Vec<str> = []
+    for w in typed.split_whitespace() {
+        let p = tidebar.search.plain(w)
+        if !p.is_empty() { parts.push(p) }
+    }
+    std.text.join(parts, " ")
+}
+
+fn sat_inc(t: u32) -> u32 {
+    if t >= 4294967295u32 { 4294967295u32 } else { t + 1u32 }
+}
+
+fn pick_cmp_last(a: Pick, b: Pick) -> std.Ordering {
+    b.last.cmp(a.last)
+}
+
+/// `what` was chosen after `typed` (upstream `Habits::learn`).
+pub fn Habits.learn(mut h: Habits, typed: str, what: str, now: i64) {
+    let t = same(typed)
+    let w = what.trim()
+    if t.is_empty() || w.is_empty() || t.len() > LONGEST || w.len() > LONGEST { return }
+    // A change of mind should not have to be repeated as often as the old habit was.
+    for i in 0u64..h.picks.len() {
+        if h.picks[i].typed == t && h.picks[i].what != w {
+            h.picks[i].times = std.num.min(h.picks[i].times / 2u32, 2u32)
+        }
+    }
+    let kept: Vec<Pick> = []
+    for p in h.picks {
+        if p.times > 0u32 { kept.push(p.clone()) }
+    }
+    h.picks = kept
+    let found = false
+    for i in 0u64..h.picks.len() {
+        if h.picks[i].typed == t && h.picks[i].what == w {
+            h.picks[i].times = sat_inc(h.picks[i].times)
+            h.picks[i].last = now
+            found = true
+            break
+        }
+    }
+    if !found {
+        h.picks.push(Pick { typed: t, what: w, times: 1u32, last: now })
+    }
+    if h.picks.len() > MOST {
+        h.picks.sort_by(pick_cmp_last)
+        let trimmed: Vec<Pick> = []
+        for i in 0u64..MOST { trimmed.push(h.picks[i].clone()) }
+        h.picks = trimmed
+    }
+}
+
+/// Records that the catalog item at `path` was chosen after the last ranked query.
+/// `now` is Unix seconds. No-op when `last_query` is empty or `path` is blank.
+pub fn Habits.record(mut h: Habits, path: str, now: i64) {
+    h.learn(h.last_query, path, now)
+}
+
+/// How much higher things belong in the results for `typed` (`what` -> lift).
+/// Once is enough to win among equal matches; three times puts it above a better match.
+pub fn Habits.lifts(h: Habits, typed: str) -> Map<str, i32> {
+    let t = same(typed)
+    let out: Map<str, i32> = Map.new<str, i32>()
+    if t.is_empty() { return out }
+    let exact = false
+    for p in h.picks {
+        if p.typed == t { exact = true }
+    }
+    for p in h.picks {
+        let times = std.num.clamp(p.times, 1u32, 3u32).to_i32()
+        let full = 120i32 + 90i32 * (times - 1i32)
+        let lift = if p.typed == t { full } else if !exact && (p.typed.starts_with(t) || t.starts_with(p.typed)) { full / 2i32 } else { 0i32 }
+        if lift == 0i32 { continue }
+        let prev = out.get(p.what) catch { std.NotFound { .. } => 0i32 }
+        if lift > prev { out.insert(p.what.clone(), lift) }
+    }
+    out
+}
+
+priv fn lift_for_entry(lifts: Map<str, i32>, e: tidebar.launcher.Entry) -> i32 {
+    let best: i32 = 0i32
+    for key in [e.app_id.clone(), e.path.clone(), e.name.clone()] {
+        if key.is_empty() { continue }
+        let v = lifts.get(key) catch { std.NotFound { .. } => 0i32 }
+        if v > best { best = v }
+    }
+    best
+}
+
+priv fn base_score(e: tidebar.launcher.Entry, query: str) -> i32 {
+    let s: i32 = 0i32
+    if tidebar.search.score(query, e.name) is .Some(v) { s = v }
+    if tidebar.search.program_score(query, e.target) is .Some(v2) && v2 > s { s = v2 }
+    if tidebar.search.program_score(query, e.path) is .Some(v3) && v3 > s { s = v3 }
+    s
+}
+
+priv fn habit_order_cmp(a: (u64, i32, u64), b: (u64, i32, u64)) -> std.Ordering {
+    let c = b.1.cmp(a.1)
+    if c == std.Ordering.Equal { a.2.cmp(b.2) } else { c }
+}
+
+/// Reorders `ids` (catalog indices, already in relevance order) in place by habit lift added
+/// to relevance score, keeping ties in their incoming (stable) order. Query and lifts for
+/// unrelated words never touch `ids`. Also remembers `query` for a following `record`.
+pub fn Habits.rank(mut h: Habits, catalog: [tidebar.launcher.Entry], mut ids: Vec<u64>, query: str, now: i64) {
+    h.last_query = query.trim()
+    let lifts = h.lifts(query)
+    if lifts.is_empty() || ids.len() < 2u64 { return }
+    let entries: Vec<(u64, i32, u64)> = []
+    let any_lift = false
+    for pos in 0u64..ids.len() {
+        let id = ids[pos]
+        if id >= catalog.len() { continue }
+        let e = catalog[id]
+        let lift = lift_for_entry(lifts, e)
+        if lift > 0i32 { any_lift = true }
+        // Unrelated (unlifted) items keep a mild baseline of their incoming order relative to peers.
+        let score = base_score(e, query) + lift
+        entries.push((id, score, pos))
+    }
+    if !any_lift { return }
+    entries.sort_by(habit_order_cmp)
+    ids.clear()
+    for p in entries { ids.push(p.0) }
+}
+
+priv fn encode_habits(h: Habits) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"picks\": [")
+    for i in 0u64..h.picks.len() {
+        if i > 0u64 { out.push_str(",") }
+        let p = h.picks[i]
+        out.push_str("{\"typed\": ")
+        std.json.push_str(mut out, p.typed)
+        out.push_str(", \"what\": ")
+        std.json.push_str(mut out, p.what)
+        out.push_str(", \"times\": ")
+        out.push_u64(p.times.to_u64())
+        out.push_str(", \"last\": ")
+        out.push_i64(p.last)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    out.into_vec()
+}
+
+/// Atomically saves Smooth-compatible JSON to `path` (parent directory created).
+pub fn Habits.save(h: Habits, path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    let parent: Option<str> = (try std.path.parent_in(std.path.host_flavor(), path)).ok()
+    try {
+        if parent is .Some(dir) {
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        }
+        std.sys.Fs.write(path, encode_habits(h))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn opt_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() { return .None }
+    try {
+        .Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn decode_habits(text: str) -> Habits {
+    let h = Habits {}
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return h }
+    if !root.is_object() { return h }
+    let .Some(pv) = opt_field(root, "picks") else { return h }
+    if !pv.is_array() { return h }
+    for i in 0u64..pv.len() {
+        if h.picks.len() >= MOST { break }
+        let .Some(item) = opt_at(pv, i) else { continue }
+        if !item.is_object() { continue }
+        let .Some(tv) = opt_field(item, "typed") else { continue }
+        let .Some(wv) = opt_field(item, "what") else { continue }
+        let .Some(typed) = tv.as_str() else { continue }
+        let .Some(what) = wv.as_str() else { continue }
+        if typed.is_empty() || what.is_empty() { continue }
+        let times: u32 = if opt_field(item, "times") is .Some(tiv) {
+            let n = tiv.as_i64() ?? 1i64
+            if n < 1i64 { 1u32 } else if n > 4294967295i64 { 4294967295u32 } else { n.to_u32() }
+        } else { 1u32 }
+        let last: i64 = if opt_field(item, "last") is .Some(lv) { lv.as_i64() ?? 0i64 } else { 0i64 }
+        h.picks.push(Pick { typed: typed.clone(), what: what.clone(), times: times, last: last })
+    }
+    h
+}
+
+/// Loads habits from `path`; missing, unreadable or malformed files yield `Habits {}`.
+pub fn Habits.load(path: str) -> Habits needs { std.sys.Fs } {
+    if path.is_empty() { return Habits {} }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Habits {} }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return Habits {} }
+    decode_habits(text)
+}

@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tidebar Start query helpers: accent-blind folding, forgiving rank, keyboard layout
+// recovery, web search shortcuts and URL recognition, in pure Blood.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth):
+// - crates/core/src/search.rs: `fold`, `both`, `plain`, `other_layout`, `score`,
+//   `score_exact`, `mentions`, `word_score`, `slipped`, `slip`, `program_score`,
+//   `shortcut`, `wikipedia`, `encode`, `as_url`.
+// Smooth (including crates/core) and this port are licensed GPL-3.0-only.
+namespace tidebar.search
+
+priv const EN_KEYS: str = "`qwertyuiop[]asdfghjkl;',.zxcvbnm~QWERTYUIOP{}ASDFGHJKL:\"<>ZXCVBNM"
+priv const RU_KEYS: str = "ёйцукенгшщзхъфывапролджэбюячсмитьЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭБЮЯЧСМИТЬ"
+
+priv fn is_ws(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || c == 32u32 || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    let in_word = false
+    while i < n {
+        let b = s.byte(i)
+        let dec = std.text.decode_char(s, i)
+        let dc: u32 = dec.c
+        let w = is_ws(dc)
+        if w {
+            if in_word { out.push(s[start..i].clone()) }
+            in_word = false
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+        i = i + dec.len
+    }
+    if in_word { out.push(s[start..n].clone()) }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 65u32 && u <= 90u32 { out.push_scalar(u + 32u32) } else { out.push_scalar(u) }
+    }
+    out
+}
+
+priv fn fold_char(c: std.text.Char) -> u32 {
+    let cu: u32 = c
+    if cu < 128u32 {
+        if cu >= 65u32 && cu <= 90u32 { return cu + 32u32 }
+        return cu
+    }
+    let low: u32 = std.text.lower_char(c)
+    match low {
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ả' | 'ạ' => 'a',
+        'ằ' | 'ẳ' | 'ẵ' | 'ắ' | 'ặ' | 'ầ' | 'ẩ' | 'ẫ' | 'ấ' | 'ậ' => 'a',
+        'ć' | 'ç' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
+        'ğ' => 'g',
+        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ł' | 'ľ' | 'ĺ' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ỏ' | 'ọ' => 'o',
+        'ồ' | 'ổ' | 'ỗ' | 'ố' | 'ộ' | 'ơ' | 'ờ' | 'ở' | 'ỡ' | 'ớ' | 'ợ' => 'o',
+        'ř' | 'ŕ' => 'r',
+        'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
+        'ť' | 'ț' | 'ţ' => 't',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ủ' | 'ũ' | 'ụ' => 'u',
+        'ư' | 'ừ' | 'ử' | 'ữ' | 'ứ' | 'ự' => 'u',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'ё' => 'е',
+        _ => low,
+    }
+}
+
+priv fn orig_letters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 0x300u32 && u <= 0x36Fu32 { continue }
+        if u == 0xDFu32 || u == 0x1E9Eu32 {
+            out.push(115u32)
+            out.push(115u32)
+        } else if u == 0xE6u32 {
+            out.push(97u32)
+            out.push(101u32)
+        } else if u == 0xC6u32 {
+            out.push(65u32)
+            out.push(101u32)
+        } else if u == 0x153u32 {
+            out.push(111u32)
+            out.push(101u32)
+        } else if u == 0x152u32 {
+            out.push(79u32)
+            out.push(101u32)
+        } else {
+            out.push(u)
+        }
+    }
+    out
+}
+
+/// A text the way it is compared: small letters without accents (`plain` upstream).
+pub fn plain(text: str) -> str {
+    let out = ""
+    for u in orig_letters(text) {
+        match std.text.Char.check(u) {
+            .Some(ch) => out.push_scalar(fold_char(ch)),
+            .None => out.push_scalar(u),
+        }
+    }
+    out
+}
+
+priv fn folded(text: str) -> Vec<u32> {
+    let orig = orig_letters(text)
+    let out: Vec<u32> = []
+    for u in orig {
+        match std.text.Char.check(u) {
+            .Some(ch) => out.push(fold_char(ch)),
+            .None => out.push(u),
+        }
+    }
+    out
+}
+
+priv fn alnum(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+    }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.is_alphanumeric(ch),
+        .None => false,
+    }
+}
+
+priv fn alpha(c: u32) -> bool {
+    if c < 128u32 { return (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.is_alphanumeric(ch) && !((c >= 48u32 && c <= 57u32)),
+        .None => false,
+    }
+}
+
+priv fn is_upper(c: u32) -> bool {
+    if c >= 65u32 && c <= 90u32 { return true }
+    if c < 128u32 { return false }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.upper_char(ch) == ch && std.text.lower_char(ch) != ch,
+        .None => false,
+    }
+}
+
+priv fn is_lower(c: u32) -> bool {
+    if c >= 97u32 && c <= 122u32 { return true }
+    if c < 128u32 { return false }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.lower_char(ch) == ch && std.text.upper_char(ch) != ch,
+        .None => false,
+    }
+}
+
+priv fn start_at(low: [u32], orig: [u32], i: u64) -> bool {
+    if i == 0u64 { return true }
+    let prev = low[i - 1u64]
+    let cur = low[i]
+    if !alnum(prev) { return true }
+    if i < orig.len() && is_upper(orig[i]) && is_lower(orig[i - 1u64]) { return true }
+    cur >= 48u32 && cur <= 57u32 && !(prev >= 48u32 && prev <= 57u32)
+}
+
+priv fn slip(q: [u32], qi: u64, name: [u32], ni: u64, spare: bool) -> bool {
+    let ql = q.len() - qi
+    let nl = name.len() - ni
+    if ql == 0u64 { return true }
+    if ql == 1u64 && nl == 0u64 { return spare }
+    if nl == 0u64 { return false }
+    if q[qi] == name[ni] { return slip(q, qi + 1u64, name, ni + 1u64, spare) }
+    if !spare { return false }
+    if slip(q, qi + 1u64, name, ni + 1u64, false) { return true }
+    if slip(q, qi + 1u64, name, ni, false) { return true }
+    if slip(q, qi, name, ni + 1u64, false) { return true }
+    ql > 1u64 && nl > 1u64 && q[qi] == name[ni + 1u64] && q[qi + 1u64] == name[ni] && slip(q, qi + 2u64, name, ni + 2u64, false)
+}
+
+priv fn slipped(q: [u32], low: [u32], orig: [u32]) -> bool {
+    if q.len() < 4u64 { return false }
+    for i in 0u64..low.len() {
+        if low[i] == q[0] && start_at(low, orig, i) && slip(q, 1u64, low, i + 1u64, true) { return true }
+    }
+    false
+}
+
+priv fn sub_eq(q: [u32], low: [u32], start: u64, n: u64) -> bool {
+    for j in 0u64..n {
+        if low[start + j] != q[j] { return false }
+    }
+    true
+}
+
+priv fn word_score(q: [u32], low: [u32], orig: [u32]) -> Option<i32> {
+    let n = q.len()
+    if n > low.len() { return .None }
+    let best: i32 = -1i32
+    let has_best = false
+    for i in 0u64..(low.len() - n + 1u64) {
+        if sub_eq(q, low, i, n) {
+            let base: i32 = if i == 0u64 && n == low.len() { 1000i32 } else if i == 0u64 { 800i32 } else if start_at(low, orig, i) { 600i32 } else { 300i32 - (if i > 40u64 { 40u64 } else { i }).to_i32() }
+            let s = base + n.to_i32() * 4i32
+            if s > best {
+                best = s
+                has_best = true
+            }
+        }
+    }
+    if has_best { return .Some(best) }
+    let init: Vec<u32> = []
+    for i in 0u64..low.len() {
+        if alnum(low[i]) && start_at(low, orig, i) { init.push(low[i]) }
+    }
+    if n >= 2u64 && init.len() >= n && sub_eq(q, init, 0u64, n) {
+        return .Some(500i32 + n.to_i32() * 4i32)
+    }
+    if n < 3u64 { return .None }
+    let best_sub: i32 = -1i32
+    let has_sub = false
+    for s in 0u64..low.len() {
+        if low[s] != q[0] || !start_at(low, orig, s) { continue }
+        let at = s
+        let gaps: i32 = 0i32
+        let ok = for j in 1u64..n {
+            let k = at + 1u64
+            while k < low.len() && low[k] != q[j] {
+                k = k + 1u64
+            }
+            if k >= low.len() { break false }
+            gaps = gaps + (k - (at + 1u64)).to_i32()
+            at = k
+        } else { true }
+        if ok && gaps <= n.to_i32() {
+            let sc = 200i32 - gaps * 15i32
+            if sc > best_sub {
+                best_sub = sc
+                has_sub = true
+            }
+        }
+    }
+    if has_sub { .Some(best_sub) } else { .None }
+}
+
+priv fn rank_score(query: str, name: str, slips: bool) -> Option<i32> {
+    let orig = orig_letters(name)
+    let low = folded(name)
+    let total: i32 = 0i32
+    let any = false
+    for w in words_of(query) {
+        let q = folded(w)
+        if q.is_empty() { continue }
+        any = true
+        match word_score(q, low, orig) {
+            .Some(s) => { total = total + s },
+            .None => {
+                if slips && slipped(q, low, orig) { total = total + 80i32 } else { return .None }
+            },
+        }
+    }
+    if any { .Some(total - low.len().to_i32() / 4i32) } else { .None }
+}
+
+/// Higher is better; `.None` when `query` does not match. Every query word must match somewhere, each may have one slip.
+pub fn score(query: str, name: str) -> Option<i32> {
+    rank_score(query, name, true)
+}
+
+/// The same without slips: for what must not happen by mistake, and for long texts.
+pub fn score_exact(query: str, name: str) -> Option<i32> {
+    rank_score(query, name, false)
+}
+
+/// Whether each word of `query` is somewhere in one of the texts.
+pub fn mentions(query: str, texts: [str]) -> bool {
+    let folded_texts: Vec<str> = []
+    for t in texts { folded_texts.push(plain(t)) }
+    for w in words_of(query) {
+        let pw = plain(w)
+        let found = false
+        for t in folded_texts {
+            if t.contains(pw) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// The same keys on the other layout, English for Russian and Russian for English: `вшысщкв` is `discord`.
+pub fn other_layout(query: str) -> Option<str> {
+    let from: Vec<u32> = []
+    let to: Vec<u32> = []
+    let first_alpha: u32 = 0u32
+    let alpha_count: u64 = 0u64
+    for c in query.chars() {
+        let u: u32 = c
+        if alpha(u) {
+            if alpha_count == 0u64 { first_alpha = u }
+            alpha_count += 1u64
+        }
+    }
+    if alpha_count < 2u64 { return .None }
+    if query.contains("/") || query.contains("\\") || query.contains("@") { return .None }
+    if as_url(query).is_some() { return .None }
+    let latin = first_alpha < 128u32
+    let fsrc = if latin { EN_KEYS } else { RU_KEYS }
+    let tsrc = if latin { RU_KEYS } else { EN_KEYS }
+    for c in fsrc.chars() { let u: u32 = c; from.push(u) }
+    for c in tsrc.chars() { let u: u32 = c; to.push(u) }
+    let out = ""
+    for c in query.chars() {
+        let u: u32 = c
+        if is_ws(u) || (u >= 48u32 && u <= 57u32) {
+            out.push_scalar(u)
+            continue
+        }
+        if u < 128u32 {
+            let b = u.to_u8()
+            if b == 45u8 || b == 95u8 || b == 33u8 || b == 37u8 || b == 42u8 || b == 40u8 || b == 41u8 || b == 61u8 || b == 43u8 {
+                out.push_scalar(u)
+                continue
+            }
+        }
+        let found: i64 = -1i64
+        for i in 0u64..from.len() {
+            if from[i] == u { found = i.to_i64() }
+        }
+        if found < 0i64 { return .None }
+        out.push_scalar(to[found.to_u64()])
+    }
+    .Some(out)
+}
+
+/// An app by the file of its program, as people know it from elsewhere (`cmd`, `regedit`, `services.msc`).
+pub fn program_score(query: str, target: str) -> Option<i32> {
+    let start: u64 = 0u64
+    for i in 0u64..target.len() {
+        let b = target.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    let file = target[start..target.len()]
+    let dot: u64 = 0u64
+    let has_dot = false
+    for i in 0u64..file.len() {
+        if file.byte(i) == 46u8 { dot = i; has_dot = true }
+    }
+    if !has_dot || dot == file.len() || dot == 0u64 { return .None }
+    let ext_l = ascii_lower(file[dot + 1u64..file.len()])
+    if ext_l != "exe" && ext_l != "msc" && ext_l != "cpl" { return .None }
+    let stem_l = ascii_lower(file[0..dot])
+    let starters: [str; 11] = ["update", "launcher", "rundll32", "msiexec", "java", "javaw", "wscript", "cscript", "conhost", "chrome_proxy", "msedge_proxy"]
+    for s in starters {
+        if stem_l == s { return .None }
+    }
+    let ql = ascii_lower(query)
+    let file_l = ascii_lower(file)
+    if ql == stem_l || ql == file_l { return .Some(1000i32) }
+    if query.len() > 1u64 && ql.len() <= file.len() && file.is_char_boundary(ql.len()) && file_l[0..ql.len()] == ql {
+        return .Some(290i32)
+    }
+    .None
+}
+
+/// Percent-encodes UTF-8 bytes except ASCII alphanumerics and `-_.~` (`encode` upstream).
+pub fn encode(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if ok {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push_scalar(37u32)
+            out.push_scalar(hex.byte((b >> 4u8).to_u64()).to_u32())
+            out.push_scalar(hex.byte((b & 15u8).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+/// Wikipedia search URL for an explicit locale tag (e.g. `en`, `pl`, `zh-tw` -> `zh`).
+pub fn wikipedia(code: str, what: str) -> str {
+    let lang = code
+    for i in 0u64..code.len() {
+        if code.byte(i) == 45u8 || code.byte(i) == 95u8 {
+            lang = code[0..i]
+            break
+        }
+    }
+    let l = ascii_lower(if lang.is_empty() { "en" } else { lang })
+    "https://${l}.wikipedia.org/w/index.php?search=${encode(what)}"
+}
+
+/// Localized variant of `shortcut` taking the UI language code for Wikipedia.
+pub fn shortcut_in(q: str, lang: str) -> Option<(str, str)> {
+    let t = trim_ws(q)
+    let split: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < t.len() {
+        let dec = std.text.decode_char(t, i)
+        let dc: u32 = dec.c
+        if is_ws(dc) { split = i; found = true; break }
+        i += dec.len
+    }
+    if !found { return .None }
+    let key = ascii_lower(t[0..split])
+    let rest = trim_ws(t[split..t.len()])
+    if rest.is_empty() { return .None }
+    let e = encode(rest)
+    if key == "yt" { return .Some(("YouTube", "https://www.youtube.com/results?search_query=${e}")) }
+    if key == "gh" { return .Some(("GitHub", "https://github.com/search?q=${e}")) }
+    if key == "wiki" || key == "w" { return .Some(("Wikipedia", wikipedia(lang, rest))) }
+    if key == "maps" { return .Some(("Google Maps", "https://www.google.com/maps/search/${e}")) }
+    if key == "so" { return .Some(("Stack Overflow", "https://stackoverflow.com/search?q=${e}")) }
+    if key == "crates" { return .Some(("crates.io", "https://crates.io/search?q=${e}")) }
+    .None
+}
+
+/// `yt lofi` and friends. Returns `(label, https URL)` (pure default Wikipedia locale `en`; see `shortcut_in`).
+pub fn shortcut(q: str) -> Option<(str, str)> {
+    shortcut_in(q, "en")
+}
+
+priv fn scheme_ci(q: str, scheme: str) -> bool {
+    if q.len() < scheme.len() { return false }
+    for i in 0u64..scheme.len() {
+        let qb = q.byte(i)
+        if qb >= 65u8 && qb <= 90u8 { qb += 32u8 }
+        if qb != scheme.byte(i) { return false }
+    }
+    true
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start: u64 = s.len()
+    let end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let dc: u32 = dec.c
+        if !is_ws(dc) {
+            if start == s.len() { start = i }
+            end = i + dec.len
+        }
+        i += dec.len
+    }
+    if start > end { return "" }
+    s[start..end].clone()
+}
+
+priv fn digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn valid_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.len() == 0u64 || p.len() > 3u64 || !digits_only(p) { return false }
+        if p.len() > 1u64 && p.byte(0) == 48u8 { return false }
+        let n = std.num.parse_u64(p) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        if n > 255u64 { return false }
+    }
+    true
+}
+
+priv fn ipv4_near(host: str) -> bool {
+    let parts = host.split(".")
+    let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    // loopback 127/8, private 10/8 + 172.16/12 + 192.168/16, link-local 169.254/16
+    a == 127u64 || a == 10u64 || (a == 172u64 && b >= 16u64 && b <= 31u64) || (a == 192u64 && b == 168u64) || (a == 169u64 && b == 254u64)
+}
+
+priv fn known_tld(tld: str) -> bool {
+    let known: [str; 53] = [
+        "com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs", "ar", "at", "bo", "br", "by", "ch", "cl", "cn", "cr", "cu", "cz",
+        "ec", "es", "fr", "gt", "hk", "hn", "hu", "it", "jp", "kr", "kz", "mx", "ni", "pa", "pe", "pt", "ru", "sv", "tr", "tw", "uy", "ve", "vn",
+    ]
+    for k in known {
+        if k == tld { return true }
+    }
+    false
+}
+
+/// `example.com/x`, `localhost:3000` or `192.168.1.1` typed into search is an address; returns only `http`/`https` URLs.
+pub fn as_url(q: str) -> Option<str> {
+    let q = trim_ws(q)
+    for c in q.chars() {
+        let dc: u32 = c
+        if is_ws(dc) { return .None }
+    }
+    for scheme in ["https://", "http://"] {
+        if scheme_ci(q, scheme) {
+            let rest = q[scheme.len()..q.len()]
+            let auth_end = rest.len()
+            for i in 0u64..rest.len() {
+                let b = rest.byte(i)
+                if b == 47u8 || b == 63u8 || b == 35u8 { auth_end = i; break }
+            }
+            let authority = rest[0..auth_end]
+            let host_start = 0u64
+            for i in 0u64..authority.len() {
+                if authority.byte(i) == 64u8 { host_start = i + 1u64 }
+            }
+            let host = authority[host_start..authority.len()]
+            if host.is_empty() || host.starts_with(":") { return .None }
+            return .Some(q.clone())
+        }
+    }
+    let host_end = q.len()
+    for i in 0u64..q.len() {
+        let b = q.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { host_end = i; break }
+    }
+    let hostport = q[0..host_end]
+    let colon: u64 = hostport.len()
+    for i in 0u64..hostport.len() {
+        if hostport.byte(i) == 58u8 { colon = i; break }
+    }
+    let host = hostport[0..colon]
+    let port = if colon < hostport.len() { hostport[colon + 1u64..hostport.len()] } else { "443" }
+    if !digits_only(port) { return .None }
+    let pn = std.num.parse_u64(port) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if pn > 65535u64 { return .None }
+    if ascii_lower(host) == "localhost" { return .Some("http://${q}") }
+    if valid_ipv4(host) {
+        return .Some(if ipv4_near(host) { "http://${q}" } else { "https://${q}" })
+    }
+    let last_dot: u64 = host.len()
+    for i in 0u64..host.len() {
+        if host.byte(i) == 46u8 { last_dot = i }
+    }
+    let tld = ascii_lower(if last_dot < host.len() { host[last_dot + 1u64..host.len()] } else { host })
+    if host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !host.contains("@") && !host.contains(":") && known_tld(tld) {
+        return .Some("https://${q}")
+    }
+    .None
+}
