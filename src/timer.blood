@@ -1,0 +1,226 @@
+namespace tidebar.timer
+
+// Ported from Smooth shell/core timer & countdown lifecycle at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/shell/src/state.rs` (`Timer`)
+// - `crates/shell/src/acts.rs` (`Timer`, `Focus`, `Stopwatch`, `TimerPause`, `TimerStop`, `Snooze`)
+// - `crates/shell/src/app.rs` (second-hand tick scheduling, `timer_done` break handoff, `arrived`
+//   restore, `quiet` alert suppression while focus runs)
+// - `crates/core/src/store.rs` (`KeptTimer`)
+// Original authors: fursonek and contributors. Upstream license: MIT OR Apache-2.0
+// (see LICENSE-Smooth-MIT). This Blood port is part of Tidebar (GPL-3.0-only).
+//
+// Clock & unit convention (no clocks or IO in this module):
+// - `Timer.total` is in seconds (`0` means a stopwatch that counts up), matching Rust.
+// - `Timer.ends`, `Timer.paused`, `left_ms` results and every `now` argument are integer
+//   milliseconds on the caller's monotonic clock (`Instant`/`Duration` in Rust). Pass any
+//   monotonic millisecond origin (e.g. monotonic ticks since boot); pass Unix epoch seconds
+//   separately as `utc`/`unix_now` only where `KeptTimer.at` needs wall-clock seconds.
+
+/// A running or paused countdown (`total > 0`) or stopwatch (`total == 0`).
+/// `ends` is when it ends, or for a stopwatch when it began (monotonic ms); `paused`, when
+/// present, holds the milliseconds left (or elapsed on a stopwatch) while paused.
+@derive(Copy, Eq)
+pub struct Timer {
+    pub total: i64 = 0
+    pub ends: i64 = 0
+    pub paused: Option<i64> = .None
+    pub focus: bool = false
+}
+
+/// `Timer.new(secs, focus, now) -> Timer`: a countdown starting at `now` (monotonic ms).
+/// At least 1 second is scheduled, as in Rust `Duration::from_secs(secs.max(1))`.
+pub fn Timer.new(secs: i64, focus: bool, now: i64) -> Timer {
+    Timer { total: secs, ends: now + std.num.max(secs, 1) * 1000, paused: .None, focus: focus }
+}
+
+/// `Timer.up(gone_ms, now) -> Timer`: a stopwatch already going for `gone_ms` milliseconds.
+pub fn Timer.up(gone_ms: i64, now: i64) -> Timer {
+    // Rust `now.checked_sub(gone).unwrap_or(now)`.
+    let ends = if gone_ms >= 0 && gone_ms <= now { now - gone_ms } else { now }
+    Timer { total: 0, ends: ends, paused: .None, focus: false }
+}
+
+/// Whether this is a stopwatch counting up (`total == 0`) rather than a countdown.
+pub fn Timer.counts_up(t: Timer) -> bool {
+    t.total == 0
+}
+
+/// Milliseconds left (or milliseconds elapsed on a stopwatch) at monotonic time `now`.
+pub fn Timer.left_ms(t: Timer, now: i64) -> i64 {
+    if t.paused is .Some(ms) {
+        return std.num.max(ms, 0)
+    }
+    if t.counts_up() {
+        return std.num.max(now - t.ends, 0)
+    }
+    std.num.max(t.ends - now, 0)
+}
+
+/// A countdown (never a stopwatch) that has run to zero and is not paused.
+pub fn Timer.over(t: Timer, now: i64) -> bool {
+    !t.counts_up() && t.paused.is_none() && t.left_ms(now) == 0
+}
+
+/// The time text to show and how much of the ring is full (`0.0..=1.0` when within range).
+pub fn Timer.shown(t: Timer, now: i64) -> (str, f32) {
+    let left_ms = t.left_ms(now)
+    let left = left_ms.to_f32() / 1000.0
+    if t.counts_up() {
+        (tidebar.date.countdown(left_ms / 1000), left % 60.0 / 60.0)
+    } else {
+        (tidebar.date.countdown((left_ms + 999) / 1000), left / t.total.to_f32())
+    }
+}
+
+/// Resume from pause at monotonic time `now` (no-op when not paused).
+pub fn Timer.go_on(mut t: Timer, now: i64) {
+    let .Some(ms) = t.paused else { return }
+    t.paused = .None
+    t.ends = if t.counts_up() { Timer.up(ms, now).ends } else { now + ms }
+}
+
+/// `Act::TimerPause` from `shell/src/acts.rs`: pause a running timer, or resume a paused one.
+pub fn Timer.toggle_pause(mut t: Timer, now: i64) {
+    if t.paused.is_some() {
+        t.go_on(now)
+    } else {
+        t.paused = .Some(t.left_ms(now))
+    }
+}
+
+/// Whether an active, unpaused focus timer is keeping alerts quiet (`app.rs` quiet check).
+pub fn Timer.quiets_alerts(t: Timer) -> bool {
+    t.focus && t.paused.is_none()
+}
+
+/// A timer written down to survive an update, restart or crash (`core/src/store.rs` `KeptTimer`).
+/// `left` is milliseconds left (or gone for a stopwatch) at Unix epoch second `at`.
+@derive(Copy, Eq)
+pub struct KeptTimer {
+    pub total: i64 = 0
+    pub left: i64 = 0
+    pub at: i64 = 0
+    pub paused: bool = false
+    pub focus: bool = false
+}
+
+/// Snapshot a timer at monotonic `now` (ms) and wall-clock `unix_now` (seconds), as in `timer_changed`.
+pub fn KeptTimer.of(t: Timer, now: i64, unix_now: i64) -> KeptTimer {
+    KeptTimer { total: t.total, left: t.left_ms(now), at: unix_now, paused: t.paused.is_some(), focus: t.focus }
+}
+
+/// Milliseconds left now (`utc` is Unix epoch seconds), if it still runs, or has passed for a stopwatch.
+pub fn KeptTimer.remaining_ms(k: KeptTimer, utc: i64) -> Option<i64> {
+    let gone = if k.paused { 0 } else { std.num.max(utc - k.at, 0) * 1000 }
+    if k.total == 0 && k.at > 0 {
+        return .Some(k.left + gone)
+    }
+    let l = k.left - gone
+    if k.total > 0 && l > 0 { .Some(l) } else { .None }
+}
+
+/// Restore into a live timer on a restarted process (`app.rs` `arrived`), where `utc` is current
+/// Unix epoch seconds and `now` is current monotonic milliseconds.
+pub fn KeptTimer.restore(k: KeptTimer, utc: i64, now: i64) -> Option<Timer> {
+    let .Some(ms) = k.remaining_ms(utc) else { return .None }
+    let t = Timer { total: k.total, ends: now, paused: .Some(ms), focus: k.focus }
+    if !k.paused {
+        t.go_on(now)
+    }
+    .Some(t)
+}
+
+/// The `st.timer: Option<Timer>` slot and its Home/pill lifecycle actions. Pure: no clock, IO,
+/// sound or file persistence; callers supply `now` (monotonic ms) and apply side effects.
+@derive(Copy, Eq)
+pub struct TimerState {
+    pub timer: Option<Timer> = .None
+}
+
+pub fn TimerState.new() -> TimerState {
+    TimerState { timer: .None }
+}
+
+/// Start an arbitrary timer (`acts.rs` `self.timer(Timer::new(s, focus))`).
+pub fn TimerState.start(mut s: TimerState, secs: i64, focus: bool, now: i64) {
+    s.timer = .Some(Timer.new(secs, focus, now))
+}
+
+/// `Act::Timer(secs)`: start a non-focus countdown of `secs` seconds.
+pub fn TimerState.start_timer(mut s: TimerState, secs: i64, now: i64) {
+    s.start(secs, false, now)
+}
+
+/// `Act::Focus`: start a focus timer of `focus_minutes` minutes (`cfg.home.focus_minutes`).
+pub fn TimerState.start_focus(mut s: TimerState, focus_minutes: i64, now: i64) {
+    s.start(focus_minutes * 60, true, now)
+}
+
+/// `Act::Stopwatch`: start a stopwatch from zero.
+pub fn TimerState.start_stopwatch(mut s: TimerState, now: i64) {
+    s.timer = .Some(Timer.up(0, now))
+}
+
+/// `Act::TimerPause`: toggle pause on the current timer, if any.
+pub fn TimerState.pause_or_resume(mut s: TimerState, now: i64) {
+    if s.timer is .Some(cur) {
+        let t = cur
+        t.toggle_pause(now)
+        s.timer = .Some(t)
+    }
+}
+
+/// `Act::TimerStop`: end and clear the current timer.
+pub fn TimerState.stop(mut s: TimerState) {
+    s.timer = .None
+}
+
+/// `Act::Snooze` on a timer toast: start a fresh 5-minute timer with the same `focus` flag.
+pub fn TimerState.snooze(mut s: TimerState, focus: bool, now: i64) {
+    s.start(5 * 60, focus, now)
+}
+
+/// Tick at monotonic `now`; when the current countdown is over (`app.rs` -> `timer_done`), take it
+/// and, if it was a focus session and `break_minutes > 0` (`cfg.home.break_minutes`), start its
+/// non-focus break timer. Returns the finished timer so the caller can ring/show its notification
+/// (`t.focus` chooses "Focus is over" vs "Time is up"; `tidebar.date.exact(t.total)` is its span).
+pub fn TimerState.due(mut s: TimerState, now: i64, break_minutes: i64) -> Option<Timer> {
+    let .Some(t) = s.timer else { return .None }
+    if !t.over(now) {
+        return .None
+    }
+    s.timer = .None
+    let rest = if t.focus { break_minutes * 60 } else { 0 }
+    if rest > 0 {
+        s.timer = .Some(Timer.new(rest, false, now))
+    }
+    .Some(t)
+}
+
+/// Milliseconds until the next second-hand tick is due (`app.rs` scheduling of `Tick::Second`),
+/// or `.None` when no timer is running (absent or paused).
+pub fn TimerState.next_tick_ms(s: TimerState, now: i64) -> Option<i64> {
+    let .Some(t) = s.timer else { return .None }
+    if t.paused.is_some() {
+        return .None
+    }
+    let left = t.left_ms(now)
+    let ms = left % 1000
+    if t.counts_up() {
+        .Some(1002 - ms)
+    } else if ms > 988 || left == 0 {
+        .Some(1)
+    } else {
+        .Some(ms + 2)
+    }
+}
+
+/// Whether alerts are being kept quiet by a running (unpaused) focus timer (`app.rs` quiet check,
+/// excluding the separate `alerts.do_not_disturb` setting).
+pub fn TimerState.quiets_alerts(s: TimerState) -> bool {
+    if s.timer is .Some(t) {
+        return t.quiets_alerts()
+    }
+    false
+}
