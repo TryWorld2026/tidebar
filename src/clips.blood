@@ -20,6 +20,11 @@ priv const CLIP_LINE_CHARS: u64 = 120
 /// Max UTF-8 bytes handed to DirectWrite for the detail body (view slice, never split a char).
 priv const CLIP_DETAIL_BYTES: u64 = 3000
 
+priv fn clip_view_rows(height: f32) -> u64 {
+    let body = height - CLIP_PAD * 2.0 - CLIP_TOP - CLIP_GAP * 2.0 - CLIP_FOOT
+    return std.num.max(1u64, clip_rows(body))
+}
+
 /// How many 56-DIP rows fully fit inside a list viewport of `height` DIPs (no partial rows bleed into the footer).
 priv fn clip_rows(height: f32) -> u64 {
     if height < CLIP_ROW { return 0 }
@@ -41,25 +46,36 @@ priv fn clip_indices(st: State) -> Vec<u64> {
     for word in std.text.split_whitespace(st.draft) { words.push(word.lower()) }
     let out: Vec<u64> = []
     let n = st.shelf.items.len()
-    // Two stable passes instead of sorting indices: pinned group keeps shelf order, then unpinned group.
-    // Skip lowercasing altogether when there is nothing typed (common browsing case).
-    if words.is_empty() {
-        for i in 0..n { if st.shelf.items[i].pinned { out.push(i) } }
-        for i in 0..n { if !st.shelf.items[i].pinned { out.push(i) } }
-        return out
-    }
-    for i in 0..n {
-        let item = st.shelf.items[i]
-        let low = item.text[0..std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), CLIP_SEARCH_CAP))].lower()
-        if item.pinned && clip_matches(low, words) { out.push(i) }
-    }
-    for i in 0..n {
-        let item = st.shelf.items[i]
-        if item.pinned { continue }
-        let low = item.text[0..std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), CLIP_SEARCH_CAP))].lower()
-        if clip_matches(low, words) { out.push(i) }
+    for pinned in [true, false] {
+        for i in 0..n {
+            let item = st.shelf.items[i]
+            if item.pinned != pinned { continue }
+            if !words.is_empty() {
+                let end = std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), CLIP_SEARCH_CAP))
+                if !clip_matches(item.text[0..end].lower(), words) { continue }
+            }
+            out.push(i)
+        }
     }
     out
+}
+
+// A search can touch 30 x 64 KiB. Only rebuild it on shelf/query changes.
+priv fn filter_clips(mut st: State) {
+    st.clip_results = clip_indices(st)
+    st.chosen = .None
+    st.scroll = 0
+}
+
+priv fn update_clip(mut st: State, index: u64, remove: bool) {
+    let pos = clip_chosen_pos(st.clip_results, .Some(index))
+    if remove { tidebar.stash.remove(mut st.shelf, index) }
+    else { tidebar.stash.pin(mut st.shelf, index) }
+    if st.panel != .Clips { return }
+    st.clip_results = clip_indices(st)
+    if st.clip_results.is_empty() { st.chosen = .None; st.scroll = 0; return }
+    let next = std.num.min(pos, st.clip_results.len() - 1)
+    st.chosen = .Some(if remove { st.clip_results[next] } else { index })
 }
 
 /// Filtered ordinal of `st.chosen` inside `indices`; `.None` (or a stale/filtered-out index) selects ordinal 0.
@@ -267,13 +283,13 @@ priv fn clips_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
 
     let body_y = CLIP_PAD + CLIP_TOP + CLIP_GAP
     let body_h = std.f32.max(0.0, p.h - body_y - CLIP_FOOT - CLIP_GAP - CLIP_PAD)
-    let indices = clip_indices(st)
+    let indices = st.clip_results
     let count = indices.len()
 
     // Footer: precise key hints (Enter copies only) and position counter on the right.
     let foot_y = body_y + body_h + CLIP_GAP
     let right_w = 96.0
-    let hints = [("Enter", "复制"), ("\u{2191}\u{2193}", "选择"), ("Ctrl+P", "固定"), ("Del", "删除"), ("Esc", "关闭")]
+    let hints = [("Enter", "复制"), ("\u{2191}\u{2193}", "选择"), ("Ctrl+P", "固定"), ("Ctrl+Del", "删除"), ("Esc", "关闭")]
     let hx = body_x
     for (key, what) in hints {
         let need = measure(p.m, p.writer, key, 11.0, 600) + measure(p.m, p.writer, what, 11.0, 400) + 48.0

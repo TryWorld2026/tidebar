@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/core/src/wheel.rs, shell/src/win.rs (Wheel::distance) and
+// shell/src/input.rs (wheel). Time comes from GetTickCount64 in milliseconds.
+namespace tidebar.main
+
+priv const NOTCH: i32 = 120
+priv const WHEEL_REST: i64 = 150
+
+@derive(Copy)
+priv struct Steps {
+    turned: i32 = 0
+    done: i32 = 0
+    at: i64 = -1
+}
+
+// A precision touchpad keeps sending deltas after a swipe ends. Discrete
+// controls advance once until the direction changes or the gesture rests.
+priv fn turn(mut steps: Steps, delta: i32, fine: bool, now: i64) -> i32 {
+    let rested = steps.at < 0 || now - steps.at >= WHEEL_REST
+    steps.at = now
+    if !fine {
+        steps.turned = 0
+        steps.done = 0
+        return delta / NOTCH
+    }
+    if rested || (steps.done < 0 && delta > 0) || (steps.done > 0 && delta < 0) { steps.done = 0 }
+    if rested || (steps.turned < 0 && delta > 0) || (steps.turned > 0 && delta < 0) { steps.turned = 0 }
+    if steps.done != 0 { return 0 }
+    steps.turned += delta
+    if steps.turned > -NOTCH && steps.turned < NOTCH { return 0 }
+    steps.turned = 0
+    steps.done = if delta > 0 { 1 } else { -1 }
+    steps.done
+}
+
+@derive(Copy)
+priv struct Wheel {
+    steps: Steps = Steps {}
+    pixels: f32 = 0.0
+    at: i64 = -1
+    lines: u32 = 3
+}
+
+priv fn wheel_lines(m: u64) -> u32 needs { Desktop, std.Unsafe } {
+    if Desktop.params(0x68, 0, m, 0) == 0 { return 3 }
+    word(m)
+}
+
+// Lists use the system scroll distance. Save the fractional remainder because
+// these rows are drawn and hit-tested as one unit, including on a touchpad.
+priv fn wheel_rows(mut wheel: Wheel, delta: i32, now: i64, row: f32, extent: f32) -> i32 {
+    let distance = std.f32.min(wheel.lines.to_f32() * (92.0 / 3.0), extent)
+    let change = -delta.to_f32() / NOTCH.to_f32() * distance
+    if wheel.pixels * change < 0.0 || now - wheel.at >= WHEEL_REST { wheel.pixels = 0.0 }
+    wheel.at = now
+    wheel.pixels += change
+    let count = (wheel.pixels / row).to_i32()
+    wheel.pixels -= count.to_f32() * row
+    count
+}
+
+priv fn wheel_input(mut st: State, scene: Scene, mut wheel: Wheel, wp: u64, lp: u32, m: u64) -> bool needs { Desktop, std.Unsafe } {
+    let delta = client_coord((wp >> 16).to_u32()).to_i32()
+    if delta == 0 { return false }
+    // IMDT_TOUCHPAD = 16. Some devices identify as mice but send sub-notches.
+    let fine = delta % NOTCH != 0 || (Desktop.input_source(m) != 0 && word(m) == 16)
+    let x = client_coord(lp)
+    let y = client_coord(lp >> 16)
+    let k = scene.window.scale
+    let room = scene.window.room()
+    for tile in scene.tiles {
+        if !tile.visible || tile.opened == .Closed { continue }
+        let r = tile.rect
+        if x < r.x || x >= r.x+r.w || y < r.y || y >= r.y+r.h { continue }
+        let row = 44.0f32
+        let height = r.h / k - 72.0
+        match st.panel {
+            .Switcher => {
+                let step = turn(mut wheel.steps, delta, fine, st.now)
+                if step == 0 { return false }
+                let n = switch_handles(st).len().to_i64()
+                if n == 0 { return false }
+                let next = (st.chosen ?? 0).to_i64() - step.to_i64() % n
+                st.chosen = .Some(((next + n) % n).to_u64())
+                return true
+            }
+            .Start => { row = 92.0; height = row * grid_rows(st, r.h / k).to_f32() }
+            .Clips => { row = CLIP_ROW; height = row * clip_view_rows(r.h / k).to_f32() }
+            .Group | .More => {}
+            .Home => {
+                let a = parts(st, room)
+                let py = (y - r.y) / k
+                let calendar_y = calendar_top(a)
+                if py >= calendar_y {
+                    let step = -turn(mut wheel.steps, delta, fine, st.now)
+                    if step == 0 { return false }
+                    if py >= calendar_y + 64.0 + 40.0 * a.weeks.to_f32() {
+                        st.first_event = std.num.max(0, st.first_event.to_i64() + step.to_i64()).to_u64()
+                    } else {
+                        st.day = if st.whole { st.day.add_months(step) } else { st.day.add(step.to_i64() * 7) }
+                        st.first_event = 0
+                    }
+                    return true
+                }
+                if a.list <= 0.0 || py < calendar_y - a.list - 10.0 { return false }
+                row = if st.tab == 1 { 42.0 } else { 46.0 }
+                height = a.list - if st.tab == 1 { 42.0 } else { 0.0 }
+            }
+            _ => return false
+        }
+        let by = wheel_rows(mut wheel, delta, st.now, row, row * std.f32.floor(height / row))
+        if by == 0 { return false }
+        let old = st.scroll
+        scroll(mut st, by, room)
+        if old == st.scroll { return false }
+        if st.panel == .Start { st.chosen = .None }
+        return true
+    }
+    false
+}

@@ -2,8 +2,8 @@ namespace tidebar.stash
 
 // Local, opt-in, session-only text clipboard stash. Off by default (see `tidebar.prefs.Prefs.stash`),
 // kept only in caller-owned memory: nothing is written to disk or sent over the network.
-// UI polls `sequence()` / `read(hwnd)` at most once per second only after the user opts in;
-// there are no keyboard hooks, clipboard listeners, or background threads here.
+// The UI subscribes only while enabled. Deduplicate WM_CLIPBOARDUPDATE
+// with the sequence number and a fallback for unavailable notifications.
 //
 // Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
 // - `crates/platform/src/clipboard.rs` (GPL-3.0-only): `Open`, `text_in`, `read_changed`,
@@ -14,6 +14,8 @@ namespace tidebar.stash
 // Original authors: fursonek and contributors. Smooth core/platform and Tidebar are GPL-3.0-only.
 
 pub shareable extern service Clipboard {
+    fn listen(hwnd: u64) -> i32 = "AddClipboardFormatListener"
+    fn unlisten(hwnd: u64) -> i32 = "RemoveClipboardFormatListener"
     fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
     fn close_clipboard() -> i32 = "CloseClipboard"
     fn empty_clipboard() -> i32 = "EmptyClipboard"
@@ -116,11 +118,12 @@ pub fn sequence() -> u32 needs { Clipboard } {
 /// Reads CF_UNICODETEXT for a stash capture, unlike an explicit paste. Skips items marked
 /// secret/history-disabled/excluded by their source format (Smooth `secret`) and items last
 /// copied by our own `hwnd` (Smooth `jobs.rs` `owner() == link.host`).
-pub fn read(hwnd: u64) -> Option<str> needs { Clipboard, std.Unsafe } {
-    if !open_clipboard(hwnd) {
-        return .None
-    }
+pub fn read_changed(hwnd: u64, mut previous: u32) -> Option<str> needs { Clipboard, std.Unsafe } {
+    if Clipboard.open_clipboard(hwnd) == 0 { return .None }
     defer close_clipboard()
+    let current = sequence()
+    if current == previous { return .None }
+    previous = current
     let owner = Clipboard.get_clipboard_owner()
     if owner != 0 && owner == hwnd {
         return .None
@@ -160,9 +163,7 @@ pub fn read(hwnd: u64) -> Option<str> needs { Clipboard, std.Unsafe } {
 /// Writes UTF-8 `text` to CF_UNICODETEXT (Smooth `put`/`write_as` for `Clip::Text`).
 /// Clipboard takes ownership of the global memory block only when `SetClipboardData` succeeds.
 pub fn copy(hwnd: u64, text: str) -> bool needs { Clipboard, std.Unsafe } {
-    if !open_clipboard(hwnd) {
-        return false
-    }
+    if Clipboard.open_clipboard(hwnd) == 0 { return false }
     defer close_clipboard()
     let units = to_utf16_units(text)
     let h = Clipboard.global_alloc(GMEM_MOVEABLE, units.len() * 2)
@@ -179,23 +180,15 @@ pub fn copy(hwnd: u64, text: str) -> bool needs { Clipboard, std.Unsafe } {
         p.write_at(i, units[i])
     }
     let _ = Clipboard.global_unlock(h)
-    let _ = Clipboard.empty_clipboard()
+    if Clipboard.empty_clipboard() == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
     if Clipboard.set_clipboard_data(CF_UNICODETEXT, h) == 0 {
         let _ = Clipboard.global_free(h)
         return false
     }
     true
-}
-
-priv fn open_clipboard(hwnd: u64) -> bool needs { Clipboard } {
-    let tries: u64 = 0
-    while tries < 8 {
-        if Clipboard.open_clipboard(hwnd) != 0 {
-            return true
-        }
-        tries += 1
-    }
-    false
 }
 
 priv fn close_clipboard() needs { Clipboard } {

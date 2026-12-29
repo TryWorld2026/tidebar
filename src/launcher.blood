@@ -305,7 +305,7 @@ priv fn link_target_of(path: str) -> str needs { Launcher } {
     item_prop_str(item, PKEY_LINK_TARGET)
 }
 
-priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
+priv fn walk_shortcuts(stop: std.sync.Atomic<bool>, dir: str, depth: u64, skip1: str, skip2: str, mut out: Vec<Entry>, mut seen: Map<str, bool>) needs { Launcher } {
     if depth >= 5u64 { return }
     let pattern = to_wide("$dir\\*")
     let data: Vec<u16> = Vec.filled<u16>(600u64, 0u16)
@@ -313,7 +313,7 @@ priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Ve
     if h == std.u64.MAX { return }
     defer { let _ = Launcher.find_close(h) }
     loop (go: bool = true) {
-        if !go { break }
+        if !go || stop.load(.Relaxed) { break }
         let attr = data[0].to_u32() | (data[1].to_u32() << 16u32)
         let name = find_data_name(data)
         if name != "." && name != ".." && !name.is_empty() {
@@ -322,7 +322,7 @@ priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Ve
                 if attr & FILE_ATTRIBUTE_REPARSE_POINT == 0u32 {
                     let lf = ascii_lower(full)
                     if lf != ascii_lower(skip1) && lf != ascii_lower(skip2) {
-                        walk_shortcuts(full, depth + 1u64, skip1, skip2, mut out, mut seen)
+                        walk_shortcuts(stop, full, depth + 1u64, skip1, skip2, mut out, mut seen)
                     }
                 }
             } else if ends_ci(name, ".lnk") || ends_ci(name, ".appref-ms") {
@@ -342,13 +342,19 @@ priv fn walk_shortcuts(dir: str, depth: u64, skip1: str, skip2: str, mut out: Ve
 /// Installed Start applications: Windows' `shell:AppsFolder` list (UWP and Win32, as in Smooth `installed`)
 /// merged with recursive `.lnk` shortcuts from user and common Start Menu Programs directories.
 pub fn catalog() -> Vec<Entry> needs { Launcher } {
+    let stop = std.sync.Atomic.new<bool>(false)
+    defer { let _ = std.sync.Atomic.into_inner(move stop) }
+    catalog_until(stop)
+}
+
+pub fn catalog_until(stop: std.sync.Atomic<bool>) -> Vec<Entry> needs { Launcher } {
     let out: Vec<Entry> = []
     let seen: Map<str, bool> = Map.new<str, bool>()
     let en = apps_folder_enum()
     if en != 0u64 {
         defer release_com(en)
         loop (n: u64 = 0) {
-            if n >= 10000u64 { break }
+            if n >= 10000u64 || stop.load(.Relaxed) { break }
             let one: u64 = 0u64
             let got: u32 = 0u32
             let hr = Launcher.vt_hr_next(vfunc(en, 3u64), en, 1u32, mut one, mut got)
@@ -372,12 +378,13 @@ pub fn catalog() -> Vec<Entry> needs { Launcher } {
             continue(n + 1u64)
         }
     }
+    if stop.load(.Relaxed) { return out }
     let s1 = known_dir(FOLDERID_STARTUP)
     let s2 = known_dir(FOLDERID_COMMON_STARTUP)
     let p1 = known_dir(FOLDERID_PROGRAMS)
-    if !p1.is_empty() { walk_shortcuts(p1, 0u64, s1, s2, mut out, mut seen) }
+    if !p1.is_empty() { walk_shortcuts(stop, p1, 0u64, s1, s2, mut out, mut seen) }
     let p2 = known_dir(FOLDERID_COMMON_PROGRAMS)
-    if !p2.is_empty() { walk_shortcuts(p2, 0u64, s1, s2, mut out, mut seen) }
+    if !p2.is_empty() { walk_shortcuts(stop, p2, 0u64, s1, s2, mut out, mut seen) }
     out
 }
 

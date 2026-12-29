@@ -3,21 +3,29 @@
 // creating thread. Only data and user-initiated transport commands cross it.
 namespace tidebar.main
 
-priv struct IconBatch { entries: Vec<(u64, tidebar.launcher.Entry)>, size: u32 }
+priv enum CatalogJob {
+    Enumerate
+    Icons(Vec<(u64, tidebar.launcher.Entry)>, u32)
+}
 
+@derive(Copy)
 priv enum Job {
     Sample
-    Brightness(i32)
     Control(i32)
     Seek(i64)
     Forget
 }
 
+@derive(Copy)
+priv enum DeviceJob { Stats(u64), Brightness(i32, u64) }
+
 priv enum ResultMsg {
+    Stats(tidebar.stats.Snapshot, u64)
     Catalog(Vec<tidebar.launcher.Entry>)
     Icons(Vec<(u64, u64)>)
     Playing(Option<tidebar.media.Track>, bool, Option<u64>)
-    Brightness(i32)
+    Brightness(i32, u64)
+    DevicesUnavailable
     CatalogUnavailable
     MediaUnavailable
 }
@@ -33,27 +41,62 @@ priv fn drain_results(results: std.sync.Channel<ResultMsg>) needs { tidebar.laun
 
 // Shell extensions may take time while obtaining icons. Keep their STA
 // independent of media transport and the UI's dispatch loop.
-priv fn catalog_worker(hwnd: u64, loads: std.sync.Channel<IconBatch>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, tidebar.launcher.Launcher } {
+priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { Win, Dispatch, tidebar.launcher.Launcher } {
     if Win.initialize(0) < 0 {
         let _ = results.try_send(.CatalogUnavailable)
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
         return
     }
     defer { Win.uninitialize() }
-    let entries = tidebar.launcher.catalog()
-    entries.sort_by(entry_order)
-    let _ = results.try_send(.Catalog(entries))
-    let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
-    while true {
-        let batch = loads.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let icons: Vec<(u64, u64)> = []
-        for (id, entry) in batch.entries { icons.push((id, tidebar.launcher.icon(entry, batch.size))) }
-        let _ = results.try_send(.Icons(icons))
+    while !stop.load(.Relaxed) {
+        let job = loads.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match job {
+            .Enumerate => {
+                if stop.load(.Relaxed) { break }
+                let entries = tidebar.launcher.catalog_until(stop)
+                if stop.load(.Relaxed) { break }
+                entries.sort_by(entry_order)
+                let _ = results.try_send(.Catalog(entries))
+            }
+            .Icons(batch, size) => {
+                let icons: Vec<(u64, u64)> = []
+                for (id, entry) in batch {
+                    if stop.load(.Relaxed) { break }
+                    icons.push((id, tidebar.launcher.icon(entry, size)))
+                }
+                let _ = results.try_send(.Icons(icons))
+            }
+        }
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
     }
 }
 
-priv fn jobs(hwnd: u64, requests: std.sync.Channel<Job>, results: std.sync.Channel<ResultMsg>) needs { Win, std.Unsafe, Dispatch, tidebar.media.Media, tidebar.brightness.Display } {
+// Device queries must continue while a media source is waiting on WinRT.
+priv fn device_worker(hwnd: u64, initial: tidebar.stats.Snapshot, stop: std.sync.Atomic<bool>, devices: std.sync.Channel<DeviceJob>, results: std.sync.Channel<ResultMsg>) needs { Win, std.Unsafe, Dispatch, tidebar.stats.Sensors, tidebar.brightness.Display } {
+    if Win.initialize(1) < 0 {
+        let _ = results.try_send(.DevicesUnavailable)
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+        return
+    }
+    defer { Win.uninitialize() }
+    let previous = initial
+    while !stop.load(.Relaxed) {
+        let job = devices.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match job {
+            .Stats(revision) => {
+                previous = tidebar.stats.sample(.Some(previous))
+                let _ = results.try_send(.Stats(previous, revision))
+            }
+            .Brightness(target, revision) => {
+                if target >= 0 { let _ = tidebar.brightness.set_level(target) }
+                let _ = results.try_send(.Brightness(tidebar.brightness.level(), revision))
+            }
+        }
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+    }
+}
+
+priv fn media_worker(hwnd: u64, stop: std.sync.Atomic<bool>, requests: std.sync.Channel<Job>, results: std.sync.Channel<ResultMsg>) needs { Win, std.Unsafe, Dispatch, tidebar.media.Media } {
     // No message pump on this thread. Async WinRT calls require an MTA here.
     if Win.initialize(1) < 0 {
         let _ = results.try_send(.MediaUnavailable)
@@ -64,12 +107,9 @@ priv fn jobs(hwnd: u64, requests: std.sync.Channel<Job>, results: std.sync.Chann
     let manager = 0u64
     let song = ""
     defer { tidebar.media.close(manager) }
-    while true {
+    while !stop.load(.Relaxed) {
         let request = requests.recv() catch { std.sync.ChannelClosed { .. } => break }
-        if request is .Brightness(target) {
-            if target >= 0 { let _ = tidebar.brightness.set_level(target) }
-            let _ = results.try_send(.Brightness(tidebar.brightness.level()))
-        } else if request is .Forget {
+        if request is .Forget {
             song = ""
             tidebar.media.close(manager)
             manager = 0

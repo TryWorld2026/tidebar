@@ -23,30 +23,11 @@ pub struct ThumbSize {
     pub cy: i32 = 0
 }
 
-// Windows x64 `DWM_THUMBNAIL_PROPERTIES`（52 字节，4 字节对齐）：
-// dwFlags(0), pad, rcDestination(8..24), rcSource(24..40), opacity(40), pad, fVisible(44), fSourceClientAreaOnly(48)。
-@repr(C)
-@derive(Copy)
-pub struct ThumbProps {
-    pub flags: u32 = 0
-    pub left: i32 = 0
-    pub top: i32 = 0
-    pub right: i32 = 0
-    pub bottom: i32 = 0
-    pub sleft: i32 = 0
-    pub stop: i32 = 0
-    pub sright: i32 = 0
-    pub sbottom: i32 = 0
-    pub opacity: u8 = 255u8
-    pub visible: i32 = 1
-    pub client_only: i32 = 0
-}
-
 pub shareable extern service Thumbnails {
     priv fn register(dest: u64, source: u64, mut thumb: u64) -> i32 = "DwmRegisterThumbnail";
     priv fn unregister(thumb: u64) -> i32 = "DwmUnregisterThumbnail";
     priv fn size(thumb: u64, mut size: ThumbSize) -> i32 = "DwmQueryThumbnailSourceSize";
-    priv fn update(thumb: u64, props: ThumbProps) -> i32 = "DwmUpdateThumbnailProperties";
+    priv fn update(thumb: u64, @ptr props: [u32]) -> i32 = "DwmUpdateThumbnailProperties";
 }
 
 @derive(Copy)
@@ -118,12 +99,52 @@ priv fn switch_handles(st: State) -> Vec<u64> {
             let hwnd = app.handles[i]
             if hwnd == 0 { continue }
             let fits = if q.is_empty() { true } else {
-                (if i < app.titles.len() { app.titles[i].lower().contains(q) } else { false }) || app.title.lower().contains(q)
+                let title = if i < app.titles.len() { app.titles[i] } else { app.title }
+                title.lower().contains(q) || app.key.lower().contains(q)
             }
             if fits { out.push(hwnd) }
         }
     }
     out
+}
+
+// Keep the selected HWND while windows reorder. If it closes, prefer its
+// neighbour in the same slot and clamp when the last row shrinks.
+priv fn switch_selection(previous: Vec<u64>, current: Vec<u64>, chosen: Option<u64>) -> Option<u64> {
+    if current.is_empty() { return .None }
+    let index = chosen ?? 0
+    if index < previous.len() {
+        for i in 0..current.len() {
+            if current[i] == previous[index] { return .Some(i) }
+        }
+    }
+    .Some(std.num.min(index, current.len() - 1))
+}
+
+// input.rs::go_switcher uses the drawn window centres, including a centred
+// short last row. Left, right and Tab wrap across row boundaries.
+priv fn move_switcher(mut st: State, scene: Scene, key: u64, shift: bool) {
+    let cells: Vec<tidebar.shapes.Rect> = []
+    for tile in scene.tiles {
+        if tile.opened != .Switcher || !tile.visible { continue }
+        for spot in tile.spots { if spot.act is .Window(_) { cells.push(spot.r) } }
+    }
+    let n = cells.len()
+    if n == 0 { return }
+    let at = std.num.min(n - 1, st.chosen ?? 0)
+    if key == 37 || key == 39 || key == 9 {
+        let delta = if key == 37 || (key == 9 && shift) { n - 1 } else { 1 }
+        st.chosen = .Some((at + delta) % n)
+        return
+    }
+    let here = cells[at]
+    let best = -1.0f32
+    for i in 0..n {
+        let dy = (cells[i].y - here.y) * if key == 38 { -1.0f32 } else { 1.0f32 }
+        if dy <= 1.0 { continue }
+        let score = dy * 10.0 + std.f32.abs(cells[i].cx() - here.cx())
+        if best < 0.0 || score < best { best = score; st.chosen = .Some(i) }
+    }
 }
 
 priv fn switch_meta(st: State, hwnd: u64) -> (str, u64) {
@@ -161,9 +182,10 @@ priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     if !st.draft.is_empty() {
         let f = a.cut_top(34.0)
         let _ = a.cut_top(6.0)
-        p.fill(f.x, f.y, f.w, f.h, 14.0, if st.field == .Search { c.raised } else { c.well })
-        ui.button(f.x, f.y, f.w, f.h, 14.0, .Field(.Search))
-        input_text(p, st, .Search, "输入窗口标题或应用名筛选", f.x + 14.0, f.y, f.w - 28.0, f.h, 13.5)
+        field(mut ui, st, .Filter, "输入窗口标题筛选", f.x, f.y, f.w, f.h)
+    } else {
+        // Anchor the IME candidate window before the first character.
+        ui.spot(a.x, a.y, 0.0, 34.0, .Field(.Filter))
     }
     if n == 0 {
         p.text(if st.draft.is_empty() { "没有可切换的窗口" } else { "没有匹配的窗口" }, a.x, a.y + a.h * 0.5 - 16.0, a.w, 32.0, 14.0, 400, CENTER, c.dim)
@@ -180,7 +202,7 @@ priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         let (title, icon) = switch_meta(st, hwnd)
         let (cx, cy) = switch_cell(i, n, cols)
         let r = tidebar.shapes.rect(left + cx * tw, a.y + cy * th, tw, th).inset(4.0, 4.0)
-        let on = st.chosen == .Some(i)
+        let on = (st.chosen ?? 0) == i
         p.fill(r.x, r.y, r.w, r.h, 16.0, if on { c.accent.alpha(0.22) } else { c.card })
         ui.button(r.x, r.y, r.w, r.h, 16.0, .Window(hwnd))
         if on { p.fill(r.x + 18.0, r.y, std.f32.max(0.0, r.w - 36.0), 3.0, 1.5, c.accent) }
@@ -245,12 +267,14 @@ priv fn previews(mut ids: Vec<u64>, hwnd: u64, tile: Tile, k: f32) needs { Thumb
             continue
         }
         let q = fit_thumb(at, size.cx.to_f32(), size.cy.to_f32())
-        let props = ThumbProps {
-            flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-            left: q.x.to_i32(), top: q.y.to_i32(), right: q.right().to_i32(), bottom: q.bottom().to_i32(),
-            sleft: 0, stop: 0, sright: 0, sbottom: 0,
-            opacity: 255u8, visible: 1, client_only: 0
-        }
+        // dwmapi.h packs DWM_THUMBNAIL_PROPERTIES on a 1-byte boundary.
+        // After the two RECTs, opacity is at 36, fVisible at 37 and
+        // fSourceClientAreaOnly at 41. Encode the unaligned BOOLs directly.
+        let props: Vec<u32> = [
+            DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+            q.x.to_i32().to_u32(), q.y.to_i32().to_u32(), q.right().to_i32().to_u32(), q.bottom().to_i32().to_u32(),
+            0, 0, 0, 0, 0x1ff, 0, 0
+        ]
         if Thumbnails.update(id, props) < 0 {
             let _ = Thumbnails.unregister(id)
             continue
