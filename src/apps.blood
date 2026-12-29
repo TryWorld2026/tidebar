@@ -4,8 +4,9 @@
 ///   (`WM_GETICON` / class icons), `owner_of` (inner CoreWindow pid for `ApplicationFrameWindow`), `root_owner`, `activate`, `front`, `minimize`.
 /// - crates/platform/src/apps.rs: `has_icon` (`ExtractIconExW`) and `in_file` (`SHDefExtractIconW` at requested pixel size), `process_aumid`.
 /// - crates/platform/src/util.rs: `process_path`, `foreground` (`SetForegroundWindow` then `SwitchToThisWindow` fallback).
-/// - crates/core/src/tasks.rs (`to_show`, `arrange`: keep user's group order, new apps at the end) and crates/shell/src/acts.rs
-///   (`turn_to`: front-to-back windows, active window first; clicking the active app button calls `minimize`).
+/// - crates/core/src/tasks.rs (`to_show`, `arrange`: keep user's group order, new apps at the end; `Task.windows` front-to-back
+///   Z-order) and crates/shell/src/acts.rs (`turn_to`: front-to-back windows; active single-window button calls `minimize`;
+///   active multi-window button brings forward `w.last()`, the back of Z-order, so repeated clicks cycle through all windows).
 /// - crates/shell/src/icons.rs: icon pixel size follows screen DPI.
 /// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.apps
@@ -49,6 +50,7 @@ pub shareable extern service Apps {
 /// One app button on the bar. `icon` is an owned HICON (0 when none) released by `dispose`; `count` is how many windows it groups.
 /// `key` is the stable group identity (`group_key`) that survives representative `hwnd` changes; `refresh` updates it in place.
 /// `icon_wait` counts refreshes since the last icon fetch for an icon-less entry (internal retry throttle).
+/// `handles` and `titles` are the member windows front-to-back in Z-order (`handles[0]`/`titles[0]` match `hwnd`/`title`).
 pub struct App {
     pub hwnd: u64,
     pub title: str,
@@ -57,6 +59,8 @@ pub struct App {
     pub count: i32,
     pub key: str = "",
     pub icon_wait: u32 = 0u32,
+    pub handles: Vec<u64> = [],
+    pub titles: Vec<str> = [],
 }
 
 priv const WS_EX_TRANSPARENT: i64 = 0x20i64
@@ -188,10 +192,13 @@ priv struct Group {
     exe: str,
     active: bool,
     count: i32,
+    handles: Vec<u64> = [],
+    titles: Vec<str> = [],
 }
 
 /// Group rows (already in front-to-back Z-order) by `group_key`; representative is the group's first row, `count` its window total,
-/// `active` true if any member is active. Order of groups follows first appearance in Z-order. Pure.
+/// `handles`/`titles` its member handles/titles in Z-order, `active` true if any member is active.
+/// Order of groups follows first appearance in Z-order. Pure.
 priv fn group_rows(rows: Vec<WinRow>) -> Vec<Group> {
     let out: Vec<Group> = []
     for r in rows {
@@ -199,14 +206,36 @@ priv fn group_rows(rows: Vec<WinRow>) -> Vec<Group> {
         let i: u64 = 0
         while i < out.len() && out[i].key != key { i = i + 1u64 }
         if i == out.len() {
-            out.push(Group { key: key, hwnd: r.hwnd, title: r.title.clone(), exe: r.exe.clone(), active: r.active, count: 1i32 })
+            out.push(Group { key: key, hwnd: r.hwnd, title: r.title.clone(), exe: r.exe.clone(), active: r.active, count: 1i32, handles: [r.hwnd], titles: [r.title.clone()] })
         } else {
             out[i].count += 1i32
+            out[i].handles.push(r.hwnd)
+            out[i].titles.push(r.title.clone())
             if r.active { out[i].active = true }
             if out[i].exe.is_empty() && !r.exe.is_empty() { out[i].exe = r.exe.clone() }
         }
     }
     out
+}
+
+priv fn handles_equal(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn titles_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
 }
 
 /// Window pid; for a Store `ApplicationFrameWindow` frame, the pid of its inner `CoreWindow` (Smooth wins.rs `owner_of`).
@@ -355,7 +384,7 @@ pub fn list() -> Vec<App> needs { Apps } {
     let groups = collect_groups()
     let out: Vec<App> = []
     for g in move groups {
-        out.push(App { hwnd: g.hwnd, title: g.title, icon: group_hicon(g.hwnd, g.exe), active: g.active, count: g.count, key: g.key, icon_wait: 0u32 })
+        out.push(App { hwnd: g.hwnd, title: g.title, icon: group_hicon(g.hwnd, g.exe), active: g.active, count: g.count, key: g.key, icon_wait: 0u32, handles: g.handles, titles: g.titles })
     }
     out
 }
@@ -371,7 +400,8 @@ priv fn fetch_hicon(hwnd: u64, exe: str, system_icons: bool) -> u64 needs { Apps
 
 /// Applies current `groups` to `apps` in place, keeping the previous order of surviving groups (matched by `key`, or `hwnd` when
 /// `key` is empty) and appending new groups. Surviving icons are reused; only new groups and icon-less groups every
-/// `ICON_RETRY_CALLS` calls fetch icons. Removed groups' icons are destroyed once. Returns whether a visual field changed.
+/// `ICON_RETRY_CALLS` calls fetch icons. Removed groups' icons are destroyed once. Returns whether membership, any member handle
+/// or title, representative `hwnd`, or a visual field (title, `active`, `count`, icon) changed.
 priv fn reconcile(mut apps: Vec<App>, groups: Vec<Group>, system_icons: bool) -> bool needs { Apps } {
     let used = Vec.filled<bool>(groups.len(), false)
     let changed = false
@@ -406,8 +436,19 @@ priv fn reconcile(mut apps: Vec<App>, groups: Vec<Group>, system_icons: bool) ->
             apps[kept].count = groups[gidx].count
             changed = true
         }
+        if !handles_equal(apps[kept].handles, groups[gidx].handles) {
+            apps[kept].handles = groups[gidx].handles.clone()
+            changed = true
+        }
+        if !titles_equal(apps[kept].titles, groups[gidx].titles) {
+            apps[kept].titles = groups[gidx].titles.clone()
+            changed = true
+        }
         if apps[kept].key != groups[gidx].key { apps[kept].key = groups[gidx].key.clone() }
-        apps[kept].hwnd = groups[gidx].hwnd
+        if apps[kept].hwnd != groups[gidx].hwnd {
+            apps[kept].hwnd = groups[gidx].hwnd
+            changed = true
+        }
 
         if apps[kept].icon == 0u64 {
             if apps[kept].icon_wait + 1u32 >= ICON_RETRY_CALLS {
@@ -448,6 +489,8 @@ priv fn reconcile(mut apps: Vec<App>, groups: Vec<Group>, system_icons: bool) ->
                 count: groups[gi].count,
                 key: groups[gi].key.clone(),
                 icon_wait: 0u32,
+                handles: groups[gi].handles.clone(),
+                titles: groups[gi].titles.clone(),
             })
             changed = true
         }
@@ -458,13 +501,27 @@ priv fn reconcile(mut apps: Vec<App>, groups: Vec<Group>, system_icons: bool) ->
 /// Updates `apps` in place from the current desktop, keeping surviving groups in their existing order by group key (even when the
 /// group's representative `hwnd` changes), appending new groups, destroying removed groups' HICONs once, and reusing surviving HICONs
 /// (icons are fetched only for new groups or retried for missing icons every `ICON_RETRY_CALLS` refreshes).
-/// Returns true when a visual field (membership, icon, title, active, count) changed; pure `hwnd`/key bookkeeping alone returns false.
+/// Returns true when membership, `handles`, `titles`, representative `hwnd`, icon, title, `active` or `count` changed.
 /// Ported stable-order intent from Smooth crates/core/src/tasks.rs `arrange` (`order` survives; new apps go to its end).
 /// Ownership: `apps` keeps ownership of every non-zero `icon` (freed via `dispose` at teardown or by `refresh` on removal). Do not
 /// clone `App` values and dispose both copies. Never changes focus, visibility or window state.
 pub fn refresh(mut apps: Vec<App>) -> bool needs { Apps } {
     let groups = collect_groups()
     reconcile(mut apps, groups, true)
+}
+
+/// Chooses the member window handle a left click on `app` should bring forward, without touching any window (no focus, visibility or
+/// state side effects; caller decides whether to call `activate`, or `minimize` for a single already-active window).
+/// Returns 0 only when `app` has no member handles and `hwnd == 0`.
+/// `handles` are front-to-back in Z-order (Smooth `crates/core/src/tasks.rs` `arrange` `Task.windows`, `to_show`).
+/// Following Smooth `crates/shell/src/acts.rs` `turn_to` for the default `Several::Next` click: an active group with more than one
+/// window chooses the window at the very back of Z-order (`handles[len - 1]`) — activating it brings it to the front of Z-order,
+/// so repeated clicks cycle through all member windows. Otherwise (group not active, or a single window) chooses the frontmost
+/// member `handles[0]` (`to_show` / `turn_to` non-active branch). Falls back to `app.hwnd` when `handles` is empty.
+pub fn next_window(app: App) -> u64 {
+    if app.handles.is_empty() { return app.hwnd }
+    if app.active && app.handles.len() > 1u64 { return app.handles[app.handles.len() - 1u64] }
+    app.handles[0]
 }
 
 /// Brings window `hwnd` to the foreground, restoring it if minimized (and bringing its open popup dialog forward). No-op on 0 or dead handles.

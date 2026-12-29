@@ -71,6 +71,13 @@ test "group key and grouping by AUMID, exe path or pid" {
     assert groups.len() == 2u64
     assert groups[0].hwnd == 10u64 && groups[0].title == "A1" && groups[0].count == 3i32 && groups[0].active
     assert groups[1].hwnd == 20u64 && groups[1].title == "B1" && groups[1].count == 2i32 && !groups[1].active
+    // Member handles and titles follow per-group front-to-back Z-order and pair with the representative.
+    assert groups[0].handles.len() == 3u64 && groups[0].titles.len() == 3u64
+    assert groups[0].handles[0] == 10u64 && groups[0].handles[1] == 11u64 && groups[0].handles[2] == 12u64
+    assert groups[0].titles[0] == "A1" && groups[0].titles[1] == "A2" && groups[0].titles[2] == "A3"
+    assert groups[1].handles.len() == 2u64 && groups[1].titles.len() == 2u64
+    assert groups[1].handles[0] == 20u64 && groups[1].handles[1] == 21u64
+    assert groups[1].titles[0] == "B1" && groups[1].titles[1] == "B2"
 
     let none: Vec<WinRow> = []
     assert group_rows(none).len() == 0u64
@@ -120,11 +127,89 @@ test "activate, minimize and dispose are safe no-ops on null and invalid handles
 }
 
 priv fn test_group(key: str, hwnd: u64, title: str, active: bool, count: i32) -> Group {
-    Group { key: key.clone(), hwnd: hwnd, title: title.clone(), exe: "", active: active, count: count }
+    Group { key: key.clone(), hwnd: hwnd, title: title.clone(), exe: "", active: active, count: count, handles: [hwnd], titles: [title.clone()] }
+}
+
+priv fn test_group_list(key: str, handles: Vec<u64>, titles: Vec<str>, active: bool) -> Group {
+    Group { key: key.clone(), hwnd: handles[0], title: titles[0].clone(), exe: "", active: active, count: handles.len().to_i32(), handles: handles.clone(), titles: titles.clone() }
 }
 
 priv fn test_app(key: str, hwnd: u64, icon: u64, active: bool, count: i32) -> App {
-    App { hwnd: hwnd, title: key.clone(), icon: icon, active: active, count: count, key: key.clone(), icon_wait: 0u32 }
+    App { hwnd: hwnd, title: key.clone(), icon: icon, active: active, count: count, key: key.clone(), icon_wait: 0u32, handles: [hwnd], titles: [key.clone()] }
+}
+
+test "next_window chooses per Smooth turn_to and to_show purely without side effects" {
+    let empty = App { hwnd: 0u64, title: "", icon: 0u64, active: true, count: 0i32 }
+    assert empty.handles.is_empty() && empty.titles.is_empty()
+    assert next_window(empty) == 0u64
+
+    // App literals that omit handles (default []) still get the representative hwnd.
+    let fallback = App { hwnd: 42u64, title: "f", icon: 0u64, active: true, count: 1i32 }
+    assert next_window(fallback) == 42u64
+
+    let single_active = App { hwnd: 10u64, title: "one", icon: 0u64, active: true, count: 1i32, handles: [10u64], titles: ["one"] }
+    assert next_window(single_active) == 10u64
+
+    // Inactive group with several windows brings its frontmost Z-order window forward (Smooth to_show / turn_to None).
+    let inactive_multi = App { hwnd: 10u64, title: "a", icon: 0u64, active: false, count: 3i32, handles: [10u64, 20u64, 30u64], titles: ["a", "b", "c"] }
+    assert next_window(inactive_multi) == 10u64
+
+    // Active group with >1 windows picks the back of Z-order (Smooth turn_to w.last()).
+    let step1 = App { hwnd: 10u64, title: "a", icon: 0u64, active: true, count: 3i32, handles: [10u64, 20u64, 30u64], titles: ["a", "b", "c"] }
+    let target1 = next_window(step1)
+    assert target1 == 30u64
+    assert step1.handles[0] == 10u64 && step1.handles[2] == 30u64 && step1.hwnd == 10u64
+
+    // After the caller activates 30, Z-order becomes [30, 10, 20]; successive clicks cycle 20, 10, then back to 30.
+    let step2 = App { hwnd: 30u64, title: "c", icon: 0u64, active: true, count: 3i32, handles: [30u64, 10u64, 20u64], titles: ["c", "a", "b"] }
+    assert next_window(step2) == 20u64
+    let step3 = App { hwnd: 20u64, title: "b", icon: 0u64, active: true, count: 3i32, handles: [20u64, 30u64, 10u64], titles: ["b", "c", "a"] }
+    assert next_window(step3) == 10u64
+    let step4 = App { hwnd: 10u64, title: "a", icon: 0u64, active: true, count: 3i32, handles: [10u64, 20u64, 30u64], titles: ["a", "b", "c"] }
+    assert next_window(step4) == 30u64
+}
+
+test "reconcile refreshes handles, titles and representative hwnd and reports their changes" {
+    provide { Apps } {
+        let ia = synthetic_hicon(100u64)
+        let apps: Vec<App> = [test_app("g", 10u64, ia, false, 2i32)]
+        // Give apps[0] a two-window state consistent with group g's initial handles.
+        apps[0].handles = [10u64, 11u64]
+        apps[0].titles = ["g", "g second"]
+
+        let initial: Vec<Group> = [test_group_list("g", [10u64, 11u64], ["g", "g second"], false)]
+        assert !reconcile(mut apps, initial, false)
+        assert apps[0].icon == ia
+
+        // Unchanged membership/handles/titles/hwnd is a pure no-op even when Z-order of groups would differ elsewhere.
+        assert !reconcile(mut apps, initial, false)
+
+        // Non-representative member handle changes (same rep hwnd/title/count): reported and refreshed.
+        let member_swap: Vec<Group> = [test_group_list("g", [10u64, 12u64], ["g", "g third"], false)]
+        assert reconcile(mut apps, member_swap, false)
+        assert apps[0].handles.len() == 2u64 && apps[0].handles[0] == 10u64 && apps[0].handles[1] == 12u64
+        assert apps[0].icon == ia
+
+        // Non-representative member title changes (same handles/rep/count): reported and refreshed.
+        let member_rename: Vec<Group> = [test_group_list("g", [10u64, 12u64], ["g", "renamed window"], false)]
+        assert reconcile(mut apps, member_rename, false)
+        assert apps[0].titles[1] == "renamed window"
+        assert apps[0].icon == ia
+
+        // Z-order rotation inside the group changes both handles order and representative hwnd.
+        let rotated: Vec<Group> = [test_group_list("g", [12u64, 10u64], ["renamed window", "g"], true)]
+        assert reconcile(mut apps, rotated, false)
+        assert apps[0].hwnd == 12u64 && apps[0].title == "renamed window" && apps[0].active
+        assert apps[0].handles[0] == 12u64 && apps[0].handles[1] == 10u64
+        assert apps[0].icon == ia
+
+        // Representative hwnd change (new frontmost window of group) is reported and refreshed.
+        let rep_change: Vec<Group> = [test_group_list("g", [13u64, 10u64], ["new rep", "g"], true)]
+        assert reconcile(mut apps, rep_change, false)
+        assert apps[0].hwnd == 13u64 && apps[0].handles[0] == 13u64
+        assert apps[0].icon == ia
+        dispose(apps)
+    }
 }
 
 priv fn index_of_key(apps: Vec<App>, key: str) -> u64 {
@@ -160,18 +245,28 @@ test "reconcile keeps stable order by group key, reuses icons and appends new gr
         assert apps[1].hwnd == 31u64 && apps[1].icon == ic && apps[1].active
         assert apps[2].icon == synthetic_hicon(40u64) && apps[3].icon == synthetic_hicon(50u64)
 
-        // Only Z-order and representative hwnds change: visually unchanged, order and icons untouched.
+        // Only Z-order and representative hwnds/handles change: stable button order and reused icons, but refresh reports change.
         let round2: Vec<Group> = [
             test_group("e", 52u64, "e", false, 1i32),
             test_group("d", 41u64, "d", false, 1i32),
             test_group("c", 32u64, "c", true, 1i32),
             test_group("b", 22u64, "b", false, 2i32),
         ]
-        assert !reconcile(mut apps, round2, false)
+        assert reconcile(mut apps, round2, false)
         assert apps.len() == 4u64
         assert apps[0].key == "b" && apps[0].hwnd == 22u64 && apps[0].icon == ib
+        assert apps[0].handles.len() == 1u64 && apps[0].handles[0] == 22u64
         assert apps[1].key == "c" && apps[1].hwnd == 32u64 && apps[1].icon == ic
         assert apps[2].key == "d" && apps[2].hwnd == 41u64 && apps[3].key == "e" && apps[3].hwnd == 52u64
+        // Repeating identical group data reports no change.
+        let round2_again: Vec<Group> = [
+            test_group("e", 52u64, "e", false, 1i32),
+            test_group("d", 41u64, "d", false, 1i32),
+            test_group("c", 32u64, "c", true, 1i32),
+            test_group("b", 22u64, "b", false, 2i32),
+        ]
+        assert !reconcile(mut apps, round2_again, false)
+        assert apps[0].handles[0] == 22u64
 
         // Visual-only changes (active flag, count, title) each report true without disturbing order or icons.
         let round3: Vec<Group> = [test_group("b", 23u64, "b", true, 2i32), test_group("c", 32u64, "c", true, 1i32), test_group("d", 41u64, "d", false, 1i32), test_group("e", 52u64, "e", false, 1i32)]
@@ -187,7 +282,7 @@ test "reconcile keeps stable order by group key, reuses icons and appends new gr
 
 test "reconcile throttles missing icon retries to every few calls" {
     provide { Apps } {
-        let mut_apps: Vec<App> = [test_app("k", 77u64, 0u64, false, 1i32)]
+        let mut_apps: Vec<App> = [test_app("k", 78u64, 0u64, false, 1i32)]
         let groups: Vec<Group> = [test_group("k", 78u64, "k", false, 1i32)]
         let i: u64 = 0
         while i < ICON_RETRY_CALLS - 1u32 {
@@ -248,6 +343,12 @@ test "live list and refresh enumerate read-only with non-empty unique group keys
             while j < apps.len() {
                 assert apps[i].key != apps[j].key
                 j += 1u64
+            }
+            assert apps[i].handles.len() == apps[i].count.to_u64()
+            assert apps[i].titles.len() == apps[i].handles.len()
+            if !apps[i].handles.is_empty() {
+                assert apps[i].handles[0] == apps[i].hwnd && apps[i].titles[0] == apps[i].title
+                assert apps[i].handles.contains(next_window(apps[i]))
             }
             i += 1u64
         }
