@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth platform/src/keys.rs. Only explicitly enabled shell shortcuts are
+// handled. No text or key history crosses the callback boundary.
+namespace tidebar.main
+
+priv const SHORTCUT: u32 = 0x8044
+priv const WIN_PENDING: i64 = 1
+priv const WIN_USED: i64 = 2
+priv const ALT_SWITCH: i64 = 4
+priv const CLIPS_ENABLED: i64 = 8
+
+pub shareable extern service Keys {
+    priv fn install(kind: i32, proc: u64, module: u64, thread: u32) -> u64 = "SetWindowsHookExW";
+    priv fn remove(h: u64) -> i32 = "UnhookWindowsHookEx";
+    priv fn next(h: u64, code: i32, w: u64, l: i64) -> i64 = "CallNextHookEx";
+    priv fn keys(count: u32, @ptr events: [u64], size: i32) -> u32 = "SendInput";
+    priv fn overlay(@ptr cls: [u16], @ptr title: [u16]) -> u64 = "FindWindowW";
+    @c_symbol("tb_shortcut") priv fn callback() -> std.ffi.CFn<fn(i32, u64, i64) -> i64>;
+}
+
+// GWLP_USERDATA contains three bits of transient modifier state plus the
+// Win+V preference. Windows still receives both halves of each modifier.
+priv fn shortcut_step(state: i64, vk: u32, down: bool, win: bool, alt: bool, ctrl: bool, shift: bool) -> (i64, u64, bool) {
+    let flags = state
+    if vk == 91 || vk == 92 {
+        if down {
+            if flags & 3 == 0 { flags |= if alt || ctrl || shift { WIN_USED } else { WIN_PENDING } }
+            return (flags, 0, false)
+        }
+        let tap = flags & 3 == WIN_PENDING
+        return (flags & -4, if tap { 1 } else { 0 }, false)
+    }
+    if !down {
+        if (vk == 18 || vk == 164 || vk == 165) && flags & ALT_SWITCH != 0 { return (flags & -5, 8, false) }
+        return (flags, 0, false)
+    }
+    if flags & WIN_PENDING != 0 { flags = (flags & -4) | WIN_USED }
+    if vk == 9 && alt && !ctrl && !win { return (flags | ALT_SWITCH, if shift { 7 } else { 6 }, true) }
+    if vk == 27 && flags & ALT_SWITCH != 0 { return (flags & -5, 9, true) }
+    if vk == 27 && ctrl && !alt && !shift && !win { return (flags, 1, true) }
+    if !win || alt || shift { return (flags, 0, false) }
+    if ctrl { return if vk == 86 { (flags, 10, true) } else { (flags, 0, false) } }
+    if vk >= 49 && vk <= 57 { return (flags, 20 + (vk-49).to_u64(), true) }
+    let action: u64 = match vk {
+        83 => 1
+        65 => 2
+        78 => 3
+        86 if flags & CLIPS_ENABLED != 0 => 4
+        88 => 5
+        66 => 11
+        _ => 0
+    }
+    (flags, action, action != 0)
+}
+
+priv fn route_shortcut(key: u32, down: bool) -> bool needs { Keys, Desktop, Dispatch } {
+    let windows = Desktop.key_state(91) < 0 || Desktop.key_state(92) < 0
+    let alt = Desktop.key_state(18) < 0
+    let ctrl = Desktop.key_state(17) < 0
+    if !windows && !alt && key != 91 && key != 92 && key != 164 && key != 165 && key != 18 && !(ctrl && key == 27) { return false }
+    // UTF-16 for the registered overlay class and title, with no allocation.
+    let cls: [u16; 22] = [84,105,100,101,98,97,114,46,66,108,111,111,100,46,79,118,101,114,108,97,121,0]
+    let title: [u16; 8] = [84,105,100,101,98,97,114,0]
+    let hwnd = Keys.overlay(cls, title)
+    if hwnd == 0 { return false }
+    let old = Desktop.style(hwnd, -21)
+    let (state, action, eat) = shortcut_step(old, key, down, windows, alt, ctrl, Desktop.key_state(16) < 0)
+    if state != old { let _ = Desktop.set_style(hwnd, -21, state) }
+    if action == 0 { return false }
+    if windows || key == 91 || key == 92 || action == 8 {
+        // As in Smooth mask_key(), mask a lone system modifier with VK_NONE.
+        let mask: [u64; 10] = [1,232,0,0,0, 1,232 | (2u64 << 32),0,0,0]
+        if Keys.keys(2, mask, 40) != 2 { return false }
+    }
+    Dispatch.post(hwnd, SHORTCUT, action, 0) != 0 && eat
+}
+
+@c_fn("tb_shortcut")
+pub fn shortcut_proc(code: i32, w: u64, l: i64) -> i64 {
+    provide { Keys, Desktop, Dispatch } {
+        if code == 0 && l != 0 {
+            provide { std.Unsafe } {
+                let p = l.to_u64()
+                if word(p+8) & 16 == 0 && route_shortcut(word(p), w == 256 || w == 260) { return 1 }
+            }
+        }
+        Keys.next(0, code, w, l)
+    }
+}
+
+priv fn update_keys(mut st: State, hwnd: u64, hook: u64) -> u64 needs { Desktop, Keys } {
+    let _ = Desktop.set_style(hwnd, -21, if st.prefs.stash { CLIPS_ENABLED } else { 0 })
+    if !st.prefs.shortcuts || st.trial {
+        if hook != 0 { let _ = Keys.remove(hook) }
+        return 0
+    }
+    if hook != 0 { return hook }
+    let installed = Keys.install(13, Keys.callback().raw(), Desktop.instance(0), 0)
+    if installed == 0 { st.prefs.shortcuts = false; st.error = "Windows 未能启用快捷键" }
+    installed
+}
+
+priv fn shortcut(mut st: State, action: u64, scene: Scene) {
+    match action {
+        1 => navigate(mut st, page(st, .Start))
+        2 => navigate(mut st, page(st, .Quick))
+        3 => { navigate(mut st, .Home); st.tab = 2 }
+        4 => { if st.prefs.stash { navigate(mut st, page(st, .Clips)) } }
+        5 => navigate(mut st, page(st, .Menu))
+        6 | 7 => {
+            if st.panel == .Switcher { move_switcher(mut st, scene, 9, action == 7) }
+            else {
+                navigate(mut st, .Switcher)
+                let n = switch_handles(st).len()
+                if n > 1 { st.chosen = .Some(if action == 7 { n-1 } else { 1 }) }
+            }
+        }
+        8 => {
+            if st.panel == .Switcher {
+                let windows = switch_handles(st)
+                let selected = st.chosen ?? 0
+                if selected < windows.len() { st.activate_after_close = windows[selected] }
+                navigate(mut st, .Closed)
+            }
+        }
+        9 => { if st.panel == .Switcher { navigate(mut st, .Closed) } }
+        10 | 11 => navigate(mut st, .Quick)
+        _ => {
+            if action >= 20 && action < 29 && action-20 < st.apps.len() {
+                st.activate_after_close = st.apps[action-20].hwnd
+                navigate(mut st, .Closed)
+            }
+        }
+    }
+}
+
+priv fn paste_ready(target: u64) -> bool needs { Desktop } {
+    if target == 0 || Desktop.foreground() != target { return false }
+    for key in [16i32, 17, 18, 91, 92, 13, 86] { if Desktop.key_state(key) < 0 { return false } }
+    true
+}
+
+priv fn paste_now() needs { Keys } {
+    // INPUT on Windows x64 is 40 bytes. Send one balanced Ctrl+V sequence.
+    let up = 2u64 << 32
+    let strokes: [u64; 20] = [1,17,0,0,0, 1,86,0,0,0, 1,86 | up,0,0,0, 1,17 | up,0,0,0]
+    let _ = Keys.keys(4, strokes, 40)
+}

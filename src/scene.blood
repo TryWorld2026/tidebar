@@ -2,7 +2,7 @@
 // Smooth crates/shell/src/{overlay,surface}.rs. Only repaint dirty surfaces.
 namespace tidebar.main
 
-priv const ALL_TILES: u32 = 0x7e
+priv const ALL_TILES: u32 = 0x1fe
 
 priv fn bit(kind: i32) -> u32 { 1u32 << kind.to_u32() }
 
@@ -14,16 +14,19 @@ priv struct Tile {
 
 priv struct Scene {
     tiles: Vec<Tile>, window: Pair, palette: tidebar.shapes.Palette,
+    upright: bool = false, concealed: bool = false, outside_since: i64 = 0,
     measured: Option<Metrics> = .None,
     start: u64, hot: Act = .None, active: Panel = .Closed
 }
 
 priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs { Win, std.Unsafe, Desktop } fails { NativeError } {
     let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
-    let edge = if st.prefs.top { tidebar.layout.Edge.Top } else { tidebar.layout.Edge.Bottom }
+    let edge = bar_edge(st.prefs)
     let shadow = make_shadow(mut s, g, window.scale, palette, edge)?
     let tiles: Vec<Tile> = []
-    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL] {
+    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL, DESKTOP, FLYOUT] {
+        if kind == DESKTOP && !st.prefs.show_desktop { continue }
+        if kind == FLYOUT && !st.prefs.floating && !edge.upright() { continue }
         let rect = bounds(-100.0, -100.0, 1.0, 1.0, 0.5)
         let glass = make_glass(mut s, g, window, palette, shadow, rect)?
         let visual = s.query(glass.root, IID_IVisual)?
@@ -39,7 +42,7 @@ priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs
         let icon_root = if kind == APPS { picture_group(mut s, g, glass, st.prefs.top)? } else { 0u64 }
         tiles.push(Tile { kind, glass, visual, layer, outgoing, rect, icon_root })
     }
-    Scene { tiles, window, palette, start: Desktop.now() }
+    Scene { tiles, window, palette, upright: edge.upright(), start: Desktop.now() }
 }
 
 priv fn tween(mut s: Scope, g: Gfx, visual: u64, key: str, from: f32, to: f32, duration: f32, delay: f32) needs { Win, std.Unsafe } fails { NativeError } {
@@ -78,30 +81,41 @@ priv fn transition(mut tile: Tile, mut s: Scope, g: Gfx, r: BoxRect, motion: tid
     }
 }
 
-priv fn physical(window: Pair, place: tidebar.layout.Placed, height: f32, radius: f32, top: bool) -> BoxRect {
+priv fn physical(window: Pair, place: tidebar.layout.Placed, height: f32, radius: f32, edge: tidebar.layout.Edge, hidden: bool) -> BoxRect {
     let k = window.scale
-    let margin = if place.kind == PILL { 8.0f32 } else { 11.0f32 }
-    let left = std.f32.round(place.x * k)
-    let gap = std.f32.round(margin * k)
-    let w = std.f32.round(place.w * k)
-    let h = std.f32.round(height * k)
-    let y = if top { window.top.to_f32() + gap } else { window.bottom.to_f32() - gap - h }
-    bounds(left, y, w, h, radius * k)
+    let margin = if hidden { -height-48.0 } else if place.kind == PILL { 8.0f32 } else { 11.0f32 }
+    let seat = tidebar.layout.Seat { at: place.x, len: place.w, off: margin, deep: height }
+    let rect = edge.place((window.width.to_f32()/k, (window.bottom-window.top).to_f32()/k), seat)
+    bounds(window.left.to_f32()+std.f32.round(rect.x*k), window.top.to_f32()+std.f32.round(rect.y*k), std.f32.round(rect.w*k), std.f32.round(rect.h*k), radius*k)
 }
 
-priv fn input_region(hwnd: u64, tiles: [Tile]) needs { Desktop } fails { NativeError } {
+priv fn panel_box(window: Pair, edge: tidebar.layout.Edge, place: tidebar.layout.Placed, w: f32, h: f32, center: bool) -> BoxRect {
+    let k = window.scale
+    let screen = (window.width.to_f32()/k, (window.bottom-window.top).to_f32()/k)
+    let (length, depth) = edge.turn((w,h))
+    let (along, across) = edge.turn(screen)
+    let at = if center { (along-length)*0.5 } else { std.f32.clamp(place.x-length*0.5, 8.0, along-length-8.0) }
+    let off = if center { (across-depth)*0.5 } else { 70.0 }
+    let r = edge.place(screen, tidebar.layout.Seat { at, len: length, off, deep: depth })
+    bounds(window.left.to_f32()+std.f32.round(r.x*k), window.top.to_f32()+std.f32.round(r.y*k), std.f32.round(w*k), std.f32.round(h*k), 28.0*k)
+}
+
+priv fn input_region(hwnd: u64, screens: [Scene]) needs { Desktop } fails { NativeError } {
     let total = Desktop.rect(0, 0, 0, 0)
     if total == 0 { fail system_error("CreateRectRgn") }
     errdefer { let _ = Desktop.delete(total) }
-    for tile in tiles {
-        if !tile.visible { continue }
-        let r = tile.rect
-        let d = (r.r * 2.0).to_i32()
-        let part = Desktop.round_rect(r.x.to_i32(), r.y.to_i32(), (r.x+r.w).to_i32()+1, (r.y+r.h).to_i32()+1, d, d)
-        if part == 0 { fail system_error("CreateRoundRectRgn") }
-        let result = Desktop.combine(total, total, part, 2)
-        let _ = Desktop.delete(part)
-        if result == 0 { fail system_error("CombineRgn") }
+    for screen in screens {
+        if screen.concealed { continue }
+        for tile in screen.tiles {
+            if !tile.visible { continue }
+            let r = tile.rect
+            let d = (r.r * 2.0).to_i32()
+            let part = Desktop.round_rect(r.x.to_i32(), r.y.to_i32(), (r.x+r.w).to_i32()+1, (r.y+r.h).to_i32()+1, d, d)
+            if part == 0 { fail system_error("CreateRoundRectRgn") }
+            let result = Desktop.combine(total, total, part, 2)
+            let _ = Desktop.delete(part)
+            if result == 0 { fail system_error("CombineRgn") }
+        }
     }
     // Windows takes ownership of the combined HRGN only on success.
     if Desktop.window_region(hwnd, total, 0) == 0 { fail system_error("SetWindowRgn") }
@@ -116,6 +130,7 @@ priv fn inside(scene: Scene, x: f32, y: f32) -> bool {
 }
 
 priv fn target(scene: Scene, x: f32, y: f32) -> (Act, f32) {
+    if scene.concealed { return (.None, 0.0) }
     for tile in scene.tiles {
         if !tile.visible { continue }
         let r = tile.rect
@@ -129,7 +144,7 @@ priv fn target(scene: Scene, x: f32, y: f32) -> (Act, f32) {
     (.None, 0.0)
 }
 
-priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u32) needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u32) -> bool needs { Win, std.Unsafe, Desktop } fails { NativeError } {
     let window = scene.window
     let scale = window.scale
     let width = window.width.to_f32() / scale
@@ -143,7 +158,17 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
         measured
     }
     let (panel_w, panel_h) = panel_size(st, room)
-    let places = arrange(mut st, q, width, std.f32.min(panel_w, width - 16.0))
+    let edge = bar_edge(st.prefs)
+    let center = st.panel == .Switcher
+    let floating = !center && (st.prefs.floating || edge.upright())
+    let across = if edge.upright() { (window.bottom-window.top).to_f32()/scale } else { width }
+    let panel_width = std.f32.min(panel_w, width - if floating && edge.upright() { 78.0 } else { 16.0 })
+    let places = arrange(mut st, q, across, if floating || center { 0.0 } else { panel_width })
+    if floating && st.panel != .Closed {
+        let middle = across / 2.0
+        for item in places { if item.kind == owner(st.panel) { middle = item.x + item.w/2.0 } }
+        places.push(tidebar.layout.Placed { kind: FLYOUT, x: middle, w: panel_width })
+    }
     let now = (Desktop.now() - scene.start).to_f32() / 1000.0
     let changed = false
     let closing = scene.active != .Closed && st.panel == .Closed
@@ -153,13 +178,13 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
         for place in places {
             if tile.kind != place.kind || (st.panel == .Switcher && tile.kind != APPS) { continue }
             found = true
-            let opened = if owner(st.panel) == tile.kind { st.panel } else { Panel.Closed }
+            let opened = if tile.kind == FLYOUT || (!floating && owner(st.panel) == tile.kind) { st.panel } else { Panel.Closed }
             let height = if opened != .Closed { panel_h } else if place.kind == PILL { 46.0f32 } else { 40.0f32 }
             let radius = if opened == .Closed { height * 0.5 } else if tile.kind <= CPU { 24.0f32 } else { 28.0f32 }
-            let rect = physical(window, place, height, radius, st.prefs.top)
-            if opened == .Switcher {
-                rect.x = std.f32.round((window.width.to_f32()-rect.w) * 0.5)
-                rect.y = std.f32.round(((window.bottom+window.top).to_f32()-rect.h) * 0.5)
+            let rect = if opened == .Switcher || tile.kind == FLYOUT {
+                panel_box(window, edge, place, panel_width, height, center)
+            } else {
+                physical(window, place, height, radius, edge, scene.concealed)
             }
             let moved = !tile.visible || rect != tile.rect
             let switching = tile.opened != opened
@@ -171,7 +196,7 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
                 tile.rect = rect
                 changed = true
             }
-            let dirty = repaint & bit(tile.kind) != 0 || switching || resized
+            let dirty = repaint & bit(tile.kind) != 0 || switching || resized || (tile.kind == FLYOUT && repaint & bit(owner(st.panel)) != 0)
             if scene.hot != st.hot {
                 for spot in tile.spots {
                     if spot.act == scene.hot || spot.act == st.hot { dirty = true; break }
@@ -179,7 +204,7 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
             }
             if dirty {
                 let mark = s.refs.len()
-                let p = tile.layer.begin(mut s, g, scale, place.w, height, scene.palette)?
+                let p = tile.layer.begin(mut s, g, scale, rect.w/scale, rect.h/scale, scene.palette)?
                 let ui = Ui { p, hot: st.hot }
                 if opened == .Closed { bar(mut ui, tile.kind, st, q) } else { panel(mut ui, st) }
                 tile.spots = ui.spots
@@ -187,8 +212,8 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
                 s.rewind(mark)
             }
             if tile.kind == APPS && dirty {
-                set(tile.icon_root, 19, if opened == .Closed { 1 } else { 0 })?
-                if opened == .Closed { pictures(mut tile, mut s, g, st, scene.palette, scale, now)? }
+                set(tile.icon_root, 19, if opened == .Closed && !scene.upright { 1 } else { 0 })?
+                if opened == .Closed && !scene.upright { pictures(mut tile, mut s, g, st, scene.palette, scale, now)? }
             }
             tile.opened = opened
             break
@@ -199,7 +224,7 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
             changed = true
         }
     }
-    if changed { input_region(window.input, scene.tiles)? }
     scene.hot = st.hot
     scene.active = st.panel
+    changed
 }

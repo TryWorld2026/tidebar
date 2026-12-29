@@ -5,19 +5,20 @@ namespace tidebar.main
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, Win, Desktop, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
+        provide { std.sys.Host, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
             let args = std.os.args()
             if args.contains("--version") {
                 std.sys.Stdio.eprintln("Tidebar 0.2.0 · Blood · Smooth 1f8b2cc")
                 return 0
             }
             if args.contains("--help") {
-                std.sys.Stdio.eprintln("Tidebar [--try] [--diagnostics] [--light] [--no-anim] [--no-media] [--home|--start|--quick|--switcher|--clips|--settings] [--quit]")
+                std.sys.Stdio.eprintln("Tidebar [--try] [--diagnostics] [--light] [--no-anim] [--no-media] [--home|--start|--quick|--switcher|--clips|--settings] [--quit|--restore]")
                 return 0
             }
             let name = std.sys.Env.var("USERNAME") ?? ""
             let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
             let dir = std.sys.Env.var("TIDEBAR_HOME") ?? "$base/Tidebar-Blood"
+            if tidebar.shellbar.guard(args, dir) is .Some(status) { return status }
             run(args, name, dir) catch { NativeError { call, code } => {
                 std.sys.Stdio.eprintln("Tidebar: $call failed ($code)")
                 return 1
@@ -46,7 +47,7 @@ priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs {
     let apps = tidebar.apps.list()
     let loads: Vec<f32> = []
     State {
-        name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
+        trial: args.contains("--try"), name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
         today, day: today, minute, now, apps, timers, stats, loads,
         selection: (0, 0), favorite_path, favorites, config_path, prefs, allow_media: !args.contains("--no-media"),
         book: tidebar.agenda.Book.load(agenda_path), path: agenda_path
@@ -93,8 +94,8 @@ priv fn sync_stats(mut st: State, snapshot: tidebar.stats.Snapshot, revision: u6
 priv fn clipboard_update(mut st: State, hwnd: u64) -> bool needs { tidebar.stash.Clipboard, std.Unsafe } {
     let sequence = tidebar.stash.sequence()
     if sequence == st.sequence { return false }
-    let .Some(text) = tidebar.stash.read_changed(hwnd, mut st.sequence) else { return false }
-    tidebar.stash.insert(mut st.shelf, text, st.now)
+    let .Some(item) = tidebar.stash.read_item(hwnd, mut st.sequence, st.now) else { return false }
+    tidebar.stash.insert_item(mut st.shelf, item)
     if st.tab == 0 && st.panel == .Home { st.scroll = 0 }
     if st.panel == .Clips { filter_clips(mut st) }
     st.panel == .Home || st.panel == .Clips
@@ -188,7 +189,16 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
         .Theme => { st.dark = !st.dark; st.prefs.dark = st.dark }
         .Accent(color) => { st.prefs.accent = color }
         .Opacity(amount) => { st.prefs.opacity = amount }
-        .Edge => { st.prefs.top = !st.prefs.top }
+        .Edge => { st.prefs.side = 0; st.prefs.top = !st.prefs.top }
+        .Placement(side) => { st.prefs.side = side }
+        .Hide(mode) => { st.prefs.hide = mode }
+        .Floating => { st.prefs.floating = !st.prefs.floating }
+        .Screens => { st.prefs.all_screens = !st.prefs.all_screens }
+        .DesktopButton => { st.prefs.show_desktop = !st.prefs.show_desktop }
+        .Paste => { st.prefs.paste = !st.prefs.paste }
+        .Keys => { st.prefs.shortcuts = !st.prefs.shortcuts }
+        .Shell => { st.prefs.takeover = !st.prefs.takeover }
+        .ShowDesktop => navigate(mut st, .Closed)
         .Media => {
             st.prefs.media = !st.prefs.media
             if !st.prefs.media { st.track = .None }
@@ -214,7 +224,7 @@ priv fn free_icons(icons: [u64]) needs { tidebar.launcher.Launcher } {
     for icon in icons { tidebar.launcher.release(icon) }
 }
 
-priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
+priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
     let _ = Desktop.aware(-4)
     let s = new_scope()?
     defer { s.close() }
@@ -223,20 +233,31 @@ priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe
     defer { let _ = Desktop.release_handle(lock) }
     check(Win.initialize(0), "RoInitialize")?
     defer { Win.uninitialize() }
+    if !args.contains("--try") { tidebar.shellbar.restore(path) }
     let win = make_pair(s.m)?
     defer { win.close() }
     defer { s.rewind(0) }
+    let st = new_state(s.m, args, name, path)
+    defer { tidebar.apps.dispose(st.apps) }
+    if !st.trial && st.prefs.takeover {
+        st.shell_active = tidebar.shellbar.take(path)
+        if !st.shell_active { st.error = "系统任务栏接管失败"; st.prefs.takeover = false }
+    }
+    defer { if st.shell_active { tidebar.shellbar.restore(path) } }
+    let monitors = displays(s.m, st.prefs.all_screens, st.shell_active)?
+    virtual_bounds(mut win, monitors)
+    win.floating = st.prefs.floating && st.prefs.side == 0
     let g = graphics(mut s, win)?
     let root = s.query(g.root, IID_IContainerVisual)?
     let children = s.get(root, 6)?
     let mark = s.refs.len()
-    let st = new_state(s.m, args, name, path)
-    defer { tidebar.apps.dispose(st.apps) }
     defer { free_icons(st.icons) }
     defer { tidebar.launcher.release(st.cover) }
     if st.prefs.stash { st.sequence = tidebar.stash.sequence() }
-    let scene = make_scene(mut s, g, win, st)?
-    render(mut scene, mut s, g, mut st, ALL_TILES)?
+    let screens = make_screens(mut s, g, win, monitors, st)?
+    let primary = 0u64
+    for i in 0..monitors.len() { if monitors[i].primary { primary = i } }
+    paint_screens(mut screens, primary, mut s, g, mut st, ALL_TILES)?
     win.show_windows()?
     if args.contains("--diagnostics") { std.sys.Stdio.eprintln("Ready ${win.width}x${win.bottom} DPI ${Desktop.dpi(win.show)}") }
     if Desktop.timer(win.input, 1, 1000, 0) == 0 { fail system_error("SetTimer") }
@@ -268,7 +289,7 @@ priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe
             drain_results(results)
         }
         sample_media(mut st, requests)
-        events(mut s, g, mut win, mut scene, mut st, children, mark, requests, devices, loads, results)?
+        events(mut s, g, mut win, mut screens, mut monitors, primary, path, mut st, children, mark, requests, devices, loads, results)?
     }
 }
 
@@ -278,7 +299,14 @@ priv fn sample_media(mut st: State, requests: std.sync.Channel<Job>) {
     }
 }
 
-priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Desktop, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard } fails { NativeError } {
+priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut monitors: Vec<Display>, primary: u64, path: str, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard } fails { NativeError } {
+    let hook = update_keys(mut st, win.input, 0)
+    defer { if hook != 0 { let _ = Keys.remove(hook) } }
+    let typing_target = 0u64
+    let paste_at = 0i64
+    let paste_sequence = 0u32
+    if st.prefs.hide != 0 { let _ = Desktop.timer(win.input, 6, 65, 0) }
+    let active = primary
     let tick = 0u64
     let stats_pending = false
     let catalog_requested = false
@@ -310,9 +338,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
         let msg = word(s.m + 8)
         let wp = load(s.m + 16)
         let lp = word(s.m + 24)
-        let room = win.room()
         st.now = Desktop.now().to_i64()
         let before = st.panel
+        if before == .Closed && paste_at == 0 {
+            let front = Desktop.foreground()
+            if front != win.input && front != win.show { typing_target = front }
+        }
         let had_filter = !st.draft.is_empty()
         let previous = st.prefs
         let timers = st.timers
@@ -320,10 +351,33 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
         let repaint = ALL_TILES
         let resized = false
         if msg == 0x8010 || msg == 0x10 { break }
+        let switched = false
+        if screens.len() > 1 && Desktop.captured() == 0 {
+            let mouse = msg == 0x201 || msg == 0x202 || msg == 0x205 || (msg == 0x200 && st.panel == .Closed)
+            let x = client_coord(lp)
+            let y = client_coord(lp >> 16)
+            if (msg == OPEN_PANEL || msg == SHORTCUT) && Desktop.pointer(s.m) != 0 {
+                x = (signed(s.m) - win.origin_x).to_f32()
+                y = (signed(s.m+4) - win.origin_y).to_f32()
+                mouse = true
+            }
+            if mouse {
+                let next = monitor_at(screens, x, y, active)
+                if next != active {
+                    active = next
+                    switched = true
+                    dirty = true
+                    navigate(mut st, .Closed)
+                }
+            }
+        }
+        let room = screens[active].window.room()
+        let scale = screens[active].window.scale
         let ask_stats = false
         let refresh_apps = false
         if msg == 0x113 && wp == 1 {
             tick += 1
+            if st.shell_active && tick % 2 == 0 { tidebar.shellbar.maintain(path) }
             let minute = st.minute
             let day = st.today
             update_clock(mut st, s.m)
@@ -367,6 +421,21 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
             let _ = Desktop.kill_timer(win.input, 4)
             repaint = 0
             refresh_apps = true
+        } else if msg == 0x113 && wp == 6 {
+            if !reveal(mut screens, active, st, s.m) { continue }
+            dirty = true
+        } else if msg == 0x113 && wp == 7 {
+            if paste_at == 0 { continue }
+            if st.panel == .Closed && paste_sequence == tidebar.stash.sequence() && st.now - paste_at < 800 {
+                if !paste_ready(typing_target) { continue }
+                paste_now()
+            }
+            paste_at = 0
+            let _ = Desktop.kill_timer(win.input, 7)
+            continue
+        } else if msg == SHORTCUT && hook != 0 {
+            shortcut(mut st, wp, screens[active])
+            dirty = true
         } else if msg == OPEN_PANEL {
             let next = destination(wp)
             if next != st.panel { navigate(mut st, next) }
@@ -444,7 +513,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
             repaint = bit(PILL)
             dirty = true
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Filter && (wp == 9 || (wp >= 37 && wp <= 40)) {
-            move_switcher(mut st, scene, wp, Desktop.key_state(16) < 0)
+            move_switcher(mut st, screens[active], wp, Desktop.key_state(16) < 0)
             repaint = bit(APPS)
             dirty = true
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Filter && wp >= 49 && wp <= 57 && st.draft.is_empty() {
@@ -464,13 +533,20 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
                     if st.field == .Filter { st.chosen = .None }
                 }
                 st.selection = selection(input, st.draft)
+                let paste = st.field == .Clips && st.prefs.paste && Desktop.key_state(17) >= 0 && typing_target != 0
                 submit(mut st, win.input)
+                if paste && st.panel == .Closed {
+                    paste_at = st.now
+                    paste_sequence = tidebar.stash.sequence()
+                    st.activate_after_close = typing_target
+                    if Desktop.timer(win.input, 7, 25, 0) == 0 { paste_at = 0 }
+                }
             }
             dirty = true
         } else if msg == 0x20a {
             if st.panel == .Closed { continue }
             repaint = bit(owner(st.panel))
-            dirty = wheel_input(mut st, scene, mut wheel, wp, lp, s.m)
+            dirty = wheel_input(mut st, screens[active], mut wheel, wp, lp, s.m)
         } else if msg == 0x113 && wp == 2 {
             repaint = bit(owner(st.panel))
             if input != 0 {
@@ -478,12 +554,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
                 if selected != st.selection { st.selection = selected; dirty = true }
             }
             if Desktop.pointer(s.m) != 0 {
-                let x = signed(s.m).to_f32()
-                let y = signed(s.m + 4).to_f32()
-                let (hit, _) = target(scene, x, y)
+                let x = (signed(s.m)-win.origin_x).to_f32()
+                let y = (signed(s.m+4)-win.origin_y).to_f32()
+                let (hit, _) = target(screens[active], x, y)
                 st.hot = hit
                 let down = Desktop.key_state(1) < 0 || Desktop.key_state(2) < 0
-                if down && !pressed && st.panel != .Closed && !inside(scene, x, y) {
+                if down && !pressed && st.panel != .Closed && !inside(screens[active], x, y) {
                     navigate(mut st, .Closed)
                     dirty = true
                 }
@@ -492,21 +568,22 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
         } else if msg == 0x200 || msg == 0x201 || msg == 0x202 || msg == 0x205 {
             let x = client_coord(lp)
             let y = client_coord(lp >> 16)
-            let (act, f) = target(scene, x, y)
+            let (act, f) = target(screens[active], x, y)
             st.hot = act
             if msg == 0x201 {
-                press = pressed_tile(scene, x, y, act)
+                press = pressed_tile(screens[active], x, y, act)
                 if press.kind != 0 || press.action != .None { let _ = Desktop.capture(win.input) }
             } else if msg == 0x200 || msg == 0x202 {
                 if Desktop.captured() != win.input { press = Press {} }
-                if press.kind != 0 && std.f32.abs(x - press.start) > 5.0 * win.scale { press.dragging = true }
+                let along = if screens[active].upright { y } else { x }
+                if press.kind != 0 && std.f32.abs(along - press.start) > 5.0 * scale { press.dragging = true }
                 if press.dragging {
-                    dirty = reorder(mut st, scene, press.kind, x)
+                    dirty = reorder(mut st, screens[active], press.kind, along)
                     st.hot = .None
                     act = .None
                 } else if press.kind == 0 && press.action != .None {
                     act = press.action
-                    f = slider(scene, act, x)
+                    f = slider(screens[active], act, x)
                     if msg == 0x200 && act == .Volume && std.f32.round(f * 100.0).to_i32() != st.stats.volume {
                         click(mut st, s.m, act, f)
                         dirty = true
@@ -519,6 +596,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
             }
             if msg == 0x202 {
                 if act == .Quit { break }
+                if act == .ShowDesktop { let _ = tidebar.shellbar.desktop() }
                 if act is .Transport(button) { let _ = requests.try_send(.Control(button)) }
                 else if act == .Answer { answer(mut st, win.input) }
                 else if act == .Brightness {
@@ -548,13 +626,9 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
             }
         } else if msg == 0x807e || msg == 0x82e0 || msg == 0x801a {
             wheel.lines = wheel_lines(s.m)
-            if Desktop.params(48, 0, s.m, 0) != 0 {
-                win.width = Desktop.metric(0)
-                win.top = signed(s.m + 4)
-                win.bottom = signed(s.m + 12)
-                win.scale = Desktop.dpi(win.show).to_f32() / 96.0
-                resized = win != scene.window
-            }
+            let latest = displays(s.m, st.prefs.all_screens, st.shell_active)?
+            resized = monitors != latest
+            if resized { monitors = latest }
         } else {
             let _ = Desktop.translate(s.m)
             let _ = Desktop.dispatch(s.m)
@@ -592,6 +666,23 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
         if before != .Quick && st.panel == .Quick && devices_ready {
             let _ = devices.try_send(.Brightness(-1, st.brightness_revision))
         }
+        if previous.shortcuts != st.prefs.shortcuts || previous.stash != st.prefs.stash {
+            hook = update_keys(mut st, win.input, hook)
+        }
+        if previous.hide != st.prefs.hide {
+            if st.prefs.hide == 0 { let _ = Desktop.kill_timer(win.input, 6) }
+            else { let _ = Desktop.timer(win.input, 6, 65, 0) }
+        }
+        if st.panel != .Closed && screens[active].concealed { screens[active].concealed = false; repaint = ALL_TILES }
+        if previous.takeover != st.prefs.takeover && !st.trial {
+            if st.prefs.takeover {
+                st.shell_active = tidebar.shellbar.take(path)
+                if !st.shell_active { st.error = "系统任务栏接管失败"; st.prefs.takeover = false }
+            } else {
+                tidebar.shellbar.restore(path)
+                st.shell_active = false
+            }
+        }
         if previous.stash != st.prefs.stash {
             st.sequence = if st.prefs.stash { tidebar.stash.sequence() } else { 0 }
             if st.prefs.stash { listening = tidebar.stash.Clipboard.listen(win.input) != 0 }
@@ -610,24 +701,35 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
             st.prefs.timer = if st.timers.timer is .Some(t) { .Some(tidebar.timer.KeptTimer.of(t, st.now, utc(s.m))) } else { .None }
         }
         if previous != st.prefs && !st.prefs.save(st.config_path) { st.error = "设置保存失败" }
-        if resized || st.dark != scene.palette.dark || previous.top != st.prefs.top || previous.accent != st.prefs.accent || previous.opacity != st.prefs.opacity || previous.reduced != st.prefs.reduced {
+        if st.prefs.all_screens != previous.all_screens || previous.takeover != st.prefs.takeover {
+            monitors = displays(s.m, st.prefs.all_screens, st.shell_active)?
+            resized = true
+        }
+        let placement = st.prefs.hide != previous.hide || st.prefs.side != previous.side || st.prefs.floating != previous.floating || st.prefs.show_desktop != previous.show_desktop
+        if resized || placement || st.dark != screens[active].palette.dark || previous.top != st.prefs.top || previous.accent != st.prefs.accent || previous.opacity != st.prefs.opacity || previous.reduced != st.prefs.reduced {
             check(Win.call(slot(children, 12), children), "RemoveAll")?
             s.rewind(mark)
+            virtual_bounds(mut win, monitors)
+            win.floating = st.prefs.floating && st.prefs.side == 0
             set(g.root, 36, pair_size(s.m, win))?
-            scene = make_scene(mut s, g, win, st)?
+            screens = make_screens(mut s, g, win, monitors, st)?
+            if active >= screens.len() { active = 0 }
+            repaint = ALL_TILES
             if resized { win.show_windows()? }
             dirty = true
         }
         if st.field != editing { st.selection = (0, 0) }
         if dirty {
-            let available = win.room()
+            let available = screens[active].window.room()
             scroll(mut st, 0, available)
-            visible_icons(mut st, win.scale, available, loads)
+            visible_icons(mut st, screens[active].window.scale, available, loads)
         }
-        if dirty || scene.hot != st.hot { render(mut scene, mut s, g, mut st, if dirty { repaint } else { 0 })? }
+        if dirty || screens[active].hot != st.hot {
+            paint_screens(mut screens, active, mut s, g, mut st, if dirty { repaint } else { 0 })?
+        }
         // DWM thumbnails live in HWND coordinates. Wait for the animated
         // panel to settle, then keep registrations through hover and ticks.
-        if before == .Switcher && st.panel != .Switcher {
+        if before == .Switcher && (switched || st.panel != .Switcher) {
             clear_previews(mut preview_ids)
             sources.clear()
             show_at = 0
@@ -642,19 +744,19 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut scene: Scene, mut st: St
                 }
             }
             if show_at > 0 && st.now >= show_at {
-                for tile in scene.tiles {
+                for tile in screens[active].tiles {
                     if tile.visible && tile.opened == .Switcher {
                         preview_ids = sources.clone()
-                        previews(mut preview_ids, win.input, tile, win.scale)
+                        previews(mut preview_ids, win.input, tile, screens[active].window.scale)
                         break
                     }
                 }
                 show_at = 0
             }
         }
-        if st.field != editing {
+        if st.field != editing || (switched && input != 0) {
             if input != 0 { let _ = Desktop.destroy(input); allow_focus(win.input, false); input = 0 }
-            if st.field != .None { input = editor(s.m, scene, st.field)? }
+            if st.field != .None { input = editor(s.m, screens[active], st.field)? }
             editing = st.field
         } else if input != 0 && (msg == 0x202 || msg == 0x205) {
             if Desktop.foreground() != win.input { let _ = Desktop.activate(win.input) }

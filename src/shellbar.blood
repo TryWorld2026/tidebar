@@ -41,6 +41,10 @@ pub shareable extern service Shell {
     priv fn visible(h: u64) -> i32 = "IsWindowVisible";
     priv fn is_window(h: u64) -> i32 = "IsWindow";
     priv fn show_async(h: u64, cmd: i32) -> i32 = "ShowWindowAsync";
+    priv fn ready_event(sa: u64, manual: i32, state: i32, @ptr name: [u16]) -> u64 = "CreateEventW";
+    priv fn signal(event: u64) -> i32 = "SetEvent";
+    priv fn open_event(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW";
+    priv fn get_layer(h: u64, @ptr mut key: [u32], @ptr mut alpha: [u8], @ptr mut flags: [u32]) -> i32 = "GetLayeredWindowAttributes";
     priv fn layered(h: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes";
     priv fn style(h: u64, key: i32) -> i64 = "GetWindowLongPtrW";
     priv fn set_style(h: u64, key: i32, v: i64) -> i64 = "SetWindowLongPtrW";
@@ -85,7 +89,6 @@ priv const PROCESS_SYNCHRONIZE: u32 = 0x00100000
 priv const WAIT_OBJECT_0: u32 = 0
 priv const WAIT_TIMEOUT: u32 = 0x102
 priv const WAIT_ABANDONED: u32 = 0x80
-priv const INFINITE: u32 = 0xFFFFFFFF
 priv const ERROR_INVALID_PARAMETER: u32 = 87
 priv const CREATE_NEW_PROCESS_GROUP: u32 = 0x200
 priv const DETACHED_PROCESS: u32 = 0x8
@@ -405,7 +408,15 @@ priv fn clear_bar(h: u64, prop: [u16]) needs { Shell } {
     let style = Shell.style(h, GWL_EXSTYLE)
     let layered_now = (style & WS_EX_LAYERED) != 0i64
     if was == 0u64 {
-        let initial = if layered_now { 2u64 } else { 1u64 }
+        let initial = 1u64
+        if layered_now {
+            let key = [0u32]
+            let alpha = [255u8]
+            let flags = [0u32]
+            if Shell.get_layer(h, mut key, mut alpha, mut flags) == 0 { return }
+            initial = (flags[0].to_u64() << 40) | (alpha[0].to_u64() << 32) | key[0].to_u64()
+            if flags[0] == 0 { return }
+        }
         if Shell.set_prop(h, prop, initial) == 0i32 { return }
     }
     if !layered_now {
@@ -420,7 +431,11 @@ priv fn clear_bar(h: u64, prop: [u16]) needs { Shell } {
 priv fn solid_bar(h: u64, prop: [u16]) needs { Shell } {
     let was = get_clear_prop(h, prop)
     if was == 0u64 { return }
-    let _ = Shell.layered(h, 0u32, 255u8, LWA_ALPHA)
+    if was > 2 {
+        let _ = Shell.layered(h, was.to_u32(), (was >> 32).to_u8(), (was >> 40).to_u32())
+    } else {
+        let _ = Shell.layered(h, 0u32, 255u8, LWA_ALPHA)
+    }
     if was == 1u64 {
         let style = Shell.style(h, GWL_EXSTYLE)
         let _ = Shell.set_style(h, GWL_EXSTYLE, style & (WS_EX_LAYERED ^ -1i64))
@@ -430,17 +445,8 @@ priv fn solid_bar(h: u64, prop: [u16]) needs { Shell } {
 
 priv fn hide_bars_for(bars: Vec<ExplorerBar>) needs { Shell } {
     let prop = to_wide("Tidebar.Clear")
-    // Non-blocking SW_HIDE first: a hung Explorer cannot stall us, and no flicker of clear bars.
     for b in bars {
-        if get_clear_prop(b.hwnd, prop) == 0u64 && Shell.visible(b.hwnd) != 0i32 {
-            let _ = Shell.show_async(b.hwnd, SW_HIDE)
-        }
-    }
-    for b in bars {
-        clear_bar(b.hwnd, prop)
-        if get_clear_prop(b.hwnd, prop) != 0u64 && Shell.visible(b.hwnd) == 0i32 {
-            let _ = Shell.show_async(b.hwnd, SW_SHOWNA)
-        }
+        if Shell.visible(b.hwnd) != 0 { clear_bar(b.hwnd, prop) }
     }
 }
 
@@ -485,6 +491,11 @@ priv fn spawn_watcher() -> bool needs { Shell } {
     let exe = utf16_text(buf, n.to_u64())
     if !absolute_exe_path(exe) { return false }
     let pid_arg = "${Shell.self_pid()}"
+    let name = to_wide("Local\\Tidebar.Guard.$pid_arg")
+    let ready = Shell.ready_event(0, 1, 0, name)
+    if ready == 0 { return false }
+    defer { let _ = Shell.close_handle(ready) }
+    if Shell.last_error() == 183 { return false }
     let cmdline = std.sys.win_build_command_line(exe, ["--guard", pid_arg])
     let app_w = to_wide(exe)
     let cmd_w = to_wide(cmdline)
@@ -494,9 +505,9 @@ priv fn spawn_watcher() -> bool needs { Shell } {
     let pi = Vec.filled<u64>(3, 0u64)
     let ok = Shell.create_process(app_w, mut cmd_w, 0u64, 0u64, 0i32, CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, 0u64, 0u64, si, mut pi)
     if ok == 0i32 { return false }
-    if pi[0] != 0u64 { let _ = Shell.close_handle(pi[0]) }
     if pi[1] != 0u64 { let _ = Shell.close_handle(pi[1]) }
-    true
+    defer { let _ = Shell.close_handle(pi[0]) }
+    Shell.wait(ready, 3000) == 0 && Shell.wait(pi[0], 0) == WAIT_TIMEOUT
 }
 
 priv fn restore_impl(dir: str, force: bool) needs { Shell, std.sys.Fs } {
@@ -533,8 +544,22 @@ priv fn watch_parent(dir: str, pid: u32) -> u8 needs { Shell, std.sys.Fs } {
     let ok_t = Shell.session_of(pid, mut target_sid)
     let ok_m = Shell.session_of(self_pid, mut my_sid)
     if ok_t == 0i32 || ok_m == 0i32 || target_sid[0] != my_sid[0] { return 1u8 }
+    let ready = Shell.open_event(2, 0, to_wide("Local\\Tidebar.Guard.$pid"))
+    if ready != 0 {
+        let _ = Shell.signal(ready)
+        let _ = Shell.close_handle(ready)
+    }
     // One exact process handle: immune to PID reuse, ends on clean exit, crash or kill.
-    let _ = Shell.wait(h, INFINITE)
+    // Turning replacement off ends the watcher as well. The directory lock
+    // serializes this check with creation of the recovery note.
+    while Shell.wait(h, 1500u32) == 258u32 {
+        let lock = lock_dir(dir, 200u32)
+        if lock == 0 { continue }
+        let path = note_path(dir)
+        let watching = note_exists(path) && load_note(path).owner == pid
+        unlock_dir(lock)
+        if !watching { return 0 }
+    }
     restore_impl(dir, false)
     Shell.sleep(500u32)
     restore_impl(dir, false)
@@ -590,6 +615,13 @@ pub fn take(dir: str) -> bool needs { Shell, std.sys.Fs } {
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return false } }
     if !store_note(path, saved) { return false }
     hide_bars_for(snap.bars)
+    for i in 0..snap.bars.len() {
+        if vis[i] && get_clear_prop(snap.bars[i].hwnd, to_wide("Tidebar.Clear")) == 0 {
+            show_bars_for(snap.bars, saved)
+            let _ = remove_note(path)
+            return false
+        }
+    }
     set_appbar_state(snap.bars[0].hwnd, ABS_AUTOHIDE)
     true
 }
