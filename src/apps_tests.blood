@@ -102,16 +102,157 @@ test "UTF-16 conversion handles surrogates, controls and NUL safely" {
     assert utf16_text(nul, 99u64) == "A"
 }
 
-test "activate and dispose are safe no-ops on null and invalid handles" {
+test "activate, minimize and dispose are safe no-ops on null and invalid handles" {
     provide { Apps } {
         let fg_before = Apps.foreground()
         activate(0u64)
         activate(0xFFFFFFFFFFFFFFFFu64)
+        // Never pass a live window handle here: minimize must stay untested on real apps.
+        minimize(0u64)
+        minimize(0xFFFFFFFFFFFFFFFFu64)
         let empty: Vec<App> = []
         dispose(empty)
         let fake: Vec<App> = [App { hwnd: 0u64, title: "x", icon: 0u64, active: false, count: 0i32 }]
         dispose(fake)
         assert Apps.is_window(0u64) == 0i32
         assert Apps.foreground() == fg_before
+    }
+}
+
+priv fn test_group(key: str, hwnd: u64, title: str, active: bool, count: i32) -> Group {
+    Group { key: key.clone(), hwnd: hwnd, title: title.clone(), exe: "", active: active, count: count }
+}
+
+priv fn test_app(key: str, hwnd: u64, icon: u64, active: bool, count: i32) -> App {
+    App { hwnd: hwnd, title: key.clone(), icon: icon, active: active, count: count, key: key.clone(), icon_wait: 0u32 }
+}
+
+priv fn index_of_key(apps: Vec<App>, key: str) -> u64 {
+    let i: u64 = 0
+    while i < apps.len() {
+        if apps[i].key == key { return i }
+        i += 1u64
+    }
+    apps.len()
+}
+
+test "reconcile keeps stable order by group key, reuses icons and appends new groups" {
+    provide { Apps } {
+        let ia = synthetic_hicon(100u64)
+        let ib = synthetic_hicon(200u64)
+        let ic = synthetic_hicon(300u64)
+        let apps: Vec<App> = [test_app("a", 10u64, ia, false, 1i32), test_app("b", 20u64, ib, false, 2i32), test_app("c", 30u64, ic, false, 1i32)]
+
+        // Z-order now leads with C (and C's foreground window changed), then B; A is gone, D and E are new.
+        let round1: Vec<Group> = [
+            test_group("c", 31u64, "c", true, 1i32),
+            test_group("b", 21u64, "b", false, 2i32),
+            test_group("d", 40u64, "d", false, 1i32),
+            test_group("e", 50u64, "e", false, 1i32),
+        ]
+        assert reconcile(mut apps, round1, false)
+        // A removed, B and C survive in their old relative order (not Z-order), D and E appended at the end.
+        assert apps.len() == 4u64
+        assert apps[0].key == "b" && apps[1].key == "c" && apps[2].key == "d" && apps[3].key == "e"
+        assert index_of_key(apps, "a") == apps.len()
+        // Surviving representative hwnds updated, icons reused (not refetched from the new hwnd).
+        assert apps[0].hwnd == 21u64 && apps[0].icon == ib
+        assert apps[1].hwnd == 31u64 && apps[1].icon == ic && apps[1].active
+        assert apps[2].icon == synthetic_hicon(40u64) && apps[3].icon == synthetic_hicon(50u64)
+
+        // Only Z-order and representative hwnds change: visually unchanged, order and icons untouched.
+        let round2: Vec<Group> = [
+            test_group("e", 52u64, "e", false, 1i32),
+            test_group("d", 41u64, "d", false, 1i32),
+            test_group("c", 32u64, "c", true, 1i32),
+            test_group("b", 22u64, "b", false, 2i32),
+        ]
+        assert !reconcile(mut apps, round2, false)
+        assert apps.len() == 4u64
+        assert apps[0].key == "b" && apps[0].hwnd == 22u64 && apps[0].icon == ib
+        assert apps[1].key == "c" && apps[1].hwnd == 32u64 && apps[1].icon == ic
+        assert apps[2].key == "d" && apps[2].hwnd == 41u64 && apps[3].key == "e" && apps[3].hwnd == 52u64
+
+        // Visual-only changes (active flag, count, title) each report true without disturbing order or icons.
+        let round3: Vec<Group> = [test_group("b", 23u64, "b", true, 2i32), test_group("c", 32u64, "c", true, 1i32), test_group("d", 41u64, "d", false, 1i32), test_group("e", 52u64, "e", false, 1i32)]
+        assert reconcile(mut apps, round3, false)
+        assert apps[0].key == "b" && apps[0].active && apps[0].icon == ib
+
+        // Never drops surviving apps even when all groups vanish and reappear later as new.
+        let none: Vec<Group> = []
+        assert reconcile(mut apps, none, false)
+        assert apps.is_empty()
+    }
+}
+
+test "reconcile throttles missing icon retries to every few calls" {
+    provide { Apps } {
+        let mut_apps: Vec<App> = [test_app("k", 77u64, 0u64, false, 1i32)]
+        let groups: Vec<Group> = [test_group("k", 78u64, "k", false, 1i32)]
+        let i: u64 = 0
+        while i < ICON_RETRY_CALLS - 1u32 {
+            assert !reconcile(mut mut_apps, groups, false)
+            assert mut_apps[0].icon == 0u64
+            i += 1u64
+        }
+        assert mut_apps[0].icon_wait == ICON_RETRY_CALLS - 1u32
+        // Due call retries once, picks up the icon, reports visual change, then resets throttle.
+        assert reconcile(mut mut_apps, groups, false)
+        assert mut_apps[0].icon == synthetic_hicon(78u64)
+        assert mut_apps[0].icon_wait == 0u32
+        assert !reconcile(mut mut_apps, groups, false)
+        assert mut_apps[0].icon == synthetic_hicon(78u64)
+    }
+}
+
+test "reconcile destroys removed real HICON once and keeps surviving icon until dispose" {
+    provide { Apps } {
+        // Read-only extraction of owned icon resources from a system library; touches no running application.
+        let path = to_wide("C:\\Windows\\System32\\shell32.dll")
+        let h1v: Vec<u64> = [0u64]
+        let h2v: Vec<u64> = [0u64]
+        let _ = Apps.extract_icon(path, 0i32, 0u32, mut h1v, 0u64, 32u32)
+        let _ = Apps.extract_icon(path, 1i32, 0u32, mut h2v, 0u64, 32u32)
+        let h1 = h1v[0]
+        let h2 = h2v[0]
+        assert h1 != 0u64 && h2 != 0u64 && h1 != h2
+
+        let apps: Vec<App> = [test_app("gone", 901u64, h1, false, 1i32), test_app("stay", 902u64, h2, false, 1i32)]
+        let groups: Vec<Group> = [test_group("stay", 903u64, "stay", false, 1i32)]
+        assert reconcile(mut apps, groups, false)
+        assert apps.len() == 1u64 && apps[0].key == "stay"
+
+        // Removed icon is gone (CopyIcon on a destroyed HICON fails); survivor is alive and was not freed/replaced.
+        assert Apps.copy_icon(h1) == 0u64
+        let probe = Apps.copy_icon(h2)
+        assert probe != 0u64
+        let _ = Apps.icon_free(probe)
+        assert apps[0].icon == h2
+
+        // Repeating with the same group set is a no-op and never touches the surviving icon again.
+        assert !reconcile(mut apps, groups, false)
+        dispose(apps)
+        assert Apps.copy_icon(h1) == 0u64
+        assert Apps.copy_icon(h2) == 0u64
+    }
+}
+
+test "live list and refresh enumerate read-only with non-empty unique group keys" {
+    provide { Apps } {
+        let apps = list()
+        let _ = refresh(mut apps)
+        let i: u64 = 0
+        while i < apps.len() {
+            assert !apps[i].key.is_empty()
+            let j = i + 1u64
+            while j < apps.len() {
+                assert apps[i].key != apps[j].key
+                j += 1u64
+            }
+            i += 1u64
+        }
+        // Top-level walk is bounded by MAX_STEPS and each group holds at least one row.
+        assert apps.len() <= MAX_STEPS
+        dispose(apps)
     }
 }
