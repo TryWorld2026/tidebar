@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/switcher.rs (GPL-3.0-only, Smooth by fursonek and contributors)
+// and crates/compose/src/thumbs.rs (MIT, see LICENSE-Smooth-MIT), commit 1f8b2cc.
+// Alt+Tab 窗口切换面板：按标题筛选、编号、网格布局，以及 DWM 实时缩略图回退。
+namespace tidebar.main
+
+priv const SWITCH_PAD: f32 = 16.0
+priv const SWITCH_HEAD: f32 = 32.0
+priv const SWITCH_FILTER_H: f32 = 40.0
+priv const SHOT_X: f32 = 7.0
+priv const SHOT_Y: f32 = 30.0
+priv const SHOT_DX: f32 = 14.0
+priv const SHOT_DY: f32 = 37.0
+
+priv const DWM_TNP_RECTDESTINATION: u32 = 1u32
+priv const DWM_TNP_OPACITY: u32 = 4u32
+priv const DWM_TNP_VISIBLE: u32 = 8u32
+
+@repr(C)
+@derive(Copy)
+pub struct ThumbSize {
+    pub cx: i32 = 0
+    pub cy: i32 = 0
+}
+
+// Windows x64 `DWM_THUMBNAIL_PROPERTIES`（52 字节，4 字节对齐）：
+// dwFlags(0), pad, rcDestination(8..24), rcSource(24..40), opacity(40), pad, fVisible(44), fSourceClientAreaOnly(48)。
+@repr(C)
+@derive(Copy)
+pub struct ThumbProps {
+    pub flags: u32 = 0
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub sleft: i32 = 0
+    pub stop: i32 = 0
+    pub sright: i32 = 0
+    pub sbottom: i32 = 0
+    pub opacity: u8 = 255u8
+    pub visible: i32 = 1
+    pub client_only: i32 = 0
+}
+
+pub shareable extern service Thumbnails {
+    priv fn register(dest: u64, source: u64, mut thumb: u64) -> i32 = "DwmRegisterThumbnail";
+    priv fn unregister(thumb: u64) -> i32 = "DwmUnregisterThumbnail";
+    priv fn size(thumb: u64, mut size: ThumbSize) -> i32 = "DwmQueryThumbnailSourceSize";
+    priv fn update(thumb: u64, props: ThumbProps) -> i32 = "DwmUpdateThumbnailProperties";
+}
+
+@derive(Copy)
+priv struct SwitchGrid {
+    cols: u64
+    rows: u64
+    w: f32
+    h: f32
+}
+
+priv fn switch_ceils(n: u64, d: u64) -> u64 {
+    (n + d - 1) / d
+}
+
+priv fn switch_tile_w(c: u64, count: u64, rw: f32, rh: f32) -> f32 {
+    let rows = switch_ceils(count, c)
+    std.f32.max(1.0, std.f32.min(rw / c.to_f32(), std.f32.min(330.0, (rh / rows.to_f32() - SWITCH_HEAD) * 1.6)))
+}
+
+/// 列数和单格尺寸，移植自 switcher.rs `grid`：允许略缩窄换取不过高的网格，末行居中。
+priv fn switch_grid(n: u64, rw: f32, rh: f32) -> SwitchGrid {
+    let count = std.num.max(n, 1u64)
+    let limit = std.num.min(count, 9u64)
+    let most = 0.0f32
+    for c in 1..=limit {
+        most = std.f32.max(most, switch_tile_w(c, count, rw, rh))
+    }
+    let best: u64 = 1
+    let best_score = -1.0f32
+    for c in 1..=limit {
+        let tw = switch_tile_w(c, count, rw, rh)
+        if tw < most * 0.95 { continue }
+        let rows = switch_ceils(count, c)
+        let th = tw / 1.6 + SWITCH_HEAD
+        let wide = c.to_f32() * tw / (rows.to_f32() * th)
+        let empty = (c * rows - count).to_f32() / c.to_f32()
+        let score = std.f32.abs(std.f32.ln(wide / 2.6)) + 0.75 * empty
+        if best_score < 0.0 || score < best_score {
+            best = c
+            best_score = score
+        }
+    }
+    let tw = switch_tile_w(best, count, rw, rh)
+    SwitchGrid { cols: best, rows: switch_ceils(count, best), w: tw, h: tw / 1.6 + SWITCH_HEAD }
+}
+
+/// 第 `i` 格的（列位置, 行位置）；不满的最后一行整体居中。
+priv fn switch_cell(i: u64, n: u64, cols: u64) -> (f32, f32) {
+    if cols == 0 { return (0.0, 0.0) }
+    let row = i / cols
+    let free = cols - std.num.min(n - row * cols, cols)
+    ((i % cols).to_f32() + free.to_f32() / 2.0, row.to_f32())
+}
+
+priv fn switch_query(st: State) -> str {
+    st.draft.trim().lower()
+}
+
+/// 筛选后的窗口句柄（先 app 组顺序、组内 Z 序），与面板绘制顺序完全一致，供 Enter 取 `st.chosen` 项。
+priv fn switch_handles(st: State) -> Vec<u64> {
+    let q = switch_query(st)
+    let out: Vec<u64> = []
+    for app in st.apps {
+        if app.handles.is_empty() {
+            if app.hwnd != 0 && (q.is_empty() || app.title.lower().contains(q)) { out.push(app.hwnd) }
+            continue
+        }
+        for i in 0..app.handles.len() {
+            let hwnd = app.handles[i]
+            if hwnd == 0 { continue }
+            let fits = if q.is_empty() { true } else {
+                (if i < app.titles.len() { app.titles[i].lower().contains(q) } else { false }) || app.title.lower().contains(q)
+            }
+            if fits { out.push(hwnd) }
+        }
+    }
+    out
+}
+
+priv fn switch_meta(st: State, hwnd: u64) -> (str, u64) {
+    for app in st.apps {
+        for i in 0..app.handles.len() {
+            if app.handles[i] == hwnd {
+                return (if i < app.titles.len() { app.titles[i].clone() } else { app.title.clone() }, app.icon)
+            }
+        }
+        if app.handles.is_empty() && app.hwnd == hwnd { return (app.title.clone(), app.icon) }
+    }
+    ("", 0)
+}
+
+/// 切换面板尺寸（DIPs）：`width` 为屏幕可用宽，`room` 为可用高度预算。
+priv fn switch_size(st: State, width: f32, room: f32) -> (f32, f32) {
+    let filter = if st.draft.is_empty() { 0.0f32 } else { SWITCH_FILTER_H }
+    let n = switch_handles(st).len()
+    if n == 0 { return (380.0, std.f32.min(room, 130.0 + filter)) }
+    let rw = std.f32.max(120.0, width * 0.86 - 2.0 * SWITCH_PAD)
+    let rh = std.f32.max(SWITCH_HEAD + 16.0, room - 2.0 * SWITCH_PAD - filter)
+    let g = switch_grid(n, rw, rh)
+    let w = std.f32.max(260.0, g.cols.to_f32() * g.w + 2.0 * SWITCH_PAD)
+    let h = g.rows.to_f32() * g.h + 2.0 * SWITCH_PAD + filter
+    (w, std.f32.min(h, room))
+}
+
+/// 切换面板内容：搜索筛选框（有 draft 时）、空态、窗口卡片与 `.Window(hwnd)` 热区。
+priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let handles = switch_handles(st)
+    let n = handles.len()
+    let a = tidebar.shapes.rect(SWITCH_PAD, SWITCH_PAD, std.f32.max(0.0, p.w - 2.0 * SWITCH_PAD), std.f32.max(0.0, p.h - 2.0 * SWITCH_PAD))
+    if !st.draft.is_empty() {
+        let f = a.cut_top(34.0)
+        let _ = a.cut_top(6.0)
+        p.fill(f.x, f.y, f.w, f.h, 14.0, if st.field == .Search { c.raised } else { c.well })
+        ui.button(f.x, f.y, f.w, f.h, 14.0, .Field(.Search))
+        input_text(p, st, .Search, "输入窗口标题或应用名筛选", f.x + 14.0, f.y, f.w - 28.0, f.h, 13.5)
+    }
+    if n == 0 {
+        p.text(if st.draft.is_empty() { "没有可切换的窗口" } else { "没有匹配的窗口" }, a.x, a.y + a.h * 0.5 - 16.0, a.w, 32.0, 14.0, 400, CENTER, c.dim)
+        return
+    }
+    let g = switch_grid(n, a.w, a.h)
+    let cols = g.cols
+    let rows = g.rows
+    let tw = std.f32.min(g.w, a.w / cols.to_f32())
+    let th = std.f32.min(g.h, std.f32.min(a.h / rows.to_f32(), tw / 1.6 + SWITCH_HEAD))
+    let left = a.x + (a.w - cols.to_f32() * tw) * 0.5
+    for i in 0..n {
+        let hwnd = handles[i]
+        let (title, icon) = switch_meta(st, hwnd)
+        let (cx, cy) = switch_cell(i, n, cols)
+        let r = tidebar.shapes.rect(left + cx * tw, a.y + cy * th, tw, th).inset(4.0, 4.0)
+        let on = st.chosen == .Some(i)
+        p.fill(r.x, r.y, r.w, r.h, 16.0, if on { c.accent.alpha(0.22) } else { c.card })
+        ui.button(r.x, r.y, r.w, r.h, 16.0, .Window(hwnd))
+        if on { p.fill(r.x + 18.0, r.y, std.f32.max(0.0, r.w - 36.0), 3.0, 1.5, c.accent) }
+        let t = tidebar.shapes.rect(r.x + 10.0, r.y + 5.0, std.f32.max(0.0, r.w - 14.0), 22.0)
+        let has_icon = p.icon(icon, t.x + 9.0, t.y + 11.0, 16.0)
+        let tx = if has_icon { t.x + 28.0 } else { t.x + 4.0 }
+        let badge = if i < 9 { 20.0f32 } else { 0.0f32 }
+        if i < 9 { p.text("${i + 1}", t.right() - 18.0, t.y, 18.0, 22.0, 11.0, 600, RIGHT, c.faint) }
+        p.text(title, tx, t.y, std.f32.max(0.0, t.right() - badge - tx), t.h, 12.0, if on { 600 } else { 400 }, LEFT, if on { c.text } else { c.dim })
+        let shot = tidebar.shapes.rect(r.x + SHOT_X, r.y + SHOT_Y, std.f32.max(0.0, r.w - SHOT_DX), std.f32.max(0.0, r.h - SHOT_DY))
+        p.fill(shot.x, shot.y, shot.w, shot.h, 11.0, c.well)
+        // DWM 实时画面盖在缩略图矩形上；无画面时由应用图标兜底（上游最小化窗口同理）。
+        let _ = p.icon(icon, shot.cx(), shot.cy(), std.f32.min(48.0, std.f32.min(shot.w, shot.h)))
+    }
+}
+
+/// 由 `.Window(hwnd)` 热区推导目标窗口内的物理像素缩略图区域（纯函数，便于测试与核对）。
+priv fn preview_targets(ids: Vec<u64>, spots: Vec<Spot>, tr: BoxRect, k: f32) -> Vec<(u64, tidebar.shapes.Rect)> {
+    let out: Vec<(u64, tidebar.shapes.Rect)> = []
+    if k <= 0.0 { return out }
+    for spot in spots {
+        match spot.act {
+            .Window(source) => {
+                if source != 0 && ids.contains(source) {
+                    let r = spot.r
+                    let x = tr.x + (r.x + SHOT_X) * k
+                    let y = tr.y + (r.y + SHOT_Y) * k
+                    let w = (r.w - SHOT_DX) * k
+                    let h = (r.h - SHOT_DY) * k
+                    if w >= 4.0 && h >= 4.0 { out.push((source, tidebar.shapes.rect(x, y, w, h))) }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 按上游 `thumbs.rs`：源画面等比缩放到目标框内且不放大（k <= 1），四舍五入后居中。
+priv fn fit_thumb(at: tidebar.shapes.Rect, w: f32, h: f32) -> tidebar.shapes.Rect {
+    if w <= 0.0 || h <= 0.0 { return at }
+    let k = std.f32.min(1.0, std.f32.min(at.w / w, at.h / h))
+    let qw = std.f32.max(1.0, std.f32.round(w * k))
+    let qh = std.f32.max(1.0, std.f32.round(h * k))
+    let q = at.center(qw, qh)
+    tidebar.shapes.rect(std.f32.round(q.x), std.f32.round(q.y), qw, qh)
+}
+
+/// 注册 `ids`（进入时为源窗口句柄）对应的实时缩略图并放入目标框。
+/// 返回时 `ids` 被替换为已注册的 `HTHUMBNAIL` 句柄列表（调用方持有，之后传给 `clear_previews` 注销）。
+/// 重复调用前请先 `clear_previews(mut ids)` 释放上一批。
+priv fn previews(mut ids: Vec<u64>, hwnd: u64, tile: Tile, k: f32) needs { Thumbnails, std.Unsafe } {
+    let targets = preview_targets(ids, tile.spots, tile.rect, k)
+    ids.clear()
+    if hwnd == 0 || k <= 0.0 { return }
+    for (source, at) in targets {
+        let id = 0u64
+        if Thumbnails.register(hwnd, source, mut id) < 0 || id == 0 { continue }
+        let size = ThumbSize { cx: 0, cy: 0 }
+        if Thumbnails.size(id, mut size) < 0 || size.cx <= 0 || size.cy <= 0 {
+            let _ = Thumbnails.unregister(id)
+            continue
+        }
+        let q = fit_thumb(at, size.cx.to_f32(), size.cy.to_f32())
+        let props = ThumbProps {
+            flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+            left: q.x.to_i32(), top: q.y.to_i32(), right: q.right().to_i32(), bottom: q.bottom().to_i32(),
+            sleft: 0, stop: 0, sright: 0, sbottom: 0,
+            opacity: 255u8, visible: 1, client_only: 0
+        }
+        if Thumbnails.update(id, props) < 0 {
+            let _ = Thumbnails.unregister(id)
+            continue
+        }
+        ids.push(id)
+    }
+}
+
+/// 注销 `clear_previews` 之前由 `previews` 产出的全部 `HTHUMBNAIL`，并清空 `ids`。
+priv fn clear_previews(mut ids: Vec<u64>) needs { Thumbnails } {
+    for id in ids {
+        if id != 0 { let _ = Thumbnails.unregister(id) }
+    }
+    ids.clear()
+}
