@@ -11,17 +11,20 @@ priv enum Command {
     Microphone(bool)
     Plan(tidebar.energy.Plan)
     Mode(i32)
+    Radio(i32, bool)
+    Vpn(str, bool)
     Tray(tidebar.tray.Icon, bool)
 }
 
 priv enum Report {
     Audio(tidebar.mixer.Sound, bool)
     Power(Vec<tidebar.energy.Plan>, i32, bool)
+    Radios(tidebar.radios.Network, bool)
     Tray(Vec<tidebar.tray.Icon>)
     Finished(bool)
 }
 
-priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, std.Unsafe } {
+priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.radios.Radio, std.Unsafe } {
     let page = Panel.Audio
     let ok = true
     match cmd {
@@ -32,11 +35,14 @@ priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tid
         .Microphone(mute) => ok = tidebar.mixer.microphones(mute)
         .Plan(plan) => { page = .Power; ok = tidebar.energy.select(plan) }
         .Mode(mode) => { page = .Power; ok = tidebar.energy.set_mode(mode) }
+        .Radio(kind, on) => { page = .Network; ok = tidebar.radios.toggle(kind, on) }
+        .Vpn(name, on) => { page = .Network; ok = tidebar.radios.switch_vpn(name, on) }
         .Tray(icon, secondary) => return .Finished(tidebar.tray.click(icon, secondary))
     }
     match page {
         .Audio => .Audio(tidebar.mixer.read(), ok)
         .Power => .Power(tidebar.energy.plans(), tidebar.energy.mode(), ok)
+        .Network | .Bluetooth => .Radios(tidebar.radios.read(), ok)
         .Tray => .Tray(tidebar.tray.list())
         _ => .Finished(false)
     }
@@ -48,6 +54,7 @@ priv fn control_result(mut st: State, report: Report) {
     match report {
         .Audio(sound, success) => { st.sound = sound.clone(); ok = success }
         .Power(plans, mode, success) => { st.plans = plans.clone(); st.mode = mode; ok = success }
+        .Radios(network, success) => { st.radios = network.clone(); ok = success }
         .Tray(items) => { st.tray = items.clone() }
         .Finished(success) => { ok = success; if success && st.panel == .Tray { navigate(mut st, .Closed) } }
     }
@@ -55,7 +62,7 @@ priv fn control_result(mut st: State, report: Report) {
 }
 
 priv fn control_page(panel: Panel) -> bool {
-    panel == .Audio || panel == .Power || panel == .Tray
+    panel == .Audio || panel == .Power || panel == .Tray || panel == .Network || panel == .Bluetooth
 }
 
 priv fn send_control(mut st: State, actions: std.sync.Channel<ActionJob>, cmd: Command) {
@@ -65,6 +72,12 @@ priv fn send_control(mut st: State, actions: std.sync.Channel<ActionJob>, cmd: C
 priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act, secondary: bool, fraction: f32) {
     let sound = st.sound
     let cmd = match action {
+        .RadioToggle(kind) => {
+            let value = match kind { 0 => st.radios.wifi, 1 => st.radios.bluetooth, _ => st.radios.hotspot }
+            let .Some(on) = value else { return }
+            Command.Radio(kind, !on)
+        }
+        .Vpn(i) if i < st.radios.vpns.len() => Command.Vpn(st.radios.vpns[i].name.clone(), !st.radios.vpns[i].connected)
         .Device(i) if i < sound.devices.len() => Command.Device(sound.devices[i].id.clone())
         .Microphone => Command.Microphone(!(sound.quiet ?? false))
         .Session(i) if i < sound.sessions.len() => Command.Session(sound.sessions[i].exe.clone(), std.f32.round(fraction*100.0).to_i32())
@@ -81,6 +94,9 @@ priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
 
 priv fn control_count(st: State) -> u64 {
     match st.panel {
+        .Bluetooth => 1 + st.radios.paired.len()
+        .Network => 3 + st.radios.vpns.len()
+        .Players => 1 + st.players.len()
         .Tray => st.tray.len()
         .Power => st.plans.len() + if st.mode >= 0 { 1 } else { 0 }
         .Audio => st.sound.devices.len() + st.sound.sessions.len() + if st.sound.quiet.is_some() { 1 } else { 0 }
@@ -168,13 +184,16 @@ priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     let (title, settings) = match st.panel {
         .Power => ("电源模式与计划", 3i32)
         .Audio => ("声音与混音器", 2i32)
+        .Bluetooth => ("蓝牙和设备", 1i32)
+        .Players => ("媒体播放器", 2i32)
+        .Network => ("网络和 Internet", 0i32)
         _ => ("系统托盘", 11i32)
     }
     let count = control_count(st)
     let rows = control_rows(p.h)
-    ui.key(32.0, 32.0, "", .Open(.Quick))
+    ui.key(32.0, 32.0, "", .Open(if st.panel == .Players { .Home } else { .Quick }))
     p.text(title, 57.0, 12.0, p.w-206.0, 40.0, 16.0, 600, LEFT, c.text)
-    ui.key(p.w-104.0, 32.0, "", .RefreshControl)
+    if st.panel != .Players { ui.key(p.w-104.0, 32.0, "", .RefreshControl) }
     ui.key(p.w-68.0, 32.0, "", .Settings(settings))
     ui.key(p.w-32.0, 32.0, "", .Open(.Closed))
     if count == 0 {
@@ -191,6 +210,14 @@ priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
         let y = 62.0 + n.to_f32()*54.0
         if st.panel == .Audio { audio_row(mut ui, st, y, i) }
         else if st.panel == .Power { power_row(mut ui, st, y, i) }
+        else if st.panel == .Network || st.panel == .Bluetooth { radio_row(mut ui, st, y, i) }
+        else if st.panel == .Players {
+            if i == 0 { option_row(mut ui, y, "", "跟随系统", "", .Player(st.players.len()), st.player.is_empty()) }
+            else {
+                let player = st.players[i-1]
+                option_row(mut ui, y, "", player.name, if player.playing { "播放中" } else { "" }, .Player(i-1), st.player == player.id)
+            }
+        }
         else {
             let icon = st.tray[i]
             option_row(mut ui, y, "", icon.name, if icon.overflow { "折叠区" } else { "" }, .TrayItem(i), false)
