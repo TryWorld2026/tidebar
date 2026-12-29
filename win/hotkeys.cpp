@@ -33,6 +33,7 @@ constexpr int32_t K_ESC = 6;       // Esc down (never suppressed, observer only)
 constexpr int32_t K_ALT_UP = 7;    // Alt fully released (Alt+Tab switcher commits)
 constexpr int32_t K_SW_KEY = 8;    // keydown while Alt+Tab switcher open (vk + MOD_* flags)
 constexpr int32_t K_RESTORE = 9;   // Ctrl+Alt+Shift+R emergency restore (always live)
+constexpr int32_t K_PLAIN_COMBO = 10; // G-01: non-Win combo allowed by the per-key allow mask
 
 // ---- tb_hotkeys_config bit groups ----
 constexpr int32_t CFG_WIN_TAP = 1;      // bit0: consume single Win tap (suppress Win keyup)
@@ -42,6 +43,7 @@ constexpr int32_t CFG_WIN_V = 8;        // bit3: consume Win+V (clipboard histor
 constexpr int32_t CFG_WIN_TABLE = 16;   // bit4: also consume Tidebar-owned Win+key combos
 constexpr int32_t CFG_PRINTSCREEN = 32; // bit5: consume PrintScreen (screenshot)
 constexpr int32_t CFG_SWITCHER = 64;    // bit6: switcher open; forward every keydown as K_SW_KEY
+constexpr int32_t CFG_PLAIN_TABLE = 128; // bit7: consume plain combos allowed by g_allow
 constexpr int32_t CFG_DEFAULT = CFG_WIN_TAP | CFG_ALT_TAB | CFG_SHOT | CFG_WIN_V;
 
 // Modifier bits carried in event flags (mirrored in src/hotkeys.blood MOD_*).
@@ -77,6 +79,23 @@ inline void push_event(int32_t kind, int32_t vk, int32_t flags, int32_t ts_ms) {
 volatile LONG g_cfg = CFG_DEFAULT;
 volatile LONG g_hook_ok = 0;
 volatile LONG g_installed = 0;
+
+// G-01 per-key allow masks written by tb_hotkeys_allow() (hotkey_table -> hook).
+// bits 0..7  = plain (no Win) combos, bit index = mods & 7 (1 shift, 2 ctrl, 4 alt);
+// bits 8..15 = Win+key combos, bit index = 8 + (mods & 7).
+volatile LONG g_allow[256] = {};
+
+bool win_allowed(int vk, int mods) {
+    if (vk < 0 || vk > 255) return false;
+    const LONG m = InterlockedCompareExchange(&g_allow[vk], 0, 0);
+    return (m & (1 << (8 + (mods & 7)))) != 0;
+}
+
+bool plain_allowed(int vk, int mods) {
+    if (vk < 0 || vk > 255) return false;
+    const LONG m = InterlockedCompareExchange(&g_allow[vk], 0, 0);
+    return (m & (1 << (mods & 7))) != 0;
+}
 
 HANDLE g_thread = nullptr;
 DWORD g_thread_id = 0;
@@ -119,21 +138,9 @@ int cur_mods() {
     return m;
 }
 
-// Win+key combos Tidebar's own table owns (mirrors tidebar.hotkeys.owned_win_combo).
-// Everything else (Win+E/R/D/L/I/...) passes through to the shell untouched.
+// G-01: a Win+key combo is consumed only when the hotkey_table allow mask has its bit.
 bool owns_win_combo(int vk, int mods) {
-    if ((mods & TB_MOD_ALT) != 0) return false; // Win+Alt+* belongs to the system / IME
-    if (vk >= '1' && vk <= '9') return true; // Win+1..9 slots, Win+Shift+1..9 new window
-    switch (vk) {
-        case 'S': // search
-        case 'A': // quick settings
-        case 'N': // home / notifications
-        case 'B': // tray focus
-        case 'V': // clipboard (Win+V) and mixer (Win+Ctrl+V)
-            return true;
-        default:
-            return false;
-    }
+    return win_allowed(vk, mods);
 }
 
 // ---- B-03 elevation guard: never swallow keys while an elevated window is foreground
@@ -301,7 +308,7 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     if (was_down) {
         // Auto-repeat: holding Tab cycles the Alt+Tab switcher; held keys inside the
         // switcher repeat as K_SW_KEY (backspace, arrows). Other repeats are ignored.
-        if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0) {
+        if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0 && !g_win_down) {
             push_event(K_ALT_TAB, vk, ((mods & TB_MOD_SHIFT) != 0) ? 1 : 0, ts_ms);
             g_alt_tab_used = true;
             return 1;
@@ -328,10 +335,19 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     }
     if (is_modifier_vk(vk)) return CallNextHookEx(nullptr, code, wp, lp);
 
-    // Alt+Tab switcher (D-01 / B-04): consume Tab while Alt is held.
-    if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0) {
+    // Alt+Tab switcher (D-01 / B-04): consume Tab while Alt is held (Win+Alt+Tab goes to
+    // the Win branch below so the allow mask decides ACT_ALTTAB_ALL).
+    if (vk == VK_TAB && (mods & TB_MOD_ALT) != 0 && (cfg & CFG_ALT_TAB) != 0 && !g_win_down) {
         push_event(K_ALT_TAB, vk, ((mods & TB_MOD_SHIFT) != 0) ? 1 : 0, ts_ms);
         g_alt_tab_used = true;
+        g_swallowed[vk] = true;
+        return 1;
+    }
+    // G-01: plain (non-Win) combos allowed by the hotkey_table mask (Ctrl+Esc, Ctrl+Alt+F,
+    // emergency chord, Alt+Shift+S / PrintScreen when explicitly bound). Checked before
+    // CFG_SWITCHER so modal loops can still forward them to the UI thread.
+    if (((cfg & CFG_PLAIN_TABLE) != 0) && !g_win_down && plain_allowed(vk, mods)) {
+        push_event(K_PLAIN_COMBO, vk, mods, ts_ms);
         g_swallowed[vk] = true;
         return 1;
     }
@@ -347,8 +363,8 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
             g_swallowed[vk] = true;
             return 1;
         }
-        const bool own_v = vk == 'V' && (mods & TB_MOD_CTRL) == 0 && (cfg & CFG_WIN_V) != 0;
-        const bool own_shot = vk == 'S' && (mods & TB_MOD_SHIFT) != 0 && (cfg & CFG_SHOT) != 0;
+        const bool own_v = vk == 'V' && (mods & TB_MOD_CTRL) == 0 && (cfg & CFG_WIN_V) != 0 && win_allowed(vk, mods);
+        const bool own_shot = vk == 'S' && (mods & TB_MOD_SHIFT) != 0 && (cfg & CFG_SHOT) != 0 && win_allowed(vk, mods);
         const bool own_table = (cfg & CFG_WIN_TABLE) != 0 && owns_win_combo(vk, mods);
         if (own_v) {
             push_event(K_WIN_V, vk, mods, ts_ms);
@@ -375,12 +391,13 @@ LRESULT CALLBACK ll_proc(int code, WPARAM wp, LPARAM lp) {
     }
 
     // Win not held.
-    if (vk == 'S' && (mods & TB_MOD_ALT) != 0 && (mods & TB_MOD_SHIFT) != 0 && (cfg & CFG_SHOT) != 0) {
+    if (vk == 'S' && (mods & TB_MOD_ALT) != 0 && (mods & TB_MOD_SHIFT) != 0 && (cfg & CFG_SHOT) != 0
+        && plain_allowed(vk, mods)) {
         push_event(K_SHOT, vk, 0, ts_ms);
         g_swallowed[vk] = true;
         return 1;
     }
-    if (vk == VK_SNAPSHOT && (cfg & CFG_PRINTSCREEN) != 0) {
+    if (vk == VK_SNAPSHOT && (cfg & CFG_PRINTSCREEN) != 0 && plain_allowed(vk, mods)) {
         push_event(K_SHOT, vk, 2, ts_ms);
         g_swallowed[vk] = true;
         return 1;
@@ -485,6 +502,13 @@ __declspec(dllexport) int32_t tb_hotkeys_installed() {
 __declspec(dllexport) int32_t tb_hotkeys_config(int32_t flags) {
     const LONG prev = InterlockedExchange(&g_cfg, static_cast<LONG>(flags));
     return static_cast<int32_t>(prev);
+}
+
+// G-01 per-vk allow mask: bits 0..7 plain combos, bits 8..15 Win+key combos.
+// Returns the previous mask. Called from the UI thread; the hook reads atomically.
+__declspec(dllexport) int32_t tb_hotkeys_allow(int32_t vk, int32_t mask16) {
+    if (vk < 0 || vk > 255) return 0;
+    return static_cast<int32_t>(InterlockedExchange(&g_allow[vk], static_cast<LONG>(mask16 & 0xFFFF)));
 }
 
 // Drains up to len/16 queued events (16 bytes each: kind, vk, flags, ts_ms) into out.

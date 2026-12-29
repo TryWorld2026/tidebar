@@ -215,3 +215,31 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 - 屏幕时间：空闲判定用「前台切换/光标 X 移动」代理（纯看视频可能误判空闲）；面板 10 s 刷新与 5 min 落盘节流未在自动化中等待实测；`battery_alert` 只缓存电平，未接入胶囊提醒窗口（C-01 待接）。
 - 系统详情：首次 CPU 采样全 0 时按内存/名称并列排序（模块既定）；自动化不点「任务管理器」「打开存储感知」。
 - Wi-Fi：仍只读列表，不连接/不输密码；不自动测试打开系统设置窗口。
+
+## 11. PRD Pass 2C 集成记录（2026-12-29，integrator / Claude Code，子工作树 `pass2c-int`）
+
+**基线**：`5c29191`（`Merge pull request #5 from TryWorld2026/pr/pass2b-int`；Pass 1/2A/2B 已接线，`面板与工具` 14 项），分支 `TryWorld2026/pass2c-int`。
+
+**接线模块**
+- 中央胶囊（C-01）：`main.blood` 新增 `pill_st`（`tidebar.pill`）、`pill_last_kind`/`pill_hover_on`；事件循环按 `panel_pill.placement` 计算 pill 帧并把 `eff_ox/eff_py` 纳入（bar 命中与 window 上扩对齐），surface 13 按 `target_size_h`/`latched_card_h`/`current_radius` 绘制 `draw_state`，`draw_end` 后叠画；点击走 `hit → click_action`（ACT_OPEN_HOME/ACT_COPY_TEXT/MEDIA_*/TIMER_PLUS5/DISMISS），`panel_id != 0` 块加 `!(pill_ev_on && pill_in && ev.kind == 1)` 防重复；悬停暂停倒计时、番茄钟 DND、面板/预览/溢出打开时让位。默认 **事件驱动**（`pill_mode = 1`）：无活跃事件 `should_show == false`，窗口保持 `WIN0` 456×116；Dock 顶级 cmd **313** 三态循环 `1 events → 2 always → 0 off`，`pill.json`（`mode`/`sound`）持久化，勾选用独立 `g_pill_menu_checked` + `tb_set_pill_menu_checked`（`set_menu_state` 23 参签名未改）。
+- 事件源：C-05 验证码（400 ms watcher 新文本 → `verify_code.find_code` + `Dedup/should_push` → `KIND_CODE` 卡，点击复制原文并 dismiss，回写再捕获由 Dedup 抑制，内存态零落盘/零日志）；C-03 计时/番茄完成 → `KIND_TIMER` 卡 + `win/focus_aux.cpp` `tb_fa_beep` 提示音（`TIDEBAR_SILENT_BEEP` 抑制），cmd **319** 顶级「到时提示音」开关 + `pill.json`；E-02 复用 60 s `battery_alert.check` 在 20/10 时 `pill_push(KIND_TIMER, alert_title, alert_sub)`；F-02 每 5 分钟本地 `ai_usage.load_local` → `ai_remind.update_all` → `KIND_NOTIFICATION`（DND 丢弃），纯测用模拟百分比验证阈值/节流/恢复。
+- i18n（G-03）：`persist` 增 `cur_lang` 写 `Config.lang`；启动 `Win.user_locale → i18n_store.resolve_lang → push_menu_labels`；`comp_host.cpp` 加 `tb_set_menu_labels`/`tb_user_locale` 与 `loc_append/loc_str`（弹窗标题伪 id + 动态项），**zh-CN 清空标签表保持原中文逐字符一致**；设置面板语言格点击 → `set_lang/cur_lang/push_menu_labels/persist`，600 ms 热重载同步 `settings.lang`；Home/Quick/Notify/Timer/AI 五面板改调 `*_draw_lang(..., set_lang)`。
+- 快捷键表（G-01）：`win/hotkeys.cpp` 加 per-vk allow mask `tb_hotkeys_allow`（bits0-7 plain / bits8-15 Win+key）、`K_PLAIN_COMBO=10`、`CFG_PLAIN_TABLE=128`；`owns_win_combo` 走掩码，Alt+Tab 分支加 `!g_win_down`；`main.blood` 新增 `hk_path/hk_load/hk_save/hk_apply/hk_event_combo`，启动加载 `hotkeys.json` 并 `hk_apply`，主循环用 `hotkey_table.should_handle` 分发全部 32 个默认动作；`switcher_run` 透传 allow mask + 模态内恢复键 + 退出 `hk_apply`；`ACT_RESTORE_ALL` 模型/文件双重强制启用。
+- 音频/Quick 扩展（D-02/X-08）：`panel_audio.draw2/hit2` 接入（新增 `panel_id == 12` 事件分支：悬停、关闭、麦克风药丸 240、输出默认切换、主/行音量、行静音、↑↓/M/Esc；`cmd 310` 改 `set_key_mode(1)` 便于 Esc）；Quick 第 2 页（`quick_page`，`panel_quick.hit_page/draw_page_lang`）接 `quick_ext` 9 磁贴 qid 920..928，打开/关闭复位第 1 页。`package.blood` 追加 `win/focus_aux.cpp`，provide 链末嵌套 `tidebar.bridge_fa.Native`（保留全部前批 service）。
+
+**门禁数字（本批 `blood build -o dist/tidebar.exe`，PE 无 VC 运行时 DLL）**
+- `blood check` ok；`blood test --timeout 30` **1934/1934**（基线 1929 + 5 条 Pass 2C 纯逻辑测试；failed=0 skipped=0 refused=0）。
+- 新增：`tools/verify-pass2c-parity.py` **33/33**；`tools/verify-pass2c-i18n.py` **16/16**；`tools/verify-pass2c-hotkeys.py` **15/15**（均沙箱 `APPDATA`/`LOCALAPPDATA` + 真实配置内容哈希 manifest 备份恢复，GUI 锁 `gui_run.py --owner pass2c` 内）。
+- 回归（锁内）：`tools/verify-panels.py` **52/52**；`tools/verify-startmenu.py` **15/15**；`tools/verify-wave2-panels.py` **23/23**；`tools/verify-prd-p1.py` **29/29**；`tools/verify-pass2a-home.py` **74/74**；`tools/verify-pass2b-panels.py` **70/70**；`tools/verify-panel-motion.py` **51/51**；`tools/verify-motion.py` **31/31**；`tools/verify-taskbar.py` **14/14**；`tools/verify-x02.py` **36/36**；`tools/verify-switcher.py` **18/18**；`tools/verify-x07-parity.py` **13/13**；`tools/verify-prd-wave.py` **19 passed / 1 skipped / 0 failed**。`tools/verify-m7-statusline-gate.py` 未跑：`--statusline` 快路径属 Pass 2D（未接时会落入 GUI 启动），留 Pass 2D。
+- `tools/run_quiet_gate.py` → `tools/tests/m0_gate.py`：**19/19**（共享锁 `gui_run.py --owner pass2c` 内）。
+- `tools/check-license.py` PASS；`tools/check-prd-coverage.py` PASS（50 ID；未新增 `已完成`，C-01/C-05/G-01 由未开始→进行中并如实写剩余）。
+
+**截图（`docs/verify/m2/`）**：`p2c-pill-idle.png`、`p2c-pill-code.png`、`p2c-quick-main.png`、`p2c-quick-ext.png`、`p2c-quick-zh.png`、`p2c-quick-en.png`、`p2c-audio-mixer.png`、`p2c-home-zh.png`、`p2c-home-en.png`、`p2c-hotkey-focus.png`。
+
+**已知边界 / 留给后续**
+- 中央胶囊默认事件驱动（保 `WIN0` 基线），常显形态仅 cmd 313 第二档；媒体曲目变化与音量 OSD 事件源未接（避免 800 ms COM 轮询影响 idle CPU 门禁）；`pill_tick` 仍为线性 180 ms 展开（未换 Spring）；无多屏胶囊。
+- C-05 仅接剪贴板文本来源（通知中心文本未接）；验证码明文只驻留内存，测试以合成文本 + 日志/沙箱零明文断言覆盖。
+- G-01 设置页快捷键表/录制 UI 与 `hk_save` UI 调用留 Pass 3B（`hotkey_record` 模型已合入）；`hotkeys.json` 由启动读取（热改需重启）；`ACT_ALTTAB_ALL` 复用普通切换器；`ACT_CUSTOM_*` 无动作；改键后旧恢复组合仍在钩子层被吞。
+- G-03 菜单本地化覆盖 70 真实 cmd + 21 伪 id；面板多语言覆盖 Home/Quick/Notify/Timer/AI；其余静态面板与对话框、Quick 扩展磁贴标题仍中文；zh-CN 走宿主内建中文串（与旧菜单逐字一致），其余语言走 i18n 表。
+- 音频自动测试不真实点击麦克风静音/输出切换（保持用户系统状态）；`verify-panels` 的音频尺寸仍为 440×500；Quick 第 2 页 9 磁贴中设置类入口打开系统设置页（自动化仅点无副作用的混音器磁贴 `qid 921`）。
+- 用户剪贴板/真实 `%APPDATA%\\Tidebar`/`%LOCALAPPDATA%\\Tidebar` 在全部新测试中备份恢复并比对；`i18n` 测试为隔绝 `win_enum.cpp` 读取真实 `pins.txt` 的 ghost 固定项，测试期间临时移开真实配置目录并在 `finally` 原样恢复（内容哈希一致）。
