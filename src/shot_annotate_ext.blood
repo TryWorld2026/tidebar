@@ -1,0 +1,948 @@
+namespace tidebar.shot_annotate_ext
+
+// PRD-ID: E-04
+// Extended annotation document model for the screenshot editor (shape + mosaic + text)
+// consumed by win/shot_burn_ext.cpp (tb_shot_burnx_png). Pure Blood, zero extern services,
+// zero disk/UI access: the host records strokes, keeps one Doc per edited screenshot, draws
+// the live preview from ops(), and burns the final document into a NEW PNG file via
+// to_lines_v2(doc, scale).
+//
+// Colour format matches tidebar.shot_annotate: opaque ARGB (0xFFRRGGBB); the low 24 bits are
+// emitted as 6 uppercase hex digits (alpha is dropped, burn strokes are composited opaque).
+// Coordinates are canvas pixels; scale in to_lines_v2 maps canvas px -> output PNG px.
+//
+// Op kinds (unified Op struct):
+//   OP_PEN    1  freehand segment; a multi-point stroke is stored as a run of OP_PEN ops that
+//                share one undo group (push_pen), and burns as round-cap "L" lines
+//   OP_LINE   2  straight segment                       -> "L,x0,y0,x1,y1,w,RRGGBB"
+//   OP_RECT   3  hollow rectangle outline (normalized)  -> "R,x0,y0,x1,y1,w,RRGGBB"
+//   OP_ARROW  4  shaft + two 25-degree head wings       -> "A,x0,y0,x1,y1,w,RRGGBB"
+//                (wing geometry exposed by arrow_wings(); the C++ burner computes the same)
+//   OP_MOSAIC 5  rectangular pixelation block           -> "M,x,y,w,h"
+//   OP_TEXT   6  single-line text (x, y = top-left)     -> "T,x,y,size,RRGGBB,<text>"
+//                <text> is everything after the 5th comma, so commas/spaces are preserved;
+//                CR/LF are replaced by spaces and the text is truncated on a UTF-8 boundary
+//                to MAX_TEXT_BYTES, keeping the line protocol intact.
+//
+// Undo/redo: `ops` is the committed stack (bottom -> top) and `redo_stack` holds undone ops
+// in replay order. One undo step = one group: a single Op for line/rect/arrow/mosaic/text,
+// or the whole run of OP_PEN segments for a pen stroke. Pushing anything new clears the redo
+// branch. The document keeps at most MAX_STEPS undo groups (oldest groups are dropped from
+// the bottom when exceeded) and at most MAX_OPS ops, bounding memory on long sessions.
+
+pub const OP_PEN: i32 = 1
+pub const OP_LINE: i32 = 2
+pub const OP_RECT: i32 = 3
+pub const OP_ARROW: i32 = 4
+pub const OP_MOSAIC: i32 = 5
+pub const OP_TEXT: i32 = 6
+
+pub const MIN_WIDTH: f32 = 1.0
+pub const MAX_WIDTH: f32 = 32.0
+pub const DEFAULT_WIDTH: f32 = 6.0
+pub const MIN_TEXT_SIZE: f32 = 8.0
+pub const MAX_TEXT_SIZE: f32 = 240.0
+pub const DEFAULT_TEXT_SIZE: f32 = 20.0
+pub const MAX_TEXT_BYTES: u64 = 256
+
+pub const MAX_STEPS: i32 = 200
+pub const MAX_OPS: i32 = 2000
+
+// Arrow head geometry, identical to tidebar.shot_annotate.segments (and win/shot_burn_ext.cpp).
+pub const ARROW_HEAD_BASE: f32 = 8.0
+pub const ARROW_HEAD_WID: f32 = 1.6
+pub const ARROW_HEAD_MAX: f32 = 28.0
+pub const ARROW_COS25: f32 = 0.9063
+pub const ARROW_SIN25: f32 = 0.4226
+
+@derive(Copy) pub struct P2 {
+    x: f32
+    y: f32
+}
+
+// One drawable annotation. `group` is the internal undo-group id (0 on construction; assigned
+// by push_op / push_pen). `size` is only used by OP_TEXT; `text` is only used by OP_TEXT.
+pub struct Op {
+    kind: i32
+    color: u32
+    width: f32
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    size: f32
+    text: str
+    group: i32
+}
+
+pub struct Doc {
+    ops: Vec<Op>
+    redo_stack: Vec<Op>
+    next_group: i32
+}
+
+// ---------- small helpers ----------
+
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+priv fn slice_bytes(s: str, from: u64, to: u64) -> str {
+    let n = std.text.len(s)
+    let end = if to > n { n } else { to }
+    let start = if from > end { end } else { from }
+    let cnt = end - start
+    if cnt == 0 { return "" }
+    let b = std.bytes.Bytes.with_capacity(cnt)
+    let i = start
+    while i < end {
+        b.push_byte(std.text.byte(s, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ---------- constructors / clamps ----------
+
+pub fn new() -> Doc {
+    Doc { ops: Vec.new(), redo_stack: Vec.new(), next_group: 1 }
+}
+
+pub fn op_new(kind: i32, color: u32, width: f32, x0: f32, y0: f32, x1: f32, y1: f32,
+              size: f32, text: str) -> Op {
+    Op {
+        kind: kind,
+        color: color,
+        width: width,
+        x0: x0,
+        y0: y0,
+        x1: x1,
+        y1: y1,
+        size: size,
+        text: text.clone(),
+        group: 0,
+    }
+}
+
+pub fn text_op(x: f32, y: f32, size: f32, color: u32, text: str) -> Op {
+    Op {
+        kind: OP_TEXT,
+        color: color,
+        width: 0.0,
+        x0: x,
+        y0: y,
+        x1: x,
+        y1: y,
+        size: size,
+        text: text.clone(),
+        group: 0,
+    }
+}
+
+pub fn clamp_kind(kind: i32) -> i32 {
+    if kind >= OP_PEN && kind <= OP_TEXT { kind } else { OP_PEN }
+}
+
+pub fn clamp_width(w: f32) -> f32 {
+    if w >= MIN_WIDTH && w <= MAX_WIDTH { w }
+    else if w < MIN_WIDTH { MIN_WIDTH }
+    else { MAX_WIDTH }
+}
+
+pub fn clamp_size(sz: f32) -> f32 {
+    if sz <= 0.0 { return DEFAULT_TEXT_SIZE }
+    if sz < MIN_TEXT_SIZE { MIN_TEXT_SIZE }
+    else if sz > MAX_TEXT_SIZE { MAX_TEXT_SIZE }
+    else { sz }
+}
+
+// Opaque ARGB, matching tidebar.shot_annotate (0xFFRRGGBB).
+pub fn opaque_argb(c: u32) -> u32 {
+    0xFF000000u32 | (c & 0xFFFFFFu32)
+}
+
+// ---------- text + mosaic helpers ----------
+
+// Truncates to at most max_bytes UTF-8 bytes without splitting a multi-byte code point.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0 { return "" }
+    let n = std.text.len(s)
+    if n <= max_bytes { return slice_bytes(s, 0, n) }
+    let cut: u64 = max_bytes
+    while cut > 0 && (std.text.byte(s, cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    slice_bytes(s, 0, cut)
+}
+
+// Single-line safe text for the v2 line protocol: CR and LF become spaces (the protocol is
+// one op per line), then the result is truncated on a UTF-8 boundary to max_bytes.
+pub fn sanitize_text(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0 { return "" }
+    let b = std.text.Builder.new()
+    for ch in std.text.chars(s) {
+        let c = ch.to_i32()
+        if c == 10 || c == 13 {
+            b.push_scalar(32)
+        } else {
+            b.push_scalar(ch)
+        }
+    }
+    let flat = b.finish()
+    truncate_utf8(flat, max_bytes)
+}
+
+// Clamps a mosaic rectangle to the canvas (0..cw, 0..ch), normalizes the corners and returns
+// (x, y, w, h). Degenerate rectangles (zero/negative width or height after clamping) yield
+// (0, 0, 0, 0) so the caller can ignore them.
+pub fn mosaic_rect(x0: f32, y0: f32, x1: f32, y1: f32, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let wmax = if cw > 0.0 { cw } else { 0.0 }
+    let hmax = if ch > 0.0 { ch } else { 0.0 }
+    if wmax <= 0.0 || hmax <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let a = clampf(fmin(x0, x1), 0.0, wmax)
+    let b = clampf(fmax(x0, x1), 0.0, wmax)
+    let c = clampf(fmin(y0, y1), 0.0, hmax)
+    let d = clampf(fmax(y0, y1), 0.0, hmax)
+    let rw = b - a
+    let rh = d - c
+    if rw <= 0.0 || rh <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    (a, c, rw, rh)
+}
+
+// Arrow head wings at the tip (x1, y1): returns (w1x, w1y, w2x, w2y). The head length is
+// clamp(8 + width * 1.6, max 28) and each wing opens 25 degrees off the shaft direction,
+// pointing back toward (x0, y0) — bit-for-bit the same formula as shot_annotate.segments()
+// and win/shot_burn_ext.cpp. A zero-length arrow returns the tip twice.
+pub fn arrow_wings(op: Op) -> (f32, f32, f32, f32) {
+    let ax = op.x0
+    let ay = op.y0
+    let bx = op.x1
+    let by = op.y1
+    let dx = ax - bx
+    let dy = ay - by
+    let len = tidebar.palette.sqrtf(dx * dx + dy * dy)
+    if len <= 0.0001 { return (bx, by, bx, by) }
+    let ux = dx / len
+    let uy = dy / len
+    let hl0 = ARROW_HEAD_BASE + clamp_width(op.width) * ARROW_HEAD_WID
+    let hl = if hl0 > ARROW_HEAD_MAX { ARROW_HEAD_MAX } else { hl0 }
+    let px = 0.0 - uy
+    let py = ux
+    let w1x = bx + hl * (ux * ARROW_COS25 + px * ARROW_SIN25)
+    let w1y = by + hl * (uy * ARROW_COS25 + py * ARROW_SIN25)
+    let w2x = bx + hl * (ux * ARROW_COS25 - px * ARROW_SIN25)
+    let w2y = by + hl * (uy * ARROW_COS25 - py * ARROW_SIN25)
+    (w1x, w1y, w2x, w2y)
+}
+
+// ---------- undo/redo bookkeeping ----------
+
+pub fn count(d: Doc) -> i32 {
+    d.ops.len().to_i32()
+}
+
+pub fn redo_count(d: Doc) -> i32 {
+    d.redo_stack.len().to_i32()
+}
+
+// Number of undo steps currently on the stack (one per group of consecutive ops).
+pub fn step_count(d: Doc) -> i32 {
+    let n: i32 = 0
+    let prev: i32 = -1
+    let i: u64 = 0
+    while i < d.ops.len() {
+        let g = d.ops[i].group
+        if g != prev {
+            n += 1
+            prev = g
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn can_undo(d: Doc) -> bool {
+    d.ops.len() > 0
+}
+
+pub fn can_redo(d: Doc) -> bool {
+    d.redo_stack.len() > 0
+}
+
+priv fn drop_oldest_group(mut d: Doc) {
+    if d.ops.len() == 0 { return }
+    let g0 = d.ops[0].group
+    while d.ops.len() > 0 && d.ops[0].group == g0 {
+        let _ = d.ops.try_remove(0)
+    }
+}
+
+priv fn trim_steps(mut d: Doc) {
+    while step_count(d) > MAX_STEPS {
+        if d.ops.len() == 0 { break }
+        drop_oldest_group(mut d)
+    }
+}
+
+priv fn with_group(op: Op, g: i32) -> Op {
+    Op {
+        kind: op.kind,
+        color: op.color,
+        width: op.width,
+        x0: op.x0,
+        y0: op.y0,
+        x1: op.x1,
+        y1: op.y1,
+        size: op.size,
+        text: op.text.clone(),
+        group: g,
+    }
+}
+
+priv fn commit(mut d: Doc, item: Op) -> bool {
+    if d.ops.len().to_i32() >= MAX_OPS { return false }
+    let g = if d.next_group < 1 { 1 } else { d.next_group }
+    d.next_group = g + 1
+    d.ops.push(with_group(item, g))
+    d.redo_stack.clear()
+    trim_steps(mut d)
+    true
+}
+
+// ---------- editing ----------
+
+// Validates, clamps and commits one op. Returns false (and changes nothing) when the op is
+// malformed or degenerate:
+//   * unknown kind;
+//   * zero-area rect (both normalized dimensions 0);
+//   * mosaic region empty after clamping to the canvas (w/h <= 0);
+//   * text that is blank after CR/LF sanitizing;
+//   * document full (MAX_OPS).
+// Coordinates clamp into [0, canvas_w] x [0, canvas_h]; width clamps to 1..32; text size
+// clamps to 8..240 (non-positive -> 20); colours are normalized to opaque ARGB.
+// On success the redo branch is cleared and the oldest undo group is dropped when the
+// document exceeds MAX_STEPS groups.
+pub fn push_op(mut d: Doc, op: Op, canvas_w: f32, canvas_h: f32) -> bool {
+    let k = op.kind
+    if k < OP_PEN || k > OP_TEXT { return false }
+    let cw = if canvas_w > 0.0 { canvas_w } else { 0.0 }
+    let ch = if canvas_h > 0.0 { canvas_h } else { 0.0 }
+    let col = opaque_argb(op.color)
+    let w = clamp_width(op.width)
+    let n = op.clone()
+    if k == OP_PEN || k == OP_LINE || k == OP_ARROW {
+        n = op_new(k, col, w,
+                   clampf(op.x0, 0.0, cw), clampf(op.y0, 0.0, ch),
+                   clampf(op.x1, 0.0, cw), clampf(op.y1, 0.0, ch),
+                   0.0, "")
+    } else if k == OP_RECT {
+        let x0 = clampf(fmin(op.x0, op.x1), 0.0, cw)
+        let x1 = clampf(fmax(op.x0, op.x1), 0.0, cw)
+        let y0 = clampf(fmin(op.y0, op.y1), 0.0, ch)
+        let y1 = clampf(fmax(op.y0, op.y1), 0.0, ch)
+        if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 { return false }
+        n = op_new(OP_RECT, col, w, x0, y0, x1, y1, 0.0, "")
+    } else if k == OP_MOSAIC {
+        let (mx, my, mw, mh) = mosaic_rect(op.x0, op.y0, op.x1, op.y1, cw, ch)
+        if mw <= 0.0 || mh <= 0.0 { return false }
+        n = op_new(OP_MOSAIC, 0u32, 0.0, mx, my, mx + mw, my + mh, 0.0, "")
+    } else {
+        let txt = sanitize_text(op.text, MAX_TEXT_BYTES)
+        if std.text.len(std.text.trim(txt)) == 0 { return false }
+        n = text_op(clampf(op.x0, 0.0, cw), clampf(op.y0, 0.0, ch), clamp_size(op.size), col, txt)
+    }
+    commit(mut d, n)
+}
+
+// Adds a freehand stroke from consecutive points. Every segment is stored as an OP_PEN op
+// sharing one undo group (one undo removes the whole stroke). Zero-length steps are skipped;
+// points clamp into the canvas. Returns the number of segments committed (0 when fewer than
+// 2 points / no non-empty segment / document full), in which case the document is unchanged.
+pub fn push_pen(mut d: Doc, pts: Vec<P2>, color: u32, width: f32, canvas_w: f32, canvas_h: f32) -> i32 {
+    let n_pts = pts.len()
+    if n_pts < 2 { return 0 }
+    let cw = if canvas_w > 0.0 { canvas_w } else { 0.0 }
+    let ch = if canvas_h > 0.0 { canvas_h } else { 0.0 }
+    let col = opaque_argb(color)
+    let w = clamp_width(width)
+    let segs: Vec<Op> = Vec.new()
+    let i: u64 = 1
+    while i < n_pts {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let ax = clampf(a.x, 0.0, cw)
+        let ay = clampf(a.y, 0.0, ch)
+        let bx = clampf(b.x, 0.0, cw)
+        let by = clampf(b.y, 0.0, ch)
+        if ax != bx || ay != by {
+            segs.push(op_new(OP_PEN, col, w, ax, ay, bx, by, 0.0, ""))
+        }
+        i += 1
+    }
+    let sn = segs.len().to_i32()
+    if sn <= 0 { return 0 }
+    let room = MAX_OPS - d.ops.len().to_i32()
+    if room <= 0 { return 0 }
+    let add = if sn > room { room } else { sn }
+    let g = if d.next_group < 1 { 1 } else { d.next_group }
+    d.next_group = g + 1
+    let k: i32 = 0
+    while k < add {
+        let s = segs[k.to_u64()].clone()
+        d.ops.push(with_group(s, g))
+        k += 1
+    }
+    d.redo_stack.clear()
+    trim_steps(mut d)
+    add
+}
+
+// Removes the newest undo group (all trailing ops sharing its group) and pushes it onto the
+// redo stack in replay order. Returns false when there is nothing to undo.
+pub fn undo(mut d: Doc) -> bool {
+    let n = d.ops.len()
+    if n == 0 { return false }
+    let g = d.ops[n - 1].group
+    let start = n
+    while start > 0 && d.ops[start - 1].group == g {
+        start -= 1
+    }
+    let k = start
+    while k < n {
+        d.redo_stack.push(d.ops[k].clone())
+        k += 1
+    }
+    let rm = n
+    while rm > start {
+        rm -= 1
+        let _ = d.ops.try_remove(rm)
+    }
+    true
+}
+
+// Re-applies the newest undone group in its original order. Returns false when the redo
+// branch is empty.
+pub fn redo(mut d: Doc) -> bool {
+    let n = d.redo_stack.len()
+    if n == 0 { return false }
+    let g = d.redo_stack[n - 1].group
+    let start = n
+    while start > 0 && d.redo_stack[start - 1].group == g {
+        start -= 1
+    }
+    let k = start
+    while k < n {
+        d.ops.push(d.redo_stack[k].clone())
+        k += 1
+    }
+    let rm = n
+    while rm > start {
+        rm -= 1
+        let _ = d.redo_stack.try_remove(rm)
+    }
+    true
+}
+
+// Drops every op, the redo branch and restarts undo groups from 1.
+pub fn clear(mut d: Doc) {
+    d.ops.clear()
+    d.redo_stack.clear()
+    d.next_group = 1
+}
+
+// ---------- v2 line protocol (win/shot_burn_ext.cpp: tb_shot_burnx_png) ----------
+
+// One line per op, LF terminated, numbers as fixed 2-decimal tokens (tidebar.shot_annotate
+// fmt_f2, parsed by the C++ burner with strtof):
+//   L,x0,y0,x1,y1,width,RRGGBB            pen segment or straight line
+//   R,x0,y0,x1,y1,width,RRGGBB            normalized rectangle outline
+//   A,x0,y0,x1,y1,width,RRGGBB            arrow (shaft; wings recomputed by the burner)
+//   M,x,y,w,h                             mosaic rectangle (normalized, positive w/h)
+//   T,x,y,size,RRGGBB,<text>              <text> = everything after the 5th comma
+// Coordinates/sizes/widths are multiplied by `scale` (non-positive -> 1.0); the origin is
+// subtracted first. Empty document -> "".
+pub fn to_lines_v2(d: Doc, scale: f32) -> str {
+    to_lines_v2_at(d, 0.0, 0.0, scale)
+}
+
+// Same as to_lines_v2 with a crop origin (canvas px) subtracted before scaling.
+pub fn to_lines_v2_at(d: Doc, origin_x: f32, origin_y: f32, scale: f32) -> str {
+    let k = if scale > 0.0 { scale } else { 1.0 }
+    let out = ""
+    let i: u64 = 0
+    while i < d.ops.len() {
+        let op = d.ops[i].clone()
+        if op.kind == OP_PEN || op.kind == OP_LINE {
+            out.push("L,")
+            out.push(tidebar.shot_annotate.fmt_f2((op.x0 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.y0 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.x1 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.y1 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(op.width * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.hex6(op.color))
+            out.push("\n")
+        } else if op.kind == OP_RECT {
+            let x0 = fmin(op.x0, op.x1)
+            let x1 = fmax(op.x0, op.x1)
+            let y0 = fmin(op.y0, op.y1)
+            let y1 = fmax(op.y0, op.y1)
+            out.push("R,")
+            out.push(tidebar.shot_annotate.fmt_f2((x0 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((y0 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((x1 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((y1 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(op.width * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.hex6(op.color))
+            out.push("\n")
+        } else if op.kind == OP_ARROW {
+            out.push("A,")
+            out.push(tidebar.shot_annotate.fmt_f2((op.x0 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.y0 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.x1 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.y1 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(op.width * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.hex6(op.color))
+            out.push("\n")
+        } else if op.kind == OP_MOSAIC {
+            let x = fmin(op.x0, op.x1)
+            let y = fmin(op.y0, op.y1)
+            let w = fmax(op.x0, op.x1) - x
+            let h = fmax(op.y0, op.y1) - y
+            out.push("M,")
+            out.push(tidebar.shot_annotate.fmt_f2((x - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((y - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(w * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(h * k))
+            out.push("\n")
+        } else {
+            let txt = sanitize_text(op.text, MAX_TEXT_BYTES)
+            out.push("T,")
+            out.push(tidebar.shot_annotate.fmt_f2((op.x0 - origin_x) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2((op.y0 - origin_y) * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.fmt_f2(op.size * k))
+            out.push(",")
+            out.push(tidebar.shot_annotate.hex6(op.color))
+            out.push(",")
+            out.push(txt)
+            out.push("\n")
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- tests ----------
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= eps
+}
+
+test "shot_annotate_ext constructors and clamps keep shot_annotate conventions" {
+    let d = new()
+    assert count(d) == 0 && step_count(d) == 0 && redo_count(d) == 0
+    assert !can_undo(d) && !can_redo(d)
+    assert clamp_kind(OP_PEN) == OP_PEN && clamp_kind(OP_LINE) == OP_LINE
+    assert clamp_kind(OP_RECT) == OP_RECT && clamp_kind(OP_ARROW) == OP_ARROW
+    assert clamp_kind(OP_MOSAIC) == OP_MOSAIC && clamp_kind(OP_TEXT) == OP_TEXT
+    assert clamp_kind(0) == OP_PEN && clamp_kind(99) == OP_PEN
+    assert clamp_width(0.0) == MIN_WIDTH && clamp_width(-3.0) == MIN_WIDTH
+    assert clamp_width(6.0) == 6.0 && clamp_width(99.0) == MAX_WIDTH
+    assert clamp_size(0.0) == DEFAULT_TEXT_SIZE && clamp_size(-1.0) == DEFAULT_TEXT_SIZE
+    assert clamp_size(2.0) == MIN_TEXT_SIZE && clamp_size(500.0) == MAX_TEXT_SIZE
+    assert clamp_size(18.0) == 18.0
+    // colours are normalized to opaque ARGB like tidebar.shot_annotate swatches
+    assert opaque_argb(0x00FF0000u32) == 0xFFFF0000u32
+    assert opaque_argb(0xFFFF5A5Fu32) == 0xFFFF5A5Fu32
+    assert opaque_argb(0x00001234u32) == 0xFF001234u32
+    let op = op_new(OP_LINE, 0xFFFF0000u32, 4.0, 1.0, 2.0, 3.0, 4.0, 0.0, "")
+    assert op.kind == OP_LINE && op.color == 0xFFFF0000u32 && op.width == 4.0
+    assert op.x0 == 1.0 && op.y1 == 4.0 && op.group == 0 && std.text.len(op.text) == 0
+    let t = text_op(5.0, 6.0, 16.0, 0xFFFFFFFFu32, "你好")
+    assert t.kind == OP_TEXT && t.x0 == 5.0 && t.y0 == 6.0 && t.size == 16.0 && t.text == "你好"
+}
+
+test "shot_annotate_ext push_op clamps line width colour and canvas bounds" {
+    let d = new()
+    let ok = push_op(mut d, op_new(OP_LINE, 0x00123456u32, 99.0, -20.0, -5.0, 500.0, 30.0, 0.0, ""), 200.0, 100.0)
+    assert ok && count(d) == 1 && step_count(d) == 1 && d.next_group == 2
+    let o = d.ops[0].clone()
+    assert o.kind == OP_LINE && o.color == 0xFF123456u32 && o.width == MAX_WIDTH
+    assert o.x0 == 0.0 && o.y0 == 0.0 && o.x1 == 200.0 && o.y1 == 30.0
+    assert o.group == 1 && o.x1 > 0.0
+    // unknown kind is rejected outright
+    assert push_op(mut d, op_new(77, 0xFFFFFFFFu32, 2.0, 0.0, 0.0, 5.0, 5.0, 0.0, ""), 200.0, 100.0) == false
+    assert push_op(mut d, op_new(0, 0xFFFFFFFFu32, 2.0, 0.0, 0.0, 5.0, 5.0, 0.0, ""), 200.0, 100.0) == false
+    assert count(d) == 1
+    // rect is normalized and clamped
+    assert push_op(mut d, op_new(OP_RECT, 0xFF00C800u32, 3.0, 80.0, 70.0, -10.0, 10.0, 0.0, ""), 100.0, 60.0)
+    let r = d.ops[1].clone()
+    assert r.x0 == 0.0 && r.y0 == 10.0 && r.x1 == 80.0 && r.y1 == 60.0 && r.width == 3.0
+    // zero-area rect is ignored
+    assert push_op(mut d, op_new(OP_RECT, 0xFFFFFFFFu32, 3.0, 10.0, 10.0, 10.0, 10.0, 0.0, ""), 100.0, 60.0) == false
+    assert push_op(mut d, op_new(OP_RECT, 0xFFFFFFFFu32, 3.0, -20.0, 10.0, -5.0, 30.0, 0.0, ""), 100.0, 60.0) == false
+    assert count(d) == 2
+}
+
+test "shot_annotate_ext mosaic clamps to canvas and ignores empty regions" {
+    let (x, y, w, h) = mosaic_rect(80.0, 70.0, 20.0, 10.0, 100.0, 60.0)
+    assert x == 20.0 && y == 10.0 && w == 60.0 && h == 50.0
+    let (x2, y2, w2, h2) = mosaic_rect(-30.0, -10.0, 150.0, 90.0, 100.0, 60.0)
+    assert x2 == 0.0 && y2 == 0.0 && w2 == 100.0 && h2 == 60.0
+    let (x3, y3, w3, h3) = mosaic_rect(120.0, 20.0, 150.0, 40.0, 100.0, 60.0)
+    assert x3 == 0.0 && y3 == 0.0 && w3 == 0.0 && h3 == 0.0
+    let (_, _, w4, h4) = mosaic_rect(10.0, 20.0, 10.0, 50.0, 100.0, 60.0)
+    assert w4 == 0.0 && h4 == 0.0
+    let (_, _, w5, h5) = mosaic_rect(10.0, 20.0, 40.0, 20.0, 100.0, 60.0)
+    assert w5 == 0.0 && h5 == 0.0
+    let (_, _, w6, _) = mosaic_rect(0.0, 0.0, 50.0, 50.0, 0.0, 60.0)
+    assert w6 == 0.0
+    let d = new()
+    assert push_op(mut d, op_new(OP_MOSAIC, 0xFFFFFFFFu32, 0.0, 80.0, 70.0, 20.0, 10.0, 0.0, ""), 100.0, 60.0)
+    let m = d.ops[0].clone()
+    assert m.kind == OP_MOSAIC && m.x0 == 20.0 && m.y0 == 10.0 && m.x1 == 80.0 && m.y1 == 60.0
+    assert m.color == 0u32 && m.width == 0.0
+    assert push_op(mut d, op_new(OP_MOSAIC, 0xFFFFFFFFu32, 0.0, 120.0, 20.0, 150.0, 40.0, 0.0, ""), 100.0, 60.0) == false
+    assert push_op(mut d, op_new(OP_MOSAIC, 0xFFFFFFFFu32, 0.0, 10.0, 20.0, 10.0, 40.0, 0.0, ""), 100.0, 60.0) == false
+    assert count(d) == 1
+}
+
+test "shot_annotate_ext text ops sanitize newlines and reject blank content" {
+    assert sanitize_text("a\nb\rc", 64) == "a b c"
+    assert sanitize_text("你好，Tidebar!\n第二行", 64) == "你好，Tidebar! 第二行"
+    assert sanitize_text("", 64) == ""
+    assert sanitize_text("abc", 0) == ""
+    let d = new()
+    assert push_op(mut d, text_op(-5.0, 500.0, 12.0, 0x00FFFFFFu32, "你好, Tidebar"), 200.0, 100.0)
+    let t = d.ops[0].clone()
+    assert t.kind == OP_TEXT && t.x0 == 0.0 && t.y0 == 100.0 && t.size == 12.0
+    assert t.color == 0xFFFFFFFFu32 && t.text == "你好, Tidebar"
+    // blank / newline-only / whitespace-only text is ignored
+    assert push_op(mut d, text_op(0.0, 0.0, 12.0, 0xFFFFFFFFu32, ""), 200.0, 100.0) == false
+    assert push_op(mut d, text_op(0.0, 0.0, 12.0, 0xFFFFFFFFu32, "\n\r\n"), 200.0, 100.0) == false
+    assert push_op(mut d, text_op(0.0, 0.0, 12.0, 0xFFFFFFFFu32, "   "), 200.0, 100.0) == false
+    assert count(d) == 1
+    // size clamps and defaults
+    assert push_op(mut d, text_op(0.0, 0.0, 0.0, 0xFFFFFFFFu32, "x"), 200.0, 100.0)
+    assert d.ops[1].clone().size == DEFAULT_TEXT_SIZE
+    assert push_op(mut d, text_op(0.0, 0.0, 999.0, 0xFFFFFFFFu32, "y"), 200.0, 100.0)
+    assert d.ops[2].clone().size == MAX_TEXT_SIZE
+}
+
+test "shot_annotate_ext truncate_utf8 cuts on codepoint boundaries" {
+    assert truncate_utf8("你好世界", 6) == "你好"
+    assert truncate_utf8("你好世界", 7) == "你好"
+    assert truncate_utf8("你好世界", 8) == "你好"
+    assert truncate_utf8("你好世界", 9) == "你好世"
+    assert truncate_utf8("你好世界", 11) == "你好世"
+    assert truncate_utf8("你好世界", 12) == "你好世界"
+    assert truncate_utf8("abcdef", 3) == "abc"
+    assert truncate_utf8("abcdef", 10) == "abcdef"
+    assert truncate_utf8("abcdef", 0) == ""
+    assert truncate_utf8("a你b", 2) == "a"
+    assert truncate_utf8("a你b", 4) == "a你"
+    // 4-byte emoji: "😀" is 4 UTF-8 bytes
+    let emo = "😀😀"
+    assert std.text.len(emo) == 8
+    assert truncate_utf8(emo, 5) == "😀"
+    assert truncate_utf8(emo, 3) == ""
+    // sanitize_text combinations stay within the byte budget and keep valid text
+    let s = sanitize_text("第一行\n第二行\r第三行", 10)
+    assert std.text.len(s) <= 10
+    assert s == "第一行 "
+    assert sanitize_text("a,b,c", 4) == "a,b,"
+}
+
+test "shot_annotate_ext push_pen stores one undo group for all segments" {
+    let d = new()
+    let pts: Vec<P2> = Vec.new()
+    pts.push(P2 { x: 0.0, y: 0.0 })
+    pts.push(P2 { x: 10.0, y: 0.0 })
+    pts.push(P2 { x: 10.0, y: 10.0 })
+    pts.push(P2 { x: 10.0, y: 10.0 }) // duplicate point is skipped
+    pts.push(P2 { x: 20.0, y: 10.0 })
+    let n = push_pen(mut d, pts, 0xFFFF0000u32, 5.0, 100.0, 100.0)
+    assert n == 3 && count(d) == 3 && step_count(d) == 1 && d.next_group == 2
+    assert d.ops[0].clone().group == 1 && d.ops[1].clone().group == 1 && d.ops[2].clone().group == 1
+    assert d.ops[0].clone().kind == OP_PEN && d.ops[0].clone().width == 5.0
+    assert d.ops[0].clone().x0 == 0.0 && d.ops[0].clone().x1 == 10.0
+    assert d.ops[2].clone().x0 == 10.0 && d.ops[2].clone().x1 == 20.0 && d.ops[2].clone().y0 == 10.0
+    // fewer than 2 points or only duplicates: no-op, no group consumed
+    let one: Vec<P2> = Vec.new()
+    one.push(P2 { x: 5.0, y: 5.0 })
+    assert push_pen(mut d, one, 0xFFFFFFFFu32, 3.0, 100.0, 100.0) == 0
+    let same: Vec<P2> = Vec.new()
+    same.push(P2 { x: 5.0, y: 5.0 })
+    same.push(P2 { x: 5.0, y: 5.0 })
+    assert push_pen(mut d, same, 0xFFFFFFFFu32, 3.0, 100.0, 100.0) == 0
+    assert count(d) == 3 && d.next_group == 2
+    // clamping applies to pen points
+    let d2 = new()
+    let pts2: Vec<P2> = Vec.new()
+    pts2.push(P2 { x: -10.0, y: -10.0 })
+    pts2.push(P2 { x: 500.0, y: 500.0 })
+    assert push_pen(mut d2, pts2, 0xFF00FF00u32, 2.0, 50.0, 40.0) == 1
+    assert d2.ops[0].clone().x0 == 0.0 && d2.ops[0].clone().y0 == 0.0
+    assert d2.ops[0].clone().x1 == 50.0 && d2.ops[0].clone().y1 == 40.0
+}
+
+test "shot_annotate_ext undo removes a whole pen stroke and redo restores it" {
+    let d = new()
+    let pts: Vec<P2> = Vec.new()
+    pts.push(P2 { x: 0.0, y: 0.0 })
+    pts.push(P2 { x: 10.0, y: 0.0 })
+    pts.push(P2 { x: 20.0, y: 0.0 })
+    assert push_pen(mut d, pts, 0xFFFFFFFFu32, 4.0, 100.0, 100.0) == 2
+    assert push_op(mut d, op_new(OP_RECT, 0xFF00C800u32, 2.0, 10.0, 10.0, 30.0, 30.0, 0.0, ""), 100.0, 100.0)
+    assert count(d) == 3 && step_count(d) == 2
+    assert undo(mut d)
+    assert count(d) == 2 && step_count(d) == 1 && redo_count(d) == 1
+    assert d.ops[0].clone().kind == OP_PEN && d.ops[1].clone().kind == OP_PEN
+    assert undo(mut d)
+    assert count(d) == 0 && step_count(d) == 0 && redo_count(d) == 3
+    assert !can_undo(d) && can_redo(d)
+    assert undo(mut d) == false
+    assert redo(mut d)
+    assert count(d) == 2 && step_count(d) == 1 && redo_count(d) == 1
+    assert d.ops[0].clone().kind == OP_PEN && d.ops[1].clone().kind == OP_PEN
+    assert d.ops[0].clone().x0 == 0.0 && d.ops[1].clone().x1 == 20.0
+    assert redo(mut d)
+    assert count(d) == 3 && step_count(d) == 2 && d.ops[2].clone().kind == OP_RECT
+    assert redo(mut d) == false
+}
+
+test "shot_annotate_ext undo redo walk mixed shapes and new pushes clear redo" {
+    let d = new()
+    assert push_op(mut d, op_new(OP_LINE, 0xFFFF0000u32, 2.0, 0.0, 0.0, 50.0, 0.0, 0.0, ""), 100.0, 100.0)
+    assert push_op(mut d, op_new(OP_ARROW, 0xFFFFC53Du32, 3.0, 10.0, 10.0, 60.0, 40.0, 0.0, ""), 100.0, 100.0)
+    assert push_op(mut d, op_new(OP_MOSAIC, 0u32, 0.0, 20.0, 20.0, 40.0, 40.0, 0.0, ""), 100.0, 100.0)
+    assert push_op(mut d, text_op(5.0, 5.0, 14.0, 0xFFFFFFFFu32, "标注"), 100.0, 100.0)
+    assert count(d) == 4 && step_count(d) == 4 && d.next_group == 5
+    assert undo(mut d) && undo(mut d)
+    assert count(d) == 2 && step_count(d) == 2 && redo_count(d) == 2
+    // a new op clears the redo branch
+    assert push_op(mut d, op_new(OP_PEN, 0xFF3B9CFFu32, 5.0, 1.0, 1.0, 9.0, 9.0, 0.0, ""), 100.0, 100.0)
+    assert count(d) == 3 && redo_count(d) == 0 && !can_redo(d)
+    assert redo(mut d) == false
+    // redo replays the rest of the original order
+    assert undo(mut d) && undo(mut d) && redo(mut d)
+    assert count(d) == 2 && d.ops[1].clone().kind == OP_ARROW
+}
+
+test "shot_annotate_ext step cap drops oldest groups and keeps the newest edits" {
+    let d = new()
+    let i: i32 = 0
+    while i < MAX_STEPS + 15 {
+        let y = (i % 90).to_f32()
+        assert push_op(mut d, op_new(OP_LINE, 0xFFFFFFFFu32, 2.0, 0.0, y, 40.0, y, 0.0, ""), 100.0, 100.0)
+        i += 1
+    }
+    assert step_count(d) == MAX_STEPS
+    assert count(d) == MAX_STEPS
+    // the 15 oldest lines were dropped; the newest survives at the top
+    assert d.ops[0].clone().y0 == 15.0
+    assert d.ops[d.ops.len() - 1].clone().y0 == ((MAX_STEPS + 14) % 90).to_f32()
+    // undo walks exactly MAX_STEPS steps
+    let u: i32 = 0
+    while undo(mut d) {
+        u += 1
+    }
+    assert u == MAX_STEPS && count(d) == 0 && redo_count(d) == MAX_STEPS
+    assert redo(mut d) && count(d) == 1
+}
+
+test "shot_annotate_ext op cap and clear reset the document" {
+    let d = new()
+    // Two 1000-segment pen strokes fill MAX_OPS = 2000 ops in only two undo groups.
+    let s: i32 = 0
+    while s < 2 {
+        let pts: Vec<P2> = Vec.new()
+        let j: i32 = 0
+        while j <= 1000 {
+            pts.push(P2 { x: (j % 10).to_f32(), y: (j / 10).to_f32() })
+            j += 1
+        }
+        assert push_pen(mut d, pts, 0xFFFFFFFFu32, 2.0, 10.0, 100.0) == 1000
+        s += 1
+    }
+    assert count(d) == MAX_OPS && step_count(d) == 2
+    assert push_op(mut d, op_new(OP_LINE, 0xFFFFFFFFu32, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, ""), 10.0, 10.0) == false
+    let one: Vec<P2> = Vec.new()
+    one.push(P2 { x: 0.0, y: 0.0 })
+    one.push(P2 { x: 5.0, y: 5.0 })
+    assert push_pen(mut d, one, 0xFFFFFFFFu32, 2.0, 10.0, 10.0) == 0
+    assert count(d) == MAX_OPS && d.next_group == 3
+    // undo removes the whole second pen group (1000 ops) and frees room again
+    assert undo(mut d)
+    assert count(d) == 1000 && step_count(d) == 1 && redo_count(d) == 1000
+    assert push_op(mut d, op_new(OP_LINE, 0xFFFFFFFFu32, 2.0, 0.0, 0.0, 5.0, 5.0, 0.0, ""), 10.0, 10.0)
+    assert count(d) == 1001 && redo_count(d) == 0
+    clear(mut d)
+    assert count(d) == 0 && step_count(d) == 0 && redo_count(d) == 0
+    assert !can_undo(d) && !can_redo(d) && d.next_group == 1
+    assert push_op(mut d, op_new(OP_LINE, 0xFFFFFFFFu32, 2.0, 0.0, 0.0, 5.0, 5.0, 0.0, ""), 10.0, 10.0)
+    assert count(d) == 1 && d.ops[0].clone().group == 1 && d.next_group == 2
+}
+
+test "shot_annotate_ext arrow wings follow the 25 degree head geometry" {
+    // horizontal arrow pointing right: tip (110,100), start (10,100)
+    let a = op_new(OP_ARROW, 0xFFFFC53Du32, 4.0, 10.0, 100.0, 110.0, 100.0, 0.0, "")
+    let (w1x, w1y, w2x, w2y) = arrow_wings(a)
+    let hl = ARROW_HEAD_BASE + 4.0 * ARROW_HEAD_WID // 14.4
+    let d1x = w1x - 110.0
+    let d1y = w1y - 100.0
+    let d2x = w2x - 110.0
+    let d2y = w2y - 100.0
+    assert near(tidebar.palette.sqrtf(d1x * d1x + d1y * d1y), hl, 0.01)
+    assert near(tidebar.palette.sqrtf(d2x * d2x + d2y * d2y), hl, 0.01)
+    assert w1x < 110.0 && w2x < 110.0
+    assert (w1y - 100.0) * (w2y - 100.0) < 0.0
+    assert near(w1x, w2x, 0.001)
+    // vertical arrow pointing up: tip (50,20), start (50,120)
+    let b = op_new(OP_ARROW, 0xFFFFFFFFu32, 3.0, 50.0, 120.0, 50.0, 20.0, 0.0, "")
+    let (bx1, by1, bx2, by2) = arrow_wings(b)
+    assert by1 > 20.0 && by2 > 20.0
+    assert (bx1 - 50.0) * (bx2 - 50.0) < 0.0
+    // head length caps at 28 px for thick pens
+    let c = op_new(OP_ARROW, 0xFFFFFFFFu32, 32.0, 0.0, 0.0, 100.0, 0.0, 0.0, "")
+    let (cx1, cy1, _, _) = arrow_wings(c)
+    let len = tidebar.palette.sqrtf((cx1 - 100.0) * (cx1 - 100.0) + cy1 * cy1)
+    assert near(len, ARROW_HEAD_MAX, 0.01)
+    // zero-length arrow returns the tip twice
+    let z = op_new(OP_ARROW, 0xFFFFFFFFu32, 4.0, 10.0, 10.0, 10.0, 10.0, 0.0, "")
+    let (zx1, zy1, zx2, zy2) = arrow_wings(z)
+    assert zx1 == 10.0 && zy1 == 10.0 && zx2 == 10.0 && zy2 == 10.0
+}
+
+test "shot_annotate_ext to_lines_v2 emits line rect arrow records" {
+    let d = new()
+    assert push_op(mut d, op_new(OP_LINE, 0xFFFF0000u32, 6.0, 10.0, 10.0, 100.0, 10.0, 0.0, ""), 1000.0, 1000.0)
+    assert push_op(mut d, op_new(OP_RECT, 0xFF00C800u32, 3.0, 80.0, 70.0, 20.0, 30.0, 0.0, ""), 1000.0, 1000.0)
+    assert push_op(mut d, op_new(OP_ARROW, 0xFFFFC53Du32, 4.0, 10.0, 100.0, 110.0, 100.0, 0.0, ""), 1000.0, 1000.0)
+    assert push_op(mut d, op_new(OP_PEN, 0xFF112233u32, 2.0, 1.0, 2.0, 3.5, 4.25, 0.0, ""), 1000.0, 1000.0)
+    let txt = to_lines_v2(d, 1.0)
+    let want = "L,10.00,10.00,100.00,10.00,6.00,FF0000\n"
+    want.push("R,20.00,30.00,80.00,70.00,3.00,00C800\n")
+    want.push("A,10.00,100.00,110.00,100.00,4.00,FFC53D\n")
+    want.push("L,1.00,2.00,3.50,4.25,2.00,112233\n")
+    assert txt == want
+    assert to_lines_v2(new(), 1.0) == ""
+}
+
+test "shot_annotate_ext to_lines_v2 emits mosaic and text records with commas" {
+    let d = new()
+    assert push_op(mut d, op_new(OP_MOSAIC, 0u32, 0.0, 40.0, 30.0, 10.0, 5.0, 0.0, ""), 200.0, 100.0)
+    assert push_op(mut d, text_op(12.0, 24.0, 18.0, 0xFFFFFFFFu32, "你好, Tidebar, 标注!"), 200.0, 100.0)
+    assert push_op(mut d, text_op(0.0, 0.0, 10.0, 0xFFFF5A5Fu32, "a\nb,c"), 200.0, 100.0)
+    let txt = to_lines_v2(d, 1.0)
+    let want = "M,10.00,5.00,30.00,25.00\n"
+    want.push("T,12.00,24.00,18.00,FFFFFF,你好, Tidebar, 标注!\n")
+    want.push("T,0.00,0.00,10.00,FF5A5F,a b,c\n")
+    assert txt == want
+    // the text payload is everything after the 5th comma: 4 commas inside the payload survive
+    let c: i32 = 0
+    let i: u64 = 0
+    while i < std.text.len(txt) {
+        if txt.byte(i) == 44 { c += 1 }
+        i += 1
+    }
+    assert c >= 5
+}
+
+test "shot_annotate_ext to_lines_v2 applies scale origin and non-positive fallback" {
+    let d = new()
+    assert push_op(mut d, op_new(OP_LINE, 0xFF112233u32, 4.0, 110.0, 220.0, 150.0, 260.0, 0.0, ""), 1000.0, 1000.0)
+    assert push_op(mut d, op_new(OP_MOSAIC, 0u32, 0.0, 100.0, 200.0, 140.0, 240.0, 0.0, ""), 1000.0, 1000.0)
+    assert push_op(mut d, text_op(110.0, 220.0, 16.0, 0xFFFFFFFFu32, "hi"), 1000.0, 1000.0)
+    let scaled = to_lines_v2(d, 0.5)
+    assert scaled == "L,55.00,110.00,75.00,130.00,2.00,112233\nM,50.00,100.00,20.00,20.00\nT,55.00,110.00,8.00,FFFFFF,hi\n"
+    let shifted = to_lines_v2_at(d, 100.0, 200.0, 0.5)
+    assert shifted == "L,5.00,10.00,25.00,30.00,2.00,112233\nM,0.00,0.00,20.00,20.00\nT,5.00,10.00,8.00,FFFFFF,hi\n"
+    // non-positive scales fall back to 1.0
+    let one = to_lines_v2(d, 0.0)
+    assert std.text.starts_with(one, "L,110.00,220.00,150.00,260.00,4.00,112233\n")
+    assert to_lines_v2(d, -2.0) == one
+    // negative offsets are preserved for the C++ burner to clip
+    let d2 = new()
+    assert push_op(mut d2, op_new(OP_LINE, 0xFF000000u32, 3.0, 50.0, 60.0, 80.0, 90.0, 0.0, ""), 1000.0, 1000.0)
+    assert to_lines_v2_at(d2, 100.0, 200.0, 1.0) == "L,-50.00,-140.00,-20.00,-110.00,3.00,000000\n"
+}
+
+test "shot_annotate_ext text emission re-sanitizes raw ops and clamps length" {
+    // Ops built directly can carry CR/LF or oversized text; the emitter still produces one
+    // safe protocol line per op.
+    let d = new()
+    let raw = text_op(1.0, 2.0, 12.0, 0xFFFFFFFFu32, "line1\nline2\rline3")
+    assert push_op(mut d, raw, 100.0, 100.0)
+    let txt = to_lines_v2(d, 1.0)
+    assert std.text.contains(txt, "line1 line2 line3")
+    assert std.text.ends_with(txt, "\n")
+    let nl: i32 = 0
+    let i: u64 = 0
+    while i < std.text.len(txt) {
+        if txt.byte(i) == 10 { nl += 1 }
+        i += 1
+    }
+    assert nl == 1
+    // long text is cut to the UTF-8 safe byte cap: 256 bytes of 3-byte CJK = 85 chars + 1 byte
+    let long = ""
+    let j: i32 = 0
+    while j < 120 {
+        long.push("测")
+        j += 1
+    }
+    let d2 = new()
+    assert push_op(mut d2, text_op(0.0, 0.0, 12.0, 0xFFFFFFFFu32, long), 100.0, 100.0)
+    let stored = d2.ops[0].clone().text
+    assert std.text.len(stored) <= MAX_TEXT_BYTES
+    assert std.text.len(stored) == 255
+    let l2 = to_lines_v2(d2, 1.0)
+    assert std.text.len(l2) == 281
+}
+
+test "shot_annotate_ext redo stack shares group bookkeeping across pen and text" {
+    let d = new()
+    let pts: Vec<P2> = Vec.new()
+    pts.push(P2 { x: 1.0, y: 1.0 })
+    pts.push(P2 { x: 2.0, y: 2.0 })
+    pts.push(P2 { x: 3.0, y: 3.0 })
+    pts.push(P2 { x: 4.0, y: 4.0 })
+    assert push_pen(mut d, pts, 0xFFFFFFFFu32, 3.0, 50.0, 50.0) == 3
+    assert push_op(mut d, text_op(5.0, 5.0, 10.0, 0xFFFFFFFFu32, "A"), 50.0, 50.0)
+    assert count(d) == 4 && step_count(d) == 2
+    assert undo(mut d)
+    assert count(d) == 3 && step_count(d) == 1 && d.redo_stack[0].clone().kind == OP_TEXT
+    assert undo(mut d)
+    assert count(d) == 0 && redo_count(d) == 4
+    // redo restores the pen group in original segment order, then the text
+    assert redo(mut d)
+    assert count(d) == 3 && step_count(d) == 1
+    assert d.ops[0].clone().x0 == 1.0 && d.ops[1].clone().x0 == 2.0 && d.ops[2].clone().x0 == 3.0
+    assert redo(mut d)
+    assert count(d) == 4 && d.ops[3].clone().kind == OP_TEXT && step_count(d) == 2
+    assert redo(mut d) == false
+}
