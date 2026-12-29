@@ -20,9 +20,11 @@
 // - On a successful queued drop, one bounded owned copy is stored in the thread-pinned
 //   registration and `PostMessageW(hwnd, 0x8059, 0, 0)` notifies the UI. No pointers or
 //   borrowed buffers ever travel through window messages. Lifetime is held by a classic COM
-//   reference count: `refuse` revokes OLE's reference and releases our creator reference;
-//   the last `Release` balances `OleUninitialize` (for our own `OleInitialize` on the STA),
-//   drops the boxed `TargetState` and frees the native allocation.
+//   reference count serialized by a native SRWLOCK. `refuse` revokes OLE's reference on the
+//   registering STA and, while our creator reference still keeps the native object alive,
+//   drops the thread-pinned `TargetState` box and calls `OleUninitialize` on that STA before
+//   releasing the creator reference. The last `Release` only frees the native allocation and
+//   never touches thread state or OLE initialization.
 namespace tidebar.incoming
 
 pub shareable extern service Drop {
@@ -37,6 +39,8 @@ pub shareable extern service Drop {
     priv fn global_lock(h: u64) -> u64 = "GlobalLock";
     priv fn global_unlock(h: u64) -> i32 = "GlobalUnlock";
     priv fn global_size(h: u64) -> u64 = "GlobalSize";
+    priv fn lock_ex(p: u64) = "AcquireSRWLockExclusive";
+    priv fn unlock_ex(p: u64) = "ReleaseSRWLockExclusive";
     @indirect priv fn query_get_data(f: u64, obj: u64, fmt: u64) -> i32;
     @indirect priv fn get_data(f: u64, obj: u64, fmt: u64, med: u64) -> i32;
     @c_symbol("tb_incoming_qi") priv fn qi_addr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
@@ -71,6 +75,15 @@ priv const DROPEFFECT_COPY: u32 = 1
 priv const S_OK: i32 = 0
 priv const E_NOINTERFACE: i32 = -2147467262 // 0x80004002
 priv const E_POINTER: i32 = -2147467261     // 0x80004003
+
+// Native COM allocation layout (128 bytes): vtable ptr(0), refs u32(8, SRWLOCK-protected),
+// thread-pinned box handle(16, STA-only), ole_owned u32(24, STA-only), hover_ok u32(32),
+// SRWLOCK(40, 8-byte aligned), inline 7-slot vtable(64..120).
+priv const O_REFS: u64 = 8
+priv const O_BOX: u64 = 16
+priv const O_OLE: u64 = 24
+priv const O_HOVER: u64 = 32
+priv const O_LOCK: u64 = 40
 
 /// One bounded copy of dropped files (`CF_HDROP`) or text (`CF_UNICODETEXT`).
 /// Files take priority over text, matching upstream `Drop` (`t = if f.is_empty() { text(d) }`).
@@ -296,36 +309,39 @@ priv fn can_accept(data: u64) -> bool needs { Drop, std.Unsafe } {
     has_format(data, CF_HDROP, buf) || has_format(data, CF_UNICODETEXT, buf)
 }
 
-priv fn add_ref_obj(obj: u64) -> u32 needs { std.Unsafe } {
+priv fn add_ref_obj(obj: u64) -> u32 needs { Drop, std.Unsafe } {
     if obj == 0 { return 0 }
-    let n = read64(obj + 8) + 1
-    write64(obj + 8, n)
-    n.to_u32()
+    Drop.lock_ex(obj + O_LOCK)
+    let next = read32(obj + O_REFS) + 1u32
+    write32(obj + O_REFS, next)
+    Drop.unlock_ex(obj + O_LOCK)
+    next
 }
 
-/// Decrements the native refcount. On zero: balances our `OleInitialize` on the calling STA,
-/// destroys the thread-pinned `TargetState` box and frees the single `CoTaskMemAlloc` block.
+/// Atomically decrements the native refcount under the object's exclusive SRWLOCK.
+/// On zero it only frees the native `CoTaskMemAlloc` block: OLE apartment teardown and
+/// `TargetState` box destruction belong exclusively to the registering STA path.
 priv fn release_obj(obj: u64) -> u32 needs { Drop, std.Unsafe } {
     if obj == 0 { return 0 }
-    let n = read64(obj + 8)
-    if n == 0 { return 0 }
-    let next = n - 1
-    write64(obj + 8, next)
+    Drop.lock_ex(obj + O_LOCK)
+    let n = read32(obj + O_REFS)
+    if n == 0 {
+        Drop.unlock_ex(obj + O_LOCK)
+        return 0
+    }
+    let next = n - 1u32
+    write32(obj + O_REFS, next)
+    Drop.unlock_ex(obj + O_LOCK)
     if next == 0 {
-        let ole_owned = read32(obj + 24) != 0
-        let box_handle = read64(obj + 16)
-        write64(obj + 16, 0)
-        if ole_owned { Drop.ole_uninit() }
-        if box_handle != 0 { let _ = std.hot.try_box_drop<TargetState>(box_handle) }
         Drop.free(obj)
     }
-    next.to_u32()
+    next
 }
 
 @c_fn("tb_incoming_qi")
 pub fn incoming_qi(this: u64, riid: u64, out: u64) -> i32 {
     if this == 0 || out == 0 { return E_POINTER }
-    provide { std.Unsafe } {
+    provide { std.Unsafe } { provide { Drop } {
         write64(out, 0)
         if riid == 0 { return E_NOINTERFACE }
         let lo = read64(riid)
@@ -337,12 +353,12 @@ pub fn incoming_qi(this: u64, riid: u64, out: u64) -> i32 {
             return S_OK
         }
         E_NOINTERFACE
-    }
+    } }
 }
 
 @c_fn("tb_incoming_addref")
 pub fn incoming_addref(this: u64) -> u32 {
-    provide { std.Unsafe } { add_ref_obj(this) }
+    provide { std.Unsafe } { provide { Drop } { add_ref_obj(this) } }
 }
 
 @c_fn("tb_incoming_release")
@@ -359,7 +375,7 @@ pub fn incoming_drag_enter(this: u64, data: u64, keys: u32, pt: u64, effect: u64
         provide { Drop } {
             write32(effect, DROPEFFECT_NONE)
             let ok = can_accept(data)
-            write32(this + 32, if ok { 1u32 } else { 0u32 })
+            write32(this + O_HOVER, if ok { 1u32 } else { 0u32 })
             if ok { write32(effect, DROPEFFECT_COPY) }
             S_OK
         }
@@ -372,7 +388,7 @@ pub fn incoming_drag_over(this: u64, keys: u32, pt: u64, effect: u64) -> i32 {
     let _ = keys
     let _ = pt
     provide { std.Unsafe } {
-        let ok = read32(this + 32) != 0
+        let ok = read32(this + O_HOVER) != 0
         write32(effect, if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE })
         S_OK
     }
@@ -381,7 +397,7 @@ pub fn incoming_drag_over(this: u64, keys: u32, pt: u64, effect: u64) -> i32 {
 @c_fn("tb_incoming_drag_leave")
 pub fn incoming_drag_leave(this: u64) -> i32 {
     if this != 0 {
-        provide { std.Unsafe } { write32(this + 32, 0u32) }
+        provide { std.Unsafe } { write32(this + O_HOVER, 0u32) }
     }
     S_OK
 }
@@ -397,7 +413,7 @@ pub fn incoming_drop(this: u64, data: u64, keys: u32, pt: u64, effect: u64) -> i
 priv fn drop_inner(this: u64, data: u64, effect: u64) -> i32 needs { Drop, std.Unsafe } {
     write32(effect, DROPEFFECT_NONE)
     if data == 0 { return S_OK }
-    let box_handle = read64(this + 16)
+    let box_handle = read64(this + O_BOX)
     if box_handle == 0 { return S_OK }
 
     let files: Vec<str> = if can_accept_files(data) { read_files(data) } else { [] }
@@ -438,26 +454,18 @@ priv fn accept_inner(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
     let hr = Drop.ole_init(0)
     if hr < 0 { return 0 }
     // Both S_OK (0) and S_FALSE (1) require a matching OleUninitialize on this STA thread.
-    let box_handle = match std.hot.try_box_new<TargetState>(TargetState { hwnd: hwnd, obj: 0 }) {
-        .Ok(h) => h
-        .Err(_) => {
-            Drop.ole_uninit()
-            return 0
-        }
-    }
     let obj = Drop.alloc(128)
     if obj == 0 {
-        let _ = std.hot.try_box_drop<TargetState>(box_handle)
         Drop.ole_uninit()
         return 0
     }
     zero_mem(obj, 128)
-    // Object layout: +0 vtable ptr, +8 refs, +16 box handle, +24 ole_owned, +32 hover_ok;
-    // inline vtable at +64 (7 pointers, ends at +120 within the 128-byte block).
+    // Object layout constants above; SRWLOCK at +40 is zero-initialized and inline vtable is +64.
     write64(obj, obj + 64)
-    write64(obj + 8, 1)
-    write64(obj + 16, box_handle)
-    write32(obj + 24, 1)
+    write32(obj + O_REFS, 1u32)
+    write32(obj + O_OLE, 1u32)
+    write32(obj + O_HOVER, 0u32)
+    write64(obj + O_LOCK, 0u64)
     write64(obj + 64, Drop.qi_addr().raw())
     write64(obj + 72, Drop.addref_addr().raw())
     write64(obj + 80, Drop.release_addr().raw())
@@ -466,12 +474,22 @@ priv fn accept_inner(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
     write64(obj + 104, Drop.leave_addr().raw())
     write64(obj + 112, Drop.drop_addr().raw())
 
-    if std.hot.try_box_take<TargetState>(box_handle) is .Some(st) {
-        st.obj = obj
-        let _ = std.hot.try_box_put<TargetState>(box_handle, move st)
+    let box_handle = match std.hot.try_box_new<TargetState>(TargetState { hwnd: hwnd, obj: obj }) {
+        .Ok(h) => h
+        .Err(_) => {
+            Drop.free(obj)
+            Drop.ole_uninit()
+            return 0
+        }
     }
+    write64(obj + O_BOX, box_handle)
     if Drop.register(hwnd, obj) < 0 {
-        // RegisterDragDrop failed: release our creator reference, which frees everything.
+        // RegisterDragDrop failed on this STA: creator reference is still held, so clean
+        // thread-pinned state and balance OleInitialize here before dropping that reference.
+        write64(obj + O_BOX, 0)
+        write32(obj + O_OLE, 0u32)
+        let _ = std.hot.try_box_drop<TargetState>(box_handle)
+        Drop.ole_uninit()
         let _ = release_obj(obj)
         return 0
     }
@@ -479,9 +497,10 @@ priv fn accept_inner(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
 }
 
 /// Revokes the drop target registered by `accept` and releases our creator reference.
-/// Idempotent, safe on stale/zero handles; retires `handle` (and its `TargetState` box) so later
-/// `pop`/`refuse` calls with the same generation-tagged handle are harmless no-ops. Must be called
-/// before `hwnd` is destroyed on the registering STA thread.
+/// Idempotent on this STA, safe on stale/zero handles, and a no-op from other threads (the
+/// thread-pinned box refuses foreign leases). OLE revocation, `TargetState` box teardown and
+/// `OleUninitialize` all run on the registering STA while the creator COM reference keeps
+/// `obj` allocated; only after they complete is the creator reference released.
 pub fn refuse(handle: u64) needs { Drop, std.Unsafe } {
     if handle == 0 { return }
     let .Some(st) = std.hot.try_box_take<TargetState>(handle) else { return }
@@ -489,17 +508,20 @@ pub fn refuse(handle: u64) needs { Drop, std.Unsafe } {
     let hwnd = st.hwnd
     st.obj = 0
     st.pending.clear()
+    if obj != 0 { write64(obj + O_BOX, 0) }
     let _ = std.hot.try_box_put<TargetState>(handle, move st)
-    if obj != 0 {
-        // Hold a temporary reference across RevokeDragDrop so an external Release during
-        // revocation cannot free `obj` before we release our creator reference.
-        let _ = add_ref_obj(obj)
-        let _ = Drop.revoke(hwnd)
-        let _ = release_obj(obj)
-        let _ = release_obj(obj)
+    if obj == 0 {
+        let _ = std.hot.try_box_drop<TargetState>(handle)
+        return
     }
-    // release_obj may already have dropped the box on its final reference; try_box_drop is idempotent.
+    let _ = Drop.revoke(hwnd)
+    write32(obj + O_OLE, 0u32)
+    // The box was restored to idle above and detached from native callbacks, so this drops
+    // its `TargetState` on the owning STA exactly once.
     let _ = std.hot.try_box_drop<TargetState>(handle)
+    Drop.ole_uninit()
+    // Creator reference is released last; final Release only CoTaskMemFree's native memory.
+    let _ = release_obj(obj)
 }
 
 /// Pops the oldest queued drop copy on the owning STA thread, or `.None` when the queue is

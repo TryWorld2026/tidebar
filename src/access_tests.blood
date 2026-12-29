@@ -339,6 +339,9 @@ test "access: native COM provider enumerates names, screen rects, runtime ids an
         t_store32(mem, 1)
         assert Access.sa_get_element(sa, mem, mem + 32) == S_OK
         assert t_load_i32(mem + 32) == 2
+        t_store32(mem, 2)
+        assert Access.sa_get_element(sa, mem, mem + 32) == S_OK
+        assert t_load_i32(mem + 32) == 0
         assert Access.sa_destroy(sa) == S_OK
 
         // ElementProviderFromPoint on FragmentRoot hits item2 at (140, 255) and misses outside.
@@ -369,6 +372,18 @@ test "access: native COM provider enumerates names, screen rects, runtime ids an
         assert t_call1(t_vslot(item2_frag, 5), item2_frag, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
         assert t_call2(t_vslot(item2_frag, 3), item2_frag, 1u64, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
         assert t_call0(t_vslot(item2_frag, 7), item2_frag) == UIA_E_ELEMENTNOTAVAILABLE
+        // Held item0/item1 tokens were never reused: even a non-empty new snapshot does not
+        // reinterpret them as the new index 0 ("Only").
+        assert t_call1(t_vslot(item0_frag, 5), item0_frag, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call2(t_vslot(item0_frag, 3), item0_frag, 1u64, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call2(t_vslot(item0_frag, 3), item0_frag, 0u64, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call0(t_vslot(item0_frag, 7), item0_frag) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call1(t_vslot(item0_frag, 4), item0_frag, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+        assert load64(mem + 16) == 0u64
+        let old0_name = t_name_of_frag(item0_frag)
+        assert old0_name == 0u64
+        assert t_call1(t_vslot(item1_frag, 5), item1_frag, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call0(t_vslot(item1_frag, 7), item1_frag) == UIA_E_ELEMENTNOTAVAILABLE
 
         // forget invalidates live COM fragments before their Release; no dangling slot/snap.
         forget(hwnd)
@@ -483,5 +498,114 @@ test "access: real IUIAutomation client enumerates published names and screen re
         publish(hwnd, [])
         assert snap_item_count(t_slot_of(hwnd)) == 0
         assert answer(hwnd, 0u64, -25) is .Some
+    } }
+}
+
+priv fn t_rtid_word(frag: u64, idx: u64, scratch: u64) -> i32 needs { Access, std.Unsafe } {
+    t_store64(scratch, 0)
+    if t_call1(t_vslot(frag, 4), frag, scratch + 8) != S_OK { return -1 }
+    let sa = load64(scratch + 8)
+    if sa == 0 { return -1 }
+    t_store32(scratch, idx.to_u32())
+    t_store32(scratch + 24, 0)
+    let hr = Access.sa_get_element(sa, scratch, scratch + 24)
+    let v = t_load_i32(scratch + 24)
+    let _ = Access.sa_destroy(sa)
+    if hr != S_OK { return -1 }
+    v
+}
+
+test "access: same-length reorder and insertion invalidate held items without RuntimeId reuse" {
+    provide { std.Unsafe } { provide { Access } {
+        let cls_buf = t_alloc_zero(128)
+        let wc = t_alloc_zero(80)
+        let mem = t_alloc_zero(512)
+        assert cls_buf != 0 && wc != 0 && mem != 0
+        defer t_free(cls_buf)
+        defer t_free(wc)
+        defer t_free(mem)
+        let hwnd = t_create_selftest_window(cls_buf, wc)
+        assert hwnd != 0
+        defer {
+            forget(hwnd)
+            let _ = Access.window_destroy(hwnd)
+            let _ = Access.class_unregister(cls_buf, Access.module_handle(0))
+        }
+
+        publish(hwnd, [
+            Item { name: "Alpha", x: 10, y: 10, w: 80, h: 20 },
+            Item { name: "Beta", x: 10, y: 40, w: 80, h: 20 },
+            Item { name: "Gamma", x: 10, y: 70, w: 80, h: 20 },
+        ])
+        let slot = t_slot_of(hwnd)
+        let rb = new_root_base(hwnd, slot)
+        assert rb != 0
+        defer { let _ = root_release_base(rb) }
+        let rf = rb + R_IF_FRAG
+
+        assert t_call2(t_vslot(rf, 3), rf, 3u64, mem + 16) == S_OK
+        let old_a = load64(mem + 16)
+        assert old_a != 0
+        assert t_call2(t_vslot(old_a, 3), old_a, 1u64, mem + 16) == S_OK
+        let old_b = load64(mem + 16)
+        assert old_b != 0
+        let old_a_rt1 = t_rtid_word(old_a, 1u64, mem + 64)
+        let old_b_rt1 = t_rtid_word(old_b, 1u64, mem + 64)
+        assert old_a_rt1 > 0 && old_b_rt1 > old_a_rt1
+        // AutomationId is a BSTR string while RuntimeId is a VT_I4 SAFEARRAY beginning with 3.
+        assert t_rtid_word(old_a, 0u64, mem + 64) == 3
+
+        // Same-length reorder would previously make old index 0 read Beta and keep RuntimeId [3,1].
+        publish(hwnd, [
+            Item { name: "Beta", x: 300, y: 10, w: 80, h: 20 },
+            Item { name: "Gamma", x: 300, y: 40, w: 80, h: 20 },
+            Item { name: "Alpha", x: 300, y: 70, w: 80, h: 20 },
+        ])
+        let n_stale = t_name_of_frag(old_a)
+        assert n_stale == 0u64
+        assert t_call1(t_vslot(old_a, 5), old_a, mem + 64) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call2(t_vslot(old_a, 3), old_a, 1u64, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call0(t_vslot(old_a, 7), old_a) == UIA_E_ELEMENTNOTAVAILABLE
+        assert t_call1(t_vslot(old_b, 4), old_b, mem + 16) == UIA_E_ELEMENTNOTAVAILABLE
+
+        assert t_call2(t_vslot(rf, 3), rf, 3u64, mem + 16) == S_OK
+        let new_first = load64(mem + 16)
+        assert new_first != 0
+        let nf = t_name_of_frag(new_first)
+        assert t_bstr_matches(nf, "Beta")
+        t_free_bstr(nf)
+        assert t_call1(t_vslot(new_first, 5), new_first, mem + 128) == S_OK
+        assert t_load_f64(mem + 128) == 300.0
+        let new_rt1 = t_rtid_word(new_first, 1u64, mem + 64)
+        assert new_rt1 > old_b_rt1 && new_rt1 != old_a_rt1
+        t_release(new_first)
+
+        // Insertion at the front also cannot retarget a held element to a different row.
+        publish(hwnd, [
+            Item { name: "Inserted", x: 10, y: 200, w: 80, h: 20 },
+            Item { name: "Beta", x: 10, y: 240, w: 80, h: 20 },
+            Item { name: "Gamma", x: 10, y: 280, w: 80, h: 20 },
+            Item { name: "Alpha", x: 10, y: 320, w: 80, h: 20 },
+        ])
+        // Hit-testing returns current item for fresh queries, never through stale handles.
+        assert t_point(t_vslot(rb + R_IF_FROOT, 3), rb + R_IF_FROOT, 20.0, 285.0, mem + 16) == S_OK
+        let hit = load64(mem + 16)
+        assert hit != 0
+        let nh = t_name_of_frag(hit)
+        assert t_bstr_matches(nh, "Gamma")
+        t_free_bstr(nh)
+        t_release(hit)
+
+        t_release(old_a)
+        t_release(old_b)
+    } }
+}
+
+test "access: publish SetPropW failure on invalid HWND cleans new slot and snapshot" {
+    provide { std.Unsafe } { provide { Access } {
+        let bad_hwnd: u64 = 0x12345678u64
+        assert t_slot_of(bad_hwnd) == 0
+        publish(bad_hwnd, [Item { name: "Uninstalled", x: 1, y: 2, w: 3, h: 4 }])
+        assert t_slot_of(bad_hwnd) == 0
     } }
 }

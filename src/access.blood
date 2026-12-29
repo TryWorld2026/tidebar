@@ -150,17 +150,18 @@ priv const VT_I4_VAL: i32 = 3
 priv const VT_BSTR_VAL: i32 = 8
 priv const VT_BOOL_VAL: i32 = 11
 
-// Slot C block (CoTaskMemAlloc): refcount, SRWLOCK, immutable Snap*.
+// Slot C block (CoTaskMemAlloc): refcount, SRWLOCK, immutable Snap*, next non-reused item token.
 priv const S_REFS: u64 = 0
 priv const S_LOCK: u64 = 8
 priv const S_SNAP: u64 = 16
-priv const S_SIZE: u64 = 24
+priv const S_NEXT_TOKEN: u64 = 24
+priv const S_SIZE: u64 = 32
 
 // Snap C block (immutable once published): count, focused index, reserved, then records and UTF-16 text.
 priv const SNAP_COUNT: u64 = 0
 priv const SNAP_FOCUS: u64 = 8
 priv const SNAP_HEADER: u64 = 32
-priv const REC_SIZE: u64 = 40 // name_ptr(0), name_len u32(8), x(16), y(20), w(24), h(28), focused u64(32)
+priv const REC_SIZE: u64 = 48 // name_ptr(0), name_len u32(8), x(16), y(20), w(24), h(28), focused u64(32), token u64(40)
 
 // Root COM object allocation: three vtables, three interface pointers, refs, hwnd, slot, UTF-16 "Tidebar".
 priv const R_VT_SIMPLE: u64 = 0
@@ -175,7 +176,7 @@ priv const R_SLOT: u64 = 208
 priv const R_NAME: u64 = 216
 priv const R_SIZE: u64 = 240
 
-// Item COM object allocation: two vtables (Simple + Fragment), two interface pointers, refs, hwnd, slot, index.
+// Item COM object allocation: two vtables (Simple + Fragment), two interface pointers, refs, hwnd, slot, token.
 priv const I_VT_SIMPLE: u64 = 0
 priv const I_VT_FRAG: u64 = 56
 priv const I_IF_SIMPLE: u64 = 128
@@ -183,7 +184,7 @@ priv const I_IF_FRAG: u64 = 136
 priv const I_REFS: u64 = 144
 priv const I_HWND: u64 = 152
 priv const I_SLOT: u64 = 160
-priv const I_INDEX: u64 = 168
+priv const I_TOKEN: u64 = 168
 priv const I_SIZE: u64 = 176
 
 // IID lo/hi u64 words in little-endian memory layout (verified in pure tests against put_guid).
@@ -294,9 +295,10 @@ priv fn slot_release(slot: u64) needs { Access, std.Unsafe } {
     Access.lock_ex(slot + S_LOCK)
     let r = load_i32(slot + S_REFS) - 1
     store_i32(slot + S_REFS, r)
+    let snap = if r <= 0 { load64(slot + S_SNAP) } else { 0u64 }
+    if r <= 0 { store64(slot + S_SNAP, 0) }
     Access.unlock_ex(slot + S_LOCK)
-    if r == 0 {
-        let snap = load64(slot + S_SNAP)
+    if r <= 0 {
         if snap != 0 { Access.free(snap) }
         Access.free(slot)
     }
@@ -308,6 +310,7 @@ priv fn new_slot() -> u64 needs { Access, std.Unsafe } {
     store32(s + S_REFS, 1)
     store64(s + S_LOCK, 0)
     store64(s + S_SNAP, 0)
+    store64(s + S_NEXT_TOKEN, 1)
     s
 }
 
@@ -337,12 +340,45 @@ priv fn build_snap(items: Vec<Item>) -> u64 needs { Access, std.Unsafe } {
         store_i32(rec + 28, items[i].h)
         let is_f = items[i].focused
         store64(rec + 32, if is_f { 1u64 } else { 0u64 })
+        store64(rec + 40, 0u64)
         if is_f && load64(p + SNAP_FOCUS) == NO_INDEX { store64(p + SNAP_FOCUS, i) }
         cur += (units + 1) * 2
     }
     p
 }
 
+// Caller holds the slot exclusive lock and `snap` is not yet published (or never escapes on failure).
+priv fn assign_snap_tokens(slot: u64, snap: u64) needs { std.Unsafe } {
+    let count = load64(snap + SNAP_COUNT)
+    let next = load64(slot + S_NEXT_TOKEN)
+    for i in 0..count {
+        let rec = snap + SNAP_HEADER + i * REC_SIZE
+        store64(rec + 40, next + i)
+    }
+    store64(slot + S_NEXT_TOKEN, next + count)
+}
+
+priv fn find_snap_index(snap: u64, token: u64) -> u64 needs { std.Unsafe } {
+    if snap == 0 || token == 0 { return NO_INDEX }
+    let count = load64(snap + SNAP_COUNT)
+    for i in 0..count {
+        let rec = snap + SNAP_HEADER + i * REC_SIZE
+        if load64(rec + 40) == token { return i }
+    }
+    NO_INDEX
+}
+
+priv fn root_target_token(slot: u64, dir: i32) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return NO_INDEX }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return NO_INDEX }
+    let target = root_nav_target(load64(snap + SNAP_COUNT), dir)
+    if target == NO_INDEX { return NO_INDEX }
+    let rec = snap + SNAP_HEADER + target * REC_SIZE
+    load64(rec + 40)
+}
 
 priv fn snap_item_count(slot: u64) -> u64 needs { Access, std.Unsafe } {
     if slot == 0 { return 0 }
@@ -360,7 +396,10 @@ priv fn focus_target(slot: u64) -> u64 needs { Access, std.Unsafe } {
     let snap = load64(slot + S_SNAP)
     if snap == 0 { return NO_INDEX }
     let f = load64(snap + SNAP_FOCUS)
-    if f < load64(snap + SNAP_COUNT) { return f }
+    if f < load64(snap + SNAP_COUNT) {
+        let rec = snap + SNAP_HEADER + f * REC_SIZE
+        return load64(rec + 40)
+    }
     NO_INDEX
 }
 
@@ -377,20 +416,37 @@ priv fn hit_target(slot: u64, px: f64, py: f64) -> u64 needs { Access, std.Unsaf
         let rec = snap + SNAP_HEADER + idx * REC_SIZE
         // Later places lie above earlier ones (upstream rfind).
         if rect_contains(load_i32(rec + 16), load_i32(rec + 20), load_i32(rec + 24), load_i32(rec + 28), px, py) {
-            return idx
+            return load64(rec + 40)
         }
         continue(idx)
     }
     NO_INDEX
 }
 
-priv fn item_exists(slot: u64, idx: u64) -> bool needs { Access, std.Unsafe } {
-    if slot == 0 { return false }
+priv fn item_exists(slot: u64, token: u64) -> bool needs { Access, std.Unsafe } {
+    if slot == 0 || token == 0 { return false }
     Access.lock_sh(slot + S_LOCK)
     defer Access.unlock_sh(slot + S_LOCK)
     let snap = load64(slot + S_SNAP)
     if snap == 0 { return false }
-    idx < load64(snap + SNAP_COUNT)
+    find_snap_index(snap, token) != NO_INDEX
+}
+
+// Returns (live, target_token) in one shared-lock snapshot; NAV_PARENT uses target_token == NO_INDEX.
+priv fn item_nav_lookup(slot: u64, token: u64, dir: i32) -> (bool, u64) needs { Access, std.Unsafe } {
+    if slot == 0 || token == 0 { return (false, NO_INDEX) }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return (false, NO_INDEX) }
+    let idx = find_snap_index(snap, token)
+    if idx == NO_INDEX { return (false, NO_INDEX) }
+    if dir == NAV_PARENT { return (true, NO_INDEX) }
+    let count = load64(snap + SNAP_COUNT)
+    let target = item_nav_target(count, idx, dir)
+    if target == NO_INDEX { return (true, NO_INDEX) }
+    let rec = snap + SNAP_HEADER + target * REC_SIZE
+    (true, load64(rec + 40))
 }
 
 priv fn variant_init_empty(out: u64) needs { std.Unsafe } {
@@ -450,13 +506,13 @@ priv fn item_prop_value(base: u64, prop: i32, out: u64) -> i32 needs { Access, s
     if out == 0 { return E_FAIL }
     variant_init_empty(out)
     let slot = load64(base + I_SLOT)
-    let idx = load64(base + I_INDEX)
+    let token = load64(base + I_TOKEN)
     if slot == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
     Access.lock_sh(slot + S_LOCK)
     defer Access.unlock_sh(slot + S_LOCK)
     let snap = load64(slot + S_SNAP)
-    if snap == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
-    if idx >= load64(snap + SNAP_COUNT) { return UIA_E_ELEMENTNOTAVAILABLE }
+    let idx = find_snap_index(snap, token)
+    if idx == NO_INDEX { return UIA_E_ELEMENTNOTAVAILABLE }
     let rec = snap + SNAP_HEADER + idx * REC_SIZE
     if prop == PROP_NAME { return variant_bstr(out, Access.sys_alloc_str(load64(rec), load32(rec + 8))) }
     if prop == PROP_CONTROL_TYPE { variant_i4(out, TYPE_CUSTOM); return S_OK }
@@ -464,7 +520,7 @@ priv fn item_prop_value(base: u64, prop: i32, out: u64) -> i32 needs { Access, s
     if prop == PROP_HAS_FOCUS { variant_bool(out, load64(rec + 32) != 0); return S_OK }
     if prop == PROP_ENABLED || prop == PROP_CONTROL_ELEMENT || prop == PROP_CONTENT_ELEMENT { variant_bool(out, true); return S_OK }
     if prop == PROP_OFFSCREEN { variant_bool(out, false); return S_OK }
-    if prop == PROP_AUTOMATION_ID { return variant_bstr(out, decimal_bstr(idx + 1)) }
+    if prop == PROP_AUTOMATION_ID { return variant_bstr(out, decimal_bstr(token)) }
     S_OK
 }
 
@@ -606,7 +662,7 @@ priv fn new_root_base(hwnd: u64, slot: u64) -> u64 needs { Access, std.Unsafe } 
 }
 
 // Construct an Item COM object with refs = 1 and +1 reference on `slot`. Returns object base (0 on OOM).
-priv fn new_item_base(hwnd: u64, slot: u64, index: u64) -> u64 needs { Access, std.Unsafe } {
+priv fn new_item_base(hwnd: u64, slot: u64, token: u64) -> u64 needs { Access, std.Unsafe } {
     if slot == 0 { return 0 }
     let p = Access.alloc(I_SIZE)
     if p == 0 { return 0 }
@@ -631,7 +687,7 @@ priv fn new_item_base(hwnd: u64, slot: u64, index: u64) -> u64 needs { Access, s
     store32(p + I_REFS, 1)
     store64(p + I_HWND, hwnd)
     store64(p + I_SLOT, slot)
-    store64(p + I_INDEX, index)
+    store64(p + I_TOKEN, token)
     slot_addref(slot)
     p
 }
@@ -742,9 +798,10 @@ pub fn r_nav(this: u64, dir: i32, out: u64) -> i32 {
     provide { std.Unsafe } { provide { Access } {
         store64(out, 0)
         let base = this - R_IF_FRAG
-        let target = root_nav_target(snap_item_count(load64(base + R_SLOT)), dir)
-        if target == NO_INDEX { return S_OK }
-        let ib = new_item_base(load64(base + R_HWND), load64(base + R_SLOT), target)
+        let slot = load64(base + R_SLOT)
+        let token = root_target_token(slot, dir)
+        if token == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + R_HWND), slot, token)
         if ib == 0 { return E_OUTOFMEMORY }
         store64(out, ib + I_IF_FRAG)
         S_OK
@@ -810,9 +867,9 @@ pub fn rf_focus(this: u64, out: u64) -> i32 {
         store64(out, 0)
         let base = this - R_IF_FROOT
         let slot = load64(base + R_SLOT)
-        let target = focus_target(slot)
-        if target == NO_INDEX { return S_OK }
-        let ib = new_item_base(load64(base + R_HWND), slot, target)
+        let token = focus_target(slot)
+        if token == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + R_HWND), slot, token)
         if ib == 0 { return E_OUTOFMEMORY }
         store64(out, ib + I_IF_FRAG)
         S_OK
@@ -863,18 +920,17 @@ pub fn i_nav(this: u64, dir: i32, out: u64) -> i32 {
         store64(out, 0)
         let base = this - I_IF_FRAG
         let slot = load64(base + I_SLOT)
-        let idx = load64(base + I_INDEX)
-        let count = snap_item_count(slot)
-        if idx >= count { return UIA_E_ELEMENTNOTAVAILABLE }
+        let token = load64(base + I_TOKEN)
+        let lookup = item_nav_lookup(slot, token, dir)
+        if !lookup.0 { return UIA_E_ELEMENTNOTAVAILABLE }
         if dir == NAV_PARENT {
             let rb = new_root_base(load64(base + I_HWND), slot)
             if rb == 0 { return E_OUTOFMEMORY }
             store64(out, rb + R_IF_FRAG)
             return S_OK
         }
-        let target = item_nav_target(count, idx, dir)
-        if target == NO_INDEX { return S_OK }
-        let ib = new_item_base(load64(base + I_HWND), slot, target)
+        if lookup.1 == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + I_HWND), slot, lookup.1)
         if ib == 0 { return E_OUTOFMEMORY }
         store64(out, ib + I_IF_FRAG)
         S_OK
@@ -886,8 +942,10 @@ pub fn i_rtid(this: u64, out: u64) -> i32 {
     if out == 0 { return E_FAIL }
     provide { std.Unsafe } { provide { Access } {
         store64(out, 0)
-        let idx = load64(this - I_IF_FRAG + I_INDEX)
-        let sa = Access.sa_create(3u32, 0, 2u32)
+        let base = this - I_IF_FRAG
+        let token = load64(base + I_TOKEN)
+        if !item_exists(load64(base + I_SLOT), token) { return UIA_E_ELEMENTNOTAVAILABLE }
+        let sa = Access.sa_create(3u32, 0, 3u32)
         if sa == 0 { return E_OUTOFMEMORY }
         let scratch = Access.alloc(16)
         if scratch == 0 { let _ = Access.sa_destroy(sa); return E_OUTOFMEMORY }
@@ -895,10 +953,13 @@ pub fn i_rtid(this: u64, out: u64) -> i32 {
         store32(scratch + 4, UIA_APPEND_RUNTIME_ID)
         let hr1 = Access.sa_put(sa, scratch, scratch + 4)
         store32(scratch, 1)
-        store32(scratch + 4, ((idx + 1) & 0x7fffffff).to_u32())
+        store32(scratch + 4, (token & 0x7fffffffu64).to_u32())
         let hr2 = Access.sa_put(sa, scratch, scratch + 4)
+        store32(scratch, 2)
+        store32(scratch + 4, ((token >> 31u32) & 0x7fffffffu64).to_u32())
+        let hr3 = Access.sa_put(sa, scratch, scratch + 4)
         Access.free(scratch)
-        if hr1 < 0 || hr2 < 0 {
+        if hr1 < 0 || hr2 < 0 || hr3 < 0 {
             let _ = Access.sa_destroy(sa)
             return E_FAIL
         }
@@ -913,12 +974,13 @@ pub fn i_rect(this: u64, out: u64) -> i32 {
     provide { std.Unsafe } { provide { Access } {
         let base = this - I_IF_FRAG
         let slot = load64(base + I_SLOT)
-        let idx = load64(base + I_INDEX)
+        let token = load64(base + I_TOKEN)
         if slot == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
         Access.lock_sh(slot + S_LOCK)
         defer Access.unlock_sh(slot + S_LOCK)
         let snap = load64(slot + S_SNAP)
-        if snap == 0 || idx >= load64(snap + SNAP_COUNT) { return UIA_E_ELEMENTNOTAVAILABLE }
+        let idx = find_snap_index(snap, token)
+        if idx == NO_INDEX { return UIA_E_ELEMENTNOTAVAILABLE }
         let rec = snap + SNAP_HEADER + idx * REC_SIZE
         store_f64(out, load_i32(rec + 16).to_f64())
         store_f64(out + 8, load_i32(rec + 20).to_f64())
@@ -932,7 +994,7 @@ pub fn i_rect(this: u64, out: u64) -> i32 {
 pub fn i_setfocus(this: u64) -> i32 {
     provide { std.Unsafe } { provide { Access } {
         let base = this - I_IF_FRAG
-        if item_exists(load64(base + I_SLOT), load64(base + I_INDEX)) { return S_OK }
+        if item_exists(load64(base + I_SLOT), load64(base + I_TOKEN)) { return S_OK }
         UIA_E_ELEMENTNOTAVAILABLE
     } }
 }
@@ -943,6 +1005,7 @@ pub fn i_fragroot(this: u64, out: u64) -> i32 {
     provide { std.Unsafe } { provide { Access } {
         store64(out, 0)
         let base = this - I_IF_FRAG
+        if !item_exists(load64(base + I_SLOT), load64(base + I_TOKEN)) { return UIA_E_ELEMENTNOTAVAILABLE }
         let rb = new_root_base(load64(base + I_HWND), load64(base + I_SLOT))
         if rb == 0 { return E_OUTOFMEMORY }
         store64(out, rb + R_IF_FROOT)
@@ -951,33 +1014,44 @@ pub fn i_fragroot(this: u64, out: u64) -> i32 {
 }
 
 /// Copy what is shown now. Item bounds are screen pixels; a fresh immutable snapshot replaces the old
-/// one under the slot lock, and any COM fragments still pointing into the old snapshot are safe.
+/// one under the slot lock. Each published item gets a token never reused in this slot, so COM fragments
+/// from a superseded snapshot fail with UIA_E_ELEMENTNOTAVAILABLE rather than aliasing a new row.
 pub fn publish(hwnd: u64, items: Vec<Item>) needs { Access, std.Unsafe } {
     if hwnd == 0 { return }
     provide { std.Unsafe } { provide { Access } {
+        let snap = build_snap(items)
+        if snap == 0 { return }
         let key = Access.alloc(64)
-        if key == 0 { return }
+        if key == 0 {
+            Access.free(snap)
+            return
+        }
         defer Access.free(key)
         write_ascii_wide(key, "Tidebar.Access.Slot")
         let slot_existing = Access.prop_get(hwnd, key)
-        let slot = if slot_existing != 0 { slot_existing } else { new_slot() }
-        if slot == 0 { return }
-        if slot_existing == 0 {
-            if Access.prop_set(hwnd, key, slot) == 0 {
-                slot_release(slot)
-                return
-            }
+        if slot_existing != 0 {
+            Access.lock_ex(slot_existing + S_LOCK)
+            assign_snap_tokens(slot_existing, snap)
+            let old = load64(slot_existing + S_SNAP)
+            store64(slot_existing + S_SNAP, snap)
+            Access.unlock_ex(slot_existing + S_LOCK)
+            if old != 0 { Access.free(old) }
+            return
         }
-        let snap = build_snap(items)
-        if snap == 0 {
-            if slot_existing == 0 { slot_release(slot) }
+        let slot = new_slot()
+        if slot == 0 {
+            Access.free(snap)
             return
         }
         Access.lock_ex(slot + S_LOCK)
-        let old = load64(slot + S_SNAP)
+        assign_snap_tokens(slot, snap)
         store64(slot + S_SNAP, snap)
         Access.unlock_ex(slot + S_LOCK)
-        if old != 0 { Access.free(old) }
+        if Access.prop_set(hwnd, key, slot) == 0 {
+            let _ = Access.prop_remove(hwnd, key)
+            slot_release(slot)
+            return
+        }
     } }
 }
 

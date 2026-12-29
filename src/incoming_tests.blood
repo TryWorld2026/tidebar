@@ -261,3 +261,38 @@ test "incoming: refuse on obj=0 memory state frees TargetState box and retires h
     assert pop(h).is_none()
     assert drain(h, 4).is_empty()
 }
+
+test "incoming: native COM final Release only frees memory and never touches box or OleUninitialize" {
+    provide { std.Unsafe } { provide { Drop } {
+        let .Ok(h) = std.hot.try_box_new<TargetState>(TargetState { hwnd: 0 }) else { assert false; return }
+        let obj = Drop.alloc(128)
+        assert obj != 0
+        zero_mem(obj, 128)
+        write64(obj, obj + 64)
+        write32(obj + O_REFS, 1u32)
+        write64(obj + O_BOX, h)
+        write32(obj + O_OLE, 1u32) // Deliberately claim ole_owned; Release must ignore it.
+        write64(obj + O_LOCK, 0u64)
+
+        assert incoming_addref(obj) == 2u32
+        assert incoming_addref(obj) == 3u32
+        assert incoming_release(obj) == 2u32
+        assert read64(obj + O_BOX) == h
+        assert read32(obj + O_OLE) == 1u32
+
+        // Drop down to creator reference only; box remains live and untouched.
+        assert incoming_release(obj) == 1u32
+        assert read64(obj + O_BOX) == h
+        let .Some(st) = std.hot.try_box_take<TargetState>(h) else { assert false; return }
+        let _ = std.hot.try_box_put<TargetState>(h, move st)
+
+        // Final native reference reaches zero: native block is freed and no thread can touch obj again.
+        // If Release tried OleUninitialize or try_box_drop it would corrupt this thread's state.
+        assert incoming_release(obj) == 0u32
+        let .Some(st2) = std.hot.try_box_take<TargetState>(h) else { assert false; return }
+        let _ = std.hot.try_box_put<TargetState>(h, move st2)
+        assert std.hot.try_box_drop<TargetState>(h)
+        assert incoming_addref(0) == 0u32
+        assert incoming_release(0) == 0u32
+    } }
+}
