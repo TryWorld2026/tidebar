@@ -119,3 +119,185 @@ test "radios sort orders connected first then case-insensitive name" {
     assert out[2].name == "Alpha"
     assert !out[2].connected
 }
+
+priv fn btp(name: str, lo: u64, le: bool, connected: bool) -> PairItem {
+    PairItem { name: name.clone(), connected, lo, hi: 0u64, le }
+}
+
+priv fn btl(name: str, lo: u64, percent: u8) -> Level {
+    Level { name: name.clone(), lo, hi: 0u64, percent }
+}
+
+priv fn bts(lo: u64, open: bool) -> SoundEnd {
+    SoundEnd { lo, hi: 0u64, open }
+}
+
+test "radios bluetooth kind matches Smooth COD and appearance table" {
+    assert kind_of(.Some((4, 1)), .None) == .Headphones
+    assert kind_of(.Some((4, 6)), .None) == .Headphones
+    assert kind_of(.Some((4, 5)), .None) == .Speaker
+    assert kind_of(.Some((4, 7)), .None) == .Speaker
+    assert kind_of(.Some((4, 8)), .None) == .Speaker
+    assert kind_of(.Some((4, 10)), .None) == .Speaker
+    assert kind_of(.Some((2, 99)), .None) == .Phone
+    assert kind_of(.Some((5, 0x10)), .None) == .Keyboard
+    assert kind_of(.Some((5, 0x20)), .None) == .Mouse
+    assert kind_of(.Some((5, 0x30)), .None) == .Keyboard
+    assert kind_of(.Some((5, 1)), .None) == .Gamepad
+    assert kind_of(.Some((5, 2)), .None) == .Gamepad
+    assert kind_of(.Some((5, 3)), .None) == .Other
+
+    assert kind_of(.None, .Some(0x040)) == .Phone
+    assert kind_of(.None, .Some(0x07f)) == .Phone
+    assert kind_of(.None, .Some(0x080)) == .Other
+    assert kind_of(.None, .Some(0x3c1)) == .Keyboard
+    assert kind_of(.None, .Some(0x3c2)) == .Mouse
+    assert kind_of(.Some((0, 0)), .Some(0x941)) == .Headphones
+    assert kind_of(.None, .Some(0x3c3)) == .Gamepad
+    assert kind_of(.None, .Some(0x3c4)) == .Gamepad
+    assert kind_of(.None, .Some(0x840)) == .Speaker
+    assert kind_of(.None, .Some(0x87f)) == .Speaker
+    assert kind_of(.None, .Some(0x940)) == .Headphones
+    assert kind_of(.None, .Some(0x97f)) == .Headphones
+    assert kind_of(.None, .None) == .Other
+}
+
+test "radios bluetooth upstream dual-way merge and same-model pairings" {
+    let v = devices([
+        btp("Buds", 7u64, false, false),
+        btp("LE_Buds", 7u64, true, true),
+        btp("Pen", 0u64, false, true),
+        btp("Pen", 0u64, true, false),
+    ], [], [])
+    assert v.len() == 2u64
+    assert v[0].name == "Buds" && v[0].connected && v[0].battery.is_none() && v[0].container_lo == 7u64
+    assert v[1].name == "Pen" && v[1].connected && v[1].battery.is_none()
+
+    // Two of the same model with different container numbers keep their own battery (upstream test).
+    let levels = [btl("Pad", 2u64, 40u8), btl("Pad", 1u64, 90u8)]
+    for order in [[0u64, 1, 3, 2], [0u64, 3, 1, 2], [3u64, 0, 2, 1], [2u64, 3, 1, 0]] {
+        let all = [
+            btp("Pad", 1u64, false, true),
+            btp("Pad", 2u64, false, true),
+            btp("Pad", 1u64, true, true),
+            btp("Pad", 2u64, true, true),
+        ]
+        let one: Vec<PairItem> = []
+        for k in order { one.push(PairItem { name: all[k].name.clone(), connected: all[k].connected, lo: all[k].lo, hi: 0u64, le: all[k].le }) }
+        let got = devices(one, levels, [])
+        assert got.len() == 2u64
+        for d in got {
+            if d.container_lo == 1u64 { assert d.battery == .Some(90u8) }
+            else if d.container_lo == 2u64 { assert d.battery == .Some(40u8) }
+            else { assert false }
+        }
+    }
+}
+
+test "radios bluetooth upstream offline battery twin and ambiguous identity rules" {
+    // Offline container twin owns the battery reading, so the connected twin must not borrow it.
+    let offline_twin = devices([
+        btp("Pad", 1u64, false, false),
+        btp("Pad", 2u64, false, true),
+    ], [btl("Pad", 1u64, 17u8)], [])
+    assert offline_twin.len() == 2u64
+    assert offline_twin[0].container_lo == 2u64 && offline_twin[0].connected && offline_twin[0].battery.is_none()
+    assert offline_twin[1].container_lo == 1u64 && !offline_twin[1].connected && offline_twin[1].battery.is_none()
+
+    let unnamed = devices([
+        btp("Pad", 1u64, false, true),
+        btp("Pad", 2u64, false, true),
+    ], [btl("Pad", 0u64, 40u8), btl("Pad", 1u64, 90u8)], [])
+    assert unnamed.len() == 2u64
+    assert unnamed[0].container_lo == 1u64 && unnamed[0].battery == .Some(90u8)
+    assert unnamed[1].container_lo == 2u64 && unnamed[1].battery.is_none()
+
+    let triple = devices([
+        btp("Pad", 1u64, false, true),
+        btp("Pad", 2u64, false, true),
+        btp("Pad", 3u64, true, true),
+    ], [], [])
+    assert triple.len() == 3u64
+
+    let stale = devices([
+        btp("Pad", 1u64, false, false),
+        btp("Pad", 2u64, false, true),
+    ], [btl("Pad", 0u64, 40u8)], [])
+    assert stale.len() == 2u64
+    assert stale[0].container_lo == 2u64 && stale[0].battery == .Some(40u8)
+    assert stale[1].container_lo == 1u64 && stale[1].battery.is_none()
+}
+
+test "radios bluetooth upstream battery prefix longest and container priority" {
+    let v = devices([
+        btp("Desk", 0u64, false, true),
+        btp("Desk Mouse", 0u64, true, true),
+        btp("Headphones", 5u64, false, true),
+        btp("Old", 6u64, false, false),
+    ], [
+        btl("Desk Mouse HID", 0u64, 30u8),
+        btl("Anything Hands-Free", 5u64, 80u8),
+        btl("Old", 6u64, 50u8),
+        btl("Desk", 0u64, 255u8),
+        btl("Desk", 0u64, 101u8),
+    ], [])
+    assert v.len() == 4u64
+    assert v[0].name == "Desk" && v[0].connected && v[0].battery.is_none()
+    assert v[1].name == "Desk Mouse" && v[1].connected && v[1].battery == .Some(30u8)
+    assert v[2].name == "Headphones" && v[2].connected && v[2].battery == .Some(80u8)
+    assert v[3].name == "Old" && !v[3].connected && v[3].battery.is_none()
+}
+
+test "radios bluetooth upstream sound overrides audio connected and container" {
+    let v = devices([
+        btp("Buds", 1u64, false, false),
+        btp("Buds", 1u64, true, true),
+        btp("Mouse", 2u64, true, true),
+        btp("Big", 3u64, true, false),
+        btp("Big", 4u64, false, true),
+    ], [], [
+        bts(1u64, false),
+        bts(1u64, false),
+        bts(4u64, false),
+        bts(4u64, true),
+        bts(0u64, true),
+    ])
+    assert v.len() == 3u64
+    assert v[0].container_lo == 4u64 && v[0].audio && v[0].connected
+    assert v[1].name == "Mouse" && v[1].container_lo == 2u64 && !v[1].audio && v[1].connected
+    assert v[2].name == "Buds" && v[2].container_lo == 1u64 && v[2].audio && !v[2].connected
+}
+
+test "radios bluetooth kind fallback, 64-bit hi container and battery bounds" {
+    let classic = PairItem { name: "Mouse", connected: true, lo: 0u64, hi: 42u64, le: false, kind: .Other }
+    let ble = PairItem { name: "Mouse LE", connected: true, lo: 0u64, hi: 42u64, le: true, kind: .Mouse }
+    let out = devices([classic.clone(), ble], [], [])
+    assert out.len() == 1u64
+    assert out[0].kind == .Mouse && out[0].connected
+    let lv_hi = Level { name: "ignored name", lo: 0u64, hi: 42u64, percent: 0u8 }
+    let with_bat = devices([classic], [lv_hi], [])
+    assert with_bat[0].battery == .Some(0u8) && with_bat[0].container_hi == 42u64
+}
+
+test "radios bluetooth rings keep three lowest connected batteries" {
+    let all = [
+        Bluetooth { name: "a", connected: true, battery: .Some(90u8) },
+        Bluetooth { name: "b", connected: true, battery: .Some(12u8) },
+        Bluetooth { name: "c", connected: true, battery: .None },
+        Bluetooth { name: "d", connected: true, battery: .Some(100u8) },
+        Bluetooth { name: "e", connected: true, battery: .Some(50u8) },
+        Bluetooth { name: "f", connected: false, battery: .Some(1u8) },
+    ]
+    let r = ring_indices(all)
+    assert r.len() == 3u64 && r[0] == 0u64 && r[1] == 1u64 && r[2] == 4u64
+
+    // Tied fullest values remove the last one like Rust max_by_key.
+    let ties = [
+        Bluetooth { name: "a", connected: true, battery: .Some(50u8) },
+        Bluetooth { name: "b", connected: true, battery: .Some(50u8) },
+        Bluetooth { name: "c", connected: true, battery: .Some(10u8) },
+        Bluetooth { name: "d", connected: true, battery: .Some(50u8) },
+    ]
+    let tr = ring_indices(ties)
+    assert tr.len() == 3u64 && tr[0] == 0u64 && tr[1] == 1u64 && tr[2] == 2u64
+}

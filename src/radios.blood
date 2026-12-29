@@ -7,10 +7,20 @@
 ///   `status()`-side `on(kind)` (first radio of that kind, `None` when absent or unreadable),
 ///   `sorts()` / `paired()` (classic + BLE `GetDeviceSelectorFromPairingState(true)` via
 ///   `BluetoothDeviceStatics2` / `BluetoothLEDeviceStatics2`, `DeviceInformationStatics::FindAllAsyncAqsFilterAndAdditionalProperties`
-///   with `System.Devices.Aep.IsConnected` and `System.Devices.Aep.ContainerId`, `IDeviceInformation::Name`/`Properties`).
-/// - smooth/crates/core/src/bluetooth.rs: `devices()` merge of classic + BLE views of one paired device
-///   (non-zero ContainerId across different low_energy sorts, fallback unique same-name cross-sort pair, non-empty names,
-///   `connected` OR, sorted by `(!connected, name.to_lowercase())`).
+///   with `System.Devices.Aep.IsConnected`, `System.Devices.Aep.ContainerId`,
+///   `System.Devices.Aep.Bluetooth.Cod.Major`/`Minor` (`IReference<UInt16>`),
+///   `System.Devices.Aep.Bluetooth.Le.Appearance` (`IReference<UInt16>`),
+///   `IDeviceInformation::Name`/`Properties`), and `levels()` (`IDeviceInformationStatics2` slot 8
+///   `FindAllAsyncWithKindAqsFilterAndAdditionalProperties`, `DeviceInformationKind::Device` = 3, AQS
+///   `System.Devices.DeviceInstanceId:~<"BTH"`, properties `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`
+///   (`IReference<UInt8>`) and `System.Devices.ContainerId`).
+/// - smooth/crates/platform/src/headset.rs: `ends()` read-only MMDevice sound endpoints (`eAll` = 2,
+///   `DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED` = 1 | 8 = 9, `STGM_READ` = 0, `DEVPKEY_Device_ContainerId`
+///   `8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C` pid 2 via `IPropertyStore::GetValue` + `PropVariantToGUID`,
+///   `IMMDevice::GetState` == `DEVICE_STATE_ACTIVE` = 1). Never `Activate`, never `KsProperty`, never connect.
+/// - smooth/crates/core/src/bluetooth.rs: `kind()`, `devices()` merge (container + unique same-name cross-sort,
+///   sound `audio`/`connected` override, container/name-prefix battery attribution only to connected devices with
+///   `percent <= 100`, sorted by `(!connected, name.to_lowercase())`) and `rings()` (3 lowest-battery connected devices).
 /// - smooth/crates/platform/src/hotspot.rs: `manager()` (`NetworkInformation::GetInternetConnectionProfile` ->
 ///   `NetworkOperatorTetheringManagerStatics2::CreateFromConnectionProfile`), `get()` (`TetheringOperationalState`
 ///   Off = 2 -> Some(false), On = 1 / InTransition = 3 -> Some(true), otherwise None), `switch()` (`StartTetheringAsync` /
@@ -22,7 +32,8 @@
 ///   `toggle` returns false on radio access denial (`RadioAccessStatus != Allowed` = 1), missing radio or failed status.
 ///   `switch_vpn` only invokes Windows' saved-profile management API (OS-managed UI/consent); never reads or passes passwords.
 ///   All async waits are bounded and cancel timed-out operations so an MTA caller cannot block forever.
-///   Vtable slots and GUIDs verified against `windows` crate 0.62.2 / `windows-collections` 0.3.2.
+///   Vtable slots and GUIDs verified against `windows` crate 0.62.2, `windows-collections` 0.3.2,
+///   `windows-core` 0.62.2 SHA-1 `IReference` IID derivation and Windows SDK 10.0.26100.0 headers.
 ///   Caller thread is MTA (each public entry also ensures MTA via CoInitializeEx and balances S_OK/S_FALSE).
 ///   Tests are pure only and never invoke radio, enumeration or switch side effects.
 /// This file is distributed under GPL-3.0-only (see LICENSE).
@@ -38,17 +49,37 @@ pub shareable extern service Radio {
     priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
     priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
     priv fn activate(name: u64, out: u64) -> i32 = "RoActivateInstance";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn prop_clear(pv: u64) -> i32 = "PropVariantClear";
+    priv fn pv_guid(pv: u64, out: u64) -> i32 = "PropVariantToGUID";
     priv fn sleep(ms: u32) = "Sleep";
     priv fn tick_ms() -> u64 = "GetTickCount64";
     @indirect priv fn call0(f: u64, obj: u64) -> i32;
     @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
     @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
     @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+}
+
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    Other,
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Phone,
 }
 
 pub struct Bluetooth {
     pub name: str = "",
     pub connected: bool = false,
+    pub battery: Option<u8> = .None,
+    pub kind: DeviceKind = .Other,
+    pub container_lo: u64 = 0u64,
+    pub container_hi: u64 = 0u64,
+    pub audio: bool = false,
 }
 
 pub struct Vpn {
@@ -82,6 +113,7 @@ priv const VPN_ERR_OK: i32 = 0i32
 // Bounded waits (ms). Radio access and VPN/hotspot switches may show OS-managed consent UI.
 priv const RADIOS_TIMEOUT_MS: u64 = 2000u64
 priv const PAIRED_TIMEOUT_MS: u64 = 3000u64
+priv const LEVELS_TIMEOUT_MS: u64 = 3000u64
 priv const VPN_LIST_TIMEOUT_MS: u64 = 3000u64
 priv const RADIO_ACCESS_TIMEOUT_MS: u64 = 10000u64
 priv const RADIO_SET_TIMEOUT_MS: u64 = 5000u64
@@ -104,6 +136,9 @@ priv const IID_IBLE_STATICS2_LO: u64 = 0x43e83bac5f12c06bu64
 priv const IID_IBLE_STATICS2_HI: u64 = 0xc241bd71325616adu64
 priv const IID_DEVINFO_STATICS_LO: u64 = 0x4a783a46c17f100eu64
 priv const IID_DEVINFO_STATICS_HI: u64 = 0x9073b9c99d761380u64
+// IDeviceInformationStatics2 = 493b4f34-a84f-45fd-9167-15d1cb1bd1f9.
+priv const IID_DEVINFO_STATICS2_LO: u64 = 0x45fda84f493b4f34u64
+priv const IID_DEVINFO_STATICS2_HI: u64 = 0xf9d11bcbd1156791u64
 priv const IID_NETINFO_STATICS_LO: u64 = 0x4165950d5074f851u64
 priv const IID_NETINFO_STATICS_HI: u64 = 0xea1e48195636159cu64
 priv const IID_TETHER_STATICS2_LO: u64 = 0x49e735f05b235412u64
@@ -119,10 +154,17 @@ priv const IID_VPN_NATIVE2_HI: u64 = 0x8276c45efb0aa3b5u64
 priv const IID_VPN_PLUGIN2_LO: u64 = 0x4ad6cf94611c4892u64
 priv const IID_VPN_PLUGIN2_HI: u64 = 0x5e5634fff40099bau64
 
-// Generic pinterface GUIDs computed by WinRT SHA-1 signature algorithm:
-// IReference<bool>, IReference<GUID>, IVector<HSTRING>, IIterable<HSTRING>.
-priv const IID_REF_BOOL_LO: u64 = 0x5e055cdc50eb316bu64
-priv const IID_REF_BOOL_HI: u64 = 0x1415b89f55fa5892u64
+// Generic pinterface GUIDs computed by WinRT SHA-1 signature algorithm (windows-core 0.62.2):
+// IReference<bool> = 3c00fd60-2950-5939-a21a-2d12c5a01b8a (also in SDK headers),
+// IReference<UInt8> = e5198cc8-2873-55f5-b0a1-84ff9e4aad62 (also in SDK headers),
+// IReference<UInt16> = 5ab7d2c3-6b62-5e71-a4b6-2d49c4f238fd,
+// IReference<GUID>, IVector<HSTRING>, IIterable<HSTRING>.
+priv const IID_REF_BOOL_LO: u64 = 0x593929503c00fd60u64
+priv const IID_REF_BOOL_HI: u64 = 0x8a1ba0c5122d1aa2u64
+priv const IID_REF_U8_LO: u64 = 0x55f52873e5198cc8u64
+priv const IID_REF_U8_HI: u64 = 0x62ad4a9eff84a1b0u64
+priv const IID_REF_U16_LO: u64 = 0x5e716b625ab7d2c3u64
+priv const IID_REF_U16_HI: u64 = 0xfd38f2c4492db6a4u64
 priv const IID_REF_GUID_LO: u64 = 0x51f9632c7d50f649u64
 priv const IID_REF_GUID_HI: u64 = 0xea33894249ee9a84u64
 priv const IID_VEC_HSTRING_LO: u64 = 0x532e4b5698b9acc1u64
@@ -141,6 +183,29 @@ priv const CLS_DETAIL_VECTOR: str = "Windows.Foundation.Collections.Detail.Vecto
 
 priv const PROP_CONNECTED: str = "System.Devices.Aep.IsConnected"
 priv const PROP_CONTAINER: str = "System.Devices.Aep.ContainerId"
+priv const PROP_COD_MAJOR: str = "System.Devices.Aep.Bluetooth.Cod.Major"
+priv const PROP_COD_MINOR: str = "System.Devices.Aep.Bluetooth.Cod.Minor"
+priv const PROP_APPEARANCE: str = "System.Devices.Aep.Bluetooth.Le.Appearance"
+priv const PROP_CONTAINER_DEVICE: str = "System.Devices.ContainerId"
+priv const PROP_BATTERY: str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
+priv const AQS_BTH_DEVICES: str = r#"System.Devices.DeviceInstanceId:~<"BTH">"#
+priv const DEVICE_INFORMATION_KIND_DEVICE: u64 = 3u64
+
+// MMDeviceEnumerator (BCDE0395-E52F-467C-8E3D-C4579291692E) / IMMDeviceEnumerator
+// (A95664D2-9614-4F35-A746-DE8DB63617E6), and DEVPKEY_Device_ContainerId
+// (8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C, pid 2) from SDK devpkey.h.
+priv const CLSID_MMENUM_LO: u64 = 0x467ce52fbcde0395u64
+priv const CLSID_MMENUM_HI: u64 = 0x2e69919257c43d8eu64
+priv const IID_MMENUM_LO: u64 = 0x4f359614a95664d2u64
+priv const IID_MMENUM_HI: u64 = 0xe61736b68dde46a7u64
+priv const FMTID_CONTAINER_LO: u64 = 0x48273f8a8c7ed206u64
+priv const FMTID_CONTAINER_HI: u64 = 0x6cfcae1f9eaeabb3u64
+priv const PID_CONTAINER: u32 = 2u32
+priv const E_ALL: u64 = 2u64
+priv const ENDPOINT_STATE_ACTIVE_OR_UNPLUGGED: u64 = 9u64
+priv const ENDPOINT_STATE_ACTIVE: u32 = 1u32
+priv const STGM_READ: u64 = 0u64
+priv const CLSCTX_ALL: u32 = 0x17u32
 
 // --- Pure policy/mapping helpers (unit tested without calling OS side effects) ---
 
@@ -166,97 +231,316 @@ priv struct PairItem {
     lo: u64,
     hi: u64,
     le: bool,
+    kind: DeviceKind = .Other,
 }
 
-priv struct Group {
-    name: str,
-    connected: bool,
-    le: bool,
-    count: u64,
+priv struct Level {
+    name: str = "",
+    lo: u64 = 0u64,
+    hi: u64 = 0u64,
+    percent: u8 = 0u8,
+}
+
+@derive(Copy)
+priv struct SoundEnd {
     lo: u64,
     hi: u64,
+    open: bool,
+}
+
+@derive(Copy)
+priv struct Way {
+    lo: u64,
+    hi: u64,
+    le: bool,
+}
+
+priv struct BtGroup {
+    name: str,
+    connected: bool,
+    kind: DeviceKind,
+    battery: Option<u8>,
+    lo: u64,
+    hi: u64,
+    audio: bool,
     active: bool,
+    ways: Vec<Way>,
 }
 
-priv fn group_add_item(mut gs: Vec<Group>, target: u64, p: PairItem) {
-    let k: u64 = 0u64
-    for g in mut gs {
-        if k == target {
-            g.connected = g.connected || p.connected
-            g.count = g.count + 1u64
+/// Smooth `bluetooth::kind(class, appearance)`.
+priv fn kind_of(class: Option<(u16, u16)>, appearance: Option<u16>) -> DeviceKind {
+    if class is .Some(c) {
+        let major = c.0
+        let minor = c.1.to_u32()
+        if major == 2u16 { return .Phone }
+        if major == 4u16 {
+            if minor == 5u32 || minor == 7u32 || minor == 8u32 || minor == 10u32 { return .Speaker }
+            return .Headphones
         }
-        k += 1u64
-    }
-}
-
-priv fn group_merge_one(mut gs: Vec<Group>, target: u64, source: u64) {
-    let target_conn = gs[target].connected || gs[source].connected
-    let source_lo = gs[source].lo
-    let source_hi = gs[source].hi
-    let k: u64 = 0u64
-    for g in mut gs {
-        if k == target {
-            g.connected = target_conn
-            g.count = g.count + 1u64
-            if g.lo == 0u64 && g.hi == 0u64 {
-                g.lo = source_lo
-                g.hi = source_hi
-            }
-        } else if k == source {
-            g.active = false
+        if major == 5u16 {
+            if (minor & 0x10u32) != 0u32 { return .Keyboard }
+            if (minor & 0x20u32) != 0u32 { return .Mouse }
+            let sub = minor & 0xfu32
+            if sub == 1u32 || sub == 2u32 { return .Gamepad }
         }
-        k += 1u64
     }
+    let a: u32 = if appearance is .Some(v) { v.to_u32() } else { 0u32 }
+    if a >= 0x40u32 && a <= 0x7fu32 { return .Phone }
+    if a == 0x3c1u32 { return .Keyboard }
+    if a == 0x3c2u32 { return .Mouse }
+    if a == 0x3c3u32 || a == 0x3c4u32 { return .Gamepad }
+    if a >= 0x840u32 && a <= 0x87fu32 { return .Speaker }
+    if a >= 0x940u32 && a <= 0x97fu32 { return .Headphones }
+    .Other
 }
 
-/// Smooth `bluetooth.rs` `devices()` identity merge (without audio/battery fields our API does not carry). Pure.
-priv fn merge_paired(items: [PairItem]) -> Vec<Bluetooth> {
-    let gs: Vec<Group> = []
-    for p in items {
+priv fn can_join_ways(ways: [Way], lo: u64, hi: u64, le: bool) -> bool {
+    let has_cid = lo != 0u64 || hi != 0u64
+    let same = false
+    let le_found = false
+    let i: u64 = 0u64
+    while i < ways.len() {
+        if has_cid && ways[i].lo == lo && ways[i].hi == hi { same = true }
+        if ways[i].le == le { le_found = true }
+        i += 1u64
+    }
+    same && !le_found
+}
+
+priv fn group_has_container(ways: [Way], lo: u64, hi: u64) -> bool {
+    if lo == 0u64 && hi == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < ways.len() {
+        if ways[i].lo == lo && ways[i].hi == hi { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Smooth `bluetooth.rs` `devices(paired, levels, sound)`. Pure and deterministic; never touches the OS.
+priv fn devices(paired: [PairItem], levels: [Level], sound: [SoundEnd]) -> Vec<Bluetooth> {
+    let gs: Vec<BtGroup> = []
+    for p in paired {
         if p.name.is_empty() { continue }
-        let has_cid = p.lo != 0u64 || p.hi != 0u64
         let matched = -1i64
         let idx: u64 = 0u64
         for g in gs {
-            if g.active && has_cid && g.lo == p.lo && g.hi == p.hi && g.le != p.le && matched < 0i64 {
-                matched = idx.to_i64()
-            }
+            if matched < 0i64 && can_join_ways(g.ways, p.lo, p.hi, p.le) { matched = idx.to_i64() }
             idx += 1u64
         }
         if matched >= 0i64 {
-            group_add_item(mut gs, matched.to_u64(), p)
+            let k = matched.to_u64()
+            gs[k].connected = gs[k].connected || p.connected
+            if gs[k].kind == .Other { gs[k].kind = p.kind }
+            gs[k].ways.push(Way { lo: p.lo, hi: p.hi, le: p.le })
         } else {
-            gs.push(Group { name: p.name.clone(), connected: p.connected, le: p.le, count: 1u64, lo: p.lo, hi: p.hi, active: true })
+            gs.push(BtGroup {
+                name: p.name.clone(),
+                connected: p.connected,
+                kind: p.kind,
+                battery: .None,
+                lo: 0u64,
+                hi: 0u64,
+                audio: false,
+                active: true,
+                ways: [Way { lo: p.lo, hi: p.hi, le: p.le }],
+            })
         }
     }
 
-    // Pass 2: containerless/split pairs of same name, one per sort, unique other entry and j > i (Smooth fallback).
+    // Smooth fallback: first same-name singleton in index order must be j > i of the other sort
+    // and be the only other same-name singleton (`same.next()` then `same.next().is_none()`).
     let i: u64 = 0u64
     while i < gs.len() {
-        if gs[i].active && gs[i].count == 1u64 {
-            let hits: Vec<u64> = []
-            for j in 0..gs.len() {
-                if j != i && gs[j].active && gs[j].count == 1u64 && gs[j].le != gs[i].le && gs[j].name == gs[i].name {
-                    hits.push(j)
+        if gs[i].active && gs[i].ways.len() == 1u64 {
+            let first_j: i64 = -1i64
+            let extra = false
+            let j: u64 = 0u64
+            while j < gs.len() {
+                if j != i && gs[j].active && gs[j].ways.len() == 1u64 && gs[j].name == gs[i].name {
+                    if first_j < 0i64 { first_j = j.to_i64() } else { extra = true }
                 }
+                j += 1u64
             }
-            if hits.len() == 1u64 {
-                let j = hits[0]
-                if j > i {
-                    group_merge_one(mut gs, i, j)
+            if first_j >= 0i64 && !extra {
+                let j = first_j.to_u64()
+                if j > i && gs[j].ways[0].le != gs[i].ways[0].le {
+                    gs[i].connected = gs[i].connected || gs[j].connected
+                    if gs[i].kind == .Other { gs[i].kind = gs[j].kind }
+                    gs[i].ways.push(gs[j].ways[0])
+                    gs[j].active = false
                 }
             }
         }
         i += 1u64
     }
 
+    // Sound endpoints decide audio presence, container preference and audio connection state.
+    let i: u64 = 0u64
+    while i < gs.len() {
+        if gs[i].active {
+            let has_num = false
+            let num_lo: u64 = 0u64
+            let num_hi: u64 = 0u64
+            let wi: u64 = 0u64
+            while wi < gs[i].ways.len() {
+                let wlo = gs[i].ways[wi].lo
+                let whi = gs[i].ways[wi].hi
+                if !has_num && (wlo != 0u64 || whi != 0u64) {
+                    has_num = true
+                    num_lo = wlo
+                    num_hi = whi
+                }
+                wi += 1u64
+            }
+            let end_count: u64 = 0u64
+            let any_open = false
+            let end_lo: u64 = 0u64
+            let end_hi: u64 = 0u64
+            let si: u64 = 0u64
+            while si < sound.len() {
+                let elo = sound[si].lo
+                let ehi = sound[si].hi
+                let in_nums = false
+                let wj: u64 = 0u64
+                while wj < gs[i].ways.len() {
+                    let wlo = gs[i].ways[wj].lo
+                    let whi = gs[i].ways[wj].hi
+                    if (wlo != 0u64 || whi != 0u64) && wlo == elo && whi == ehi { in_nums = true }
+                    wj += 1u64
+                }
+                if in_nums {
+                    if end_count == 0u64 {
+                        end_lo = elo
+                        end_hi = ehi
+                    }
+                    end_count += 1u64
+                    any_open = any_open || sound[si].open
+                }
+                si += 1u64
+            }
+            gs[i].audio = end_count > 0u64
+            if gs[i].audio {
+                gs[i].connected = any_open
+                gs[i].lo = end_lo
+                gs[i].hi = end_hi
+            } else if has_num {
+                gs[i].lo = num_lo
+                gs[i].hi = num_hi
+            } else {
+                gs[i].lo = 0u64
+                gs[i].hi = 0u64
+            }
+        }
+        i += 1u64
+    }
+
+    // Battery attribution: exact container among ways first, otherwise unique longest name prefix
+    // among connected devices with no battery yet; only assigned to connected devices.
+    let li: u64 = 0u64
+    while li < levels.len() {
+        if levels[li].percent > 100u8 {
+            li += 1u64
+            continue
+        }
+        let llo = levels[li].lo
+        let lhi = levels[li].hi
+        let lname = levels[li].name.clone()
+        let at: i64 = -1i64
+        let g: u64 = 0u64
+        while g < gs.len() {
+            if at < 0i64 && gs[g].active && group_has_container(gs[g].ways, llo, lhi) { at = g.to_i64() }
+            g += 1u64
+        }
+        if at < 0i64 {
+            let longest: i64 = -1i64
+            let best_count: u64 = 0u64
+            let best_idx: u64 = 0u64
+            let best_no_battery = false
+            let g: u64 = 0u64
+            while g < gs.len() {
+                if gs[g].active && gs[g].connected && lname.starts_with(gs[g].name) {
+                    let nl = gs[g].name.len().to_i64()
+                    if nl > longest {
+                        longest = nl
+                        best_count = 1u64
+                        best_idx = g
+                        best_no_battery = gs[g].battery.is_none()
+                    } else if nl == longest {
+                        best_count += 1u64
+                    }
+                }
+                g += 1u64
+            }
+            if best_count == 1u64 && best_no_battery { at = best_idx.to_i64() }
+        }
+        if at >= 0i64 {
+            let target = at.to_u64()
+            if gs[target].active && gs[target].connected { gs[target].battery = .Some(levels[li].percent) }
+        }
+        li += 1u64
+    }
+
     let out: Vec<Bluetooth> = []
     for g in gs {
         if g.active {
-            out.push(Bluetooth { name: g.name.clone(), connected: g.connected })
+            out.push(Bluetooth {
+                name: g.name.clone(),
+                connected: g.connected,
+                battery: g.battery,
+                kind: g.kind,
+                container_lo: g.lo,
+                container_hi: g.hi,
+                audio: g.audio,
+            })
         }
     }
     out.sort_by(bt_order)
+    out
+}
+
+priv fn merge_paired(items: [PairItem]) -> Vec<Bluetooth> {
+    devices(items, [], [])
+}
+
+@derive(Copy)
+priv struct RingItem {
+    idx: u64,
+    level: u8,
+    active: bool,
+}
+
+/// Upstream `rings()` indices into `devices`: connected with battery, keep at most 3 lowest,
+/// removing the last fullest on ties like Rust `max_by_key`.
+priv fn ring_indices(devices: [Bluetooth]) -> Vec<u64> {
+    let all: Vec<RingItem> = []
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < devices.len() {
+        if devices[i].connected && devices[i].battery is .Some(level) {
+            all.push(RingItem { idx: i, level: level, active: true })
+            count += 1u64
+        }
+        i += 1u64
+    }
+    while count > 3u64 {
+        let fullest: u64 = 0u64
+        let found = false
+        let k: u64 = 0u64
+        while k < all.len() {
+            if all[k].active && (!found || all[k].level >= all[fullest].level) {
+                fullest = k
+                found = true
+            }
+            k += 1u64
+        }
+        all[fullest].active = false
+        count -= 1u64
+    }
+    let out: Vec<u64> = []
+    for item in all {
+        if item.active { out.push(item.idx) }
+    }
     out
 }
 
@@ -647,7 +931,7 @@ priv fn toggle_hotspot(on: bool, scratch: u64) -> bool needs { Radio, std.Unsafe
 
 // --- Paired Bluetooth devices (read-only OS enumeration; never contacts devices) ---
 
-priv fn make_prop_iter(scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+priv fn make_prop_iter(keys: [str], scratch: u64) -> u64 needs { Radio, std.Unsafe } {
     // Windows.Foundation.Collections.Detail.Vector -> IVector<HSTRING> -> IIterable<HSTRING>.
     let fac = factory_for(CLS_DETAIL_VECTOR, IID_IACTIVATION_FACTORY_LO, IID_IACTIVATION_FACTORY_HI, scratch)
     if fac == 0u64 { return 0u64 }
@@ -659,7 +943,6 @@ priv fn make_prop_iter(scratch: u64) -> u64 needs { Radio, std.Unsafe } {
     release_com(raw)
     if vec == 0u64 { return 0u64 }
 
-    let keys: [str] = [PROP_CONNECTED, PROP_CONTAINER]
     for k in keys {
         let hk = make_hstring(k, scratch)
         if hk == 0u64 {
@@ -704,8 +987,8 @@ priv fn prop_connected(props: u64, scratch: u64) -> bool needs { Radio, std.Unsa
     hr >= 0i32 && load8(scratch + 24u64) != 0u32
 }
 
-priv fn prop_container(props: u64, scratch: u64) -> (u64, u64) needs { Radio, std.Unsafe } {
-    let r = lookup_ref(props, PROP_CONTAINER, IID_REF_GUID_LO, IID_REF_GUID_HI, scratch)
+priv fn prop_container(props: u64, key: str, scratch: u64) -> (u64, u64) needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_GUID_LO, IID_REF_GUID_HI, scratch)
     if r == 0u64 { return (0u64, 0u64) }
     defer release_com(r)
     store64(scratch + 40u64, 0u64)
@@ -714,6 +997,55 @@ priv fn prop_container(props: u64, scratch: u64) -> (u64, u64) needs { Radio, st
     let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
     if hr < 0i32 { return (0u64, 0u64) }
     (load64(scratch + 40u64), load64(scratch + 48u64))
+}
+
+priv fn prop_u16(props: u64, key: str, scratch: u64) -> Option<u16> needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_U16_LO, IID_REF_U16_HI, scratch)
+    if r == 0u64 { return .None }
+    defer release_com(r)
+    store32(scratch + 40u64, 0u32)
+    // IReference<UInt16>.Value (slot 6) writes 2 bytes.
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
+    if hr < 0i32 { return .None }
+    .Some(load16(scratch + 40u64))
+}
+
+priv fn prop_u8(props: u64, key: str, scratch: u64) -> Option<u8> needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_U8_LO, IID_REF_U8_HI, scratch)
+    if r == 0u64 { return .None }
+    defer release_com(r)
+    store32(scratch + 40u64, 0u32)
+    // IReference<UInt8>.Value (slot 6) writes 1 byte.
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
+    if hr < 0i32 { return .None }
+    .Some(load8(scratch + 40u64).to_u8())
+}
+
+priv fn pair_of(d: u64, le: bool, scratch: u64) -> Option<PairItem> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    let name = get_string(d, 7u64, scratch)
+    if name.is_empty() { return .None }
+    let props = get_obj(d, 11u64, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+    let connected = prop_connected(props, scratch)
+    let cid = prop_container(props, PROP_CONTAINER, scratch)
+    let major = prop_u16(props, PROP_COD_MAJOR, scratch)
+    let minor = prop_u16(props, PROP_COD_MINOR, scratch)
+    let appearance = prop_u16(props, PROP_APPEARANCE, scratch)
+    let class: Option<(u16, u16)> = .None
+    if major is .Some(mj) {
+        if minor is .Some(mn) { class = .Some((mj, mn)) }
+    }
+    .Some(PairItem {
+        name,
+        connected,
+        lo: cid.0,
+        hi: cid.1,
+        le,
+        kind: kind_of(class, appearance),
+    })
 }
 
 priv fn le_and_sort(le: bool, sel_obj: u64, di_statics: u64, iter: u64, mut out_items: Vec<PairItem>, scratch: u64) needs { Radio, std.Unsafe } {
@@ -743,16 +1075,122 @@ priv fn le_and_sort(le: bool, sel_obj: u64, di_statics: u64, iter: u64, mut out_
         // DeviceInformationCollection is IVectorView<DeviceInformation>; GetAt item default vtable is IDeviceInformation.
         let d = view_at(view, i.to_u32(), scratch)
         if d == 0u64 { continue }
-        let name = get_string(d, 7u64, scratch)
-        let props = get_obj(d, 11u64, scratch)
-        let connected = if props != 0u64 { prop_connected(props, scratch) } else { false }
-        let cid = if props != 0u64 { prop_container(props, scratch) } else { (0u64, 0u64) }
-        if props != 0u64 { release_com(props) }
-        release_com(d)
-        if !name.is_empty() {
-            out_items.push(PairItem { name, connected, lo: cid.0, hi: cid.1, le })
-        }
+        let item = pair_of(d, le, scratch)
+        if item is .Some(p) { out_items.push(p) }
     }
+}
+
+priv fn level_of(d: u64, scratch: u64) -> Option<Level> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    let props = get_obj(d, 11u64, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+    let pct = prop_u8(props, PROP_BATTERY, scratch)
+    let .Some(percent) = pct else { return .None }
+    let name = get_string(d, 7u64, scratch)
+    let cid = prop_container(props, PROP_CONTAINER_DEVICE, scratch)
+    .Some(Level { name, lo: cid.0, hi: cid.1, percent })
+}
+
+/// Smooth `levels()`: read-only PnP device properties, never contacts a device.
+priv fn read_levels(di2: u64, scratch: u64) -> Vec<Level> needs { Radio, std.Unsafe } {
+    let out: Vec<Level> = []
+    if di2 == 0u64 { return out }
+    let keys: [str] = [PROP_BATTERY, PROP_CONTAINER_DEVICE]
+    let iter = make_prop_iter(keys, scratch)
+    if iter == 0u64 { return out }
+    defer release_com(iter)
+
+    let hfilter = make_hstring(AQS_BTH_DEVICES, scratch)
+    if hfilter == 0u64 { return out }
+    defer Radio.delete_string(hfilter)
+
+    // IDeviceInformationStatics2.FindAllAsyncWithKindAqsFilterAndAdditionalProperties (slot 8, verified in SDK and windows-rs).
+    store64(scratch + 32u64, 0u64)
+    let hr_op = Radio.call4(slot(di2, 8u64), di2, hfilter, iter, DEVICE_INFORMATION_KIND_DEVICE, scratch + 32u64)
+    let async_op = finish_get(hr_op, scratch + 32u64)
+    let view = await_object(async_op, LEVELS_TIMEOUT_MS, scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        let lv = level_of(view_at(view, i.to_u32(), scratch), scratch)
+        if lv is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// One IMMDevice endpoint: container GUID, state == ACTIVE. Consumes and releases `d`; never activates or connects.
+priv fn sound_end_of(d: u64, mem: u64) -> Option<SoundEnd> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    store32(mem + 40u64, 0u32)
+    // IMMDevice.GetState (slot 6).
+    if Radio.call1(slot(d, 6u64), d, mem + 40u64) < 0i32 { return .None }
+    let open = load32(mem + 40u64) == ENDPOINT_STATE_ACTIVE
+
+    // IMMDevice.OpenPropertyStore (slot 4), STGM_READ = 0.
+    store64(mem + 32u64, 0u64)
+    let hr_store = Radio.call2(slot(d, 4u64), d, STGM_READ, mem + 32u64)
+    let store = finish_get(hr_store, mem + 32u64)
+    if store == 0u64 { return .None }
+    defer release_com(store)
+
+    // PROPERTYKEY is 16-byte GUID followed by u32 pid (20 bytes); PROPVARIANT is 24 bytes 8-byte-aligned.
+    store64(mem + 64u64, FMTID_CONTAINER_LO)
+    store64(mem + 72u64, FMTID_CONTAINER_HI)
+    store32(mem + 80u64, PID_CONTAINER)
+    store64(mem + 96u64, 0u64)
+    store64(mem + 104u64, 0u64)
+    store64(mem + 112u64, 0u64)
+    // IPropertyStore.GetValue (slot 5).
+    let hr_val = Radio.call2(slot(store, 5u64), store, mem + 64u64, mem + 96u64)
+    let hr_guid = if hr_val >= 0i32 { Radio.pv_guid(mem + 96u64, mem + 128u64) } else { -1i32 }
+    let _ = Radio.prop_clear(mem + 96u64)
+    if hr_guid < 0i32 { return .None }
+    .Some(SoundEnd { lo: load64(mem + 128u64), hi: load64(mem + 136u64), open })
+}
+
+/// Smooth `headset::ends()` without `IDeviceTopology`/driver IDs: read-only MMDevice enumeration.
+priv fn read_sound_endpoints() -> Vec<SoundEnd> needs { Radio, std.Unsafe } {
+    let out: Vec<SoundEnd> = []
+    let mem = Radio.alloc(256u64)
+    if mem == 0u64 { return out }
+    defer Radio.free(mem)
+
+    store64(mem, CLSID_MMENUM_LO)
+    store64(mem + 8u64, CLSID_MMENUM_HI)
+    store64(mem + 16u64, IID_MMENUM_LO)
+    store64(mem + 24u64, IID_MMENUM_HI)
+    store64(mem + 32u64, 0u64)
+    let hr_co = Radio.co_create(mem, 0u64, CLSCTX_ALL, mem + 16u64, mem + 32u64)
+    let en = finish_get(hr_co, mem + 32u64)
+    if en == 0u64 { return out }
+    defer release_com(en)
+
+    // IMMDeviceEnumerator.EnumAudioEndpoints (slot 3): eAll = 2, ACTIVE | UNPLUGGED = 1 | 8 = 9.
+    store64(mem + 32u64, 0u64)
+    let hr_e = Radio.call3(slot(en, 3u64), en, E_ALL, ENDPOINT_STATE_ACTIVE_OR_UNPLUGGED, mem + 32u64)
+    let coll = finish_get(hr_e, mem + 32u64)
+    if coll == 0u64 { return out }
+    defer release_com(coll)
+
+    store32(mem + 40u64, 0u32)
+    // IMMDeviceCollection.GetCount (slot 3) / Item (slot 4).
+    if Radio.call1(slot(coll, 3u64), coll, mem + 40u64) < 0i32 { return out }
+    let raw_count = load32(mem + 40u64)
+    let count = if raw_count > MAX_ITEMS { MAX_ITEMS } else { raw_count }.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        store64(mem + 32u64, 0u64)
+        let hr_item = Radio.call2(slot(coll, 4u64), coll, i, mem + 32u64)
+        let end = sound_end_of(finish_get(hr_item, mem + 32u64), mem)
+        if end is .Some(s) { out.push(s) }
+        i += 1u64
+    }
+    out
 }
 
 priv fn paired_devices(scratch: u64) -> Vec<Bluetooth> needs { Radio, std.Unsafe } {
@@ -760,17 +1198,27 @@ priv fn paired_devices(scratch: u64) -> Vec<Bluetooth> needs { Radio, std.Unsafe
     let bt_fac = factory_for(CLS_BT, IID_IBT_STATICS2_LO, IID_IBT_STATICS2_HI, scratch)
     let ble_fac = factory_for(CLS_BLE, IID_IBLE_STATICS2_LO, IID_IBLE_STATICS2_HI, scratch)
     let di_fac = factory_for(CLS_DEVINFO, IID_DEVINFO_STATICS_LO, IID_DEVINFO_STATICS_HI, scratch)
-    let iter = make_prop_iter(scratch)
+    let di2 = query_iid(di_fac, IID_DEVINFO_STATICS2_LO, IID_DEVINFO_STATICS2_HI, scratch)
+    let keys: [str] = [PROP_CONNECTED, PROP_CONTAINER, PROP_COD_MAJOR, PROP_COD_MINOR, PROP_APPEARANCE]
+    let iter = make_prop_iter(keys, scratch)
 
     // IBluetoothDeviceStatics2 itself is returned by factory_for; pass directly to GetDeviceSelectorFromPairingState.
     le_and_sort(false, bt_fac, di_fac, iter, mut items, scratch)
     le_and_sort(true, ble_fac, di_fac, iter, mut items, scratch)
 
+    let has_connected = false
+    for p in items {
+        if p.connected { has_connected = true }
+    }
+    let levels: Vec<Level> = if has_connected { read_levels(di2, scratch) } else { [] }
+    let sound = read_sound_endpoints()
+
+    if di2 != 0u64 { release_com(di2) }
     if iter != 0u64 { release_com(iter) }
     if di_fac != 0u64 { release_com(di_fac) }
     if ble_fac != 0u64 { release_com(ble_fac) }
     if bt_fac != 0u64 { release_com(bt_fac) }
-    merge_paired(items.view_of())
+    devices(items, levels, sound)
 }
 
 // --- VPN (Windows.Networking.Vpn) ---
