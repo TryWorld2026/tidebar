@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure synthetic fixture tests for tidebar.wlan. Never calls `list()`, `select()` or any WLAN /
+// Win32 API, so tests never scan, enumerate real networks, connect or disconnect anything.
+namespace tidebar.wlan
+
+priv fn fixture_guid_bytes() -> Vec<u8> {
+    [0x33u8, 0x22u8, 0x11u8, 0x00u8, 0x55u8, 0x44u8, 0x77u8, 0x66u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8]
+}
+
+priv fn write_fixture_bytes(mut buf: Vec<u8>, off: u64, data: [u8]) {
+    let i: u64 = 0u64
+    while i < data.len() && off + i < buf.len() {
+        buf[off + i] = data[i]
+        i += 1u64
+    }
+}
+
+priv fn write_fixture_u16(mut buf: Vec<u8>, off: u64, v: u16) {
+    if off + 2u64 > buf.len() { return }
+    buf[off] = (v.to_u32() & 0xFFu32).to_u8()
+    buf[off + 1u64] = (v.to_u32() >> 8u32).to_u8()
+}
+
+priv fn write_fixture_profile(mut buf: Vec<u8>, base: u64, profile: str) {
+    let units = wide_z(profile)
+    let n = if units.len() - 1u64 < WLAN_MAX_NAME_UNITS - 1u64 { units.len() - 1u64 } else { WLAN_MAX_NAME_UNITS - 1u64 }
+    let i: u64 = 0u64
+    while i < n {
+        write_fixture_u16(mut buf, base + i * 2u64, units[i])
+        i += 1u64
+    }
+}
+
+priv fn make_iface_buffer(guids: [[u8]], states: [u32]) -> Vec<u8> {
+    let n = guids.len()
+    let buf: Vec<u8> = Vec.filled(LIST_HEADER_BYTES + n * IFACE_INFO_BYTES, 0u8)
+    put_u32_le(mut buf, 0u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let base = LIST_HEADER_BYTES + i * IFACE_INFO_BYTES
+        write_fixture_bytes(mut buf, base, guids[i])
+        put_u32_le(mut buf, base + IFACE_STATE_OFFSET, states[i])
+        i += 1u64
+    }
+    buf
+}
+
+priv fn add_fixture_net(mut buf: Vec<u8>, idx: u64, profile: str, ssid: [u8], signal: u32, secure: bool, flags: u32) {
+    let base = LIST_HEADER_BYTES + idx * NET_INFO_BYTES
+    write_fixture_profile(mut buf, base + NET_PROFILE_OFFSET, profile)
+    let n = if ssid.len() < 64u64 { ssid.len() } else { 64u64 }
+    put_u32_le(mut buf, base + NET_SSID_LEN_OFFSET, ssid.len().to_u32())
+    write_fixture_bytes(mut buf, base + NET_SSID_OFFSET, ssid[0u64..n])
+    put_u32_le(mut buf, base + NET_SIGNAL_OFFSET, signal)
+    put_u32_le(mut buf, base + NET_SECURE_OFFSET, if secure { 1u32 } else { 0u32 })
+    put_u32_le(mut buf, base + NET_FLAGS_OFFSET, flags)
+}
+
+priv fn guid_variant(tag: u8) -> Vec<u8> {
+    let b = fixture_guid_bytes()
+    b[15u64] = tag
+    b
+}
+
+test "wlan: GUID string conversion uses Windows GUID endianness and round-trips" {
+    let raw = fixture_guid_bytes()
+    assert guid_to_string(raw.view_of(), 0u64) == "00112233-4455-6677-8899-aabbccddeeff"
+    assert guid_to_bytes("00112233-4455-6677-8899-aabbccddeeff") == .Some(raw.clone())
+    assert guid_to_bytes("00112233-4455-6677-8899-AABBCCDDEEFF") == .Some(raw.clone())
+    assert guid_to_bytes("{00112233-4455-6677-8899-aabbccddeeff}") == .Some(raw.clone())
+
+    assert guid_to_bytes("00112233-4455-6677-8899-aabbccddee") is .None
+    assert guid_to_bytes("00112233_4455-6677-8899-aabbccddeeff") is .None
+    assert guid_to_bytes("00112233-4455-6677-8899-aabbccddeegf") is .None
+    assert guid_to_bytes("00112233445566778899aabbccddeeff00") is .None
+    assert guid_to_string(raw.view_of(), 2u64).is_empty()
+    assert guid_to_string([1u8, 2u8, 3u8], 0u64).is_empty()
+}
+
+test "wlan: interface list parsing and upstream interface preference" {
+    let g1 = guid_variant(0x11u8)
+    let g2 = guid_variant(0x22u8)
+    let g3 = guid_variant(0x33u8)
+    let buf = make_iface_buffer([g1, g2, g3], [IFACE_NOT_READY, 4u32, IFACE_CONNECTED])
+    let infos = parse_interfaces(buf.view_of())
+    assert infos.len() == 3u64
+    assert infos[0u64].guid == "00112233-4455-6677-8899-aabbccddee11"
+    assert infos[2u64].state == IFACE_CONNECTED
+    // Connected interface wins even though it is enumerated last.
+    assert pick_interface(infos.view_of()) == .Some("00112233-4455-6677-8899-aabbccddee33")
+
+    // No connected interface: first non-`not_ready` wins over an earlier `not_ready` adapter.
+    let b2 = make_iface_buffer([g1, g2, g3], [IFACE_NOT_READY, 5u32, IFACE_NOT_READY])
+    let i2 = parse_interfaces(b2.view_of())
+    assert pick_interface(i2.view_of()) == .Some("00112233-4455-6677-8899-aabbccddee22")
+
+    // All `not_ready` -> first entry; none -> `.None`.
+    let b3 = make_iface_buffer([g2, g1], [IFACE_NOT_READY, IFACE_NOT_READY])
+    assert pick_interface(parse_interfaces(b3.view_of()).view_of()) == .Some("00112233-4455-6677-8899-aabbccddee22")
+    let empty_buf = make_iface_buffer([], [])
+    assert pick_interface(parse_interfaces(empty_buf.view_of()).view_of()) is .None
+
+    // Declared item count larger than the buffer is clamped rather than reading out of bounds.
+    let clamped = make_iface_buffer([g1], [IFACE_CONNECTED])
+    put_u32_le(mut clamped, 0u64, 999u32)
+    assert parse_interfaces(clamped.view_of()).len() == 1u64
+    assert parse_interfaces([1u8, 2u8, 3u8]).is_empty()
+}
+
+test "wlan: available-network binary parsing handles flags, quality clamp, profile and lossy SSID" {
+    let ifid = "00112233-4455-6677-8899-aabbccddeeff"
+    let buf: Vec<u8> = Vec.filled(LIST_HEADER_BYTES + 4u64 * NET_INFO_BYTES, 0u8)
+    put_u32_le(mut buf, 0u64, 4u32)
+    // Entry 0: open, unknown, signal reported 150 clamps to 100, non-ASCII profile name.
+    add_fixture_net(mut buf, 0u64, "咖啡厅-Prof", [0x43u8, 0x61u8, 0x66u8, 0x65u8], 150u32, false, 0u32)
+    // Entry 1: connected + has-profile flags, secure bit set, UTF-8 SSID `Eylül`.
+    add_fixture_net(mut buf, 1u64, "Eylul-Profile", [0x45u8, 0x79u8, 0x6Cu8, 0xC3u8, 0xBCu8, 0x6Cu8], 73u32, true, FLAG_CONNECTED | FLAG_HAS_PROFILE)
+    // Entry 2: empty SSID is omitted (Smooth `entries`).
+    add_fixture_net(mut buf, 2u64, "EmptySsidProfile", [], 80u32, true, FLAG_HAS_PROFILE)
+    // Entry 3: 32-byte SSID cut splits a 3-byte UTF-8 character at the end; uSSIDLength > 32 is capped.
+    let long_ssid: Vec<u8> = [
+        65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,
+        65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,
+        65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,65u8,
+        65u8,0xE5u8,0xAEu8,0xB6u8,0xFFu8,0x41u8
+    ]
+    assert long_ssid.len() == 36u64
+    add_fixture_net(mut buf, 3u64, "LongCut", long_ssid, 40u32, true, FLAG_HAS_PROFILE)
+
+    let rows = parse_networks(buf.view_of(), ifid)
+    assert rows.len() == 3u64
+    assert rows[0u64].ssid == "Cafe"
+    assert rows[0u64].signal == 100i32
+    assert !rows[0u64].secure
+    assert !rows[0u64].known
+    assert !rows[0u64].connected
+    assert rows[0u64].profile == "咖啡厅-Prof"
+    assert rows[0u64].interface_id == ifid
+
+    assert rows[1u64].ssid == "Eylül"
+    assert rows[1u64].signal == 73i32
+    assert rows[1u64].secure
+    assert rows[1u64].known
+    assert rows[1u64].connected
+    assert rows[1u64].profile == "Eylul-Profile"
+
+    // 31 ASCII 'A's + truncated 2-byte prefix of 3-byte `家` -> one U+FFFD (Rust lossy maximal subpart).
+    let expected_cut = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\u{FFFD}"
+    assert rows[2u64].ssid == expected_cut
+    assert rows[2u64].signal == 40i32
+
+    // Truncated / over-declared buffers never trap.
+    assert parse_networks([], ifid).is_empty()
+    assert parse_networks([0u8, 0u8, 0u8], ifid).is_empty()
+    assert parse_networks([255u8, 255u8, 255u8, 127u8, 0u8, 0u8, 0u8, 0u8], ifid).is_empty()
+}
+
+test "wlan: utf8_lossy handles maximal subparts, overlongs, surrogates and 4-byte scalars" {
+    assert utf8_lossy([0xF0u8, 0x9Fu8, 0x93u8, 0xB1u8]) == "📱"
+    assert utf8_lossy([0xE5u8, 0xAEu8, 0xB6u8, 0xF0u8, 0x9Fu8, 0x93u8, 0xB1u8]) == "家📱"
+    assert utf8_lossy([0xC0u8, 0xAFu8]) == "\u{FFFD}\u{FFFD}"
+    assert utf8_lossy([0xEDu8, 0xA0u8, 0x80u8]) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert utf8_lossy([0xF4u8, 0x90u8, 0x80u8, 0x80u8]) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert utf8_lossy([0xE2u8, 0x82u8]) == "\u{FFFD}"
+    assert utf8_lossy([0xE2u8, 0x28u8, 0xA1u8]) == "\u{FFFD}(\u{FFFD}"
+    assert utf8_lossy([0xE2u8, 0x82u8, 0x28u8]) == "\u{FFFD}("
+    assert utf8_lossy([0x61u8, 0xFFu8, 0x62u8]) == "a\u{FFFD}b"
+    assert utf8_lossy([]).is_empty()
+}
+
+test "wlan: dedupe_and_sort combines duplicates by Smooth rules and orders displayed rows" {
+    let items: Vec<Wifi> = [
+        Wifi { ssid: "far", signal: 20, interface_id: "if-a" },
+        Wifi { ssid: "home", signal: 45, known: true, secure: true, profile: "HomeProf", interface_id: "if-a" },
+        Wifi { ssid: "Beta", signal: 50, secure: true, profile: "", interface_id: "if-a" },
+        Wifi { ssid: "cafe", signal: 90, secure: false, profile: "", interface_id: "if-a" },
+        // Same SSID seen again (second BSSID or adapter): merges signal=max, known/secure/connected OR,
+        // fills empty profile and keeps the stronger BSS entry's interface id.
+        Wifi { ssid: "cafe", signal: 60, known: true, secure: true, profile: "CafeProf", interface_id: "if-b" },
+        Wifi { ssid: "Alpha", signal: 50, secure: false, profile: "", interface_id: "if-a" },
+        Wifi { ssid: "current", signal: 30, connected: true, known: true, secure: true, profile: "CurProf", interface_id: "if-c" },
+    ]
+    let out = dedupe_and_sort(items.view_of())
+    assert out.len() == 6u64
+    assert out[0u64].ssid == "current"
+    assert out[0u64].connected
+    // Merged `cafe` is now known and signal 90, so it sorts ahead of `home` (known, signal 45).
+    assert out[1u64].ssid == "cafe"
+    assert out[1u64].signal == 90i32
+    assert out[1u64].known
+    assert out[1u64].secure
+    assert out[1u64].profile == "CafeProf"
+    assert out[1u64].interface_id == "if-a"
+    assert out[2u64].ssid == "home"
+    assert out[3u64].ssid == "Alpha"
+    assert out[4u64].ssid == "Beta"
+    assert out[5u64].ssid == "far"
+
+    // A weaker entry on another interface that IS connected supplies its interface_id.
+    let cross: Vec<Wifi> = [
+        Wifi { ssid: "dual", signal: 88, known: true, profile: "P1", interface_id: "if-1" },
+        Wifi { ssid: "dual", signal: 40, connected: true, known: true, profile: "P1", interface_id: "if-2" },
+    ]
+    let merged = dedupe_and_sort(cross.view_of())
+    assert merged.len() == 1u64
+    assert merged[0u64].signal == 88i32
+    assert merged[0u64].connected
+    assert merged[0u64].interface_id == "if-2"
+
+    // UTF-8 byte order tie-break matches Rust `str` Ord (ASCII prefixes and non-ASCII).
+    let tie: Vec<Wifi> = [
+        Wifi { ssid: "Été", signal: 10 },
+        Wifi { ssid: "Zoo", signal: 10 },
+        Wifi { ssid: "Z", signal: 10 },
+    ]
+    let sorted_tie = dedupe_and_sort(tie.view_of())
+    assert sorted_tie[0u64].ssid == "Z"
+    assert sorted_tie[1u64].ssid == "Zoo"
+    assert sorted_tie[2u64].ssid == "Été"
+    assert dedupe_and_sort([]).is_empty()
+}
+
+test "wlan: known-profile reconnect rules never build open or password joins" {
+    assert connect_profile_name(Wifi { ssid: "DiffSSID", profile: "SavedProfile", known: true }) == .Some("SavedProfile")
+    assert connect_profile_name(Wifi { ssid: "FallbackSSID", profile: "", known: true }) == .Some("FallbackSSID")
+    // Unknown networks are never auto-joined (no password handling, no open profile XML).
+    assert connect_profile_name(Wifi { ssid: "OpenCafe", known: false, secure: false }) is .None
+    assert connect_profile_name(Wifi { ssid: "CorpWifi", known: false, secure: true }) is .None
+    // Connected rows take the disconnect branch, not reconnect.
+    assert connect_profile_name(Wifi { ssid: "Home", profile: "HomeProf", known: true, connected: true }) is .None
+    assert connect_profile_name(Wifi { ssid: "", profile: "", known: true }) is .None
+    assert connect_profile_name(Wifi { ssid: "Bad", profile: "Bad\u{0}Name", known: true }) is .None
+}
+
+test "wlan: WLAN_CONNECTION_PARAMETERS bytes match x64 ABI for profile mode" {
+    let ptr: u64 = 0x1122334455667788u64
+    let b = build_conn_params(ptr)
+    assert b.len() == CONN_PARAMS_BYTES
+    assert b.len() == 40u64
+    assert le_u32(b.view_of(), 0u64) == CONN_MODE_PROFILE
+    assert CONN_MODE_PROFILE == 0u32
+    // Pointer at byte offset 8 (4 bytes of padding after u32 mode at offset 0).
+    assert b[4u64] == 0u8 && b[5u64] == 0u8 && b[6u64] == 0u8 && b[7u64] == 0u8
+    assert b[8u64] == 0x88u8 && b[9u64] == 0x77u8 && b[10u64] == 0x66u8 && b[11u64] == 0x55u8
+    assert b[12u64] == 0x44u8 && b[13u64] == 0x33u8 && b[14u64] == 0x22u8 && b[15u64] == 0x11u8
+    // pDot11Ssid (16) and pDesiredBssidList (24) are NULL.
+    for i in 16u64..32u64 { assert b[i] == 0u8 }
+    // dot11BssType at 32 = dot11_BSS_type_any (3), dwFlags at 36 = 0.
+    assert le_u32(b.view_of(), 32u64) == BSS_TYPE_ANY
+    assert BSS_TYPE_ANY == 3u32
+    assert le_u32(b.view_of(), 36u64) == 0u32
+}
+
+test "wlan: Wifi defaults and layout constants match Windows SDK" {
+    let d = Wifi {}
+    assert d.ssid == "" && d.profile == "" && d.interface_id == ""
+    assert d.signal == 0i32
+    assert !d.connected && !d.known && !d.secure
+    assert NET_INFO_BYTES == 628u64
+    assert NET_SSID_LEN_OFFSET == 512u64 && NET_SSID_OFFSET == 516u64
+    assert NET_SIGNAL_OFFSET == 604u64 && NET_SECURE_OFFSET == 608u64 && NET_FLAGS_OFFSET == 620u64
+    assert IFACE_INFO_BYTES == 532u64 && IFACE_STATE_OFFSET == 528u64
+}
