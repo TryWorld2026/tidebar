@@ -85,6 +85,7 @@ priv fn busy(st: State) -> bool {
 }
 
 priv fn control_result(mut st: State, report: Report, dragging: bool) {
+    let radio_change_pending = st.changing_radio
     if report is .Radios(_, _, modified, _) {
         if modified { st.changing_radio = false }
         if st.radio_pending > 0 { st.radio_pending -= 1 }
@@ -99,12 +100,16 @@ priv fn control_result(mut st: State, report: Report, dragging: bool) {
             ok = success || st.panel != .Audio
         }
         .Power(plans, mode, success) => { st.plans = plans.clone(); st.mode = mode; ok = success }
-        .Radios(network, bluetooth, _, success) => {
-            st.radios.wifi = network.wifi
-            st.radios.bluetooth = network.bluetooth
+        .Radios(network, bluetooth, modified, success) => {
+            // An inspect queued before RadioToggle must not roll back the switch
+            // while its write is still in flight on the same radio worker.
+            if modified || !radio_change_pending {
+                st.radios.wifi = network.wifi
+                st.radios.bluetooth = network.bluetooth
+            }
             if bluetooth { st.radios.paired = network.paired.clone() }
             else {
-                st.radios.hotspot = network.hotspot
+                if modified || !radio_change_pending { st.radios.hotspot = network.hotspot }
                 st.radios.vpns = network.vpns.clone()
                 st.radios.networks = network.networks.clone()
             }
@@ -133,12 +138,28 @@ priv fn send_control(mut st: State, commands: std.sync.Channel<Command>, cmd: Co
     }
 }
 
+// Smooth quick.rs refreshes while open. Pending counts throttle the unbounded
+// queues; radio Inspect shares the RadioToggle worker so replies stay FIFO.
+priv fn quick_refresh(mut st: State, controls: std.sync.Channel<Command>, radios: std.sync.Channel<Command>) {
+    if st.panel != .Quick { return }
+    let audio_idle = st.mixer_pending == 0
+    let control_idle = st.controls_pending == 0
+    let radio_idle = st.radio_pending == 0 && !st.changing_radio
+    if audio_idle { send_control(mut st, controls, .Inspect(.Audio, 0)) }
+    if control_idle { send_control(mut st, controls, .Inspect(.Power, 0)) }
+    if radio_idle {
+        send_control(mut st, radios, .Inspect(.Network, 0))
+        send_control(mut st, radios, .Inspect(.Bluetooth, 0))
+    }
+}
+
 priv fn control_action(mut st: State, commands: std.sync.Channel<Command>, action: Act, secondary: bool, fraction: f32) {
     if action == .RefreshControl && busy(st) { return }
-    if radio_page(st.panel) && st.changing_radio { return }
+    if st.changing_radio && (radio_page(st.panel) || action is .RadioToggle(_)) { return }
     let sound = st.sound
     let cmd = match action {
         .RadioToggle(kind) => {
+            if kind < 0 || kind > 2 { return }
             let value = match kind { 0 => st.radios.wifi, 1 => st.radios.bluetooth, _ => st.radios.hotspot }
             let .Some(on) = value else { return }
             Command.Radio(kind, !on)

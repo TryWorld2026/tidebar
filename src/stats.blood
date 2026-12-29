@@ -4,7 +4,7 @@
 /// - smooth/crates/platform/src/stats.rs: `cpu_times` (`GetSystemTimes`, kernel includes idle), busy delta ratio,
 ///   `MEMORYSTATUSEX` via `GlobalMemoryStatusEx` (used = total - available), fixed-drive free space via `GetDiskFreeSpaceExW`.
 /// - smooth/crates/platform/src/power.rs: `battery()` via `GetSystemPowerStatus` (`BatteryFlag` 128/255 and percent 255 absent,
-///   flag bit 8 charging).
+///   flag bit 8 charging, `ACLineStatus`, `SystemStatusFlag` saver and `BatteryLifeTime` estimate).
 /// - smooth/crates/platform/src/audio.rs: default `eRender`/`eMultimedia` endpoint via MMDeviceEnumerator, `IAudioEndpointVolume`
 ///   scalar master volume and mute getters/setters (slots 9, 15, 7, 14), all COM references released.
 /// - smooth/crates/platform/src/net.rs: active interface link kind mapped to wired (`IF_TYPE_ETHERNET_CSMACD` 6) vs Wi-Fi
@@ -52,6 +52,10 @@ pub struct Snapshot {
     /// Raw `GetSystemTimes` counters kept for the next delta sample.
     pub cpu_idle: u64 = 0u64,
     pub cpu_total: u64 = 0u64,
+    /// Appended after the original C-ABI prefix (`SYSTEM_POWER_STATUS` extras).
+    pub battery_minutes: i32 = -1,
+    pub plugged: bool = false,
+    pub battery_saver: bool = false,
 }
 
 priv fn unknown_snapshot() -> Snapshot {
@@ -88,6 +92,18 @@ priv fn battery_values(flag: u32, percent: u32) -> (i32, bool) {
     if !present { return (-1i32, false) }
     (percent.to_i32(), (flag & 8u32) != 0u32)
 }
+
+/// Smooth `Battery.minutes`: `BatteryLifeTime / 60`, -1 when `u32::MAX` (unknown). Pure.
+priv fn battery_minutes(life_secs: u32) -> i32 {
+    if life_secs == 4294967295u32 { return -1 }
+    (life_secs / 60u32).to_i32()
+}
+
+/// Smooth `Battery.plugged`: `ACLineStatus == 1` (0 battery, 255 unknown). Pure.
+priv fn battery_plugged(ac_line: u32) -> bool { ac_line == 1u32 }
+
+/// Smooth `Battery.saver`: `SystemStatusFlag == 1`. Pure.
+priv fn battery_saver(status_flag: u32) -> bool { status_flag == 1u32 }
 
 /// Active non-filter physical interface kind -> 1 wired, 2 Wi-Fi, 0 not a connected wired/Wi-Fi candidate. Pure.
 priv fn interface_network_kind(kind: u32, oper: u32, media: u32, flags: u32) -> i32 {
@@ -202,13 +218,33 @@ priv fn memory_sample() -> (f32, u64, u64) needs { Sensors, std.Unsafe } {
     (used_fraction(used, total), used, total)
 }
 
-priv fn battery_sample() -> (i32, bool) needs { Sensors, std.Unsafe } {
+@derive(Copy)
+priv struct BatteryReading {
+    percent: i32,
+    charging: bool,
+    plugged: bool,
+    saver: bool,
+    minutes: i32,
+}
+
+priv fn battery_sample() -> BatteryReading needs { Sensors, std.Unsafe } {
+    let empty = BatteryReading { percent: -1i32, charging: false, plugged: false, saver: false, minutes: -1i32 }
     let m = Sensors.alloc(32u64)
-    if m == 0u64 { return (-1i32, false) }
+    if m == 0u64 { return empty }
     defer Sensors.free(m)
-    if Sensors.power_state(m) == 0i32 { return (-1i32, false) }
-    // SYSTEM_POWER_STATUS: BatteryFlag at 1, BatteryLifePercent at 2.
-    battery_values(load8(m + 1u64), load8(m + 2u64))
+    if Sensors.power_state(m) == 0i32 { return empty }
+    // SYSTEM_POWER_STATUS: ACLineStatus at 0, BatteryFlag at 1, BatteryLifePercent at 2,
+    // SystemStatusFlag at 3, BatteryLifeTime (DWORD seconds) at 4.
+    let flag = load8(m + 1u64)
+    let (percent, charging) = battery_values(flag, load8(m + 2u64))
+    if percent < 0 { return empty }
+    BatteryReading {
+        percent,
+        charging,
+        plugged: battery_plugged(load8(m)),
+        saver: battery_saver(load8(m + 3u64)),
+        minutes: battery_minutes(load32(m + 4u64)),
+    }
 }
 
 /// Local interface table scan (`GetIfTable2`, `FreeMibTable`); never opens sockets or sends packets.
@@ -257,14 +293,16 @@ fn sample_native(prev: Snapshot, disk: f32, disk_used: u64, disk_total: u64) -> 
         provide { Sensors } {
             let (cpu, cpu_idle, cpu_total) = cpu_sample(prev)
             let (memory, mem_used, mem_total) = memory_sample()
-            let (battery, charging) = battery_sample()
+            let power = battery_sample()
             let network = network_sample()
             let (volume, muted) = read_audio()
             Snapshot {
                 cpu, memory, disk,
                 mem_used, mem_total,
                 disk_used, disk_total,
-                battery, charging, network,
+                battery: power.percent, charging: power.charging,
+                battery_minutes: power.minutes, plugged: power.plugged, battery_saver: power.saver,
+                network,
                 volume, muted,
                 cpu_idle, cpu_total,
             }
