@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Dragging external files or text INTO Tidebar via OLE IDropTarget.
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `smooth/crates/shell/src/drop.rs`: `Target` (`IDropTarget_Impl` `DragEnter`, `DragOver`,
+//   `DragLeave`, `Drop`), copy-only `DROPEFFECT_COPY` effect, files-first `load` priority,
+//   `accept` (`RegisterDragDrop`) and `refuse` (`RevokeDragDrop`).
+// - `smooth/crates/platform/src/clipboard.rs`: `text_in` (`LONGEST` bound, `util::text`
+//   NUL-terminated lossy UTF-16 decode) and `dropped` (`MOST_FILES` count cap).
+// Original authors: fursonek and contributors. Smooth shell/platform and Tidebar are GPL-3.0-only.
+//
+// Contract and restrictions:
+// - Minimal safe bounded first implementation for `CF_HDROP` and `CF_UNICODETEXT` only,
+//   copy-only (`DROPEFFECT_COPY` / `DROPEFFECT_NONE`). Never launches files/programs, never
+//   moves or deletes sources, never opens or modifies the real Windows clipboard (payloads
+//   are read through `IDataObject::GetData` with `TYMED_HGLOBAL` and freed with
+//   `ReleaseStgMedium`). No `IDropTargetHelper`, drag-image or drop-description mutation.
+// - Explicit user setting gating belongs to the caller: main calls `accept(hwnd)` on its STA
+//   thread only while the setting is enabled, calls `pop(handle)` on that same thread when
+//   handling `DROP_MESSAGE` (`0x8059`), and calls `refuse(handle)` before window destruction.
+// - On a successful queued drop, one bounded owned copy is stored in the thread-pinned
+//   registration and `PostMessageW(hwnd, 0x8059, 0, 0)` notifies the UI. No pointers or
+//   borrowed buffers ever travel through window messages. Lifetime is held by a classic COM
+//   reference count: `refuse` revokes OLE's reference and releases our creator reference;
+//   the last `Release` balances `OleUninitialize` (for our own `OleInitialize` on the STA),
+//   drops the boxed `TargetState` and frees the native allocation.
+namespace tidebar.incoming
+
+pub shareable extern service Drop {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn ole_init(reserved: u64) -> i32 = "OleInitialize";
+    priv fn ole_uninit() = "OleUninitialize";
+    priv fn register(hwnd: u64, target: u64) -> i32 = "RegisterDragDrop";
+    priv fn revoke(hwnd: u64) -> i32 = "RevokeDragDrop";
+    priv fn release_medium(m: u64) = "ReleaseStgMedium";
+    priv fn post(hwnd: u64, msg: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    priv fn global_lock(h: u64) -> u64 = "GlobalLock";
+    priv fn global_unlock(h: u64) -> i32 = "GlobalUnlock";
+    priv fn global_size(h: u64) -> u64 = "GlobalSize";
+    @indirect priv fn query_get_data(f: u64, obj: u64, fmt: u64) -> i32;
+    @indirect priv fn get_data(f: u64, obj: u64, fmt: u64, med: u64) -> i32;
+    @c_symbol("tb_incoming_qi") priv fn qi_addr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_incoming_addref") priv fn addref_addr() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_incoming_release") priv fn release_addr() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_incoming_drag_enter") priv fn enter_addr() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>;
+    @c_symbol("tb_incoming_drag_over") priv fn over_addr() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("tb_incoming_drag_leave") priv fn leave_addr() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("tb_incoming_drop") priv fn drop_addr() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>;
+}
+
+/// Message posted to the registered `hwnd` after one drop has been queued for `pop`.
+pub const DROP_MESSAGE: u32 = 0x8059
+
+/// Bounds: upstream `MOST_FILES`, NT path length, 4 MiB `DROPFILES` block and upstream `LONGEST`.
+pub const MAX_FILES: u64 = 2_000
+pub const MAX_PATH_UNITS: u64 = 32_767
+pub const MAX_HDROP_BYTES: u64 = 4_194_304
+pub const MAX_TEXT_UNITS: u64 = 200_000
+pub const MAX_TEXT_BYTES: u64 = 200_000
+/// Maximum un-popped drops queued per registration; further drops report `DROPEFFECT_NONE`.
+pub const MAX_PENDING: u64 = 4
+
+pub const CF_UNICODETEXT: u32 = 13
+pub const CF_HDROP: u32 = 15
+
+priv const TYMED_HGLOBAL: u32 = 1
+priv const DVASPECT_CONTENT: u32 = 1
+priv const DROPEFFECT_NONE: u32 = 0
+priv const DROPEFFECT_COPY: u32 = 1
+
+priv const S_OK: i32 = 0
+priv const E_NOINTERFACE: i32 = -2147467262 // 0x80004002
+priv const E_POINTER: i32 = -2147467261     // 0x80004003
+
+/// One bounded copy of dropped files (`CF_HDROP`) or text (`CF_UNICODETEXT`).
+/// Files take priority over text, matching upstream `Drop` (`t = if f.is_empty() { text(d) }`).
+pub struct Load {
+    pub files: Vec<str> = []
+    pub text: str = ""
+}
+
+priv struct TargetState {
+    hwnd: u64
+    obj: u64 = 0
+    pending: Vec<Load> = []
+}
+
+// --- Pure conversion, parsing and bounds (no Win32, no OLE, no thread state). ---
+
+/// Lossy UTF-16 code-unit decode stopping at the first NUL (`util::text` = `from_utf16_lossy`
+/// on the slice before the first NUL). Unpaired surrogates become U+FFFD.
+priv fn from_utf16_lossy_nul(units: [u16]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1
+        if u == 0 { break }
+        if u >= 0xd800 && u <= 0xdbff {
+            if i < units.len() {
+                let lo = units[i].to_u32()
+                if lo >= 0xdc00 && lo <= 0xdfff {
+                    i += 1
+                    let _ = bytes.push_scalar(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00))
+                    continue
+                }
+            }
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        if u >= 0xdc00 && u <= 0xdfff {
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        let _ = bytes.push_scalar(u)
+    }
+    bytes.into_str_lossy()
+}
+
+/// Upstream `text_in` validity rule on decoded text: non-whitespace and `t.len() < LONGEST`
+/// (UTF-8 byte length). Reading at most `MAX_TEXT_UNITS` non-NUL units can never produce a
+/// shorter string, so a hit inside the cap implies a real NUL terminator was seen (or the
+/// source block ended cleanly within the cap).
+priv fn parse_text_units(units: [u16]) -> Option<str> {
+    if units.is_empty() { return .None }
+    let text = from_utf16_lossy_nul(units)
+    if text.trim().is_empty() || text.len() >= MAX_TEXT_BYTES { return .None }
+    .Some(text)
+}
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Parses a Unicode `DROPFILES` block (`CF_HDROP`): header >= 20 bytes, `pFiles` an even offset
+/// inside the block, `fWide == 1`, non-empty NUL-terminated UTF-16 paths separated by single NULs
+/// and terminated by a final extra NUL. Enforces `MAX_FILES`, `MAX_PATH_UNITS` per path and
+/// `MAX_HDROP_BYTES` total size. Returns `.None` for malformed, truncated or empty lists.
+priv fn parse_dropfiles(b: [u8]) -> Option<Vec<str>> {
+    if b.len() < 20 || b.len() > MAX_HDROP_BYTES { return .None }
+    let p_files = le32(b, 0).to_u64()
+    if p_files < 20 || p_files >= b.len() || p_files % 2 != 0 { return .None }
+    if le32(b, 16) != 1 { return .None }
+    let out: Vec<str> = []
+    let units: Vec<u16> = []
+    let pos = p_files
+    loop {
+        if pos + 2 > b.len() { return .None }
+        let u = le16(b, pos)
+        pos += 2
+        if u != 0 {
+            if units.len() >= MAX_PATH_UNITS { return .None }
+            units.push(u.to_u16())
+        } else {
+            if units.is_empty() {
+                if out.is_empty() { return .None }
+                return .Some(out)
+            }
+            if out.len() >= MAX_FILES { return .None }
+            let path = from_utf16_lossy_nul(units.view_of())
+            if path.is_empty() { return .None }
+            out.push(path)
+            units.clear()
+        }
+    }
+    .None
+}
+
+/// Applies upstream `Drop` priority (non-empty `files` first, else non-blank bounded `text`).
+priv fn combine_load(files: Vec<str>, text: str) -> Option<Load> {
+    if !files.is_empty() { return .Some(Load { files: files.clone(), text: "" }) }
+    if text.trim().is_empty() || text.len() >= MAX_TEXT_BYTES { return .None }
+    .Some(Load { files: [], text: text.clone() })
+}
+
+/// Pushes into a bounded pending queue; returns false (caller reports `DROPEFFECT_NONE`)
+/// when `MAX_PENDING` un-popped drops are already queued.
+priv fn push_pending(mut pending: Vec<Load>, move item: Load) -> bool {
+    if pending.len() >= MAX_PENDING { return false }
+    pending.push(item)
+    true
+}
+
+// --- Native COM plumbing (never exercised by pure tests). ---
+
+priv fn read64(p: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(p).read()
+}
+
+priv fn read32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read()
+}
+
+priv fn write64(p: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(p).write(v)
+}
+
+priv fn write32(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+}
+
+priv fn zero_mem(p: u64, n: u64) needs { std.Unsafe } {
+    let q = std.ffi.MutPtr<u8>.from_raw(p)
+    for i in 0..n { q.write_at(i, 0) }
+}
+
+priv fn vt(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    read64(read64(obj) + 8 * index)
+}
+
+// IDataObject vtable slots (objidl.h): GetData = 3, QueryGetData = 5.
+
+/// Writes a `FORMATETC` (32 bytes on x64) for `TYMED_HGLOBAL` / `DVASPECT_CONTENT` / `lindex=-1`.
+priv fn write_format(fmt: u64, cf: u32) needs { std.Unsafe } {
+    zero_mem(fmt, 32)
+    std.ffi.MutPtr.from_raw<u16>(fmt).write(cf.to_u16())
+    write64(fmt + 8, 0)
+    write32(fmt + 16, DVASPECT_CONTENT)
+    write32(fmt + 20, 0xFFFFFFFF)
+    write32(fmt + 24, TYMED_HGLOBAL)
+}
+
+priv fn has_format(data: u64, cf: u32, fmt: u64) -> bool needs { Drop, std.Unsafe } {
+    write_format(fmt, cf)
+    Drop.query_get_data(vt(data, 5), data, fmt) >= 0
+}
+
+/// Reads `CF_HDROP` as `TYMED_HGLOBAL` into a validated list of paths; always calls
+/// `ReleaseStgMedium` after a successful `GetData`. Returns `[]` on any failure or bad bounds.
+priv fn read_files(data: u64) -> Vec<str> needs { Drop, std.Unsafe } {
+    let empty: Vec<str> = []
+    let buf = Drop.alloc(128)
+    if buf == 0 { return empty }
+    defer Drop.free(buf)
+    let fmt = buf
+    let med = buf + 32
+    write_format(fmt, CF_HDROP)
+    zero_mem(med, 32)
+    if Drop.get_data(vt(data, 3), data, fmt, med) < 0 { return empty }
+    defer { Drop.release_medium(med) }
+    if read32(med) != TYMED_HGLOBAL { return empty }
+    let h = read64(med + 8)
+    if h == 0 { return empty }
+    let size = Drop.global_size(h)
+    if size < 20 || size > MAX_HDROP_BYTES { return empty }
+    let raw = Drop.global_lock(h)
+    if raw == 0 { return empty }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { bytes.push(p.read_at(i)) }
+    let _ = Drop.global_unlock(h)
+    let .Some(files) = parse_dropfiles(bytes.view_of()) else { return empty }
+    files
+}
+
+/// Reads `CF_UNICODETEXT` as `TYMED_HGLOBAL` with upstream `text_in` bounds; always calls
+/// `ReleaseStgMedium` after a successful `GetData` and unlocks the HGLOBAL before decoding.
+priv fn read_text(data: u64) -> Option<str> needs { Drop, std.Unsafe } {
+    let buf = Drop.alloc(128)
+    if buf == 0 { return .None }
+    defer Drop.free(buf)
+    let fmt = buf
+    let med = buf + 32
+    write_format(fmt, CF_UNICODETEXT)
+    zero_mem(med, 32)
+    if Drop.get_data(vt(data, 3), data, fmt, med) < 0 { return .None }
+    defer { Drop.release_medium(med) }
+    if read32(med) != TYMED_HGLOBAL { return .None }
+    let h = read64(med + 8)
+    if h == 0 { return .None }
+    let units_total = Drop.global_size(h) / 2
+    let count = std.num.min(units_total, MAX_TEXT_UNITS)
+    if count == 0 { return .None }
+    let raw = Drop.global_lock(h)
+    if raw == 0 { return .None }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let u = p.read_at(i)
+        units.push(u)
+        if u == 0 { break }
+    }
+    let _ = Drop.global_unlock(h)
+    parse_text_units(units.view_of())
+}
+
+priv fn can_accept(data: u64) -> bool needs { Drop, std.Unsafe } {
+    if data == 0 { return false }
+    let buf = Drop.alloc(64)
+    if buf == 0 { return false }
+    defer Drop.free(buf)
+    has_format(data, CF_HDROP, buf) || has_format(data, CF_UNICODETEXT, buf)
+}
+
+priv fn add_ref_obj(obj: u64) -> u32 needs { std.Unsafe } {
+    if obj == 0 { return 0 }
+    let n = read64(obj + 8) + 1
+    write64(obj + 8, n)
+    n.to_u32()
+}
+
+/// Decrements the native refcount. On zero: balances our `OleInitialize` on the calling STA,
+/// destroys the thread-pinned `TargetState` box and frees the single `CoTaskMemAlloc` block.
+priv fn release_obj(obj: u64) -> u32 needs { Drop, std.Unsafe } {
+    if obj == 0 { return 0 }
+    let n = read64(obj + 8)
+    if n == 0 { return 0 }
+    let next = n - 1
+    write64(obj + 8, next)
+    if next == 0 {
+        let ole_owned = read32(obj + 24) != 0
+        let box_handle = read64(obj + 16)
+        write64(obj + 16, 0)
+        if ole_owned { Drop.ole_uninit() }
+        if box_handle != 0 { let _ = std.hot.try_box_drop<TargetState>(box_handle) }
+        Drop.free(obj)
+    }
+    next.to_u32()
+}
+
+@c_fn("tb_incoming_qi")
+pub fn incoming_qi(this: u64, riid: u64, out: u64) -> i32 {
+    if this == 0 || out == 0 { return E_POINTER }
+    provide { std.Unsafe } {
+        write64(out, 0)
+        if riid == 0 { return E_NOINTERFACE }
+        let lo = read64(riid)
+        let hi = read64(riid + 8)
+        // IID_IUnknown {00000000-...-000000000046} and IID_IDropTarget {00000122-...-000000000046}.
+        if hi == 0x46000000000000C0 && (lo == 0 || lo == 0x122) {
+            write64(out, this)
+            let _ = add_ref_obj(this)
+            return S_OK
+        }
+        E_NOINTERFACE
+    }
+}
+
+@c_fn("tb_incoming_addref")
+pub fn incoming_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { add_ref_obj(this) }
+}
+
+@c_fn("tb_incoming_release")
+pub fn incoming_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Drop } { release_obj(this) } }
+}
+
+@c_fn("tb_incoming_drag_enter")
+pub fn incoming_drag_enter(this: u64, data: u64, keys: u32, pt: u64, effect: u64) -> i32 {
+    if effect == 0 || this == 0 { return E_POINTER }
+    let _ = keys
+    let _ = pt
+    provide { std.Unsafe } {
+        provide { Drop } {
+            write32(effect, DROPEFFECT_NONE)
+            let ok = can_accept(data)
+            write32(this + 32, if ok { 1u32 } else { 0u32 })
+            if ok { write32(effect, DROPEFFECT_COPY) }
+            S_OK
+        }
+    }
+}
+
+@c_fn("tb_incoming_drag_over")
+pub fn incoming_drag_over(this: u64, keys: u32, pt: u64, effect: u64) -> i32 {
+    if effect == 0 || this == 0 { return E_POINTER }
+    let _ = keys
+    let _ = pt
+    provide { std.Unsafe } {
+        let ok = read32(this + 32) != 0
+        write32(effect, if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE })
+        S_OK
+    }
+}
+
+@c_fn("tb_incoming_drag_leave")
+pub fn incoming_drag_leave(this: u64) -> i32 {
+    if this != 0 {
+        provide { std.Unsafe } { write32(this + 32, 0u32) }
+    }
+    S_OK
+}
+
+@c_fn("tb_incoming_drop")
+pub fn incoming_drop(this: u64, data: u64, keys: u32, pt: u64, effect: u64) -> i32 {
+    if effect == 0 || this == 0 { return E_POINTER }
+    let _ = keys
+    let _ = pt
+    provide { std.Unsafe } { provide { Drop } { drop_inner(this, data, effect) } }
+}
+
+priv fn drop_inner(this: u64, data: u64, effect: u64) -> i32 needs { Drop, std.Unsafe } {
+    write32(effect, DROPEFFECT_NONE)
+    if data == 0 { return S_OK }
+    let box_handle = read64(this + 16)
+    if box_handle == 0 { return S_OK }
+
+    let files: Vec<str> = if can_accept_files(data) { read_files(data) } else { [] }
+    let text = if files.is_empty() { read_text(data) ?? "" } else { "" }
+    let .Some(load) = combine_load(files, text) else { return S_OK }
+
+    let hwnd: u64 = 0
+    let queued = false
+    if std.hot.try_box_take<TargetState>(box_handle) is .Some(st) {
+        hwnd = st.hwnd
+        queued = push_pending(mut st.pending, move load)
+        let _ = std.hot.try_box_put<TargetState>(box_handle, move st)
+    }
+    if queued {
+        write32(effect, DROPEFFECT_COPY)
+        let _ = Drop.post(hwnd, DROP_MESSAGE, 0, 0)
+    }
+    S_OK
+}
+
+priv fn can_accept_files(data: u64) -> bool needs { Drop, std.Unsafe } {
+    if data == 0 { return false }
+    let buf = Drop.alloc(64)
+    if buf == 0 { return false }
+    defer Drop.free(buf)
+    has_format(data, CF_HDROP, buf)
+}
+
+/// Registers an OLE `IDropTarget` on `hwnd` (called on main's STA thread while the user setting
+/// is enabled). Balances its own `OleInitialize` on cleanup. Returns an opaque handle > 0 for
+/// `pop`/`refuse`, or `0` on failure. Never enables anything unless main asks for it.
+pub fn accept(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
+    if hwnd == 0 { return 0 }
+    accept_inner(hwnd)
+}
+
+priv fn accept_inner(hwnd: u64) -> u64 needs { Drop, std.Unsafe } {
+    let hr = Drop.ole_init(0)
+    if hr < 0 { return 0 }
+    // Both S_OK (0) and S_FALSE (1) require a matching OleUninitialize on this STA thread.
+    let box_handle = match std.hot.try_box_new<TargetState>(TargetState { hwnd: hwnd, obj: 0 }) {
+        .Ok(h) => h
+        .Err(_) => {
+            Drop.ole_uninit()
+            return 0
+        }
+    }
+    let obj = Drop.alloc(128)
+    if obj == 0 {
+        let _ = std.hot.try_box_drop<TargetState>(box_handle)
+        Drop.ole_uninit()
+        return 0
+    }
+    zero_mem(obj, 128)
+    // Object layout: +0 vtable ptr, +8 refs, +16 box handle, +24 ole_owned, +32 hover_ok;
+    // inline vtable at +64 (7 pointers, ends at +120 within the 128-byte block).
+    write64(obj, obj + 64)
+    write64(obj + 8, 1)
+    write64(obj + 16, box_handle)
+    write32(obj + 24, 1)
+    write64(obj + 64, Drop.qi_addr().raw())
+    write64(obj + 72, Drop.addref_addr().raw())
+    write64(obj + 80, Drop.release_addr().raw())
+    write64(obj + 88, Drop.enter_addr().raw())
+    write64(obj + 96, Drop.over_addr().raw())
+    write64(obj + 104, Drop.leave_addr().raw())
+    write64(obj + 112, Drop.drop_addr().raw())
+
+    if std.hot.try_box_take<TargetState>(box_handle) is .Some(st) {
+        st.obj = obj
+        let _ = std.hot.try_box_put<TargetState>(box_handle, move st)
+    }
+    if Drop.register(hwnd, obj) < 0 {
+        // RegisterDragDrop failed: release our creator reference, which frees everything.
+        let _ = release_obj(obj)
+        return 0
+    }
+    box_handle
+}
+
+/// Revokes the drop target registered by `accept` and releases our creator reference.
+/// Idempotent, safe on stale/zero handles; must be called before `hwnd` is destroyed.
+pub fn refuse(handle: u64) needs { Drop, std.Unsafe } {
+    if handle == 0 { return }
+    let .Some(st) = std.hot.try_box_take<TargetState>(handle) else { return }
+    let obj = st.obj
+    let hwnd = st.hwnd
+    st.obj = 0
+    st.pending.clear()
+    let _ = std.hot.try_box_put<TargetState>(handle, move st)
+    if obj == 0 { return }
+    // Hold a temporary reference across RevokeDragDrop so an external Release during
+    // revocation cannot free `obj` before we release our creator reference.
+    let _ = add_ref_obj(obj)
+    let _ = Drop.revoke(hwnd)
+    let _ = release_obj(obj)
+    let _ = release_obj(obj)
+}
+
+/// Pops the oldest queued drop copy on the owning STA thread, or `.None` when the queue is
+/// empty or `handle` is invalid/already released.
+pub fn pop(handle: u64) -> Option<Load> {
+    if handle == 0 { return .None }
+    let .Some(st) = std.hot.try_box_take<TargetState>(handle) else { return .None }
+    let result: Option<Load> = st.pending.try_remove(0)
+    let _ = std.hot.try_box_put<TargetState>(handle, move st)
+    result
+}

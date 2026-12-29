@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure synthetic tests for `tidebar.incoming` bounds and DROPFILES / CF_UNICODETEXT parsing.
+// Ported/adapted from Smooth `crates/shell/src/drop.rs` and `crates/platform/src/clipboard.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only, fursonek and
+// contributors). Every test is in-memory: never calls accept on a real window, never touches
+// OLE registration, windows, disk files, processes, network or the real clipboard.
+namespace tidebar.incoming
+
+priv fn push16(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255).to_u8())
+    b.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255).to_u8())
+    b.push(((v >> 8) & 255).to_u8())
+    b.push(((v >> 16) & 255).to_u8())
+    b.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn to_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xd800 + (v >> 10)).to_u16())
+            out.push((0xdc00 + (v & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+/// Serializes Unicode `DROPFILES` bytes with a configurable `pFiles` offset and `fWide` flag.
+priv fn make_dropfiles(files: [str], p_files: u32, wide: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push32(mut out, p_files)
+    push32(mut out, 0)
+    push32(mut out, 0)
+    push32(mut out, 0)
+    push32(mut out, wide)
+    for i in 20..p_files { out.push(0) }
+    for f in files {
+        for u in to_units(f) {
+            push16(mut out, u.to_u32())
+        }
+        push16(mut out, 0)
+    }
+    push16(mut out, 0)
+    out
+}
+
+priv fn wrap_units(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push32(mut out, 20)
+    push32(mut out, 0)
+    push32(mut out, 0)
+    push32(mut out, 0)
+    push32(mut out, 1)
+    for u in units { push16(mut out, u.to_u32()) }
+    push16(mut out, 0)
+    push16(mut out, 0)
+    out
+}
+
+test "incoming: DROPFILES parses multi-file and Unicode paths, files-first priority" {
+    let b = make_dropfiles(["C:\\a.txt", "D:\\目录\\文档.md"], 20, 1)
+    let .Some(files) = parse_dropfiles(b.view_of()) else { assert false; return }
+    assert files.len() == 2
+    assert files[0] == "C:\\a.txt" && files[1] == "D:\\目录\\文档.md"
+
+    let .Some(l) = combine_load(files, "ignored text") else { assert false; return }
+    assert l.files.len() == 2 && l.text.is_empty()
+}
+
+test "incoming: DROPFILES rejects bad headers, fWide=0, odd/short offsets and missing double NUL" {
+    assert parse_dropfiles([1u8, 2u8, 3u8]).is_none()
+    // fWide = 0 (ANSI header must be refused by the Unicode parser).
+    assert parse_dropfiles(make_dropfiles(["a.txt"], 20, 0).view_of()).is_none()
+    // pFiles below 20, odd, or past the end.
+    assert parse_dropfiles(make_dropfiles(["a.txt"], 18, 1).view_of()).is_none()
+    assert parse_dropfiles(make_dropfiles(["a.txt"], 21, 1).view_of()).is_none()
+    let past: Vec<u8> = make_dropfiles(["a.txt"], 20, 1)
+    past[0] = 144
+    past[1] = 1
+    assert parse_dropfiles(past.view_of()).is_none()
+
+    // Only one trailing NUL after the last path (no final empty entry): truncated.
+    let full: Vec<u8> = make_dropfiles(["a.txt"], 20, 1)
+    let truncated: Vec<u8> = full.slice(0, full.len() - 2)
+    assert parse_dropfiles(truncated.view_of()).is_none()
+
+    // Empty list (immediate double NUL) is not a load.
+    assert parse_dropfiles(make_dropfiles([], 20, 1).view_of()).is_none()
+    // Non-zero padding offset >= 22 must also work when aligned.
+    let .Some(p) = parse_dropfiles(make_dropfiles(["ok"], 24, 1).view_of()) else { assert false; return }
+    assert p.len() == 1 && p[0] == "ok"
+}
+
+test "incoming: DROPFILES enforces file count and path unit limits exactly" {
+    let many: Vec<str> = []
+    for i in 0..MAX_FILES {
+        many.push("f${i}")
+    }
+    let ok_many = make_dropfiles(many.view_of(), 20, 1)
+    assert ok_many.len() <= MAX_HDROP_BYTES
+    let .Some(list) = parse_dropfiles(ok_many.view_of()) else { assert false; return }
+    assert list.len() == MAX_FILES
+
+    let too_many: Vec<str> = []
+    for i in 0..(MAX_FILES + 1) {
+        too_many.push("f${i}")
+    }
+    assert parse_dropfiles(make_dropfiles(too_many.view_of(), 20, 1).view_of()).is_none()
+
+    // A path of exactly MAX_PATH_UNITS units is allowed, one more unit is rejected.
+    let units_ok: Vec<u16> = []
+    for i in 0..MAX_PATH_UNITS { units_ok.push(65) }
+    let block_ok = wrap_units(units_ok.view_of())
+    let .Some(one) = parse_dropfiles(block_ok.view_of()) else { assert false; return }
+    assert one.len() == 1 && one[0].len() == MAX_PATH_UNITS
+
+    let units_long: Vec<u16> = []
+    for i in 0..(MAX_PATH_UNITS + 1) { units_long.push(65) }
+    assert parse_dropfiles(wrap_units(units_long.view_of()).view_of()).is_none()
+}
+
+test "incoming: DROPFILES block byte cap and surrogate handling" {
+    let oversized: Vec<u8> = Vec.filled(MAX_HDROP_BYTES + 1, 1u8)
+    assert parse_dropfiles(oversized.view_of()).is_none()
+    // Astral surrogate pair inside a file path decodes to one scalar, lone surrogate to U+FFFD.
+    let units: Vec<u16> = [0xd83du16, 0xde00u16, 0xd800u16]
+    let raw: Vec<u8> = wrap_units(units.view_of())
+    let .Some(fs) = parse_dropfiles(raw.view_of()) else { assert false; return }
+    assert fs.len() == 1 && fs[0] == "\u{1F600}\u{FFFD}"
+}
+
+test "incoming: text bounds match upstream text_in LONGEST and whitespace rules" {
+    assert parse_text_units([]).is_none()
+    assert parse_text_units([0u16]).is_none()
+    assert parse_text_units(to_units("   \r\n\t ").view_of()).is_none()
+    let .Some(s0) = parse_text_units(to_units("drop me").view_of()) else { assert false; return }
+    assert s0 == "drop me"
+
+    // Unpaired surrogates become U+FFFD; embedded NUL truncates like util::text.
+    let .Some(ts) = parse_text_units([0x0041u16, 0xd800u16, 0x0042u16, 0u16, 0x0043u16]) else { assert false; return }
+    assert ts == "A\u{FFFD}B"
+
+    // 199,999 ASCII units (plus NUL) fit strictly below 200,000 UTF-8 bytes.
+    let below: Vec<u16> = []
+    for i in 0..199_999 { below.push(97u16) }
+    below.push(0)
+    let .Some(s1) = parse_text_units(below.view_of()) else { assert false; return }
+    assert s1.len() == 199_999
+
+    // Exactly 200,000 UTF-8 bytes is rejected (strict `< LONGEST`), whether NUL follows or not.
+    let exact: Vec<u16> = []
+    for i in 0..200_000 { exact.push(97u16) }
+    exact.push(0)
+    assert parse_text_units(exact.view_of()).is_none()
+    assert parse_text_units(exact.slice(0, MAX_TEXT_UNITS).view_of()).is_none()
+
+    // combine_load prefers non-empty files, otherwise non-blank bounded text.
+    let .Some(l1) = combine_load([], "hi") else { assert false; return }
+    assert l1.files.is_empty() && l1.text == "hi"
+    assert combine_load([], "  ").is_none()
+}
+
+test "incoming: pending queue is bounded and FIFO" {
+    let pending: Vec<Load> = []
+    for i in 0..MAX_PENDING {
+        let item = Load { files: [], text: "t${i}" }
+        assert push_pending(mut pending, move item)
+    }
+    assert pending.len() == MAX_PENDING
+    // Overflow is refused instead of growing without bound.
+    let extra = Load { files: [], text: "overflow" }
+    assert !push_pending(mut pending, move extra)
+
+    for i in 0..MAX_PENDING {
+        let .Some(it) = pending.try_remove(0) else { assert false; return }
+        assert it.text == "t${i}"
+    }
+    assert pending.is_empty()
+}
+
+test "incoming: pop pops queued copies FIFO on an in-memory registration handle" {
+    assert pop(0).is_none()
+    assert pop(0xFFFFFFFFu64).is_none()
+    let .Ok(h) = std.hot.try_box_new<TargetState>(TargetState { hwnd: 1234 }) else { assert false; return }
+    assert pop(h).is_none()
+
+    if std.hot.try_box_take<TargetState>(h) is .Some(st) {
+        let a = Load { files: [], text: "first" }
+        let fl: Vec<str> = []
+        fl.push("C:\\x")
+        let b = Load { files: move fl, text: "" }
+        let _ = push_pending(mut st.pending, move a)
+        let _ = push_pending(mut st.pending, move b)
+        let _ = std.hot.try_box_put<TargetState>(h, move st)
+    }
+    let .Some(first) = pop(h) else { assert false; return }
+    assert first.text == "first" && first.files.is_empty()
+    let .Some(second) = pop(h) else { assert false; return }
+    assert second.files.len() == 1 && second.files[0] == "C:\\x" && second.text.is_empty()
+    assert pop(h).is_none()
+
+    // Dropping the registration invalidates its generation-tagged handle for later pop.
+    assert std.hot.try_box_drop<TargetState>(h)
+    assert pop(h).is_none()
+}
+
+test "incoming: COM vtable entry zero-guard returns E_POINTER/S_OK without touching Win32" {
+    assert incoming_qi(0, 0, 0) == E_POINTER
+    assert incoming_addref(0) == 0
+    assert incoming_release(0) == 0
+    assert incoming_drag_enter(0, 0, 0, 0, 0) == E_POINTER
+    assert incoming_drag_over(0, 0, 0, 0) == E_POINTER
+    assert incoming_drag_leave(0) == S_OK
+    assert incoming_drop(0, 0, 0, 0, 0) == E_POINTER
+}
