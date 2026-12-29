@@ -248,6 +248,13 @@ int g_task_mode = 0;
 // C-06 / S6e: Home card visibility mask (default 191 = all cards except weather, bit6),
 // pushed by Blood via tb_set_home_cards_mask; drives the "Home 卡片显示开关" checkmarks.
 int g_home_cards_mask = 191;
+// Pass 2B (B-04): Start-menu custom display switches mask (bit0 显示「最近添加」,
+// bit1 显示「最常用」, bit2 显示「推荐文件」; default 7 = all on), pushed via
+// tb_set_start_custom_mask; drives the "开始菜单自定义" submenu checkmarks.
+int g_start_custom_mask = 7;
+// Pass 2B (U-09): Stash cross-restart persistence toggle (default 0 = session-only),
+// pushed via tb_set_stash_persist; drives the cmd 511 checkmark in 安全与任务栏.
+int g_stash_persist = 0;
 
 // Centered bar x on the work area plus the horizontal drag offset, clamped to the work area.
 int bar_x_on_work(const RECT& work, int pw) {
@@ -2062,6 +2069,16 @@ __declspec(dllexport) void tb_set_home_cards_mask(int32_t mask) {
     g_home_cards_mask = mask;
 }
 
+// Pass 2B (B-04): mask for the "开始菜单自定义" submenu checkmarks (bit0/bit1/bit2).
+__declspec(dllexport) void tb_set_start_custom_mask(int32_t mask) {
+    g_start_custom_mask = mask;
+}
+
+// Pass 2B (U-09): checkmark for the cmd 511 Stash persistence toggle (default off).
+__declspec(dllexport) void tb_set_stash_persist(int32_t on) {
+    g_stash_persist = on ? 1 : 0;
+}
+
 // Native context menu (A-07): kind 0 = dock menu, kind 1 = app menu for group `index`.
 // Returns the chosen command id (0 when dismissed). See bridge.blood / main.blood for ids.
 __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
@@ -2158,13 +2175,26 @@ __declspec(dllexport) int32_t tb_menu(int32_t kind, int32_t index) {
         AppendMenuW(mpn, MF_STRING, 291, L"通知中心");
         AppendMenuW(mpn, MF_STRING, 310, L"音频混音器");
         AppendMenuW(mpn, MF_STRING, 311, L"日历月视图");
+        AppendMenuW(mpn, MF_STRING, 312, L"Stash 暂存架");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mpn), L"面板与工具");
+        // Pass 2B: top-level panel entries (NOT inside 面板与工具, keeping it at 14 items).
+        AppendMenuW(m, MF_STRING, 314, L"系统详情");
+        AppendMenuW(m, MF_STRING, 316, L"屏幕使用时间…");
+        AppendMenuW(m, MF_STRING, 317, L"Wi-Fi 网络…");
+        // Pass 2B (B-04): Start-menu custom display switches submenu (cmd 541..543).
+        HMENU msc = CreatePopupMenu();
+        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 1) ? MF_CHECKED : MF_UNCHECKED), 541, L"显示「最近添加」");
+        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 2) ? MF_CHECKED : MF_UNCHECKED), 542, L"显示「最常用」");
+        AppendMenuW(msc, MF_STRING | ((g_start_custom_mask & 4) ? MF_CHECKED : MF_UNCHECKED), 543, L"显示「推荐文件」");
+        AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(msc), L"开始菜单自定义");
         // A-03/X-11: safety & taskbar replacement submenu (cmd 300..302). Default coexist;
         // hiding requires an explicit in-app confirmation and writes recovery.json first.
         HMENU mtb = CreatePopupMenu();
         AppendMenuW(mtb, MF_STRING | (g_task_mode == 0 ? MF_CHECKED : MF_UNCHECKED), 300, L"共存模式（默认·推荐）");
         AppendMenuW(mtb, MF_STRING | (g_task_mode == 1 ? MF_CHECKED : MF_UNCHECKED), 301, L"隐藏系统任务栏（需确认）");
         AppendMenuW(mtb, MF_STRING, 302, L"立即恢复系统任务栏");
+        AppendMenuW(mtb, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(mtb, MF_STRING | (g_stash_persist ? MF_CHECKED : MF_UNCHECKED), 511, L"Stash 跨重启持久化");
         AppendMenuW(m, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(mtb), L"安全与任务栏");
         // C-06 / S6e: Home card visibility toggles (cmd = 325 + card_id -> 326..333). Top-level
         // submenu (NOT inside 面板与工具); checked state mirrors g_home_cards_mask (bits match

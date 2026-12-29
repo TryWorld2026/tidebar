@@ -2,11 +2,11 @@
 """Black-box regression suite for the dock's pop-up panels (surface 11).
 
 Opens every panel from the dock menu 面板与工具 and verifies:
-1. 面板与工具 submenu lists all thirteen tools.
+1. 面板与工具 submenu lists all fourteen tools.
 2. Each panel grows the window to its designed size (720x588 start, 480x596 quick,
    800x628 clipboard, 464x548 timer, 500x380 media, 680x688 home, 500x448 AI usage,
    1040x728 screenshot overlay, 536x472 tray, 540x628 notification center, 520x628 audio mixer,
-   500x608 calendar month view)
+   500x608 calendar month view, 540x588 Stash shelf (480x460 panel))
    and paints live content (bright pixel thresholds), while the bar stays at the bottom row.
 3. Quick Settings tile 剪贴板 jumps to the clipboard panel; Timer starts/pauses by click;
    Clipboard shows captured text and copies it back on Enter.
@@ -46,7 +46,7 @@ CLOCK_W, DESK_W, SYS_W = 132.0, 56.0, 156.0
 BAR0 = CLOCK_W + GAP + DESK_W + GAP + SYS_W  # 376
 WIN0 = (BAR0 + PAD_X * 2.0, PILL_H + PAD_Y * 2.0)  # 456 x 116
 SUBMENU = "面板与工具"
-ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器", "日历月视图"]
+ITEMS = ["开始菜单", "快捷设置", "剪贴板历史", "计时器 / 番茄钟", "设置", "截图", "媒体控制", "主页 / 待办与便签", "AI 用量", "系统托盘", "通知中心", "音频混音器", "日历月视图", "Stash 暂存架"]
 # child label -> (tag, panel W, panel H)
 PANELS = [
     ("开始菜单", "start", 640.0, 460.0),
@@ -62,12 +62,15 @@ PANELS = [
     ("通知中心", "notify", 460.0, 500.0),
     ("音频混音器", "audio", 440.0, 500.0),
     ("日历月视图", "calendar", 420.0, 480.0),
+    ("Stash 暂存架", "stash", 480.0, 460.0),
 ]
-# A cold tray refresh (~0.8-1.0 s) and the notification poll (~0.2-0.5 s) run synchronously when
-# the panel opens, so those two get a longer settle window. The tray panel's content is a sparse
-# grid of monogram badges + labels, hence a lower (but still meaningful) bright-pixel floor.
-OPEN_TIMEOUT = {"tray": 5.0, "notify": 5.0, "audio": 3.0, "calendar": 3.0}
-BRIGHT_MIN = {"tray": 350, "notify": 900, "audio": 1000, "calendar": 700}
+# A cold tray refresh (~0.8-1.0 s), the notification poll (~0.2-0.5 s) and the first Start-menu
+# open (launcher scan + UWP package refresh ~1.5-4 s, once per process) run synchronously when
+# the panel opens, so those get a longer settle window. The tray panel's content is a sparse
+# grid of monogram badges + labels; the empty Stash shelf paints only its chrome + hint, hence
+# lower (but still meaningful) bright-pixel floors.
+OPEN_TIMEOUT = {"start": 8.0, "tray": 5.0, "notify": 5.0, "audio": 3.0, "calendar": 3.0}
+BRIGHT_MIN = {"start": 1200, "tray": 350, "notify": 900, "audio": 1000, "calendar": 700, "stash": 500}
 
 results = []
 
@@ -238,7 +241,7 @@ def main():
 
         ms, labels = dock_menu()
         sm, labs = hover_sub(ms, SUBMENU) if ms else (None, [])
-        check("面板与工具 submenu lists thirteen tools", labs == ITEMS, labs)
+        check("面板与工具 submenu lists fourteen tools", labs == ITEMS, labs)
         X.close_menu()
         time.sleep(0.3)
 
