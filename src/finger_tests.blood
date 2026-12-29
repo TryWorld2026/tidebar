@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Unit tests ported from Smooth `crates/core/src/finger.rs` (`#[cfg(test)] mod tests`)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus boundary coverage
+// for tremble, axis equality, hold/spend, coalesced/backward timestamps, STOPPED and
+// FASTEST clamping. Smooth by fursonek and contributors and this port are GPL-3.0-only.
+
+namespace tidebar.finger
+
+priv fn ms(t: i64, n: i64) -> i64 {
+    t + n
+}
+
+priv fn swipe(dir: f32, t: i64) -> Finger {
+    let f = Finger.down(Under.Page, (0.0, 500.0), t)
+    for i in 1..=5 {
+        f.moved((0.0, 500.0 + dir * 30.0 * i.to_f32()), ms(t, 10 * i.to_i64()))
+    }
+    f
+}
+
+test "finger: a trembling finger still taps" {
+    let t: i64 = 1_000_000
+    let f = Finger.down(Under.Slider, (100.0, 100.0), t)
+    assert f.moved((106.0, 95.0), ms(t, 30)) == Step.Nothing
+    assert f.resting()
+    assert f.lift(ms(t, 90)) == Lift.Tap
+
+    // TREMBLE is inclusive: a 3-4-5 tremor has hypot == 10.0 exactly and still taps.
+    for under in [Under.Slider, Under.Bar, Under.Column, Under.Page] {
+        let g = Finger.down(under, (50.0, 50.0), t)
+        assert g.moved((56.0, 58.0), ms(t, 20)) == Step.Nothing
+        assert g.moved((44.0, 42.0), ms(t, 40)) == Step.Nothing
+        assert g.resting() && !g.dragging()
+        assert g.lift(ms(t, HOLD)) == Lift.Tap
+    }
+    // Just past TREMBLE leaves resting immediately.
+    let past = Finger.down(Under.Page, (50.0, 50.0), t)
+    assert past.moved((50.0, 60.1), ms(t, 20)) == Step.Nothing
+    assert !past.resting()
+    assert past.lift(ms(t, 30)) == Lift.Push(0.0)
+}
+
+test "finger: sideways drags and stays a drag" {
+    for under in [Under.Slider, Under.Bar] {
+        let t: i64 = 500
+        let f = Finger.down(under, (0.0, 0.0), t)
+        assert f.moved((14.0, 3.0), ms(t, 10)) == Step.Take
+        assert !f.resting() && f.dragging()
+        assert f.moved((14.0, 80.0), ms(t, 20)) == Step.Follow
+        assert f.moved((-30.0, 80.0), ms(t, 25)) == Step.Follow
+        assert f.lift(ms(t, 30)) == Lift.Drop
+    }
+}
+
+test "finger: an upright bar is dragged up and down" {
+    let t: i64 = 700
+    let f = Finger.down(Under.Column, (0.0, 0.0), t)
+    assert f.moved((3.0, -14.0), ms(t, 10)) == Step.Take
+    assert f.dragging()
+    assert f.moved((30.0, 20.0), ms(t, 15)) == Step.Follow
+    assert f.lift(ms(t, 20)) == Lift.Drop
+
+    let g = Finger.down(Under.Column, (0.0, 0.0), t)
+    assert g.moved((3.0, 14.0), ms(t, 10)) == Step.Take
+    assert g.lift(ms(t, 20)) == Lift.Drop
+
+    let h = Finger.down(Under.Column, (0.0, 0.0), t)
+    assert h.moved((40.0, 3.0), ms(t, 10)) == Step.Nothing
+    assert !h.resting() && !h.dragging()
+    assert h.lift(ms(t, 20)) == Lift.Nothing
+}
+
+test "finger: up and down on a slider scrolls the page" {
+    let t: i64 = 900
+    let f = Finger.down(Under.Slider, (0.0, 100.0), t)
+    assert f.moved((2.0, 88.0), ms(t, 10)) == Step.Nothing
+    assert !f.resting() && !f.dragging()
+    assert f.moved((40.0, 68.0), ms(t, 20)) == Step.Scroll(20.0)
+    assert f.moved((40.0, 73.0), ms(t, 30)) == Step.Scroll(-5.0)
+}
+
+test "finger: a list goes on only when pushed" {
+    let t: i64 = 10_000
+    let f = Finger.down(Under.Page, (0.0, 500.0), t)
+    for i in 1..=10 {
+        f.moved((0.0, 500.0 - 12.0 * i.to_f32()), ms(t, 10 * i.to_i64()))
+    }
+    let pushed = f.lift(ms(t, 105))
+    assert pushed is .Push(v) && v > 1000.0 && v <= 1200.0
+    assert f.lift(ms(t, 400)) == Lift.Nothing
+    f.moved((0.0, -5000.0), ms(t, 110))
+    assert f.lift(ms(t, 111)) == Lift.Push(FASTEST)
+}
+
+test "finger: stopping a list presses nothing in it" {
+    let t: i64 = 2_000
+    let f = Finger.down(Under.Moving, (0.0, 100.0), t)
+    assert f.lift(ms(t, 60)) == Lift.Nothing
+
+    let g = Finger.down(Under.Moving, (0.0, 100.0), t)
+    g.moved((0.0, 80.0), ms(t, 10))
+    assert g.moved((0.0, 70.0), ms(t, 20)) == Step.Scroll(10.0)
+    // A finger that stops a moving list never becomes a tap even after a tremor.
+    let h = Finger.down(Under.Moving, (0.0, 100.0), t)
+    assert h.moved((4.0, 97.0), ms(t, 5)) == Step.Nothing
+    assert h.lift(ms(t, 50)) == Lift.Nothing
+    // A sideways swipe on a moving list is spent, not a drag or a scroll.
+    let s = Finger.down(Under.Moving, (0.0, 100.0), t)
+    assert s.moved((30.0, 104.0), ms(t, 10)) == Step.Nothing
+    assert !s.resting() && !s.dragging()
+    assert s.lift(ms(t, 20)) == Lift.Nothing
+}
+
+test "finger: nothing is lost when reports come together" {
+    let t: i64 = 3_000
+    let f = Finger.down(Under.Page, (0.0, 100.0), t)
+    f.moved((0.0, 80.0), ms(t, 10))
+    assert f.moved((0.0, 70.0), ms(t, 10)) == Step.Nothing
+    assert f.moved((0.0, 60.0), ms(t, 20)) == Step.Scroll(20.0)
+
+    // Backward timestamps saturate like Instant::saturating_duration_since and
+    // keep the earlier sample so the next report makes up the whole travel.
+    let g = Finger.down(Under.Page, (0.0, 100.0), t)
+    g.moved((0.0, 80.0), ms(t, 10))
+    assert g.moved((0.0, 70.0), ms(t, 5)) == Step.Nothing
+    assert g.moved((0.0, 60.0), ms(t, 20)) == Step.Scroll(20.0)
+}
+
+test "finger: neither a swipe over the bar nor a finger that opened a menu does anything" {
+    let t: i64 = 4_000
+    let f = Finger.down(Under.Bar, (0.0, 0.0), t)
+    assert f.moved((3.0, -40.0), ms(t, 20)) == Step.Nothing
+    assert !f.resting() && !f.dragging()
+    assert f.moved((60.0, -40.0), ms(t, 25)) == Step.Nothing
+    assert f.lift(ms(t, 30)) == Lift.Nothing
+
+    let g = Finger.down(Under.Page, (0.0, 0.0), t)
+    g.spend()
+    assert !g.resting() && !g.dragging()
+    assert g.moved((0.0, 90.0), ms(t, 600)) == Step.Nothing
+    assert g.lift(ms(t, 700)) == Lift.Nothing
+
+    // Spending after a drag has begun also stops follow and drop.
+    let d = Finger.down(Under.Slider, (0.0, 0.0), t)
+    assert d.moved((20.0, 2.0), ms(t, 10)) == Step.Take
+    d.spend()
+    d.spend()
+    assert !d.dragging() && !d.resting()
+    assert d.moved((50.0, 2.0), ms(t, 20)) == Step.Nothing
+    assert d.lift(ms(t, 30)) == Lift.Nothing
+}
+
+test "finger: axis disambiguation is decided once including equal axes" {
+    let t: i64 = 5_000
+    let unders = [Under.Slider, Under.Bar, Under.Column, Under.Page, Under.Moving]
+    let offsets: Vec<(f32, f32)> = [(30.0, 4.0), (4.0, -30.0), (12.0, 12.0)]
+    // Expected drag for each (under, offset) pair, from upstream's (under, |dx|>|dy|) table.
+    let drags = [
+        [true, false, false],
+        [true, false, false],
+        [false, true, true],
+        [false, false, false],
+        [false, false, false]
+    ]
+    // Expected scrolling for the non-drag outcomes.
+    let scrolls = [
+        [false, true, true],
+        [false, false, false],
+        [false, false, false],
+        [false, true, true],
+        [false, true, true]
+    ]
+    for u in 0..unders.len() {
+        for k in 0..offsets.len() {
+            let f = Finger.down(unders[u], (0.0, 0.0), t)
+            let d = offsets[k]
+            let step = f.moved(d, ms(t, 10))
+            assert f.dragging() == drags[u][k]
+            assert !f.resting()
+            if drags[u][k] {
+                assert step == Step.Take
+                assert f.moved((d.0 + 5.0, d.1 + 25.0), ms(t, 20)) == Step.Follow
+                assert f.lift(ms(t, 500)) == Lift.Drop
+            } else if scrolls[u][k] {
+                assert step == Step.Nothing
+                assert f.moved((d.0, d.1 - 8.0), ms(t, 20)) == Step.Scroll(8.0)
+            } else {
+                assert step == Step.Nothing
+                assert f.moved((d.0, d.1 - 50.0), ms(t, 20)) == Step.Nothing
+                assert f.lift(ms(t, 30)) == Lift.Nothing
+            }
+        }
+    }
+}
+
+test "finger: hold timer and right button menu lifecycle" {
+    assert HOLD == 500
+    let t: i64 = 20_000
+    // A hold that finds no menu does not spend the finger: lifting still taps.
+    for under in [Under.Slider, Under.Bar, Under.Column, Under.Page] {
+        let f = Finger.down(under, (10.0, 10.0), t)
+        assert f.resting()
+        assert f.lift(ms(t, HOLD)) == Lift.Tap
+    }
+    // A hold that opens a menu calls spend(): nothing comes of the finger afterwards.
+    let menu = Finger.down(Under.Bar, (10.0, 10.0), t)
+    assert menu.resting()
+    menu.spend()
+    assert !menu.resting()
+    assert menu.lift(ms(t, HOLD + 200)) == Lift.Nothing
+}
+
+test "finger: push window, stopped boundary, backward time and speed clamps" {
+    let t: i64 = 30_000
+    // Fast upward swipe: last sample at t+50, push window is [0, 80) ms from then.
+    let up = swipe(-1.0, t)
+    let p = up.lift(ms(t, 50 + STOPPED - 1))
+    assert p is .Push(v) && v > 0.0
+    assert up.lift(ms(t, 50 + STOPPED)) == Lift.Nothing
+    assert up.lift(ms(t, 50 + 500)) == Lift.Nothing
+
+    // Saturating duration: an earlier clock reading is still inside the push window.
+    let early = up.lift(ms(t, 45))
+    assert early is .Push(v) && v > 0.0
+
+    // Downward swipe pushes negative and clamps at -FASTEST.
+    let down = swipe(1.0, t)
+    down.moved((0.0, 20000.0), ms(t, 60))
+    assert down.lift(ms(t, 61)) == Lift.Push(-FASTEST)
+}
