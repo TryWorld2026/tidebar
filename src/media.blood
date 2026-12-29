@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows now-playing media and transport controls via WinRT
+/// `GlobalSystemMediaTransportControlsSessionManager` (raw COM ABI, pure Blood).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/media.rs: `manager()` (`RequestAsync`), `read()` (`GetPlaybackInfo` PlaybackStatus == Playing,
+///   `GetTimelineProperties` Start/End/Position/LastUpdatedTime, 100-ns ticks = 1e7/s, Unix epoch FILETIME offset 11644473600 s,
+///   playback age clamped 0..6h added only when playing), media properties `Title`/`Artist`, and transport
+///   `TrySkipPreviousAsync` / `TryTogglePlayPauseAsync` / `TrySkipNextAsync` boolean results.
+/// Unlike Smooth's background worker (`answer()` 3 s deadline and `manager()` up to 60 s sleeps), this module is called
+/// directly from an RoInitialize'd STA thread: every `IAsyncOperation` poll is bounded by short deadlines and calls
+/// `IAsyncInfo::Cancel` on timeout so a hung player cannot block the UI thread indefinitely.
+/// Cover art is intentionally not decoded here: decoding `IRandomAccessStreamReference` thumbnails to HICON/pixels would
+/// add unbounded codec/stream latency and ownership surface beyond the `Track` contract.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.media
+
+pub shareable extern service Media {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    priv fn system_filetime(out: u64) = "GetSystemTimeAsFileTime";
+    priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    priv fn ro_uninit() = "RoUninitialize";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+}
+
+priv const TICKS_PER_SEC: u64 = 10000000u64
+/// FILETIME / WinRT DateTime ticks between 1601-01-01 and 1970-01-01 (11644473600 s).
+priv const UNIX_EPOCH_TICKS: u64 = 116444736000000000u64
+/// Same 6-hour staleness cap as Smooth `read()`.
+priv const MAX_AGE_SECS: i64 = 21600i64
+/// AsyncStatus enum values from Windows.Foundation.IAsyncInfo.
+priv const ASYNC_STARTED: u32 = 0u32
+priv const ASYNC_COMPLETED: u32 = 1u32
+/// PlaybackStatus enum: Playing = 4 (Closed 0, Opened 1, Changing 2, Stopped 3, Paused 5).
+priv const PLAYBACK_PLAYING: i32 = 4i32
+
+/// Bounded async budgets (milliseconds) so callers on an STA UI thread never wait unboundedly.
+priv const CONNECT_TIMEOUT_MS: u64 = 1500u64
+priv const PROPS_TIMEOUT_MS: u64 = 600u64
+priv const CONTROL_TIMEOUT_MS: u64 = 1000u64
+priv const POLL_INTERVAL_MS: u32 = 4u32
+
+priv const CLASS_NAME: str = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager"
+
+// GUID words (little-endian u64 pairs).
+priv const IID_STATICS_LO: u64 = 0x57de11a02050c4eeu64
+priv const IID_STATICS_HI: u64 = 0x458233707cc9d7aeu64
+priv const IID_MANAGER_LO: u64 = 0x504ae86ecace8eacu64
+priv const IID_MANAGER_HI: u64 = 0x49ce1bfff85f31abu64
+priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
+priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
+
+pub struct Track {
+    pub title: str,
+    pub artist: str,
+    pub playing: bool,
+    pub elapsed: i64,
+    pub duration: i64,
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read().to_u32() }
+priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Media, std.Unsafe } {
+    if obj != 0u64 { let _ = Media.call0(slot(obj, 2u64), obj) }
+}
+
+/// `(obj, &mut out)` COM call into `out_slot` (8 bytes); returns owned pointer or 0. Never leaks partial results.
+priv fn get_obj(obj: u64, index: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(obj, index), obj, scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// QueryInterface by raw GUID words; returns an owned reference or 0.
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Media.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    let out = load64(scratch + 16u64)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// Write ASCII `s` as NUL-terminated UTF-16 into `buf` and return code-unit count (excluding NUL).
+priv fn wide_ascii(buf: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i).to_u16()
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(c)
+        i += 1u64
+    }
+    std.ffi.MutPtr.from_raw<u16>(buf + n * 2u64).write(0u16)
+    n.to_u32()
+}
+
+/// Convert an owned WinRT HSTRING to a Blood UTF-8 `str` and always call `WindowsDeleteString` once.
+priv fn take_hstring(h: u64) -> str needs { Media, std.Unsafe } {
+    if h == 0u64 { return "" }
+    let lenp = Media.alloc(8u64)
+    if lenp == 0u64 {
+        Media.delete_string(h)
+        return ""
+    }
+    store32(lenp, 0u32)
+    let raw = Media.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    Media.free(lenp)
+    Media.delete_string(h)
+    if raw == 0u64 || n == 0u64 { return "" }
+
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                let cp = 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
+            }
+        } else {
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Poll an `IAsyncInfo*` `Status` (slot 7) until it leaves `Started` or the deadline elapses.
+/// Returns final AsyncStatus (1 Completed, 0 Started on timeout, or negative on COM failure).
+priv fn wait_async(info: u64, timeout_ms: u64, scratch: u64) -> i32 needs { Media, std.Unsafe } {
+    let start = Media.tick_ms()
+    let max_rounds = timeout_ms / 2u64 + 4u64
+    loop (round: u64 = 0u64) {
+        store32(scratch, ASYNC_STARTED)
+        let hr = Media.call1(slot(info, 7u64), info, scratch)
+        if hr < 0i32 { break -1i32 }
+        let status = load32(scratch)
+        if status != ASYNC_STARTED { break status.to_i32() }
+        let elapsed = Media.tick_ms() - start
+        if elapsed >= timeout_ms || round >= max_rounds {
+            // Last-chance non-blocking status check after the budget expires.
+            store32(scratch, ASYNC_STARTED)
+            let hr2 = Media.call1(slot(info, 7u64), info, scratch)
+            if hr2 >= 0i32 && load32(scratch) == ASYNC_COMPLETED { break 1i32 }
+            break 0i32
+        }
+        Media.sleep(POLL_INTERVAL_MS)
+        continue(round + 1u64)
+    }
+}
+
+/// Cancel + Close (best effort) + release both `IAsyncInfo` and the original `IAsyncOperation*` reference.
+priv fn finish_async(async_op: u64, info: u64, cancel: bool) needs { Media, std.Unsafe } {
+    if info != 0u64 {
+        if cancel { let _ = Media.call0(slot(info, 9u64), info) }
+        let _ = Media.call0(slot(info, 10u64), info)
+        release_com(info)
+    }
+    release_com(async_op)
+}
+
+/// Await `IAsyncOperation<COM>` and take `GetResults()` (slot 8) into an owned COM pointer (0 on failure/timeout).
+/// Consumes (releases) `async_op` in every case. `scratch` must be at least 64 writable bytes.
+priv fn await_object(async_op: u64, timeout_ms: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if async_op == 0u64 { return 0u64 }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return 0u64
+    }
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return 0u64
+    }
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(async_op, 8u64), async_op, scratch)
+    let result = load64(scratch)
+    finish_async(async_op, info, false)
+    if hr < 0i32 || result == 0u64 {
+        release_com(result)
+        return 0u64
+    }
+    result
+}
+
+/// Await `IAsyncOperation<bool>` and take its boolean `GetResults()` (slot 8). Consumes `async_op` in every case.
+priv fn await_bool(async_op: u64, timeout_ms: u64, scratch: u64) -> bool needs { Media, std.Unsafe } {
+    if async_op == 0u64 { return false }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return false
+    }
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return false
+    }
+    store32(scratch, 0u32)
+    let hr = Media.call1(slot(async_op, 8u64), async_op, scratch)
+    let ok = hr >= 0i32 && load8(scratch) != 0u32
+    finish_async(async_op, info, false)
+    ok
+}
+
+/// `(elapsed, duration)` in whole seconds, following Smooth `media.rs` `read()` and `Track.now()`.
+/// Duration = max(0, EndTime - StartTime); elapsed adds the LastUpdatedTime age (clamped 0..6h) only while playing
+/// and a plausible post-2001 timestamp is present, and clamps the result to `0..duration` (when duration is known). Pure.
+priv fn timeline_seconds(pos_ticks: i64, start_ticks: i64, end_ticks: i64, updated: u64, now: u64, playing: bool) -> (i64, i64) {
+    let span_ticks = end_ticks - start_ticks
+    let duration = if span_ticks > 0i64 { span_ticks / TICKS_PER_SEC.to_i64() } else { 0i64 }
+    let base = pos_ticks / TICKS_PER_SEC.to_i64()
+    let valid_stamp = updated >= UNIX_EPOCH_TICKS && (updated - UNIX_EPOCH_TICKS) / TICKS_PER_SEC > 1000000000u64
+    let age: i64 = if playing && valid_stamp && now >= updated {
+        let secs = ((now - updated) / TICKS_PER_SEC).to_i64()
+        if secs > MAX_AGE_SECS { MAX_AGE_SECS } else { secs }
+    } else { 0i64 }
+    let raw_elapsed = base + age
+    let nonneg = if raw_elapsed > 0i64 { raw_elapsed } else { 0i64 }
+    let elapsed = if duration > 0i64 && nonneg > duration { duration } else { nonneg }
+    (elapsed, duration)
+}
+
+/// GSMTC session vtable slot for action -1 = previous (17), 0 = toggle play/pause (20), 1 = next (16); 0 = invalid. Pure.
+priv fn transport_slot(action: i32) -> u64 {
+    if action == -1i32 { 17u64 } else if action == 0i32 { 20u64 } else if action == 1i32 { 16u64 } else { 0u64 }
+}
+
+/// Acquire an owned `GlobalSystemMediaTransportControlsSessionManager` reference (0 unavailable).
+/// Caller must have initialized the current thread as STA (`RoInitialize`) and must call `close(manager)` when done.
+pub fn connect() -> u64 needs { Media, std.Unsafe } {
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return 0u64 }
+    defer Media.free(scratch)
+    let name_buf = Media.alloc(256u64)
+    if name_buf == 0u64 { return 0u64 }
+    defer Media.free(name_buf)
+
+    let chars = wide_ascii(name_buf, CLASS_NAME)
+    store64(scratch, 0u64)
+    let hr_str = Media.create_string(name_buf, chars, scratch)
+    let hname = load64(scratch)
+    if hr_str < 0i32 || hname == 0u64 {
+        if hname != 0u64 { Media.delete_string(hname) }
+        return 0u64
+    }
+
+    // GUID at scratch + 32..48; COM result slots at scratch + 0 and scratch + 8.
+    store64(scratch, 0u64)
+    store64(scratch + 32u64, IID_STATICS_LO)
+    store64(scratch + 40u64, IID_STATICS_HI)
+    let hr_fac = Media.activation_factory(hname, scratch + 32u64, scratch)
+    Media.delete_string(hname)
+    let factory = load64(scratch)
+    if hr_fac < 0i32 || factory == 0u64 {
+        release_com(factory)
+        return 0u64
+    }
+
+    // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync (slot 6).
+    let async_req = get_obj(factory, 6u64, scratch + 8u64)
+    release_com(factory)
+    if async_req == 0u64 { return 0u64 }
+
+    // Raw manager pointer from RequestAsync::GetResults; QI for IGlobalSystemMediaTransportControlsSessionManager
+    // so slot 6 (`GetCurrentSession`) is guaranteed regardless of the default interface identity.
+    let raw_mgr = await_object(async_req, CONNECT_TIMEOUT_MS, scratch)
+    if raw_mgr == 0u64 { return 0u64 }
+    let manager = query_iid(raw_mgr, IID_MANAGER_LO, IID_MANAGER_HI, scratch)
+    release_com(raw_mgr)
+    manager
+}
+
+/// Read the current GSMTC session's track (title, artist, playing flag, elapsed/duration seconds).
+/// Returns `.None` when `manager` is 0, Windows reports no current session, the media properties read times out,
+/// or the session has an empty title (Smooth `media.rs` `!t.title.is_empty()` filter).
+pub fn current(manager: u64) -> Option<Track> needs { Media, std.Unsafe } {
+    if manager == 0u64 { return .None }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return .None }
+    defer Media.free(scratch)
+
+    // IGlobalSystemMediaTransportControlsSessionManager::GetCurrentSession (slot 6).
+    let session = get_obj(manager, 6u64, scratch)
+    if session == 0u64 { return .None }
+    defer release_com(session)
+
+    let playing = playback_playing(session, scratch)
+    let (elapsed, duration) = timeline_for_session(session, playing, scratch)
+
+    // TryGetMediaPropertiesAsync (slot 7) -> IAsyncOperation<MediaProperties>.
+    let props_async = get_obj(session, 7u64, scratch)
+    if props_async == 0u64 { return .None }
+    let props = await_object(props_async, PROPS_TIMEOUT_MS, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+
+    // Title slot 6, Artist slot 9 on IGlobalSystemMediaTransportControlsSessionMediaProperties.
+    let title = read_prop_string(props, 6u64, scratch)
+    if title.is_empty() { return .None }
+    let artist = read_prop_string(props, 9u64, scratch)
+
+    .Some(Track { title, artist, playing, elapsed, duration })
+}
+
+priv fn read_prop_string(props: u64, index: u64, scratch: u64) -> str needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(props, index), props, scratch)
+    if hr < 0i32 { return "" }
+    let h = load64(scratch)
+    take_hstring(h)
+}
+
+priv fn playback_playing(session: u64, scratch: u64) -> bool needs { Media, std.Unsafe } {
+    // Session::GetPlaybackInfo (slot 9) -> PlaybackInfo::PlaybackStatus (slot 7).
+    let info = get_obj(session, 9u64, scratch)
+    if info == 0u64 { return false }
+    defer release_com(info)
+    store32(scratch, 0u32)
+    let hr = Media.call1(slot(info, 7u64), info, scratch)
+    hr >= 0i32 && load_i32(scratch) == PLAYBACK_PLAYING
+}
+
+priv fn timeline_for_session(session: u64, playing: bool, scratch: u64) -> (i64, i64) needs { Media, std.Unsafe } {
+    // Session::GetTimelineProperties (slot 8); StartTime 6, EndTime 7, Position 10, LastUpdatedTime 11.
+    // TimeSpan and DateTime are 8-byte single-field ABI structs passed via out-pointers by WinRT vtables.
+    let timeline = get_obj(session, 8u64, scratch)
+    if timeline == 0u64 { return (0i64, 0i64) }
+    defer release_com(timeline)
+
+    let start_ticks = timeline_value(timeline, 6u64, scratch + 32u64).to_i64()
+    let end_ticks = timeline_value(timeline, 7u64, scratch + 40u64).to_i64()
+    let pos_ticks = timeline_value(timeline, 10u64, scratch + 48u64).to_i64()
+    let updated = timeline_value(timeline, 11u64, scratch + 56u64)
+    Media.system_filetime(scratch + 64u64)
+    let now = load64(scratch + 64u64)
+    timeline_seconds(pos_ticks, start_ticks, end_ticks, updated, now, playing)
+}
+
+priv fn timeline_value(timeline: u64, index: u64, out_slot: u64) -> u64 needs { Media, std.Unsafe } {
+    store64(out_slot, 0u64)
+    let hr = Media.call1(slot(timeline, index), timeline, out_slot)
+    if hr < 0i32 { return 0u64 }
+    load64(out_slot)
+}
+
+/// Send a transport command to the current session: action -1 = previous, 0 = toggle play/pause, 1 = next.
+/// Returns true only when the player accepted the command (`Try*Async` boolean result is true) within the bounded
+/// deadline. Returns false for any other `action` without sending anything. Never touches global media state on read paths.
+pub fn control(manager: u64, action: i32) -> bool needs { Media, std.Unsafe } {
+    let slot_index = transport_slot(action)
+    if manager == 0u64 || slot_index == 0u64 { return false }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Media.free(scratch)
+
+    let session = get_obj(manager, 6u64, scratch)
+    if session == 0u64 { return false }
+    defer release_com(session)
+
+    let async_op = get_obj(session, slot_index, scratch)
+    if async_op == 0u64 { return false }
+    await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
+}
+
+/// Release the owned manager reference returned by `connect`. Safe to call with 0.
+pub fn close(manager: u64) needs { Media, std.Unsafe } {
+    release_com(manager)
+}

@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Tests for `tidebar.media`. Pure timeline/slot rules plus read-only COM smoke checks.
+/// Transport commands are NEVER sent to real players, and track titles/artists are never printed.
+namespace tidebar.media
+
+test "transport action maps to GSMTC vtable slots and rejects unknown actions" {
+    assert transport_slot(-1i32) == 17u64
+    assert transport_slot(0i32) == 20u64
+    assert transport_slot(1i32) == 16u64
+    assert transport_slot(2i32) == 0u64
+    assert transport_slot(-2i32) == 0u64
+    assert transport_slot(99i32) == 0u64
+}
+
+test "timeline duration is EndTime minus StartTime in seconds and never negative" {
+    // 10 s start, 250 s end -> 240 s duration; position 65 s stays 65 s when paused.
+    let paused = timeline_seconds(650000000u64.to_i64(), 100000000i64, 2500000000i64, 0u64, 0u64, false)
+    assert paused.0 == 65i64 && paused.1 == 240i64
+    // Inverted or zero timeline duration clamps to 0.
+    let inverted = timeline_seconds(50000000i64, 300000000i64, 100000000i64, 0u64, 0u64, true)
+    assert inverted.1 == 0i64
+    let zero = timeline_seconds(0i64, 0i64, 0i64, 0u64, 0u64, false)
+    assert zero.0 == 0i64 && zero.1 == 0i64
+}
+
+test "timeline age applies only when playing with plausible timestamp and clamps" {
+    // 1970 + 1700000000 s is > 1e9 s after Unix epoch (post-2001).
+    let updated: u64 = UNIX_EPOCH_TICKS + 1700000000u64 * TICKS_PER_SEC
+    let now: u64 = updated + 30u64 * TICKS_PER_SEC
+    let playing = timeline_seconds(100000000i64, 0i64, 6000000000i64, updated, now, true)
+    assert playing.0 == 40i64 && playing.1 == 600i64
+    // Paused -> no age added even though clock advanced.
+    let paused = timeline_seconds(100000000i64, 0i64, 6000000000i64, updated, now, false)
+    assert paused.0 == 10i64
+    // Future timestamp (clock skew / Windows writing slightly ahead) -> age 0, not negative.
+    let future = timeline_seconds(100000000i64, 0i64, 6000000000i64, now, updated, true)
+    assert future.0 == 10i64
+    // Ancient timestamp (10 h old) -> age capped at 6 h on a long track.
+    let ancient_now = updated + 36000u64 * TICKS_PER_SEC
+    let capped = timeline_seconds(100000000i64, 0i64, 1000000000000i64, updated, ancient_now, true)
+    assert capped.0 == 21610i64 && capped.1 == 100000i64
+    let short_track = timeline_seconds(100000000i64, 0i64, 2000000000i64, updated, ancient_now, true)
+    assert short_track.0 == 200i64 && short_track.1 == 200i64
+    // Pre-2001 / zero LastUpdatedTime is treated as unknown (Smooth `stamp > 1e9` guard).
+    let no_stamp = timeline_seconds(100000000i64, 0i64, 6000000000i64, 0u64, now, true)
+    assert no_stamp.0 == 10i64
+    // Negative position clamps to 0.
+    let neg = timeline_seconds(-50000000i64, 0i64, 6000000000i64, 0u64, 0u64, false)
+    assert neg.0 == 0i64
+}
+
+test "wide ASCII and HSTRING UTF-16 surrogate decoding round-trip" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            let ascii = Media.alloc(32u64)
+            assert ascii != 0u64
+            assert wide_ascii(ascii, "GSMTC") == 5u32
+            assert load16(ascii) == 71u16 && load16(ascii + 6u64) == 84u16 && load16(ascii + 8u64) == 67u16 && load16(ascii + 10u64) == 0u16
+            Media.free(ascii)
+
+            let buf = Media.alloc(32u64)
+            assert buf != 0u64
+            // A, 歌 (U+6B4C = 27468), 🎵 (U+1F3B5 surrogate pair 55356/57269), lone high surrogate 55296 -> U+FFFD.
+            std.ffi.MutPtr.from_raw<u16>(buf).write(65u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 2u64).write(27468u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 4u64).write(55356u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 6u64).write(57269u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 8u64).write(55296u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 10u64).write(0u16)
+            let out_slot = Media.alloc(16u64)
+            assert out_slot != 0u64
+            store64(out_slot, 0u64)
+            let hr = Media.create_string(buf, 5u32, out_slot)
+            let handle = load64(out_slot)
+            Media.free(buf)
+            Media.free(out_slot)
+            assert hr >= 0i32 && handle != 0u64
+            let got = take_hstring(handle)
+            let want = "A歌🎵"
+            std.text.push_scalar(mut want, 65533u32)
+            assert got == want
+        }
+    }
+}
+
+test "null handles and invalid control actions are safe no-ops" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            assert current(0u64) is .None
+            assert !control(0u64, 0i32)
+            assert !control(0u64, 1i32)
+            assert !control(0u64, -1i32)
+            // Non-zero manager pointer with an invalid action must return false without touching memory.
+            assert !control(1234u64, 7i32)
+            assert !control(1234u64, -5i32)
+            close(0u64)
+        }
+    }
+}
+
+test "read-only GSMTC manager connect and current smoke without control or title exposure" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            // Caller apartment contract: STA via RoInitialize(RO_INIT_SINGLETHREADED = 0).
+            // RPC_E_CHANGED_MODE (<0) is handled gracefully: GSMTC calls either work or return 0/.None/false.
+            let hr_init = Media.ro_init(0u32)
+            let start_ms = Media.tick_ms()
+            let m = connect()
+            assert Media.tick_ms() - start_ms <= CONNECT_TIMEOUT_MS + 2000u64
+            if m != 0u64 {
+                let read_start = Media.tick_ms()
+                let t = current(m)
+                assert Media.tick_ms() - read_start <= PROPS_TIMEOUT_MS + 3000u64
+                if t is .Some(track) {
+                    assert !track.title.is_empty()
+                    assert track.elapsed >= 0i64
+                    assert track.duration >= 0i64
+                    if track.duration > 0i64 {
+                        assert track.elapsed <= track.duration
+                    }
+                }
+            }
+            close(m)
+            if hr_init >= 0i32 { Media.ro_uninit() }
+        }
+    }
+}
