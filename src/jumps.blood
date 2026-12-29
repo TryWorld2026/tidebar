@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tidebar, a native Blood port of Smooth for Windows 11 (GPL-3.0-only).
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - smooth/crates/core/src/jumps.rs: `Jump`, `Group`, `file_name` (CRC-64 of uppercase UTF-16LE id),
+//   `fit` (program order, budget `most` across all groups, drop empty labels, drop `known` task labels
+//   case-insensitively in untitled task groups only, drop groups left with no jumps).
+// - smooth/crates/platform/src/jumps.rs: `read` (reads
+//   `<appdata>\Microsoft\Windows\Recent\CustomDestinations\<file_name(id)>` only when it is a regular
+//   file strictly smaller than `4 << 20` bytes, parses version-2 group stream through `IStream` /
+//   `IPersistStream.Load` / `IPropertyStore.GetValue(System.Title)`), `Reader`, `parse`.
+// Original authors: fursonek and contributors. Smooth core/platform and Tidebar are GPL-3.0-only.
+//
+// Contract and safety:
+// - `read(appdata, id)` takes the Roaming AppData root and the AUMID/app id supplied by the caller
+//   (it never reads process environment variables itself). Call from an MTA worker; `read` also
+//   enters MTA via `CoInitializeEx` and balances `S_OK`/`S_FALSE` with `CoUninitialize`.
+// - Only `ShellLink` (`{00021401-0000-0000-C000-000000000046}`) instances are loaded via
+//   `IPersistStream.Load`: the file never chooses an arbitrary COM class to instantiate.
+// - Never resolves or launches shortcuts (`GetPath` uses flags 0 and null `WIN32_FIND_DATA`,
+//   `Resolve` is never called). Groups with empty `exe` are kept with their non-separator links;
+//   individual links with empty `exe` (task separators) are omitted.
+// - Partial results on truncation/mismatch follow upstream `parse` exactly (including pushing the
+//   current group before checking its `0xBABF_FBAB` end marker and on a failed shortcut).
+// - All COM references, `PROPVARIANT`s, `BSTR`s and scratch buffers are released on every path.
+//   Nothing is written to disk, network or clipboard and nothing is launched or logged.
+namespace tidebar.jumps
+
+pub shareable extern service Destinations {
+    priv fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninit() = "CoUninitialize";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn mem_stream(@ptr init: [u8], size: u32) -> u64 = "SHCreateMemStream";
+    priv fn prop_clear(pv: u64) -> i32 = "PropVariantClear";
+    priv fn pv_to_bstr(pv: u64, out: u64) -> i32 = "PropVariantToBSTR";
+    priv fn bstr_free(b: u64) = "SysFreeString";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+}
+
+/// One shortcut entry in a taskbar jump list.
+@derive(Eq)
+pub struct Jump {
+    pub label: str = "",
+    pub exe: str = "",
+    pub args: str = "",
+}
+
+/// A titled category, or untitled program tasks when `title` is empty (stay fixed).
+@derive(Eq)
+pub struct Group {
+    pub title: str = "",
+    pub jumps: Vec<Jump> = [],
+}
+
+/// Strict `< 4 << 20` file-size ceiling from upstream `jumps::read`.
+pub const MAX_FILE_BYTES: u64 = 4_194_304u64
+/// Group terminator DWORD from upstream (`0xBABF_FBAB`).
+pub const GROUP_END: u32 = 0xBABF_FBABu32
+
+priv const CLSCTX_INPROC_SERVER: u32 = 1u32
+priv const COINIT_MULTITHREADED: u32 = 0u32
+
+// CLSID_ShellLink {00021401-0000-0000-C000-000000000046}
+priv const CLSID_SHELL_LINK_LO: u64 = 0x21401u64
+priv const CLSID_SHELL_LINK_HI: u64 = 0x46000000000000C0u64
+// IID_IShellLinkW {000214F9-0000-0000-C000-000000000046}
+priv const IID_ISHELLLINKW_LO: u64 = 0x214F9u64
+priv const IID_ISHELLLINKW_HI: u64 = 0x46000000000000C0u64
+// IID_IPersistStream {00000109-0000-0000-C000-000000000046}
+priv const IID_IPERSISTSTREAM_LO: u64 = 0x109u64
+priv const IID_IPERSISTSTREAM_HI: u64 = 0x46000000000000C0u64
+// IID_IPropertyStore {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+priv const IID_IPROPERTYSTORE_LO: u64 = 0x44468CF2886D8EEBu64
+priv const IID_IPROPERTYSTORE_HI: u64 = 0x99CFBD1DBACD028Du64
+// System.Title PROPERTYKEY fmtid {F29F85E0-4FF9-1068-AB91-08002B27B3D9}, pid 2
+priv const TITLE_FMTID_LO: u64 = 0x10684FF9F29F85E0u64
+priv const TITLE_FMTID_HI: u64 = 0xD9B3272B000891ABu64
+priv const TITLE_PID: u32 = 2u32
+
+// IStream / IShellLinkW / IPersistStream / IPropertyStore vtable slots (IUnknown slots 0..2).
+priv const SLOT_QI: u64 = 0u64
+priv const SLOT_RELEASE: u64 = 2u64
+priv const SLOT_STREAM_READ: u64 = 3u64
+priv const SLOT_LINK_GET_PATH: u64 = 3u64
+priv const SLOT_LINK_GET_ARGUMENTS: u64 = 10u64
+priv const SLOT_PS_LOAD: u64 = 5u64
+priv const SLOT_PROP_GET_VALUE: u64 = 5u64
+
+// Scratch block layout (bytes, all offsets disjoint).
+priv const SCR_U32: u64 = 0u64
+priv const SCR_U16: u64 = 4u64
+priv const SCR_NREAD: u64 = 8u64
+priv const SCR_CLSID: u64 = 16u64
+priv const SCR_CLSID_ARG: u64 = 32u64
+priv const SCR_IID_ARG: u64 = 48u64
+priv const SCR_QI_IID: u64 = 64u64
+priv const SCR_OUT: u64 = 80u64
+priv const SCR_KEY: u64 = 96u64
+priv const SCR_PV: u64 = 128u64
+priv const SCR_BSTR: u64 = 160u64
+priv const SCR_EXE: u64 = 256u64
+priv const SCR_ARGS: u64 = 2304u64
+priv const SCR_TEXT: u64 = 10496u64
+priv const SCR_SIZE: u64 = 141568u64
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Destinations, std.Unsafe } {
+    if obj != 0u64 { let _ = Destinations.call0(slot(obj, SLOT_RELEASE), obj) }
+}
+
+priv fn write_guid(p: u64, lo: u64, hi: u64) needs { std.Unsafe } {
+    store64(p, lo)
+    store64(p + 8u64, hi)
+}
+
+priv fn zero_bytes(p: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        store64(p + i, 0u64)
+        i += 8u64
+    }
+}
+
+/// QueryInterface returning an owned COM reference, or 0 (releases any partial out pointer).
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Destinations, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    write_guid(scratch + SCR_QI_IID, lo, hi)
+    store64(scratch + SCR_OUT, 0u64)
+    let hr = Destinations.call2(slot(obj, SLOT_QI), obj, scratch + SCR_QI_IID, scratch + SCR_OUT)
+    let out = load64(scratch + SCR_OUT)
+    if hr < 0i32 || out == 0u64 {
+        if out != 0u64 { release_com(out) }
+        return 0u64
+    }
+    out
+}
+
+/// Decode `units` UTF-16LE code units from `p`; with `stop_nul` stops at the first 0 unit.
+/// Unpaired surrogates become U+FFFD, matching Rust `String::from_utf16_lossy`.
+priv fn utf16_lossy(p: u64, units: u64, stop_nul: bool) -> str needs { std.Unsafe } {
+    let s = ""
+    let i: u64 = 0u64
+    while i < units {
+        let c = load16(p + i * 2u64).to_u32()
+        if stop_nul && c == 0u32 { break }
+        i += 1u64
+        if c >= 0xD800u32 && c <= 0xDBFFu32 && i < units {
+            let low = load16(p + i * 2u64).to_u32()
+            if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                c = 0x10000u32 + ((c - 0xD800u32) * 1024u32) + (low - 0xDC00u32)
+                i += 1u64
+            } else {
+                c = 0xFFFDu32
+            }
+        } else if c >= 0xD800u32 && c <= 0xDFFFu32 {
+            c = 0xFFFDu32
+        }
+        s.push_scalar(c)
+    }
+    s
+}
+
+/// Reads exactly `count` bytes from `stm` (upstream `Reader.bytes`).
+priv fn r_bytes(stm: u64, dst: u64, count: u32, scratch: u64) -> bool needs { Destinations, std.Unsafe } {
+    store32(scratch + SCR_NREAD, 0u32)
+    let hr = Destinations.call3(slot(stm, SLOT_STREAM_READ), stm, dst, count.to_u64(), scratch + SCR_NREAD)
+    hr >= 0i32 && load32(scratch + SCR_NREAD) == count
+}
+
+/// Upstream `Reader.u32` (little-endian).
+priv fn r_u32(stm: u64, scratch: u64) -> Option<u32> needs { Destinations, std.Unsafe } {
+    if !r_bytes(stm, scratch + SCR_U32, 4u32, scratch) { return .None }
+    .Some(load32(scratch + SCR_U32))
+}
+
+/// Upstream `Reader.text`: u16 code-unit count then UTF-16LE bytes, lossy decode of all `units`.
+priv fn r_text(stm: u64, scratch: u64) -> Option<str> needs { Destinations, std.Unsafe } {
+    if !r_bytes(stm, scratch + SCR_U16, 2u32, scratch) { return .None }
+    let units = load16(scratch + SCR_U16).to_u64()
+    if units == 0u64 { return .Some("") }
+    let dst = scratch + SCR_TEXT
+    if !r_bytes(stm, dst, (units * 2u64).to_u32(), scratch) { return .None }
+    .Some(utf16_lossy(dst, units, false))
+}
+
+/// Extracts `System.Title` as upstream `PROPVARIANT.to_string()` (`PropVariantToBSTR` -> BSTR text).
+priv fn prop_title(props: u64, scratch: u64) -> str needs { Destinations, std.Unsafe } {
+    write_guid(scratch + SCR_KEY, TITLE_FMTID_LO, TITLE_FMTID_HI)
+    store32(scratch + SCR_KEY + 16u64, TITLE_PID)
+    zero_bytes(scratch + SCR_PV, 32u64)
+    let hr = Destinations.call2(slot(props, SLOT_PROP_GET_VALUE), props, scratch + SCR_KEY, scratch + SCR_PV)
+    if hr < 0i32 {
+        Destinations.prop_clear(scratch + SCR_PV)
+        return ""
+    }
+    store64(scratch + SCR_BSTR, 0u64)
+    let hr_b = Destinations.pv_to_bstr(scratch + SCR_PV, scratch + SCR_BSTR)
+    let bstr = load64(scratch + SCR_BSTR)
+    let s = ""
+    if hr_b >= 0i32 && bstr != 0u64 {
+        // BSTR byte length is the u32 word immediately preceding the UTF-16 buffer.
+        let byte_len = load32(bstr - 4u64).to_u64()
+        s = utf16_lossy(bstr, byte_len / 2u64, false)
+        Destinations.bstr_free(bstr)
+    }
+    Destinations.prop_clear(scratch + SCR_PV)
+    s
+}
+
+/// Upstream `Reader.link`: only `ShellLink` CLSID, `IPersistStream.Load` at current stream position,
+/// `System.Title`, `GetPath` (1024 units, flags 0, null find data), `GetArguments` (4096 units).
+priv fn read_link(stm: u64, scratch: u64) -> Option<Jump> needs { Destinations, std.Unsafe } {
+    if !r_bytes(stm, scratch + SCR_CLSID, 16u32, scratch) { return .None }
+    if load64(scratch + SCR_CLSID) != CLSID_SHELL_LINK_LO || load64(scratch + SCR_CLSID + 8u64) != CLSID_SHELL_LINK_HI {
+        return .None
+    }
+
+    write_guid(scratch + SCR_CLSID_ARG, CLSID_SHELL_LINK_LO, CLSID_SHELL_LINK_HI)
+    write_guid(scratch + SCR_IID_ARG, IID_ISHELLLINKW_LO, IID_ISHELLLINKW_HI)
+    store64(scratch + SCR_OUT, 0u64)
+    let hr = Destinations.co_create(scratch + SCR_CLSID_ARG, 0u64, CLSCTX_INPROC_SERVER, scratch + SCR_IID_ARG, scratch + SCR_OUT)
+    let l = load64(scratch + SCR_OUT)
+    if hr < 0i32 || l == 0u64 {
+        if l != 0u64 { release_com(l) }
+        return .None
+    }
+    defer release_com(l)
+
+    let ps = query_iid(l, IID_IPERSISTSTREAM_LO, IID_IPERSISTSTREAM_HI, scratch)
+    if ps == 0u64 { return .None }
+    defer release_com(ps)
+
+    if Destinations.call1(slot(ps, SLOT_PS_LOAD), ps, stm) < 0i32 { return .None }
+
+    let label = ""
+    let props = query_iid(l, IID_IPROPERTYSTORE_LO, IID_IPROPERTYSTORE_HI, scratch)
+    if props != 0u64 {
+        label = prop_title(props, scratch)
+        release_com(props)
+    }
+
+    let exe_p = scratch + SCR_EXE
+    zero_bytes(exe_p, 2048u64)
+    let _ = Destinations.call4(slot(l, SLOT_LINK_GET_PATH), l, exe_p, 1024u64, 0u64, 0u64)
+    let exe = utf16_lossy(exe_p, 1024u64, true)
+
+    let args_p = scratch + SCR_ARGS
+    zero_bytes(args_p, 8192u64)
+    let _ = Destinations.call2(slot(l, SLOT_LINK_GET_ARGUMENTS), l, args_p, 4096u64)
+    let args = utf16_lossy(args_p, 4096u64, true)
+
+    .Some(Jump { label: label, exe: exe, args: args })
+}
+
+/// Upstream `parse(b)`: version 2 header, group kinds 0 (title), 1 (Recent/Frequent kept by Windows:
+/// reads count DWORD but takes 0 shortcuts), 2 (untitled tasks). Partial output on failure as upstream.
+priv fn parse(b: [u8]) -> Vec<Group> needs { Destinations, std.Unsafe } {
+    let out: Vec<Group> = []
+    if b.is_empty() || b.len() > 4_294_967_295u64 { return out }
+    let stm = Destinations.mem_stream(b, b.len().to_u32())
+    if stm == 0u64 { return out }
+    defer release_com(stm)
+
+    let scratch = Destinations.alloc(SCR_SIZE)
+    if scratch == 0u64 { return out }
+    defer Destinations.free(scratch)
+
+    let .Some(version) = r_u32(stm, scratch) else { return out }
+    let .Some(n_groups) = r_u32(stm, scratch) else { return out }
+    if r_u32(stm, scratch).is_none() { return out }
+    if version != 2u32 { return out }
+
+    for _ in 0..n_groups.to_u64() {
+        let .Some(kind) = r_u32(stm, scratch) else { return out }
+        let title = ""
+        let count: u64 = 0u64
+        if kind == 0u32 {
+            let .Some(t) = r_text(stm, scratch) else { return out }
+            title = t
+            let .Some(c) = r_u32(stm, scratch) else { return out }
+            count = c.to_u64()
+        } else if kind == 1u32 {
+            if r_u32(stm, scratch).is_none() { return out }
+        } else if kind == 2u32 {
+            let .Some(c) = r_u32(stm, scratch) else { return out }
+            count = c.to_u64()
+        } else {
+            return out
+        }
+
+        let g = Group { title: title, jumps: [] }
+        for _ in 0..count {
+            let .Some(j) = read_link(stm, scratch) else {
+                out.push(move g)
+                return out
+            }
+            // Lines between tasks are shortcuts to nothing.
+            if !j.exe.is_empty() {
+                g.jumps.push(move j)
+            }
+        }
+        // Upstream pushes the completed group before validating its end marker.
+        out.push(move g)
+        let .Some(end) = r_u32(stm, scratch) else { return out }
+        if end != GROUP_END { return out }
+    }
+    out
+}
+
+/// What the program with AUMID/app `id` offers in `appdata`'s
+/// `Microsoft\Windows\Recent\CustomDestinations`: nothing if missing, not a regular file,
+/// `>= 4 MiB`, unreadable or malformed. Caller supplies the AppData root (e.g. `%APPDATA%`) and
+/// calls from an MTA worker; `read` only touches that supplied root.
+pub fn read(appdata: str, id: str) -> Vec<Group> needs { Destinations, std.sys.Fs, std.Unsafe } {
+    if appdata.trim().is_empty() { return [] }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, appdata, "Microsoft\\Windows\\Recent\\CustomDestinations")
+    let path = std.path.join_in(flavor, dir, file_name(id))
+
+    // Upstream checks `metadata.len() < 4 << 20`; bounded regular-file read enforces
+    // `len <= MAX_FILE_BYTES - 1` before allocating and catches concurrent growth to the cap.
+    let data = std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES - 1u64) catch {
+        std.sys.IoError { .. } => return []
+    }
+    if data.len() < 12u64 || data.len() >= MAX_FILE_BYTES { return [] }
+
+    let entered = Destinations.co_init(0u64, COINIT_MULTITHREADED)
+    defer {
+        if entered >= 0i32 { Destinations.co_uninit() }
+    }
+    parse(data.view_of())
+}
+
+/// CRC-64 reflected step with polynomial `0x92C6_4265_D321_39A4` (pure).
+priv fn crc_step(c0: u64, byte: u8) -> u64 {
+    let c = c0 ^ byte.to_u64()
+    for _ in 0..8u64 {
+        if (c & 1u64) == 1u64 { c = (c >> 1) ^ 0x92C64265D32139A4u64 } else { c = c >> 1 }
+    }
+    c
+}
+
+/// Windows names the file of a program after the CRC-64 of its uppercase UTF-16LE id in lowercase hex.
+/// Pure; AUMIDs are ASCII (simple Unicode uppercase matches full `to_uppercase` for ASCII).
+pub fn file_name(id: str) -> str {
+    let up = std.text.upper(id)
+    let c = 0xFFFFFFFFFFFFFFFFu64
+    for ch in up.chars() {
+        if ch < 0x10000u32 {
+            c = crc_step(c, (ch & 0xFFu32).to_u8())
+            c = crc_step(c, ((ch >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let v = ch - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10u32)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            c = crc_step(c, (hi & 0xFFu32).to_u8())
+            c = crc_step(c, ((hi >> 8u32) & 0xFFu32).to_u8())
+            c = crc_step(c, (lo & 0xFFu32).to_u8())
+            c = crc_step(c, ((lo >> 8u32) & 0xFFu32).to_u8())
+        }
+    }
+    let hex = if c == 0u64 { "0" } else { std.text.fmt_hex_u64(c, 0u64) }
+    let s = hex
+    s.push(".customDestinations-ms")
+    s
+}
+
+/// Upstream `core::jumps::fit`: program order, at most `most` jumps in all, never empty labels, and
+/// without `known` labels (case-insensitive) in untitled task groups (`title == ""`). Groups left with
+/// no jumps are omitted. `known` is NOT applied to titled groups (e.g. "Recent"). Pure.
+pub fn fit(groups: [Group], most: u64, known: [str]) -> Vec<Group> {
+    let left = most
+    let out: Vec<Group> = []
+    for i in 0..groups.len() {
+        let is_tasks = groups[i].title.is_empty()
+        let jumps: Vec<Jump> = []
+        for k in 0..groups[i].jumps.len() {
+            if left == 0u64 { break }
+            let label = groups[i].jumps[k].label
+            if label.is_empty() { continue }
+            if is_tasks {
+                let low = label.lower()
+                let dup = for m in 0..known.len() {
+                    if known[m].lower() == low { break true }
+                } else { false }
+                if dup { continue }
+            }
+            jumps.push(Jump {
+                label: label.clone(),
+                exe: groups[i].jumps[k].exe.clone(),
+                args: groups[i].jumps[k].args.clone(),
+            })
+            left -= 1u64
+        }
+        if !jumps.is_empty() {
+            out.push(Group { title: groups[i].title.clone(), jumps: move jumps })
+        }
+    }
+    out
+}
