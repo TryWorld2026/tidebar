@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell/views/quick.rs. Resolve the displayed identity before dispatch:
+// a refresh may reorder devices and audio sessions before the request is handled.
+namespace tidebar.main
+
+priv enum Command {
+    Inspect(Panel)
+    Device(str)
+    Session(str, i32)
+    Silence(str, bool)
+    Microphone(bool)
+    Plan(tidebar.energy.Plan)
+    Mode(i32)
+    Tray(tidebar.tray.Icon, bool)
+}
+
+priv enum Report {
+    Audio(tidebar.mixer.Sound, bool)
+    Power(Vec<tidebar.energy.Plan>, i32, bool)
+    Tray(Vec<tidebar.tray.Icon>)
+    Finished(bool)
+}
+
+priv fn execute_control(cmd: Command) -> Report needs { tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, std.Unsafe } {
+    let page = Panel.Audio
+    let ok = true
+    match cmd {
+        .Inspect(panel) => page = panel
+        .Device(id) => ok = tidebar.mixer.choose(id)
+        .Session(exe, volume) => ok = tidebar.mixer.volume(exe, volume)
+        .Silence(exe, mute) => ok = tidebar.mixer.mute(exe, mute)
+        .Microphone(mute) => ok = tidebar.mixer.microphones(mute)
+        .Plan(plan) => { page = .Power; ok = tidebar.energy.select(plan) }
+        .Mode(mode) => { page = .Power; ok = tidebar.energy.set_mode(mode) }
+        .Tray(icon, secondary) => return .Finished(tidebar.tray.click(icon, secondary))
+    }
+    match page {
+        .Audio => .Audio(tidebar.mixer.read(), ok)
+        .Power => .Power(tidebar.energy.plans(), tidebar.energy.mode(), ok)
+        .Tray => .Tray(tidebar.tray.list())
+        _ => .Finished(false)
+    }
+}
+
+priv fn control_result(mut st: State, report: Report) {
+    if st.controls_pending > 0 { st.controls_pending -= 1 }
+    let ok = true
+    match report {
+        .Audio(sound, success) => { st.sound = sound.clone(); ok = success }
+        .Power(plans, mode, success) => { st.plans = plans.clone(); st.mode = mode; ok = success }
+        .Tray(items) => { st.tray = items.clone() }
+        .Finished(success) => { ok = success; if success && st.panel == .Tray { navigate(mut st, .Closed) } }
+    }
+    if !ok && control_page(st.panel) { st.error = "Windows 未能完成此操作" }
+}
+
+priv fn control_page(panel: Panel) -> bool {
+    panel == .Audio || panel == .Power || panel == .Tray
+}
+
+priv fn send_control(mut st: State, actions: std.sync.Channel<ActionJob>, cmd: Command) {
+    if actions.try_send(.Control(cmd.clone())) is .Ok(_) { st.controls_pending += 1 }
+}
+
+priv fn control_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act, secondary: bool, fraction: f32) {
+    let sound = st.sound
+    let cmd = match action {
+        .Device(i) if i < sound.devices.len() => Command.Device(sound.devices[i].id.clone())
+        .Microphone => Command.Microphone(!(sound.quiet ?? false))
+        .Session(i) if i < sound.sessions.len() => Command.Session(sound.sessions[i].exe.clone(), std.f32.round(fraction*100.0).to_i32())
+        .Silence(i) if i < sound.sessions.len() => Command.Silence(sound.sessions[i].exe.clone(), !sound.sessions[i].muted)
+        .Plan(i) if i < st.plans.len() => Command.Plan(st.plans[i].clone())
+        .PowerMode(mode) => Command.Mode(mode)
+        .TrayItem(i) if i < st.tray.len() => Command.Tray(st.tray[i].clone(), secondary)
+        .RefreshControl => Command.Inspect(st.panel)
+        _ => return
+    }
+    st.error = ""
+    send_control(mut st, actions, cmd)
+}
+
+priv fn control_count(st: State) -> u64 {
+    match st.panel {
+        .Tray => st.tray.len()
+        .Power => st.plans.len() + if st.mode >= 0 { 1 } else { 0 }
+        .Audio => st.sound.devices.len() + st.sound.sessions.len() + if st.sound.quiet.is_some() { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn control_rows(height: f32) -> u64 { std.f32.max(1.0, (height-80.0)/54.0).to_u64() }
+
+priv fn control_size(st: State) -> (f32, f32) {
+    let rows = std.num.clamp(control_count(st), 2, 8)
+    (404.0, 80.0 + 54.0*rows.to_f32())
+}
+
+priv fn option_row(mut ui: Ui, y: f32, glyph: str, name: str, detail: str, action: Act, on: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let width = p.w-32.0
+    p.fill(16.0, y, width, 48.0, 14.0, if on { c.accent.alpha(0.18) } else { c.card })
+    ui.button(16.0, y, width, 48.0, 14.0, action)
+    p.glyph(glyph, 40.0, y+24.0, 17.0, if on { c.accent } else { c.dim })
+    let reserve = if detail.is_empty() { 110.0f32 } else { 165.0f32 }
+    p.text(name, 64.0, y, p.w-reserve, 48.0, 13.0, 500, LEFT, c.text)
+    if on && detail.is_empty() { p.glyph("", p.w-40.0, y+24.0, 14.0, c.accent) }
+    else { p.text(detail, p.w-100.0, y, 68.0, 48.0, 12.0, 400, RIGHT, c.dim) }
+}
+
+priv fn audio_row(mut ui: Ui, st: State, y: f32, at: u64) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let s = st.sound
+    if at < s.devices.len() {
+        let d = s.devices[at]
+        option_row(mut ui, y, if d.headphones { "" } else { "" }, d.name, "", .Device(at), d.id == s.device)
+        return
+    }
+    let i = at-s.devices.len()
+    if s.quiet is .Some(quiet) {
+        if i == 0 {
+            option_row(mut ui, y, "", "麦克风", if quiet { "已静音" } else { "已开启" }, .Microphone, !quiet)
+            return
+        }
+        i -= 1
+    }
+    if i >= s.sessions.len() { return }
+    let session = s.sessions[i]
+    let level = std.num.clamp(session.volume, 0, 100)
+    let name = if session.exe.is_empty() { "系统声音" } else { session.name.clone() }
+    p.fill(16.0, y, p.w-32.0, 48.0, 14.0, c.card)
+    ui.key(40.0, y+24.0, if session.muted { "" } else { "" }, .Silence(i))
+    p.text(name, 65.0, y+2.0, p.w-154.0, 24.0, 12.5, 500, LEFT, if session.playing { c.text } else { c.dim })
+    p.text("$level%", p.w-86.0, y, 54.0, 26.0, 11.5, 400, RIGHT, c.dim)
+    let width = p.w-100.0
+    p.fill(66.0, y+32.0, width, 5.0, 2.5, c.track)
+    let end = width*level.to_f32()/100.0
+    let ink = if session.muted { c.faint } else { c.accent }
+    if end > 0.0 { p.fill(66.0, y+32.0, end, 5.0, 2.5, ink) }
+    p.dot(66.0+end, y+34.5, 5.0, ink)
+    ui.spot(66.0, y+22.0, width, 24.0, .Session(i))
+}
+
+priv fn power_row(mut ui: Ui, st: State, y: f32, at: u64) needs { Win, std.Unsafe } {
+    let i = at
+    if st.mode >= 0 {
+        if i == 0 {
+            let p = ui.p
+            let w = (p.w-40.0)/3.0
+            for n in 0..3 {
+                let x = 16.0+n.to_f32()*(w+4.0)
+                let on = st.mode == n.to_i32()
+                p.fill(x, y, w, 48.0, 14.0, if on { p.c.accent } else { p.c.card })
+                ui.button(x, y, w, 48.0, 14.0, .PowerMode(n.to_i32()))
+                p.text(["最佳能效", "平衡", "最佳性能"][n], x, y, w, 48.0, 13.0, 600, CENTER, if on { p.c.on_accent } else { p.c.text })
+            }
+            return
+        }
+        i -= 1
+    }
+    if i < st.plans.len() { option_row(mut ui, y, "", st.plans[i].name, "", .Plan(i), st.plans[i].active) }
+}
+
+priv fn control_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let (title, settings) = match st.panel {
+        .Power => ("电源模式与计划", 3i32)
+        .Audio => ("声音与混音器", 2i32)
+        _ => ("系统托盘", 11i32)
+    }
+    let count = control_count(st)
+    let rows = control_rows(p.h)
+    ui.key(32.0, 32.0, "", .Open(.Quick))
+    p.text(title, 57.0, 12.0, p.w-206.0, 40.0, 16.0, 600, LEFT, c.text)
+    ui.key(p.w-104.0, 32.0, "", .RefreshControl)
+    ui.key(p.w-68.0, 32.0, "", .Settings(settings))
+    ui.key(p.w-32.0, 32.0, "", .Open(.Closed))
+    if count == 0 {
+        let label = if st.controls_pending != 0 { "正在读取…" } else { "暂无可用项目" }
+        p.text(label, 20.0, 62.0, p.w-40.0, 96.0, 13.0, 400, CENTER, c.dim)
+    }
+    if count > rows {
+        let unit = rows.to_f32()*54.0 / count.to_f32()
+        p.fill(p.w-10.0, 62.0+unit*st.scroll.to_f32(), 3.0, unit*rows.to_f32(), 1.5, c.faint)
+    }
+    for n in 0..rows {
+        let i = st.scroll+n
+        if i >= count { break }
+        let y = 62.0 + n.to_f32()*54.0
+        if st.panel == .Audio { audio_row(mut ui, st, y, i) }
+        else if st.panel == .Power { power_row(mut ui, st, y, i) }
+        else {
+            let icon = st.tray[i]
+            option_row(mut ui, y, "", icon.name, if icon.overflow { "折叠区" } else { "" }, .TrayItem(i), false)
+        }
+    }
+}

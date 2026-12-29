@@ -5,7 +5,7 @@ namespace tidebar.main
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
+        provide { std.sys.Host, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.stash.Clipboard, std.tasks.PoolTasks } {
             let args = std.os.args()
             if args.contains("--version") {
                 std.sys.Stdio.eprintln("Tidebar 0.2.0 · Blood · Smooth 1f8b2cc")
@@ -228,11 +228,12 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
             if tidebar.stats.set_volume(v) { st.stats.volume = v; st.audio_revision += 1 }
         }
         .Settings(n) => {
-            let urls = ["network", "bluetooth", "sound", "powersleep", "notifications", "display", "colors", "nightlight", "project", "easeofaccess", ""]
+            let urls = ["network", "bluetooth", "sound", "powersleep", "notifications", "display", "colors", "nightlight", "project", "easeofaccess", "", "taskbar", "appsfeatures", "system", "windowsupdate", "installed-apps", "privacy"]
             let _ = wide(m+512, 256, "ms-settings:${urls[n.to_u64()]}")
             if Desktop.open_url(0, 0, m+512, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
         }
         .Field(id) => { if st.field != id { st.field = id; st.draft = source_value(st.sources, id); st.error = "" } }
+        .Device(_) | .Microphone | .Session(_) | .Silence(_) | .Plan(_) | .PowerMode(_) | .TrayItem(_) | .RefreshControl => {}
         .Notifications | .ClearAlerts | .RemoveNote(_) | .Ocr(_) | .Run => {}
         .None | .Quit => {}
     }
@@ -242,7 +243,7 @@ priv fn free_icons(icons: [u64]) needs { tidebar.launcher.Launcher } {
     for icon in icons { tidebar.launcher.release(icon) }
 }
 
-priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
+priv fn run(args: Vec<str>, name: str, path: str) needs { std.sys.Fs, std.Unsafe, Win, Desktop, Keys, tidebar.shellbar.Shell, Thumbnails, Dispatch, std.sys.Stdio, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.launcher.Launcher, tidebar.media.Media, tidebar.brightness.Display, tidebar.feeds.Web, tidebar.ocr.Ocr, tidebar.notify.Notifications, tidebar.mixer.Audio, tidebar.energy.Power, tidebar.tray.Tray, tidebar.stash.Clipboard, std.tasks.Tasks } fails { NativeError } {
     let _ = Desktop.aware(-4)
     let s = new_scope()?
     defer { s.close() }
@@ -414,6 +415,9 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             repaint = 0
             let clock_changed = minute != st.minute || day != st.today
             if clock_changed { repaint |= bit(STATUS) }
+            if st.panel == .Audio && tick % 2 == 0 && st.controls_pending == 0 && press.action == .None {
+                send_control(mut st, actions, .Inspect(.Audio))
+            }
             if tick % 5 == 0 && !st.notes_denied { load_notes(mut st, actions, .Notes(false)) }
             if tick % 1800 == 0 || day != st.today { st.refresh_data = true }
             if st.remind_until != 0 && st.now >= st.remind_until {
@@ -626,6 +630,10 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 } else if press.kind == 0 && press.action != .None {
                     act = press.action
                     f = slider(screens[active], act, x)
+                    if msg == 0x200 && act is .Session(i) && i < st.sound.sessions.len() {
+                        st.sound.sessions[i].volume = std.f32.round(f*100.0).to_i32()
+                        dirty = true
+                    }
                     if msg == 0x200 && act == .Volume && std.f32.round(f * 100.0).to_i32() != st.stats.volume {
                         click(mut st, s.m, act, f)
                         dirty = true
@@ -638,6 +646,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             if msg == 0x202 {
                 if act == .Quit { break }
+                control_action(mut st, actions, act, false, f)
                 service_action(mut st, actions, act)
                 if act == .ShowDesktop { let _ = tidebar.shellbar.desktop() }
                 if act is .Transport(button) { let _ = requests.try_send(.Control(button)) }
@@ -657,7 +666,8 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 else { click(mut st, s.m, act, f) }
                 dirty = true
             } else if msg == 0x205 {
-                if act == .Open(.Start) { navigate(mut st, .Switcher) }
+                if act is .TrayItem(_) { control_action(mut st, actions, act, true, f) }
+                else if act == .Open(.Start) { navigate(mut st, .Switcher) }
                 else if act is .Launch(index) { pin(mut st, index) }
                 else if act is .App(hwnd) {
                     for app in st.apps {
@@ -688,6 +698,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if st.panel == .Group && running_count(st) == 0 { navigate(mut st, .Closed); dirty = true }
         }
         if before != st.panel {
+            if control_page(st.panel) { send_control(mut st, actions, .Inspect(st.panel)) }
             wheel = Wheel { lines: wheel.lines }
             repaint = ALL_TILES
             ask_stats = st.panel == .Quick || st.panel is .Widget(_)
