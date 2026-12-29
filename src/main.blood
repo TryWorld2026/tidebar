@@ -134,7 +134,7 @@ priv fn navigate(mut st: State, next: Panel) {
     st.pin_scroll = 0
     if next == .Layouts { st.layouts.clear() }
     if next == .Desks { st.desktops.clear() }
-    if next == .Clips { st.field = .Clips; filter_clips(mut st) }
+    if next == .Clips { st.field = .Clips; st.clip_sort = 0; st.clip_results.clear(); st.whole = false; filter_clips(mut st) }
     if next == .Switcher { st.field = .Filter; st.chosen = .Some(0) }
     if next == .Home && (st.alarm || st.now < st.remind_until) { st.tab = 2 }
     st.alarm = false
@@ -181,11 +181,18 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
             book.delete_event(i)
             let _ = save(mut st, move book)
         }
-        .Transport(_) | .Seek | .Scroll(_) | .CopyClip(_) | .Answer => {}
-        .SelectClip(i) => { st.chosen = .Some(i) }
+        .Transport(_) | .Seek | .Scroll(_) | .CopyClip(_) | .ClipPaste(_) | .Answer => {}
+        .SelectClip(i) => {
+            st.chosen = .Some(i)
+            if st.panel == .Clips { clip_reveal(mut st) }
+        }
         .Stash => { st.prefs.stash = !st.prefs.stash }
-        .PinClip(i) => update_clip(mut st, i, false)
-        .DeleteClip(i) => update_clip(mut st, i, true)
+        .PinClip(i) => clip_pin_or_remove(mut st, i, false)
+        .DeleteClip(i) => clip_pin_or_remove(mut st, i, true)
+        .ClipSort(s) => clip_set_sort(mut st, s)
+        .ClipClear => clip_clear_unpinned(mut st)
+        .ClipPeek => clip_toggle_peek(mut st)
+        .ClipOpenLink(i) => clip_open_link(mut st, i)
         .Tab(i) => { st.tab = i; st.scroll = 0; st.field = .None; st.draft = "" }
         .Dismiss(i) => { let _ = st.alerts.try_remove(i) }
         .Snooze(focus) => {
@@ -815,17 +822,33 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if st.field == .Clips { filter_clips(mut st) }
             st.error = ""
             dirty = true
-        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && (wp == 80 || wp == 46) && Desktop.key_state(17) < 0 {
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && (
+            (wp == 80 && Desktop.key_state(17) < 0) || (wp == 46 && Desktop.key_state(17) >= 0 && clip_del_key_allowed(st))
+        ) {
             let ids = st.clip_results
             if !ids.is_empty() && lp & 0x40000000 == 0 {
                 let i = ids[clip_chosen_pos(ids, st.chosen)]
                 click(mut st, s.m, if wp == 80 { .PinClip(i) } else { .DeleteClip(i) }, 0.0)
                 dirty = true
             }
-        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && (wp == 38 || wp == 40) {
-            choose_clip(mut st, if wp == 38 { -1 } else { 1 })
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && (
+            wp == 38 || wp == 40 || wp == 33 || wp == 34
+                || ((wp == 37 || wp == 39) && clip_sort(st) == 1 && Desktop.key_state(17) >= 0)
+        ) {
+            choose_clip(mut st, clip_nav_step(clip_sort(st), wp))
             repaint = bit(PILL)
             dirty = true
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && wp == 32 && st.draft.is_empty() && Desktop.key_state(17) >= 0 {
+            // Empty query: Space enlarges (never inserted into the edit box); repeat keydowns are swallowed.
+            if lp & 0x40000000 == 0 {
+                clip_toggle_peek(mut st)
+                dirty = true
+            }
+        } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && wp == 9 && Desktop.key_state(17) < 0 {
+            if lp & 0x40000000 == 0 {
+                clip_set_sort(mut st, (clip_sort(st) + 1) % 4)
+                dirty = true
+            }
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Filter && (wp == 9 || (wp >= 37 && wp <= 40)) {
             move_switcher(mut st, screens[active], wp, Desktop.key_state(16) < 0)
             repaint = bit(APPS)
@@ -852,7 +875,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         } else if dest == input && input != 0 && msg == 0x100 && (wp == 13 || wp == 27) {
             if wp == 27 {
                 let had_pin_drag = st.pin_drag.is_some() || pin_press != .None
-                if !back_start_view(mut st) { navigate(mut st, .Closed) }
+                if !clip_escape(mut st) && !back_start_view(mut st) { navigate(mut st, .Closed) }
                 if had_pin_drag {
                     pin_press = .None
                     if Desktop.captured() == win.input { let _ = Desktop.release_capture() }
@@ -1114,6 +1137,17 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                         let _ = requests.try_send(.Seek(seconds))
                     }
                 } else if act is .CopyClip(i) { copy_item(mut st, win.input, i) }
+                else if act is .ClipPaste(i) {
+                    let paste = st.prefs.paste && st.typing_target != 0
+                    copy_item(mut st, win.input, i)
+                    // Same focus-guarded timer-7 paste as Enter: target foreground and no keys held.
+                    if paste && st.panel == .Closed {
+                        paste_at = st.now
+                        paste_sequence = tidebar.stash.sequence()
+                        st.activate_after_close = st.typing_target
+                        if Desktop.timer(win.input, 7, 25, 0) == 0 { paste_at = 0 }
+                    }
+                }
                 else if act is .Scroll(by) { scroll(mut st, by, room) }
                 else { click(mut st, s.m, act, f) }
                 dirty = true
