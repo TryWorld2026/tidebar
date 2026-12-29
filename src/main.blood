@@ -40,7 +40,9 @@ pub fn main() -> u8 {
                                                                 provide { tidebar.bridge_na.Native } {
                                                                     provide { tidebar.bridge_clip_paste.Native } {
                                                                         provide { tidebar.bridge_power.Native } {
-                                                                            return run_app()
+                                                                            provide { tidebar.bridge_tin.Native } {
+                                                                                return run_app()
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -1164,6 +1166,242 @@ priv fn home_timer_label(tm: tidebar.timer.Timer, pm: tidebar.timer.Pomodoro, mo
     ""
 }
 
+// ---- C-06 / S6e: Home card config (%APPDATA%\Tidebar\home_cards.json) ----
+
+priv fn cards_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("APPDATA") {
+        .Some(base) => "$base\\Tidebar",
+        .None => "",
+    }
+}
+
+priv fn cards_path() -> str needs { std.sys.Env } {
+    let d = cards_dir()
+    if d == "" { return "" }
+    "$d\\home_cards.json"
+}
+
+priv fn cards_load() -> tidebar.home_cards_cfg.Cfg needs { std.sys.Env, std.sys.Fs } {
+    let p = cards_path()
+    if p == "" { return tidebar.home_cards_cfg.cfg_default() }
+    if !(std.sys.Fs.exists(p) ?? false) { return tidebar.home_cards_cfg.cfg_default() }
+    tidebar.home_cards_cfg.from_json(std.sys.Fs.read_text(p) ?? "")
+}
+
+priv fn cards_save(c: tidebar.home_cards_cfg.Cfg)
+    needs { std.sys.Env, std.sys.Fs, std.mem.Arena, tidebar.bridge.Win } {
+    let d = cards_dir()
+    let p = cards_path()
+    if p == "" { return }
+    let _ = std.sys.Fs.make_dir_all(d) ?? ()
+    let text = tidebar.home_cards_cfg.to_json(c)
+    let cp = std.ffi.CStr.from_str(p) catch { std.Malformed {} => c"" }
+    let ct = std.ffi.CStr.from_str(text) catch { std.Malformed {} => c"" }
+    let _ = tidebar.bridge.Win.write_atomic(cp.as_ptr(), cp.len(), ct.as_ptr(), ct.len())
+}
+
+// ---- C-06: note Markdown mirror under %LOCALAPPDATA%\Tidebar\notes\ ----
+
+priv fn notes_md_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(base) => "$base\\Tidebar\\notes",
+        .None => "",
+    }
+}
+
+// Existing file names in the notes folder (used as the orphan baseline on startup).
+priv fn notes_md_existing(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    if dir == "" { return out }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? Vec.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].name.clone())
+        i += 1
+    }
+    out
+}
+
+// One Markdown file per note (atomic write via bridge.Win.write_atomic), then delete
+// orphans from the previous sync (only `<stem>_<id>.md` shaped names, see
+// tidebar.notes_files.orphan_tidebar_files). `written` becomes the new file set.
+// Returns the number of blobs written (0 when LOCALAPPDATA is unset).
+priv fn notes_md_sync(notes: Vec<tidebar.notes.Note>, mut written: Vec<str>) -> i32
+    needs { tidebar.bridge.Win, std.sys.Env, std.sys.Fs, std.mem.Arena } {
+    let dir = notes_md_dir()
+    if dir == "" { return 0 }
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    let blobs = tidebar.notes_files.files_to_write(notes, "")
+    let new_names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < blobs.len() {
+        let path = "$dir\\${blobs[i].filename}"
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed {} => c"" }
+        let ct = std.ffi.CStr.from_str(blobs[i].content) catch { std.Malformed {} => c"" }
+        let _ = tidebar.bridge.Win.write_atomic(cp.as_ptr(), cp.len(), ct.as_ptr(), ct.len())
+        new_names.push(blobs[i].filename.clone())
+        i += 1
+    }
+    let orphans = tidebar.notes_files.orphan_tidebar_files(written, new_names)
+    let j: u64 = 0
+    while j < orphans.len() {
+        let _ = std.sys.Fs.remove("$dir\\${orphans[j]}") ?? ()
+        j += 1
+    }
+    written = new_names
+    blobs.len().to_i32()
+}
+
+// ---- C-07: local + external .ics calendar sources and quick-add append ----
+
+// Writable local calendar path (%APPDATA%\Tidebar\Tidebar-local.ics). External subscription
+// files (calendar.ics / calendar\...) are read-only and never written here.
+priv fn ics_local_path() -> str needs { std.sys.Env } {
+    let d = tidebar.home_store.home_dir()
+    if d == "" { return "" }
+    "$d\\${tidebar.ics_local.LOCAL_FILE_NAME}"
+}
+
+// Read the writable local text (candidate 0) and the read-only external texts (remaining
+// existing candidates), as expected by tidebar.ics_local.events_from_sources.
+priv fn ics_sources() -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let cands = tidebar.home_store.ics_candidates()
+    let local_text = ""
+    let ext: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < cands.len() {
+        let p = cands[i].clone()
+        if (std.sys.Fs.exists(p) ?? false) {
+            let t = std.sys.Fs.read_text(p) ?? ""
+            if i == 0 {
+                local_text = t
+            } else if std.text.len(t) > 0 {
+                ext.push(t)
+            }
+        }
+        i += 1
+    }
+    (local_text, ext)
+}
+
+priv fn occ_before_home(a: tidebar.calendar.Occ, b: tidebar.calendar.Occ) -> bool {
+    let ka = a.day.to_i64() * 1440 + a.start_min.to_i64()
+    let kb = b.day.to_i64() * 1440 + b.start_min.to_i64()
+    if ka != kb { return ka < kb }
+    if a.all_day != b.all_day { return a.all_day }
+    a.dur_min < b.dur_min
+}
+
+priv fn sort_occs_home(mut v: Vec<tidebar.calendar.Occ>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let key = v[i].clone()
+        let j = i
+        while j > 0 && occ_before_home(key, v[j - 1]) {
+            let prev = v[j - 1].clone()
+            v[j] = prev
+            j -= 1
+        }
+        v[j] = key
+        i += 1
+    }
+}
+
+// C-07: merge the cached local + external .ics sources (tidebar.ics_local.expand_sources)
+// with legacy events.json custom events over [start_day, start_day + days), split per day
+// and sorted. Pure in-memory: the caller feeds the texts cached by the 2 s poll (never reads
+// files inside draw).
+priv fn ics_merged_occs(local_text: str, ext_texts: Vec<str>,
+                        custom: Vec<tidebar.home_store.CustomEvent>,
+                        start_day: i32, days: i32) -> Vec<tidebar.calendar.Occ> {
+    let raw = tidebar.ics_local.expand_sources(local_text, ext_texts, start_day, days)
+    let out = tidebar.home_store.day_occs(raw, start_day, days)
+    if custom.len() > 0 {
+        let cust = tidebar.home_store.custom_day_occs(custom, start_day, days)
+        let i: u64 = 0
+        while i < cust.len() {
+            out.push(cust[i].clone())
+            i += 1
+        }
+        sort_occs_home(mut out)
+    }
+    out
+}
+
+// C-07: today's Home agenda rows (<= HOME_EVENTS_MAX) from the cached .ics sources + custom.
+priv fn ics_home_events(local_text: str, ext_texts: Vec<str>,
+                        custom: Vec<tidebar.home_store.CustomEvent>, today_day: i32)
+    -> Vec<tidebar.panel_home.HomeEvent> {
+    let occs = ics_merged_occs(local_text, ext_texts, custom, today_day, 1)
+    let lim: u64 = if occs.len() > tidebar.home_store.HOME_EVENTS_MAX.to_u64() {
+        tidebar.home_store.HOME_EVENTS_MAX.to_u64()
+    } else {
+        occs.len()
+    }
+    let clipped: Vec<tidebar.calendar.Occ> = Vec.new()
+    let i: u64 = 0
+    while i < lim {
+        clipped.push(occs[i].clone())
+        i += 1
+    }
+    tidebar.panel_home.events_from_occs(clipped)
+}
+
+// C-07 quick-add: a KIND_EVENT plan is appended to the writable Tidebar-local.ics via
+// ics_local.build_local_with_new and written atomically (home_store.write_home_file).
+priv fn ics_append_plan(plan: tidebar.home_store.AddPlan) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.mem.Arena, tidebar.bridge.Win } {
+    let title = std.text.trim(plan.text)
+    if std.text.len(title) == 0 { return false }
+    let p = ics_local_path()
+    if p == "" { return false }
+    let existing = if (std.sys.Fs.exists(p) ?? false) { std.sys.Fs.read_text(p) ?? "" } else { "" }
+    let all_day = tidebar.home_store.plan_is_all_day(plan)
+    let dur = if all_day {
+        if plan.dur_min < 1440 { 1440 } else { plan.dur_min }
+    } else {
+        if plan.dur_min < 1 { 60 } else { plan.dur_min }
+    }
+    let next = tidebar.ics_local.build_local_with_new(existing, title, plan.day, plan.minute,
+        dur, all_day, tidebar.bridge.Win.unix_now())
+    tidebar.home_store.write_home_file(p, next)
+}
+
+// S1b/C-07: native text-input dialog shared by Home ("添加到今天") and the calendar month
+// panel ("在选中日添加"). `ref_day` anchors relative dates in the text ("明天" = ref_day + 1);
+// pass today_day for Home and the selected day for the calendar. `now_min` is the local
+// minute used by parse_add (pass -1 on the calendar so an undated "15:00 x" never rolls to
+// tomorrow). KIND_EVENT -> Tidebar-local.ics (C-07); todo/note -> home.json via home_store.
+// Returns the added kind (KIND_TODO / KIND_EVENT / KIND_NOTE), or 0 when cancelled, blank
+// or persistence failed.
+priv fn prompt_and_add_home(title: str, prompt: str, ref_day: i32, now_min: i32,
+                            mut board: tidebar.notes.Board, today_day: i32) -> i32
+    needs { tidebar.bridge.Win, tidebar.bridge_tin.Native, std.sys.Env, std.sys.Fs, std.mem.Arena } {
+    let tb = std.bytes.Bytes.zeroed(512)
+    let tcs = std.ffi.CStr.from_str(title) catch { std.Malformed {} => c"" }
+    let pcs = std.ffi.CStr.from_str(prompt) catch { std.Malformed {} => c"" }
+    let ics = std.ffi.CStr.from_str("") catch { std.Malformed {} => c"" }
+    let n = tidebar.bridge_tin.Native.run(tcs.as_ptr(), tcs.len(), pcs.as_ptr(), pcs.len(),
+                                          ics.as_ptr(), ics.len(), mut tb)
+    if n <= 0 { return 0 }
+    let ul = if n.to_u64() > 512u64 { 512u64 } else { n.to_u64() }
+    let txt = std.text.from_utf8_lossy(tb.view_range(0, ul))
+    let plan = tidebar.home_store.parse_add(txt, ref_day, now_min)
+    let kind = plan.kind
+    if kind == tidebar.home_store.KIND_NONE { return 0 }
+    if kind == tidebar.home_store.KIND_EVENT {
+        if ics_append_plan(plan) { return kind }
+        return 0
+    }
+    let id = tidebar.home_store.apply_add(plan, mut board, today_day)
+    if id > 0 {
+        let _ = tidebar.home_store.save_board(tidebar.home_store.board_path(), board)
+        return kind
+    }
+    0
+}
+
 // UTF-8 byte count clamped to the NUL-terminated payload of a `cap`-byte host buffer.
 priv fn clamp_len(n: i32, cap: i32) -> u64 {
     if n <= 0 { 0 } else if n > cap - 1 { (cap - 1).to_u64() } else { n.to_u64() }
@@ -1258,7 +1496,7 @@ priv fn audio_fetch_outputs() -> (Vec<str>, i32)
     (outs, tidebar.bridge_na.Native.output_default())
 }
 
-priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native, tidebar.bridge_na.Native, tidebar.bridge_clip_paste.Native, tidebar.bridge_power.Native } {
+priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, std.sys.Fs, tidebar.bridge_launcher.Native, tidebar.bridge_keys.Native, tidebar.bridge_clip.Native, tidebar.bridge_sysext.Native, tidebar.bridge_media.Native, tidebar.bridge_img.Native, tidebar.bridge_shot.Native, tidebar.bridge_wp.Native, tidebar.bridge_surv.Native, tidebar.bridge_sw.Native, tidebar.bridge_tray.Native, tidebar.bridge_notify.Native, tidebar.bridge_na.Native, tidebar.bridge_clip_paste.Native, tidebar.bridge_power.Native, tidebar.bridge_tin.Native } {
     let args = std.os.args()
 
     // ---- A-03 / X-11: survival CLI runs BEFORE the single-instance mutex (tb_init) ----
@@ -1541,9 +1779,36 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
     let tm_tab: i32 = 0
     let mono_ms: i64 = 0
     let md_frame: i32 = 0
-    let home_board = tidebar.notes.board_new()
     let home_state = tidebar.panel_home.state_new()
     let today_day = tidebar.calendar.days_from_civil(date_num / 10000, (date_num / 100) % 100, date_num % 100)
+    // S1 (C-06/C-07): Board + legacy custom events load from %APPDATA%\Tidebar; local + external
+    // .ics texts are cached here and refreshed at most every 2 s in the main loop (never in draw).
+    let home_board = tidebar.home_store.load_board(tidebar.home_store.board_path())
+    let home_custom: Vec<tidebar.home_store.CustomEvent> = tidebar.home_store.load_events(tidebar.home_store.events_path())
+    let ics_local_text = ""
+    let ics_ext_texts: Vec<str> = Vec.new()
+    let ics_poll_ms: i32 = 0
+    let home_events_cache: Vec<tidebar.panel_home.HomeEvent> = Vec.new()
+    {
+        let (lt0, et0) = ics_sources()
+        ics_local_text = lt0
+        ics_ext_texts = et0
+        home_events_cache = ics_home_events(ics_local_text, ics_ext_texts, home_custom, today_day)
+    }
+    // S1 calendar month panel (panel_id = 13): view state + cached per-day occurrences.
+    let cal_state = tidebar.panel_calendar.state_new(today_day)
+    let cal_occs: Vec<tidebar.calendar.Occ> = Vec.new()
+    let cal_hover: i32 = -1
+    // C-06: notes Markdown mirror (%LOCALAPPDATA%\Tidebar\notes\): dirty flag + 1.5 s debounce.
+    let notes_md_written: Vec<str> = Vec.new()
+    let notes_md_dirty = false
+    let notes_md_ms: i32 = 0
+    notes_md_written = notes_md_existing(notes_md_dir())
+    if home_board.notes.len() > 0 { notes_md_dirty = true }
+    // C-06 (S6e): Home card config (home_cards.json; default mask 191 = all drawn cards except
+    // weather). Drives home_draw_cfg / home_hit_cfg and the dock submenu checkmarks.
+    let home_cards_st = cards_load()
+    tidebar.bridge.Win.set_home_cards_mask(tidebar.home_cards_cfg.mask_for(home_cards_st))
 
     // D-03/X-09 tray panel state (panel_id = 10): snapshot from the UIA tray host taken once
     // when the panel opens (never inside draw); `tr_order[s]` maps a display slot to the
@@ -1664,6 +1929,44 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
             if cl_seq2 != cl_seq {
                 cl_seq = cl_seq2
                 if cl_id2 != 0 { repaint = true }
+            }
+        }
+
+        // C-07: refresh local + external .ics calendars at most every 2 s (never in draw).
+        // External subscription files are only read; only Tidebar-local.ics is ever written.
+        ics_poll_ms += dt_ms
+        if ics_poll_ms >= 2000 {
+            ics_poll_ms = 0
+            let (ltext, etexts) = ics_sources()
+            let changed = ltext != ics_local_text
+            if !changed {
+                if etexts.len() != ics_ext_texts.len() {
+                    changed = true
+                } else {
+                    let ei: u64 = 0
+                    while ei < etexts.len() {
+                        if etexts[ei] != ics_ext_texts[ei] { changed = true }
+                        ei += 1
+                    }
+                }
+            }
+            ics_local_text = ltext
+            ics_ext_texts = etexts
+            home_events_cache = ics_home_events(ics_local_text, ics_ext_texts, home_custom, today_day)
+            if changed { repaint = true }
+            if panel_id == 13 && changed {
+                cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                    tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+            }
+        }
+
+        // C-06: debounce note edits -> rewrite the notes\ markdown mirror at most every 1.5 s.
+        if notes_md_dirty {
+            notes_md_ms += dt_ms
+            if notes_md_ms >= 1500 {
+                notes_md_ms = 0
+                notes_md_dirty = false
+                let _ = notes_md_sync(home_board.notes, mut notes_md_written)
             }
         }
 
@@ -2432,6 +2735,30 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         nt_order = no
                         tidebar.bridge.Win.set_key_mode(1)
                         repaint = true
+                    } else if cmd == 311 {
+                        // S1 (C-06/C-07): calendar month panel (panel_id = 13). Occs come from
+                        // the cached local + external .ics texts merged with custom events.
+                        cal_state = tidebar.panel_calendar.state_new(today_day)
+                        cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                            tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+                        cal_hover = -1
+                        panel_id = 13
+                        panel_w = tidebar.panel_calendar.W
+                        panel_h = tidebar.panel_calendar.H
+                        prev_on = false
+                        ov_on = false
+                        tidebar.bridge.Win.set_key_mode(1)
+                        repaint = true
+                    } else if cmd >= 326 && cmd <= 333 {
+                        // C-06 (S6e): toggle one Home card (cmd = 325 + card_id, 326..333 =
+                        // cards 1..8); persisted to home_cards.json and reflected in the dock
+                        // "Home 卡片显示开关" submenu checkmarks.
+                        let cid: i32 = cmd - 325
+                        let cur = tidebar.home_cards_cfg.is_enabled(home_cards_st, cid)
+                        let _ = tidebar.home_cards_cfg.set_enabled(mut home_cards_st, cid, !cur)
+                        cards_save(home_cards_st)
+                        tidebar.bridge.Win.set_home_cards_mask(tidebar.home_cards_cfg.mask_for(home_cards_st))
+                        repaint = true
                     } else if cmd == 310 {
                         // S5 (D-02/X-08): audio mixer panel (panel_id 12). Snapshot audio
                         // sessions + render endpoints + master volume once on open.
@@ -2726,15 +3053,21 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                         }
                     }
                 } else if panel_id == 8 {
-                    // G4 Home new API: local changes (tab, todo toggle, calendar) return 0;
-                    // host actions come back as the element id. Events have no local source yet.
+                    // C-06/C-07: mask-aware hit (hidden cards cannot be clicked); events come
+                    // from the cached local + external .ics sources merged with custom events;
+                    // todo toggles persist to home.json (+ 1.5 s notes mirror); 710 opens the
+                    // native text-input dialog and writes todo/note/event back to disk.
                     if ev.kind == 1 && in_panel {
-                        let hid = tidebar.panel_home.home_hit(home_state, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+                        let hid = tidebar.panel_home.home_hit_cfg(tidebar.home_cards_cfg.mask_for(home_cards_st), home_state, ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
                         if hid >= 0 {
                             let hc = tidebar.panel_home.clips_from_history(cl_hist, mins, 4)
-                            let he: Vec<tidebar.panel_home.HomeEvent> = Vec.new()
+                            let he = home_events_cache
                             let act = tidebar.panel_home.home_click(hid, mut home_state, mut home_board, today_day, hc, he)
-                            if act >= 300 && act <= 302 {
+                            if act == 0 && hid >= tidebar.panel_home.TODO_ID_BASE && hid < tidebar.panel_home.TODO_ID_BASE + tidebar.panel_home.TODO_VISIBLE {
+                                let _ = tidebar.home_store.save_board(tidebar.home_store.board_path(), home_board)
+                                notes_md_dirty = true
+                                notes_md_ms = 0
+                            } else if act >= 300 && act <= 302 {
                                 let _ = tidebar.bridge_media.Native.control(tidebar.panel_home.music_cmd_for_id(act))
                             } else if act == 400 {
                                 // Timer chip opens the timer panel (Smooth parity).
@@ -2757,6 +3090,27 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                                 if ri < hc.len() {
                                     let raw = std.bytes.of_str(hc[ri].text)
                                     let _ = tidebar.bridge_clip.Native.write_text(raw.view_of())
+                                }
+                            } else if act == 710 {
+                                // S1b/C-07: native text-input dialog -> todo/note to home.json
+                                // (+ notes mirror), event appended to Tidebar-local.ics.
+                                let added = prompt_and_add_home("添加到今天",
+                                    "输入待办或日程，如「午餐 13:00」「买牛奶」「明天下午3点 看牙医」",
+                                    today_day, mins, mut home_board, today_day)
+                                if added == tidebar.home_store.KIND_TODO {
+                                    home_state.tab = tidebar.panel_home.TAB_TODOS
+                                    notes_md_dirty = true
+                                    notes_md_ms = 0
+                                } else if added == tidebar.home_store.KIND_NOTE {
+                                    notes_md_dirty = true
+                                    notes_md_ms = 0
+                                } else if added == tidebar.home_store.KIND_EVENT {
+                                    home_state.tab = tidebar.panel_home.TAB_CAL
+                                    let (l2, e2) = ics_sources()
+                                    ics_local_text = l2
+                                    ics_ext_texts = e2
+                                    home_events_cache = ics_home_events(ics_local_text, ics_ext_texts, home_custom, today_day)
+                                    ics_poll_ms = 0
                                 }
                             }
                             repaint = true
@@ -2891,6 +3245,74 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     } else if ev.kind == 5 && in_panel {
                         nt_scroll = tidebar.notify.clamp_scroll(nt_scroll + (if ev.wheel < 0 { 1 } else { -1 }), nt_n)
                         repaint = true
+                    }
+                } else if panel_id == 13 {
+                    // S1/S1b (C-06/C-07): calendar month panel — F2/Enter opens the native add
+                    // dialog anchored on the selected day; arrows move the selected day and
+                    // PageUp/PageDown shift the month; the cached occurrences refresh only when
+                    // the shown month changes or an event is added.
+                    if ev.kind == 8 {
+                        let vk = ev.pad
+                        if vk == 113 || vk == 13 {
+                            let sc = tidebar.calendar.civil_from_days(cal_state.sel_day)
+                            let ctitle = "添加到 ${sc.month}月${sc.day}日"
+                            let cprompt = "输入日程或待办，如「15:00 看牙医」「明天下午3点 开会」「买牛奶」（相对日期以 ${sc.month}月${sc.day}日 为今天）"
+                            let added = prompt_and_add_home(ctitle, cprompt, cal_state.sel_day, -1,
+                                                            mut home_board, today_day)
+                            if added == tidebar.home_store.KIND_EVENT {
+                                let (l2, e2) = ics_sources()
+                                ics_local_text = l2
+                                ics_ext_texts = e2
+                                home_events_cache = ics_home_events(ics_local_text, ics_ext_texts, home_custom, today_day)
+                                cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                                    tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+                                ics_poll_ms = 0
+                            } else if added == tidebar.home_store.KIND_TODO || added == tidebar.home_store.KIND_NOTE {
+                                notes_md_dirty = true
+                                notes_md_ms = 0
+                            }
+                            if added > 0 { repaint = true }
+                        } else if vk == 37 || vk == 39 || vk == 38 || vk == 40 {
+                            let step: i32 = if vk == 37 { -1 } else if vk == 39 { 1 } else if vk == 38 { -7 } else { 7 }
+                            let vy0 = cal_state.y
+                            let vm0 = cal_state.m
+                            let nd = cal_state.sel_day + step
+                            tidebar.panel_calendar.select_day(mut cal_state, nd)
+                            if cal_state.y != vy0 || cal_state.m != vm0 {
+                                cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                                    tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+                            }
+                            repaint = true
+                        } else if vk == 33 || vk == 34 {
+                            let vy0 = cal_state.y
+                            let vm0 = cal_state.m
+                            tidebar.panel_calendar.shift_month(mut cal_state, if vk == 33 { -1 } else { 1 })
+                            if cal_state.y != vy0 || cal_state.m != vm0 {
+                                cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                                    tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+                            }
+                            repaint = true
+                        }
+                    } else if ev.kind == 3 {
+                        let hov = if in_panel { tidebar.panel_calendar.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y) } else { -1 }
+                        if hov != cal_hover {
+                            cal_hover = hov
+                            repaint = true
+                        }
+                    } else if ev.kind == 1 && in_panel {
+                        let cid = tidebar.panel_calendar.hit(ev.x - pf_ev.rect.x, ev.y - pf_ev.rect.y)
+                        if cid >= 0 {
+                            let vy0 = cal_state.y
+                            let vm0 = cal_state.m
+                            let cact = tidebar.panel_calendar.click(cid, mut cal_state, today_day)
+                            if cact == tidebar.panel_calendar.ID_CLOSE {
+                                sm_close = true
+                            } else if cal_state.y != vy0 || cal_state.m != vm0 {
+                                cal_occs = ics_merged_occs(ics_local_text, ics_ext_texts, home_custom,
+                                    tidebar.panel_calendar.grid_start(cal_state), tidebar.panel_calendar.GRID_DAYS)
+                            }
+                            repaint = true
+                        }
                     }
                 } else if panel_id == 5 {
                     let sst = tidebar.panel_settings.SetState {
@@ -3825,9 +4247,12 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                     tidebar.panel_media.draw(pf_vis.rect.x, pf_vis.rect.y, p, md_frame)
                 } else if pan_vis == 8 {
                     let hc = tidebar.panel_home.clips_from_history(cl_hist, mins, 4)
-                    let he: Vec<tidebar.panel_home.HomeEvent> = Vec.new()
-                    tidebar.panel_home.home_draw(pf_vis.rect.x, pf_vis.rect.y, p, home_state, home_board, today_day,
-                        mins, home_timer_label(tm, pm, mono_ms), hc, he)
+                    let he = home_events_cache
+                    // C-06 (S6e): draw only enabled card regions (mask_for(home_cards_st));
+                    // lang -1 keeps the original Chinese copy.
+                    tidebar.panel_home.home_draw_cfg(pf_vis.rect.x, pf_vis.rect.y, p, home_state, home_board, today_day,
+                        mins, home_timer_label(tm, pm, mono_ms), hc, he,
+                        tidebar.home_cards_cfg.mask_for(home_cards_st), -1)
                 } else if pan_vis == 9 {
                     let now_s = tidebar.bridge.Win.unix_now()
                     tidebar.panel_ai.draw(pf_vis.rect.x, pf_vis.rect.y, p,
@@ -3838,6 +4263,9 @@ priv fn run_app() -> u8 needs { tidebar.bridge.Win, std.sys.Env, std.mem.Arena, 
                 } else if pan_vis == 11 {
                     tidebar.panel_notify.draw(pf_vis.rect.x, pf_vis.rect.y, p, nt_status, nt_items,
                                               nt_sel, nt_scroll, nt_hover)
+                } else if pan_vis == 13 {
+                    tidebar.panel_calendar.draw_with_hover(pf_vis.rect.x, pf_vis.rect.y, p, cal_state, today_day,
+                                                           cal_occs, cal_hover)
                 } else if pan_vis == 12 {
                     tidebar.panel_audio.draw(pf_vis.rect.x, pf_vis.rect.y, p, au_names, au_vols,
                         au_mutes, au_outs, au_out_sel, au_master, au_sel, au_scroll, au_hover)

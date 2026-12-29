@@ -1,17 +1,23 @@
-"""Cross-worktree GUI mutex + window watchdog for Tidebar live tests.
+"""Cross-worktree GUI mutex + full background-window isolation watchdog.
 
 All worktrees on this machine share one physical desktop. Never run two live
-tidebar.exe verify scripts concurrently: they taskkill each other and steal
-focus/captures. Wrap any live command with:
+tidebar.exe verify scripts concurrently. Wrap any live command with:
 
+    python E:/CodingXM/Tidebar/.collab/gui_run.py --owner <name> -- python tools/verify-panels.py
     python E:/CodingXM/Tidebar/.collab/gui_run.py --owner <name> -- python tools/run_quiet_gate.py
 
-or for a batch script:
+What it does while the command runs:
+- Holds atomic lock dir E:/CodingXM/Tidebar/.collab/GUI_MUTEX (heartbeat, stale reclaim).
+- Snapshots all currently-visible normal top-level windows at startup and keeps them
+  minimized (browsers/Edge/Orca/editors), plus dynamically minimizes Orca windows,
+  large UWP ApplicationFrameWindows and Settings windows even if opened mid-run.
+- Never touches Windows shell chrome (taskbar, Progman, WorkerW, TextInputHost,
+  Search/Start/ShellExperienceHost) or windows created after startup (test apps).
+- Releases stuck modifier keys on acquire and release; restores all snapshot windows
+  in `finally`; politely WM_CLOSEs Settings windows spawned by tests.
 
-    python E:/CodingXM/Tidebar/.collab/gui_run.py --owner <name> -- python -u <script>
-
-Lock dir: E:/CodingXM/Tidebar/.collab/GUI_MUTEX (atomic mkdir + heartbeat).
-Stale locks (heartbeat older than 180s) are reclaimed via atomic rename.
+Default child cwd is the caller's current directory (`--cwd` overrides). Never nest
+gui_run.py inside gui_run.py.
 """
 import ctypes
 from ctypes import wintypes
@@ -26,32 +32,83 @@ import uuid
 
 SHARED = Path(r"E:/CodingXM/Tidebar/.collab")
 LOCK = SHARED / "GUI_MUTEX"
-ROOT = Path(r"E:/CodingXM/Tidebar")
 
 u = ctypes.windll.user32
+k = ctypes.windll.kernel32
 u.SetProcessDPIAware()
 
+SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
+SHELL_EXES = {
+    "textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe",
+    "startmenuexperiencehost.exe", "shellhost.exe",
+}
 
-def sweep_targets():
+
+def _exe_base(hwnd):
+    pid = wintypes.DWORD(0)
+    u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    ph = k.OpenProcess(0x1000, False, pid.value)
+    if not ph:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        sz = wintypes.DWORD(260)
+        if k.QueryFullProcessImageNameW(ph, 0, buf, ctypes.byref(sz)):
+            return buf.value.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    except Exception:
+        pass
+    finally:
+        k.CloseHandle(ph)
+    return ""
+
+
+def _win_info(h):
+    c = ctypes.create_unicode_buffer(128)
+    u.GetClassNameW(h, c, 128)
+    r = wintypes.RECT()
+    u.GetWindowRect(h, ctypes.byref(r))
+    return c.value, (r.right - r.left) * (r.bottom - r.top)
+
+
+def snapshot_visible():
+    snap = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _lp):
+        try:
+            if not u.IsWindowVisible(h) or u.IsIconic(h):
+                return True
+            c, area = _win_info(h)
+            if c in SHELL_CLASSES or area < 10000:
+                return True
+            exe = _exe_base(h)
+            if exe in SHELL_EXES:
+                return True
+            snap.append(int(h))
+        except Exception:
+            pass
+        return True
+
+    u.EnumWindows(cb, 0)
+    return snap
+
+
+def dynamic_targets():
     found = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def cb(h, _lp):
         try:
-            if not u.IsWindow(h) or u.IsIconic(h):
+            if not u.IsWindowVisible(h) or u.IsIconic(h):
                 return True
-            c = ctypes.create_unicode_buffer(64)
-            t = ctypes.create_unicode_buffer(64)
-            u.GetClassNameW(h, c, 64)
-            u.GetWindowTextW(h, t, 64)
-            if c.value == "Chrome_WidgetWin_1" and t.value == "Orca":
+            c, area = _win_info(h)
+            if c in SHELL_CLASSES:
+                return True
+            exe = _exe_base(h)
+            if exe in SHELL_EXES or exe == "explorer.exe":
+                return True
+            if (c == "Chrome_WidgetWin_1" and exe == "orca.exe") or (c == "ApplicationFrameWindow" and area > 100000) or exe == "systemsettings.exe":
                 found.append(int(h))
-                return True
-            if c.value == "ApplicationFrameWindow":
-                r = wintypes.RECT()
-                u.GetWindowRect(h, ctypes.byref(r))
-                if (r.right - r.left) * (r.bottom - r.top) > 100000:
-                    found.append(int(h))
         except Exception:
             pass
         return True
@@ -62,11 +119,10 @@ def sweep_targets():
 
 def release_modifiers():
     for vk in (0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C):
-        u.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+        u.keybd_event(vk, 0, 2, 0)
 
 
 def release_lock(token: str):
-    # Only rename away if it is still OUR lock (token check prevents deleting a new owner's lock).
     try:
         cur = (LOCK / "token").read_text(encoding="utf-8")
     except Exception:
@@ -132,29 +188,35 @@ def main():
     print(f"[GUI-LOCK] acquired by {owner} after {time.time() - t_start:.0f}s wait", flush=True)
     release_modifiers()
     stop = threading.Event()
-    initially_open = set(sweep_targets())
-    stats = {"hb": 0, "min": 0}
+    initially_open = snapshot_visible()
+    snap_set = set(initially_open)
+    stats = {"hb": 0, "min": 0, "late_sys": set()}
+    lock = threading.Lock()
+
+    for h in initially_open:
+        u.ShowWindow(h, 6)
 
     def worker():
         n = 0
         while not stop.is_set():
             n += 1
-            if n % 25 == 1:
+            if n % 33 == 1:
                 try:
                     (LOCK / "heartbeat").touch()
                     stats["hb"] += 1
                 except Exception:
                     pass
             try:
-                for h in sweep_targets():
-                    u.ShowWindow(h, 6)
-                    stats["min"] += 1
+                with lock:
+                    for h in set(snap_set) | set(dynamic_targets()):
+                        if u.IsWindow(h) and u.IsWindowVisible(h) and not u.IsIconic(h):
+                            u.ShowWindow(h, 6)
+                            stats["min"] += 1
+                            if h not in snap_set and _exe_base(h) == "systemsettings.exe":
+                                stats["late_sys"].add(int(h))
             except Exception:
                 pass
-            stop.wait(0.2)
-
-    for h in initially_open:
-        u.ShowWindow(h, 6)
+            stop.wait(0.15)
 
     th = threading.Thread(target=worker, daemon=True)
     th.start()
@@ -170,6 +232,12 @@ def main():
         stop.set()
         th.join(timeout=3)
         release_modifiers()
+        try:
+            for h in list(stats["late_sys"]):
+                if u.IsWindow(h):
+                    u.PostMessageW(h, 0x0010, 0, 0)
+        except Exception:
+            pass
         for h in initially_open:
             try:
                 if u.IsWindow(h):
@@ -177,7 +245,11 @@ def main():
             except Exception:
                 pass
         release_lock(token)
-    print(f"[GUI-LOCK] released by {owner}, rc={rc}, heartbeats={stats['hb']}, minimize_ops={stats['min']}", flush=True)
+    print(
+        f"[GUI-LOCK] released by {owner}, rc={rc}, heartbeats={stats['hb']}, "
+        f"minimize_ops={stats['min']}, restored={len(initially_open)}",
+        flush=True,
+    )
     return rc
 
 
