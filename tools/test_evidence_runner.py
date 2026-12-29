@@ -144,12 +144,22 @@ def call_main(argv, *, runner=None, hooks=None):
     return rc, buf.getvalue()
 
 
+def fixture_gate_data() -> dict:
+    """Live gate-runs.json structure with the 7 candidate scripts stripped, so fixtures
+    deterministically exercise fresh candidate recording both before and after backfill."""
+    data = json.loads((ROOT / "docs" / "verify" / "gate-runs.json").read_text(encoding="utf-8"))
+    for k in CANDIDATES:
+        (data.get("runs") or {}).pop(k, None)
+    return data
+
+
 def make_fixture(base: Path, name: str) -> Path:
     root = base / name
     (root / "docs" / "verify" / "m0").mkdir(parents=True, exist_ok=True)
     (root / "docs" / "verify" / "m2").mkdir(parents=True, exist_ok=True)
     (root / "tools" / "tests").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / "docs" / "verify" / "gate-runs.json", root / "docs" / "verify" / "gate-runs.json")
+    (root / "docs" / "verify" / "gate-runs.json").write_text(
+        json.dumps(fixture_gate_data(), ensure_ascii=False, indent=2), encoding="utf-8")
     shutil.copyfile(ROOT / "docs" / "PRD-STATUS.md", root / "docs" / "PRD-STATUS.md")
     for rel in CANDIDATES + [M0_GATE_REL, "tools/not-allowed.py", "tools/verify-extra.py",
                              "tools/tests/run-blood-tests.py"]:
@@ -162,7 +172,7 @@ def make_fixture(base: Path, name: str) -> Path:
 def write_out_copy(base: Path, rel: str) -> Path:
     out = base / rel
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / "docs" / "verify" / "gate-runs.json", out)
+    out.write_text(json.dumps(fixture_gate_data(), ensure_ascii=False, indent=2), encoding="utf-8")
     return out
 
 
@@ -230,7 +240,8 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="evidence-runner-test-"))
     real_gate = ROOT / "docs" / "verify" / "gate-runs.json"
     real_sha = sha256(real_gate)
-    real_data = json.loads(real_gate.read_text(encoding="utf-8"))
+    live_data = json.loads(real_gate.read_text(encoding="utf-8"))
+    real_data = fixture_gate_data()
     old_runs = copy.deepcopy(real_data["runs"])
     try:
         # =================================================================================
@@ -283,7 +294,7 @@ def main() -> int:
         # Independent recomputation of expected live candidates (works before and after backfill).
         live_rows, _ = R.gate_audit.parse_status_rows(ROOT / "docs" / "PRD-STATUS.md")
         live_runs = {}
-        for script, value in (real_data.get("runs") or {}).items():
+        for script, value in (live_data.get("runs") or {}).items():
             rec = R._latest_record(value)
             if isinstance(rec, dict):
                 live_runs[str(script)] = rec
