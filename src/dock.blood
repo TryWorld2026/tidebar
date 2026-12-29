@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth core/tasks.rs and shell/views/menu.rs. Window and catalogue icons
+// retain their original owners. This ordered list only borrows their handles.
+namespace tidebar.main
+
+priv struct DockItem {
+    action: Act
+    key: str
+    title: str
+    icon: u64
+    count: i32 = 0
+    active: bool = false
+}
+
+priv fn corresponds(entry: tidebar.launcher.Entry, key: str) -> bool {
+    if key.starts_with("aumid:") { return !entry.app_id.is_empty() && entry.app_id.lower() == key[6..] }
+    if !key.starts_with("exe:") { return false }
+    let file = key[4..]
+    (!entry.target.is_empty() && entry.target.lower() == file) || entry.path.lower() == file
+}
+
+priv fn dock_window(app: tidebar.apps.App) -> DockItem {
+    DockItem { action: .App(app.hwnd), key: app.key.clone(), title: app.title.clone(), icon: app.icon, count: app.count, active: app.active }
+}
+
+priv fn rebuild_dock(mut st: State) {
+    let ordered: Vec<DockItem> = []
+    let used = Vec.filled<bool>(st.apps.len(), false)
+    for id in st.bar_pins {
+        let entry = st.catalog[id]
+        let found = false
+        for i in 0..st.apps.len() {
+            if !corresponds(entry, st.apps[i].key) { continue }
+            if !used[i] { ordered.push(dock_window(st.apps[i])); used[i] = true }
+            found = true
+            break
+        }
+        if !found { ordered.push(DockItem { action: .Pinned(id), key: entry.path.clone(), title: entry.name.clone(), icon: st.icons[id] }) }
+    }
+    for i in 0..st.apps.len() {
+        if !used[i] { ordered.push(dock_window(st.apps[i])) }
+    }
+    st.dock = ordered
+}
+
+priv fn task_pin(mut st: State, id: u64) needs { std.sys.Fs } {
+    if id >= st.catalog.len() { return }
+    let updated = st.task_pins.clone()
+    if !updated.toggle(st.catalog[id].path) { st.error = "任务栏最多固定 6 个应用"; return }
+    if !updated.save("${st.folder}/taskbar.json") { st.error = "任务栏固定项保存失败"; return }
+    st.task_pins = updated
+    st.bar_pins = st.task_pins.indices(st.catalog)
+    rebuild_dock(mut st)
+    st.error = ""
+}
+
+priv fn load_jumps(mut st: State, queue: std.sync.Channel<ActionJob>) {
+    st.jumps.clear()
+    st.group_entry = .None
+    let id = if st.group.starts_with("aumid:") { st.group[6..].clone() } else { "" }
+    for i in st.bar_pins {
+        if corresponds(st.catalog[i], st.group) { st.group_entry = .Some(i); break }
+    }
+    if st.group_entry.is_none() {
+        for i in 0..st.catalog.len() {
+            if corresponds(st.catalog[i], st.group) { st.group_entry = .Some(i); break }
+        }
+    }
+    if st.group_entry is .Some(i) && !st.catalog[i].app_id.is_empty() { id = st.catalog[i].app_id.clone() }
+    if !id.is_empty() { let _ = queue.try_send(.Jumps(st.group.clone(), id)) }
+}
+
+priv fn open_jump(mut st: State, m: u64, i: u64) needs { Desktop, std.Unsafe } {
+    if st.panel != .Group || i >= st.jumps.len() { return }
+    let jump = st.jumps[i]
+    if jump.exe.is_empty() || !jump.exe.lower().ends_with(".exe") || !jump.exe.contains(":\\") || jump.exe.len()+jump.args.len() >= 3838 {
+        st.error = "无法打开该任务"
+        return
+    }
+    let path = m+512
+    let units = wide(path, 3840, jump.exe).to_u64()+1
+    let args = path+units*2
+    let _ = wide(args, 3840-units, jump.args)
+    if Desktop.open_url(0, 0, path, args, 0, 1) > 32 { navigate(mut st, .Closed) }
+    else { st.error = "启动任务失败" }
+}
+
+priv fn task_count(st: State) -> u64 {
+    let count = running_count(st)
+    if st.panel != .Group { return count }
+    count + st.jumps.len() + if st.group_entry.is_some() { 2 } else { 0 }
+}
+
+priv fn group_commands(mut ui: Ui, st: State, windows: u64, start: f32) needs { Win, std.Unsafe } {
+    let y = start
+    for j in std.num.max(st.scroll, windows)..task_count(st) {
+        if y+44.0 > ui.p.h { break }
+        let cmd = j-windows
+        let (glyph, label, action) = if cmd < st.jumps.len() {
+            ("", st.jumps[cmd].label.clone(), Act.Jump(cmd))
+        } else if st.group_entry is .Some(id) {
+            if cmd == st.jumps.len() { ("", "打开 ${st.catalog[id].name}", Act.Launch(id)) }
+            else { ("", if st.bar_pins.contains(id) { "从任务栏取消固定" } else { "固定到任务栏" }, Act.TaskPin(id)) }
+        } else { break }
+        ui.button(14.0, y, ui.p.w-28.0, 42.0, 12.0, action)
+        ui.p.glyph(glyph, 40.0, y+21.0, 15.0, ui.p.c.dim)
+        ui.p.text(label, 66.0, y, ui.p.w-94.0, 42.0, 13.0, 400, LEFT, ui.p.c.text)
+        y += 44.0
+    }
+}
+
+test "taskbar pins keep their position while windows open and close" {
+    let st = render_state(true)
+    st.catalog[0].app_id = "Calendar!Main"
+    st.catalog[1].target = "C:\\Apps\\Calc.exe"
+    st.bar_pins = [0,1]
+    rebuild_dock(mut st)
+    assert st.dock.len() == 2 && st.dock[0].action == .Pinned(0)
+    st.apps.push(tidebar.apps.App { hwnd: 22, title: "Calculator", icon: 0, active: true, count: 1, key: "exe:c:\\apps\\calc.exe" })
+    st.apps.push(tidebar.apps.App { hwnd: 33, title: "Calendar", icon: 0, active: false, count: 1, key: "aumid:calendar!main" })
+    rebuild_dock(mut st)
+    assert st.dock.len() == 2 && st.dock[0].action == .App(33) && st.dock[1].action == .App(22)
+    st.apps.clear()
+    rebuild_dock(mut st)
+    assert st.dock.len() == 2 && st.dock[1].action == .Pinned(1)
+}
