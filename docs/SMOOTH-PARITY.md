@@ -183,3 +183,35 @@ blood-bar（Rust/GPL-3.0）是「液态血液」主题的任务栏，其 `FEATUR
 **截图（`docs/verify/m2/`）**：`p2a-home-persist.png`、`p2a-home-persist-restart.png`、`p2a-home-schedule.png`、`p2a-home-quickadd-todo.png`、`p2a-home-quickadd-event.png`、`p2a-home-note-add.png`、`p2a-home-mask-todo-off.png`、`p2a-calendar.png`、`p2a-dialog.png`；`docs/verify/m1/panel-calendar.png`。
 
 **已知边界**：C-06/C-07 保持「进行中」（未标已完成）：Home 内便签/待办编辑改色删除 UI、快捷笔记/天气/系统状态卡片本体与空位回填、多便签 Markdown 预览 UI、日历事件点击/编辑/删除/提醒与日程行宿主动作 700–703 未做；`Tidebar-local.ics` 只写基础 VEVENT（无 RRULE/ALARM/TZID），外部订阅沿用 `calendar` 解析限制；`events.json` 只读 legacy 合并、快速添加不再写；日历 Enter 与 F2 同义（无独立键盘光标）；Stash（312 / panel 14）未接；Home 卡片开关固定槽位不重排空位。交接摘要：`E:/CodingXM/Tidebar/.collab/prd-wave/CONTRACT-PASS2A-RESULT.md` 与 `status/pass2a-integrator.md`。
+
+## 10. PRD Pass 2B 集成记录（2026-12-29，integrator / Claude Code，子工作树 `pass2b-int`）
+
+**基线**：`3a27b44`（`Merge pull request #4 from TryWorld2026/pr/pass2a-int`；Pass 1 + Pass 2A 已接线，`面板与工具` 13 项），分支 `TryWorld2026/pass2b-int`。
+
+**接线模块**
+- 开始菜单 Pinned/Recent + MRU（B-01/B-06）：`main.blood` 调用 `panel_start.start_draw2/start_hit2`（首页 Pinned 5 列 + Recent 2 列；非空查询仍走旧搜索结果绘制）；`start_sections` MRU + `start_custom.PinnedList` 稳定 key（`start_pins.json`）派生 Pinned 显示名；`recent.json` 记录 MRU；`sm_route`/`sm_combine_apps` 合并 `.lnk` + UWP（`win/uwp_apps.cpp` `tb_uwp_refresh`，保留 launcher 索引 0..lnk_n-1，UWP 追加并经 `uwp_map` 回映射 `bridge_uwp.Native.launch`；因 `uwp_model.dup` 对中文名触发 `std.text.push_byte` 违规，在 main 中提供 UTF-8 安全等价合并 `sm_combine_apps` 并以 6 条单测锁定索引不串位）。UWP 启动未做自动实机点击验收（避免启动计算器等被看门狗最小化）。
+- B-04 开始菜单自定义：自绘应用右键菜单（固定/取消固定、打开文件位置 `bridge_launch_ext.reveal`、以管理员运行 `open_as`、卸载→确认卡→仅打开 `ms-settings:appsfeatures`；`固定到任务栏` 无原生导出暂不显示）；Pinned 拖动 >8 DIP 重排并持久化 `start_pins.json`；顶层「开始菜单自定义」子菜单 cmd 541/542/543 → `start_custom.json`，`show_most_used` 实测控制 Recent 显隐，另两项仅持久化（无独立区块，B-04 保持进行中）。
+- 卸载安全链（B-01/B-02）：`win/uninstall.cpp` 只读注册表枚举 → `bridge_uninst.Native` + `shortcuts.plan_uninstall_name`；搜索 `卸载 xxx`/`uninstall xxx` 显示「卸载 <应用>」提示行，Enter 打开确认卡，取消不执行；`main.blood` 无 `uninstall_run` 调用。
+- Stash 暂存架（C-09，`panel_id=14` / cmd 312，「面板与工具」第 14 项，480×460）：U-09 持久化默认关（不读不写 `stash.json`，旧文件保留）；`stash_cfg.json` + 安全与任务栏 cmd 511 切换，开启时合并旧 `stash.json` 并落盘；`win/drop_target.cpp`（仅子类化 Tidebar 自身窗口的 WM_DROPFILES，不碰桌面窗口）+ `drop_route` 拖入（Stash 面板打开进 Stash，否则剪贴板历史）；`win/drag_out.cpp` + `bridge_drag.Native.drag_files` 接文件行按住 >8 DIP 的 OLE copy-only 拖出（自动化只跑 `tb_drag_out_selftest`/阈值，不做真实鼠标拖出）。
+- 系统详情（E-01，`panel_id=15` / cmd 314 **顶级菜单**，460×520）：`win/procs.cpp` 只读 Top 32 进程 + `bridge_procs.Native`；`panel_sys` 排序切换/进程榜/磁盘页/存储设置入口；打开及每 ~2 s 刷新（非 draw）；无终止导出，测试不点任务管理器/存储按钮。
+- 屏幕使用时间（E-03，`panel_id=17` / cmd 316 顶级菜单，520×440）：`screentime` 每 30 s 前台采样 + 每 5 min 脏写 `%LOCALAPPDATA%\Tidebar\data\screentime.json`；面板每 10 s 刷新；`battery_alert.check` 每 60 s 检查（缓存 `bat_alert_lvl`，C-01 胶囊未接不弹窗）。
+- Wi-Fi 网络（D-02/X-08，`panel_id=18` / cmd 317 顶级菜单，420×500）：只读 `bridge_na.Native` 列表 + 刷新/关闭；点行或主按钮诚实打开 `ms-settings:network-wifi`，不自动连接/输密码。
+- 菜单与脚本：`comp_host.cpp`「面板与工具」追加 `312 Stash 暂存架`（共 14 项）；顶级新增 `314 系统详情`、`316 屏幕使用时间…`、`317 Wi-Fi 网络…`、「开始菜单自定义」子菜单（541–543）；「安全与任务栏」追加 `511 Stash 跨重启持久化`；新增 `tb_set_start_custom_mask`/`tb_set_stash_persist`（未改 `set_menu_state`）。`package.blood` 追加 `win/uwp_apps.cpp`、`win/uninstall.cpp`、`win/procs.cpp`、`win/drop_target.cpp`、`win/launch_ext.cpp`、`win/drag_out.cpp`；provide 链末嵌套 `bridge_uwp/uninst/procs/dt/launch_ext/drag`。`MENU-IDS.md` 同步登记 541–543 与 311/312/314/316/317/511 状态。
+
+**门禁数字（本批 `blood build -o dist/tidebar.exe`，PE 无 VC 运行时 DLL）**
+- `blood check` ok；`blood test --timeout 20` **1929/1929**（failed=0 skipped=0 refused=0；基线 1923 + 6 条 Pass 2B 纯逻辑测试）。
+- `tools/verify-pass2b-panels.py` **70/70**（沙箱 `APPDATA`/`LOCALAPPDATA`、真实配置/剪贴板备份恢复与 manifest 比对；真实临时 `.lnk` → 编译的 dummy 窗口验证 Pinned/搜索/Recent 启动与 MRU；拖拽重排/右键固定取消/开关隐藏 Recent/卸载匹配行+确认卡取消；Stash 默认会话内、WM_DROPFILES 拖入、cmd 511 开启合并旧数据并跨重启重载 3 条；系统详情/屏幕使用时间/Wi-Fi 尺寸/渲染/交互/关闭）。
+- `tools/verify-pass2b-drag.py` **5/5**（`win/drag_out.cpp` + MTA host 编译，`tb_drag_out_selftest(1)=0`，阈值与 `drag_model.DRAG_START_DIST` 一致）。
+- 回归：`tools/verify-panels.py` **52/52**（14 项 + Stash 面板）；`tools/verify-startmenu.py` **15/15**；`tools/verify-wave2-panels.py` **23/23**；`tools/verify-prd-p1.py` **29/29**；`tools/verify-pass2a-home.py` **74/74**；`tools/verify-panel-motion.py` **51/51**；`tools/verify-taskbar.py` **14/14**；`tools/verify-x02.py` **36/36**；`tools/verify-switcher.py` **18/18**；`tools/verify-prd-wave.py` **19 passed / 1 skipped / 0 failed**（SKIP 为 Home 持久化旧钩子探测，与本批无关）。
+- `tools/run_quiet_gate.py` → `tools/tests/m0_gate.py`：**19/19**（共享锁 `gui_run.py --owner pass2b` 内；`docs/verify/m0/m0-gate-results.json` / `gate-runs.json` 为最终事实）。
+- `tools/check-license.py` PASS（189 源文件 / 24 系统库）；`tools/check-prd-coverage.py` PASS（50 ID；未新增 `已完成`；B-04/C-09 由未开始→进行中并如实记录剩余）。
+
+**截图（`docs/verify/m2/`）**：`p2b-start-pinned.png`、`p2b-start-recent.png`、`p2b-start-pinned-drag.png`、`p2b-start-pinned-restart.png`、`p2b-start-restart.png`、`p2b-start-context.png`、`p2b-start-context-pin.png`、`p2b-start-most-used-off.png`、`p2b-uninstall-match.png`、`p2b-uninstall-confirm.png`、`p2b-stash-empty.png`、`p2b-stash-items.png`、`p2b-stash-persist-merged.png`、`p2b-stash-persist-items.png`、`p2b-stash-reloaded.png`、`p2b-sys-top.png`、`p2b-sys-disk.png`、`p2b-screen-time.png`、`p2b-wifi.png`；`docs/verify/m1/panel-stash.png`（verify-panels 新面板产物）。
+
+**已知边界 / 留给后续**
+- UWP：枚举与合并索引已验，但**未做 UWP 窗口实机启动验收**；UWP 条目图标暂为字母磁贴；UWP 名与 `.lnk` 重名时 `.lnk` 优先。
+- B-04：`显示「最近添加」`/`显示「推荐文件」` 仅持久化开关，面板无独立区块 UI；`固定到任务栏` 未提供；右键「打开文件位置/以管理员运行」已接线但自动化未点击（避免拉起资源管理器/UAC）。
+- Stash：拖入仅文件/目录（WM_DROPFILES），纯文本拖入需 OLE IDropTarget；OLE 拖出只过 selftest 与阈值，无真实鼠标拖出实机验收；点击行仍即时复制（拖出为附加动作）。
+- 屏幕时间：空闲判定用「前台切换/光标 X 移动」代理（纯看视频可能误判空闲）；面板 10 s 刷新与 5 min 落盘节流未在自动化中等待实测；`battery_alert` 只缓存电平，未接入胶囊提醒窗口（C-01 待接）。
+- 系统详情：首次 CPU 采样全 0 时按内存/名称并列排序（模块既定）；自动化不点「任务管理器」「打开存储感知」。
+- Wi-Fi：仍只读列表，不连接/不输密码；不自动测试打开系统设置窗口。

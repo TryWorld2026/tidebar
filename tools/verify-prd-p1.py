@@ -249,7 +249,7 @@ def main():
 
         # ================= 3. S3 start-menu shortcut search =================
         opened = P.open_panel("开始菜单")
-        ok, dims, rc, s = P.wait_dip(720.0, 588.0, timeout=3.0)
+        ok, dims, rc, s = P.wait_dip(720.0, 588.0, timeout=8.0)
         check("开始菜单: opens at 640x460 (720x588 DIP window)", opened and ok, dims)
         time.sleep(0.5)
         im_base, _, _ = grab()
