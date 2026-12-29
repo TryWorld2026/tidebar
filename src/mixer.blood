@@ -665,10 +665,18 @@ pub fn mute(exe: str, muted: bool) -> bool needs { Audio, std.Unsafe } {
     apply_session(exe, true, if muted { 1i32 } else { 0i32 })
 }
 
-/// Mute every active microphone or let them hear again. Endpoints already in the requested state are left alone;
-/// `quiet` reported by `read` afterwards is `Some(muted)`. Returns false when there are no active microphones or
-/// any needed `SetMute` fails. Never invoked by tests.
-pub fn microphones(muted: bool) -> bool needs { Audio, std.Unsafe } {
+// Smooth core/hush.rs. Restore the devices silenced by us unless the
+// user is lifting a mute that came entirely from outside Tidebar.
+priv fn microphone_targets(changes: Vec<str>, ours: Vec<str>, muted: bool) -> Vec<str> {
+    let selected: Vec<str> = []
+    if !muted {
+        for id in changes { if ours.contains(id) { selected.push(id.clone()) } }
+    }
+    if selected.is_empty() { return changes.clone() }
+    selected
+}
+
+pub fn microphones(muted: bool, mut ours: Vec<str>) -> bool needs { Audio, std.Unsafe } {
     let entered = Audio.co_init(0u32)
     defer { if entered >= 0i32 { Audio.co_uninit() } }
     let scratch = Audio.alloc(256u64)
@@ -686,26 +694,50 @@ pub fn microphones(muted: bool) -> bool needs { Audio, std.Unsafe } {
     let count = load32(scratch + 48u64).to_u64()
     if count == 0u64 { return false }
 
-    let found = false
+    let volumes: Vec<u64> = []
+    defer release_ptrs(mut volumes)
+    let changes: Vec<str> = []
     let ok = true
     for i in 0..count {
         store64(scratch + 32u64, 0u64)
         let hr = Audio.call2(slot(c, 4u64), c, i, scratch + 32u64)
         let d = load64(scratch + 32u64)
-        if hr >= 0i32 && d != 0u64 {
-            let v = activate_iid(d, IID_EP_VOL_LO, IID_EP_VOL_HI, scratch)
-            if v != 0u64 {
-                found = true
-                store32(scratch + 56u64, 0u32)
-                let cur = Audio.call1(slot(v, 15u64), v, scratch + 56u64) >= 0i32 && load32(scratch + 56u64) != 0u32
-                if cur != muted {
-                    let flag: u64 = if muted { 1u64 } else { 0u64 }
-                    if Audio.call2(slot(v, 14u64), v, flag, 0u64) < 0i32 { ok = false } // IAudioEndpointVolume::SetMute (14)
-                }
-                release_com(v)
-            }
+        defer release_com(d)
+        if hr < 0 || d == 0 { ok = false; continue }
+        let id = device_id_of(d, scratch)
+        if id.is_empty() { ok = false; continue }
+        let v = activate_iid(d, IID_EP_VOL_LO, IID_EP_VOL_HI, scratch)
+        if v == 0 { ok = false; continue }
+        store32(scratch + 56u64, 0u32)
+        if Audio.call1(slot(v, 15u64), v, scratch + 56u64) < 0 {
+            release_com(v)
+            ok = false
+        } else if (load32(scratch + 56u64) != 0) == muted {
+            release_com(v)
+        } else {
+            volumes.push(v)
+            changes.push(id)
         }
-        release_com(d)
     }
-    found && ok
+    // Do not widen an unmute when some endpoints could not be queried.
+    if !muted && !ok { return false }
+    let targets = microphone_targets(changes, ours, muted)
+    if !muted { ours.clear() }
+    for i in 0..changes.len() {
+        let id = changes[i]
+        if !targets.contains(id) { continue }
+        let v = volumes[i]
+        let flag = if muted { 1u64 } else { 0u64 }
+        let changed = Audio.call2(slot(v, 14u64), v, flag, 0u64) >= 0
+        if !changed { ok = false }
+        if changed == muted && !ours.contains(id) { ours.push(id.clone()) }
+    }
+    ok
+}
+
+test "microphones keep a pre-existing mute and restore only successful changes" {
+    assert microphone_targets(["desk"], [], true) == ["desk"]
+    assert microphone_targets(["desk", "camera", "usb"], ["desk", "usb"], false) == ["desk", "usb"]
+    assert microphone_targets(["all", "external"], [], false) == ["all", "external"]
+    assert microphone_targets(["desk"], ["unplugged"], false) == ["desk"]
 }

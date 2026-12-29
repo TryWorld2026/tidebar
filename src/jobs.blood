@@ -4,6 +4,7 @@
 namespace tidebar.main
 
 priv enum CatalogJob {
+    Pinned(Vec<str>, u32)
     Enumerate
     Icons(Vec<(u64, tidebar.launcher.Entry)>, u32)
 }
@@ -18,12 +19,15 @@ priv enum Job {
 }
 
 @derive(Copy)
-priv enum DeviceJob { Indicators(bool, u64), Detail, Release, Stats(u64), Brightness(i32, u64) }
+priv enum DeviceJob { Downloads(bool, u64), Indicators(bool, u64), Detail, Release, Stats(u64), Brightness(i32, u64) }
 
 priv enum ResultMsg {
     Data(DataReply)
     Action(ActionReply)
+    Control(Report)
+    Dropped(bool)
     Stats(tidebar.stats.Snapshot, u64)
+    Pinned(Vec<tidebar.launcher.Entry>, Vec<u64>)
     Catalog(Vec<tidebar.launcher.Entry>)
     Icons(Vec<(u64, u64)>)
     Players(Vec<tidebar.media.Player>)
@@ -31,6 +35,7 @@ priv enum ResultMsg {
     Brightness(i32, u64)
     Indicators(tidebar.privacy.InUse, str)
     Detail(tidebar.perf.Reading)
+    Downloads(u64, Vec<str>)
     DevicesUnavailable
     CatalogUnavailable
     MediaUnavailable
@@ -39,6 +44,7 @@ priv enum ResultMsg {
 priv fn drain_results(results: std.sync.Channel<ResultMsg>) needs { tidebar.launcher.Launcher } {
     while results.try_recv() is .Ok(result) {
         if result is .Playing(_, _, .Some(handle), _) { tidebar.launcher.release(handle) }
+        if result is .Pinned(_, icons) { free_icons(icons) }
         if result is .Icons(icons) {
             for (_, h) in icons { tidebar.launcher.release(h) }
         }
@@ -57,6 +63,18 @@ priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.C
     while !stop.load(.Relaxed) {
         let job = loads.recv() catch { std.sync.ChannelClosed { .. } => break }
         match job {
+            .Pinned(paths, size) => {
+                let entries: Vec<tidebar.launcher.Entry> = []
+                let icons: Vec<u64> = []
+                for path in paths {
+                    if stop.load(.Relaxed) { break }
+                    if tidebar.launcher.pinned_entry(path) is .Some(entry) {
+                        icons.push(tidebar.launcher.icon(entry, size))
+                        entries.push(entry)
+                    }
+                }
+                let _ = results.try_send(.Pinned(entries, icons))
+            }
             .Enumerate => {
                 if stop.load(.Relaxed) { break }
                 let entries = tidebar.launcher.catalog_until(stop)
@@ -78,7 +96,7 @@ priv fn catalog_worker(hwnd: u64, stop: std.sync.Atomic<bool>, loads: std.sync.C
 }
 
 // Device queries must continue while a media source is waiting on WinRT.
-priv fn device_worker(hwnd: u64, initial: tidebar.stats.Snapshot, stop: std.sync.Atomic<bool>, devices: std.sync.Channel<DeviceJob>, results: std.sync.Channel<ResultMsg>) needs { Win, std.Unsafe, Dispatch, tidebar.stats.Sensors, tidebar.brightness.Display, tidebar.perf.Counters, tidebar.desks.Workspaces, tidebar.privacy.Indicators } {
+priv fn device_worker(hwnd: u64, initial: tidebar.stats.Snapshot, stop: std.sync.Atomic<bool>, devices: std.sync.Channel<DeviceJob>, results: std.sync.Channel<ResultMsg>) needs { Win, std.Unsafe, Dispatch, tidebar.stats.Sensors, tidebar.brightness.Display, tidebar.perf.Counters, tidebar.desks.Workspaces, tidebar.privacy.Indicators, tidebar.downloads.Downloads } {
     if Win.initialize(1) < 0 {
         let _ = results.try_send(.DevicesUnavailable)
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
@@ -87,10 +105,17 @@ priv fn device_worker(hwnd: u64, initial: tidebar.stats.Snapshot, stop: std.sync
     defer { Win.uninitialize() }
     let monitor = tidebar.perf.Monitor {}
     defer { monitor.close() }
+    let downloads = tidebar.downloads.Watch.new()
+    defer { downloads.close() }
     let previous = initial
     while !stop.load(.Relaxed) {
         let job = devices.recv() catch { std.sync.ChannelClosed { .. } => break }
         match job {
+            .Downloads(enabled, epoch) => {
+                if !enabled { downloads.close(); continue }
+                if downloads.closed { downloads.open() }
+                let _ = results.try_send(.Downloads(epoch, downloads.poll()))
+            }
             .Indicators(privacy, target) => {
                 let state = if privacy { tidebar.privacy.read() } else { tidebar.privacy.InUse {} }
                 let _ = results.try_send(.Indicators(state, tidebar.desks.current_code(target)))

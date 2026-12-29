@@ -65,6 +65,7 @@ priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400u32
 priv const APPS_FOLDER_PREFIX: str = "shell:AppsFolder\\"
 
 pub shareable extern service Launcher {
+    fn system_dir(@ptr mut out: [u16], size: u32) -> u32 = "GetSystemDirectoryW";
     fn make_item(@ptr path: [u16], pbc: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName";
     fn known_item(id: Guid, flags: u32, token: u64, iid: Guid, mut out: u64) -> i32 = "SHGetKnownFolderItem";
     fn folder_path(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
@@ -398,6 +399,18 @@ priv fn apps_folder_enum() -> u64 needs { Launcher } {
     en
 }
 
+// Resolve pinned shortcuts before the full AppsFolder enumeration.
+pub fn pinned_entry(path: str) -> Option<Entry> needs { Launcher } {
+    let item = open_item(path)
+    if item == 0 { return .None }
+    defer release_com(item)
+    let name = item_disp_name(item, SIGDN_NORMALDISPLAY)
+    if name.is_empty() { return .None }
+    let target = item_prop_str(item, PKEY_LINK_TARGET)
+    let app_id = if path.starts_with(APPS_FOLDER_PREFIX) { path[APPS_FOLDER_PREFIX.len()..].clone() } else { "" }
+    .Some(Entry { name, path: path.clone(), target, app_id })
+}
+
 /// Owned HICON for `entry` at `px` pixels (0 on failure); release with `release`.
 pub fn icon(entry: Entry, px: u32) -> u64 needs { Launcher } {
     let item = open_item(entry.path)
@@ -420,6 +433,22 @@ priv fn file_info_icon(path: str) -> u64 needs { Launcher } {
 /// Destroy an HICON returned by `icon` (safe on 0).
 pub fn release(icon: u64) needs { Launcher } {
     if icon != 0u64 { let _ = Launcher.icon_free(icon) }
+}
+
+// The name comes from Smooth's built-in Windows tools list. Resolve the
+// system directory explicitly so that the working directory is never searched.
+pub fn open_tool(name: str) -> bool needs { Launcher } {
+    if name.starts_with("ms-settings:") { return open_document(name) }
+    if name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\0") { return false }
+    if !name.ends_with(".msc") && !name.ends_with(".exe") { return false }
+    let buffer = Vec.filled<u16>(32768, 0)
+    let n = Launcher.system_dir(mut buffer[..], 32768)
+    if n == 0 || n >= 32768 { return false }
+    let path = buffer[0..n.to_u64()].to_vec()
+    path.push(92)
+    for unit in to_wide(name) { path.push(unit) }
+    let verb = to_wide("open")
+    Launcher.shell_exec(0, verb[..], path[..], 0, 0, 1) > 32
 }
 
 /// Open one indexed file, folder or an explicit web result via its registered handler.
