@@ -136,12 +136,12 @@ __declspec(dllexport) void tb_set_home_cards_mask(int32_t mask) {
 ### S6e.3 S6e 验证
 ```
 blood check                       -> ok: check
-blood test -k panel_home          -> 46/46（原 36 + 新增 10：掩码常量与 home_cards_cfg 默认一致、region_on/区块不相交、home_hit_cfg 与 home_hit 控制点/20 点网格×3 tab 一致、音乐/计时/列表+标签/周历/议程 各位关闭后命中 -1、全关仅齿轮+添加行、cfg 切换经 mask_for 驱动 home_hit_cfg）
-blood test -k home_cards_cfg      -> 23/23（未改 home_cards_cfg.blood）
+blood test -k panel_home          -> 47/47（原 36 + 新增 11：掩码常量与 home_cards_cfg 默认一致、region_on/区块不相交、home_hit_cfg 与 home_hit 控制点/20 点网格×3 tab 一致、音乐/计时/列表+标签/周历/议程 各位关闭后命中 -1、全关仅齿轮+添加行、cfg 切换经 mask_for 驱动 home_hit_cfg；首次 46/47 修正了最后一测里对已禁用 CALENDAR 的错误断言）
+blood test -k home_cards_cfg      -> 24/24（23 条 home_cards_cfg 模型测试 + panel_home 里 1 条引用 home_cards_cfg 的掩码一致性测试；未改 home_cards_cfg.blood）
 临时副本 D:/18225/Temp/s6e-check（当前 main 9326e6d + §S6e.2 ①main②bridge③comp_host 片段）:
-  blood check                     -> ok: check
+  blood check                     -> ok: check（comp_host.cpp 为 C++ 片段未编译）
 ```
-未跑全量 `blood test` / `blood build` / 任何 GUI verify（遵守 CPU 静默窗口与 GUI 独占）。
+未跑全量 `blood test` / `blood build` / 任何 GUI verify（遵守 CPU 静默窗口与 GUI 独占）。S6e commit：`5f23c0e` on `TryWorld2026/s6-stash-shot`（基线 `9326e6d`，仅改 `src/panel_home.blood`）。
 
 ---
 

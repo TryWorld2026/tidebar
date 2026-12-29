@@ -234,35 +234,83 @@ def main() -> int:
     old_runs = copy.deepcopy(real_data["runs"])
     try:
         # =================================================================================
-        # 1. --list on the real repo: pure read-only, 7 expected candidate scripts
+        # 1. --list: deterministic on a snapshot copy (immune to live backfill progress),
+        #    plus live-repo read-only consistency against an independent recomputation.
         # =================================================================================
-        info = R.collect_candidates(ROOT)
+        snap = tmp / "live_snapshot"
+        (snap / "docs" / "verify").mkdir(parents=True)
+        shutil.copy2(ROOT / "docs" / "PRD-STATUS.md", snap / "docs" / "PRD-STATUS.md")
+        shutil.copy2(real_gate, snap / "docs" / "verify" / "gate-runs.json")
+        rows, _ = R.gate_audit.parse_status_rows(snap / "docs" / "PRD-STATUS.md")
+        expected_panels_ids = set()
+        for row in rows:
+            for p in R.gate_audit.extract_paths(row["test_cell"]):
+                if p.endswith(".py"):
+                    f = snap / p.replace("\\", "/")
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text("# fixture stub\n", encoding="utf-8")
+                    if p.replace("\\", "/") == "tools/verify-panels.py":
+                        expected_panels_ids.add(row["id"])
+        snap_gate = snap / "docs" / "verify" / "gate-runs.json"
+        snap_data = json.loads(snap_gate.read_text(encoding="utf-8"))
+        snap_data.setdefault("runs", {}).pop("tools/verify-panels.py", None)
+        snap_gate.write_text(json.dumps(snap_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        snap_sha = sha256(snap_gate)
+
+        info = R.collect_candidates(snap)
         cand_scripts = [c["script"] for c in info["candidates"]]
-        check("real list: 7 candidate scripts missing passing M0 gate runs", len(cand_scripts) == 7, cand_scripts)
-        check("real list: candidate set matches expected 7 scripts", set(cand_scripts) == set(CANDIDATES),
-              sorted(set(cand_scripts) ^ set(CANDIDATES)))
-        check("real list: all candidates are runnable existing files",
-              all(c["runnable"] and c["exists"] and c["allowed"] for c in info["candidates"]))
-        check("real list: all reasons are missing_in_gate_runs",
-              all(c["reason"] == "missing_in_gate_runs" for c in info["candidates"]),
-              [c["reason"] for c in info["candidates"]])
+        check("snapshot list: verify-panels.py is a candidate", "tools/verify-panels.py" in cand_scripts, cand_scripts)
+        check("snapshot list: all candidates are runnable existing files",
+              bool(info["candidates"]) and all(c["runnable"] and c["exists"] and c["allowed"] for c in info["candidates"]))
         panels_cand = next(c for c in info["candidates"] if c["script"] == "tools/verify-panels.py")
-        check("real list: verify-panels.py maps to the 9 PRD rows",
-              set(panels_cand["ids"]) == {"C-02", "C-03", "C-06", "C-08", "D-02", "E-04", "F-01", "F-02", "F-05"},
-              panels_cand["ids"])
+        check("snapshot list: verify-panels.py maps to expected PRD rows and missing reason",
+              set(panels_cand["ids"]) == expected_panels_ids and panels_cand["reason"] == "missing_in_gate_runs",
+              panels_cand)
         list_runner = FakeRunner()
         list_hooks = Hooks()
-        rc, out = call_main(["--root", str(ROOT), "--list"], runner=list_runner, hooks=list_hooks)
-        check("real --list exits 0", rc == 0, rc)
-        check("real --list prints 7 and verify-panels.py",
-              "[list] scripts missing a passing M0 gate run: 7" in out and "tools/verify-panels.py" in out,
-              out[:200])
-        check("real --list calls no runner or GUI/process hooks",
+        rc, out = call_main(["--root", str(snap), "--list"], runner=list_runner, hooks=list_hooks)
+        check("snapshot --list exits 0", rc == 0, rc)
+        check("snapshot --list prints exact candidate count and verify-panels.py",
+              f"[list] scripts missing a passing M0 gate run: {len(cand_scripts)}" in out
+              and "tools/verify-panels.py" in out, out[:200])
+        check("snapshot --list calls no runner or GUI/process hooks",
               list_runner.calls == [] and list_hooks.detect_calls == 0
               and list_hooks.minimize_calls == 0 and list_hooks.kill_calls == 0)
-        check("real gate-runs.json unchanged after --list", sha256(real_gate) == real_sha)
-        check("real repo m0 log dir untouched by --list",
-              not (ROOT / "docs/verify/m0/verify-panels.log").exists())
+        check("snapshot gate-runs.json unchanged after --list", sha256(snap_gate) == snap_sha)
+        check("snapshot m0 log dir untouched by --list",
+              not (snap / "docs/verify/m0/verify-panels.log").exists())
+
+        # Independent recomputation of expected live candidates (works before and after backfill).
+        live_rows, _ = R.gate_audit.parse_status_rows(ROOT / "docs" / "PRD-STATUS.md")
+        live_runs = {}
+        for script, value in (real_data.get("runs") or {}).items():
+            rec = R._latest_record(value)
+            if isinstance(rec, dict):
+                live_runs[str(script)] = rec
+        expected_live = set()
+        for row in live_rows:
+            for script in R.gate_audit.extract_paths(row["test_cell"]):
+                if not script.endswith(".py"):
+                    continue
+                rec = live_runs.get(script)
+                if rec is not None and R.gate_audit.gate_record_ok(rec):
+                    continue
+                norm = script.replace("\\", "/")
+                if norm.startswith("./"):
+                    norm = norm[2:]
+                if R.script_scope_error(norm) is None and (ROOT / norm).is_file():
+                    expected_live.add(norm)
+        live_info = R.collect_candidates(ROOT)
+        live_cand = {c["script"] for c in live_info["candidates"]}
+        live_runner = FakeRunner()
+        live_hooks = Hooks()
+        live_rc, _ = call_main(["--root", str(ROOT), "--list"], runner=live_runner, hooks=live_hooks)
+        check("live --list matches independent candidate recomputation",
+              live_rc == 0 and live_cand == expected_live, sorted(live_cand ^ expected_live))
+        check("live --list calls no runner or GUI/process hooks and leaves gate-runs unchanged",
+              live_runner.calls == [] and live_hooks.detect_calls == 0
+              and live_hooks.minimize_calls == 0 and live_hooks.kill_calls == 0
+              and sha256(real_gate) == real_sha)
 
         # =================================================================================
         # 2. Fake run exit 0 -> native gate-runs record + check-prd-coverage acceptance
