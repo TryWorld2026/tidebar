@@ -1,0 +1,1042 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure model port of Smooth `crates/core/src/stash.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786. No UI or production wiring.
+// Upstream Smooth is GPL-3.0-only (authors fursonek and contributors).
+namespace tidebar.stash_model
+
+pub struct ShotOffers {
+    last: Option<(u64, i64)> = .None
+}
+
+pub fn ShotOffers.new() -> ShotOffers {
+    ShotOffers {}
+}
+
+pub fn ShotOffers.default() -> ShotOffers {
+    ShotOffers {}
+}
+
+// Monotonic `Instant::saturating_duration_since` in milliseconds: clock reversal is zero,
+// and subtracting extreme `i64` endpoints saturates naturally in the `u64` result.
+priv fn elapsed_ms_since(now_ms: i64, at_ms: i64) -> u64 {
+    if now_ms <= at_ms {
+        return 0
+    }
+    if at_ms < 0 && now_ms >= 0 {
+        let negative_part = (-(at_ms + 1)).to_u64() + 1
+        return now_ms.to_u64() + negative_part
+    }
+    (now_ms - at_ms).to_u64()
+}
+
+pub fn ShotOffers.accept(mut o: ShotOffers, id: u64, now_ms: i64) -> bool {
+    if o.last is .Some(prev) {
+        if prev.0 == id && elapsed_ms_since(now_ms, prev.1) < 1250 {
+            return false
+        }
+    }
+    o.last = .Some((id, now_ms))
+    true
+}
+
+pub fn ShotOffers.recent(o: ShotOffers, now_ms: i64) -> bool {
+    if o.last is .Some(prev) {
+        return elapsed_ms_since(now_ms, prev.1) < 5000
+    }
+    false
+}
+
+@derive(Eq)
+pub enum StashKind {
+    Text(str)
+    Files(Vec<str>)
+    Image(str)
+    Code { code: str, from: str }
+}
+
+@derive(Copy, Eq)
+pub struct Picture {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub bytes: u64 = 0
+    pub shot: bool = false
+}
+
+pub fn Picture.default() -> Picture {
+    Picture {}
+}
+
+@derive(Eq)
+pub struct StashItem {
+    pub id: u64
+    pub at: i64 = 0
+    pub pinned: bool = false
+    pub kind: StashKind
+    pub picture: Option<Picture> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Sort {
+    All
+    Pictures
+    Texts
+    Files
+}
+
+pub const Sort.ALL: [Sort; 4] = [.All, .Pictures, .Texts, .Files]
+
+pub fn Sort.default() -> Sort {
+    .All
+}
+
+priv fn rust_whitespace(c: u32) -> bool {
+    (c >= 0x09u32 && c <= 0x0Du32) || c == 0x20u32 || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 ||
+        (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 ||
+        c == 0x205Fu32 || c == 0x3000u32
+}
+
+priv fn rust_trim_start(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if !rust_whitespace(dec.c) {
+            break
+        }
+        start += dec.len
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn rust_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if !rust_whitespace(dec.c) {
+            break
+        }
+        start += dec.len
+    }
+    if start == s.len() {
+        return s[0u64..0u64].clone()
+    }
+    let pos: u64 = start
+    let end: u64 = start
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !rust_whitespace(dec.c) {
+            end = pos
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn rust_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    let in_word = false
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if rust_whitespace(dec.c) {
+            if in_word {
+                out.push(s[start..pos].clone())
+            }
+            in_word = false
+        } else if !in_word {
+            start = pos
+            in_word = true
+        }
+        pos += dec.len
+    }
+    if in_word {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn take_scalars(s: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= limit {
+            break
+        }
+        let u: u32 = c
+        out.push_scalar(u)
+        count += 1
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn ascii_prefix_eq(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// Exact upstream `Color::parse`: trim, strip every leading `#`, require 6 hex digits.
+priv fn parse_upstream_color(s: str) -> Option<tidebar.shapes.Color> {
+    let t = rust_trim(s)
+    let start: u64 = 0
+    while start < t.len() && t.byte(start) == 35u8 {
+        start += 1
+    }
+    if t.len() - start != 6 {
+        return .None
+    }
+    let value: u32 = 0
+    for i in start..t.len() {
+        let b = t.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        value = value * 16u32 + d
+    }
+    .Some(tidebar.shapes.rgb(value))
+}
+
+pub fn StashItem.face(item: StashItem) -> Option<str> {
+    match item.kind {
+        .Image(path) => .Some(path.clone())
+        .Files(files) => {
+            for i in 0..files.len() {
+                if is_picture(files[i]) {
+                    return files.get_cloned(i)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn StashItem.shot(item: StashItem) -> bool {
+    if item.picture is .Some(p) {
+        return p.shot
+    }
+    false
+}
+
+pub fn StashItem.link(item: StashItem) -> Option<str> {
+    if item.kind is .Text(raw) {
+        let t = rust_trim(raw)
+        let web = ascii_prefix_eq(t, "https://") || ascii_prefix_eq(t, "http://")
+        if !web || t.len() <= 10 {
+            return .None
+        }
+        for c in t.chars() {
+            let u: u32 = c
+            if rust_whitespace(u) {
+                return .None
+            }
+        }
+        return .Some(t)
+    }
+    .None
+}
+
+pub fn StashItem.color(item: StashItem) -> Option<tidebar.shapes.Color> {
+    if item.kind is .Text(raw) {
+        let t = rust_trim(raw)
+        if t.len() == 7 && t.starts_with("#") {
+            return parse_upstream_color(t)
+        }
+    }
+    .None
+}
+
+pub fn StashItem.line(item: StashItem) -> str {
+    let source = match item.kind {
+        .Text(t) => t.clone()
+        .Code { code, .. } => code.clone()
+        _ => return ""
+    }
+    let head = take_scalars(rust_trim_start(source), 400)
+    std.text.join(rust_words(head), " ")
+}
+
+pub fn StashItem.is(item: StashItem, sort: Sort) -> bool {
+    match sort {
+        .All => true
+        .Pictures => item.face().is_some()
+        .Texts => item.kind is .Text(_) || item.kind is .Code { .. }
+        .Files => item.kind is .Files(_)
+    }
+}
+
+priv fn words_labeled(item: StashItem, code_label: str, picture_label: str, shot_label: str, colour_label: str) -> str {
+    let t = match item.kind {
+        .Text(raw) => take_scalars(raw, 20_000)
+        .Files(files) => {
+            let joined = ""
+            for f in files {
+                joined.push(f)
+                joined.push("\n")
+            }
+            joined
+        }
+        .Code { code, from } => {
+            let joined = ""
+            joined.push(code)
+            joined.push("\n")
+            joined.push(from)
+            joined.push("\ncode\n")
+            joined.push(code_label)
+            joined
+        }
+        .Image(_) => ""
+    }
+    if item.face().is_some() {
+        t.push("\npicture\n")
+        t.push(picture_label)
+    }
+    if item.shot() {
+        t.push("\nscreenshot\n")
+        t.push(shot_label)
+    }
+    if item.link().is_some() {
+        t.push("\nlink")
+    }
+    if item.color().is_some() {
+        t.push("\ncolor\n")
+        t.push(colour_label)
+    }
+    tidebar.search.plain(t)
+}
+
+// Default English labels match upstream's default English locale.
+pub fn StashItem.words(item: StashItem) -> str {
+    words_labeled(item, "Code", "Picture", "Screenshot", "Colours")
+}
+
+// Smooth English-keyed catalog entries: `tr("Code")`, `tr("Picture")`, etc.
+pub fn StashItem.words_tr(item: StashItem, tr: tidebar.i18n.Translator) -> str {
+    words_labeled(item, tr.tr("Code"), tr.tr("Picture"), tr.tr("Screenshot"), tr.tr("Colours"))
+}
+
+pub fn StashItem.weight(item: StashItem) -> u64 {
+    match item.kind {
+        .Image(_) => {
+            if item.picture is .Some(p) { p.bytes } else { 0 }
+        }
+        .Text(t) => t.len()
+        _ => 0
+    }
+}
+
+pub fn StashItem.passing(item: StashItem) -> bool {
+    item.kind is .Code { .. } && !item.pinned
+}
+
+pub fn StashItem.is_image(item: StashItem) -> bool {
+    item.kind is .Image(_)
+}
+
+pub const STRAY: u64 = 30 * 86400
+priv const STRAY_NS: u64 = 30 * 86400 * 1_000_000_000
+
+pub fn names(items: [StashItem]) -> Set<str> {
+    let out = Set.new<str>()
+    for i in 0..items.len() {
+        if items[i].kind is .Image(path) {
+            let start: u64 = 0
+            for b in 0..path.len() {
+                let byte = path.byte(b)
+                if byte == 92u8 || byte == 47u8 {
+                    let _ = out.insert(path[start..b].lower())
+                    start = b + 1
+                }
+            }
+            let _ = out.insert(path[start..path.len()].lower())
+        } else if items[i].kind is .Files(files) {
+            for path in files {
+                let start: u64 = 0
+                for b in 0..path.len() {
+                    let byte = path.byte(b)
+                    if byte == 92u8 || byte == 47u8 {
+                        let _ = out.insert(path[start..b].lower())
+                        start = b + 1
+                    }
+                }
+                let _ = out.insert(path[start..path.len()].lower())
+            }
+        }
+    }
+    out
+}
+
+priv fn stray_leaf_ok(raw_name: str, known: Set<str>) -> bool {
+    let name = raw_name.lower()
+    let stem = if name.ends_with(".png") { name[0u64..name.len() - 4u64].clone() } else { name.clone() }
+    if stem.len() != 16 {
+        return false
+    }
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !hex {
+            return false
+        }
+    }
+    !known.contains(name)
+}
+
+// Pure filter over `(entry_name, is_symlink, age_secs)`. `lost_recent` means `lost` exists
+// and is not old (or its mtime could not establish age). Returns input names unchanged.
+pub fn strays_filter(entries: [(str, bool, i64)], known: Set<str>, lost_recent: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if lost_recent {
+        return out
+    }
+    for entry in entries {
+        if entry.1 || entry.2 <= 0 || entry.2.to_u64() <= STRAY {
+            continue
+        }
+        if stray_leaf_ok(entry.0, known) {
+            out.push(entry.0.clone())
+        }
+    }
+    out
+}
+
+priv fn is_old_ns(mtime_ns: i64, now_ns: i64) -> bool {
+    if now_ns <= mtime_ns {
+        return false
+    }
+    let diff: u64 = if mtime_ns < 0 && now_ns >= 0 {
+        now_ns.to_u64() + ((-(mtime_ns + 1)).to_u64() + 1)
+    } else {
+        (now_ns - mtime_ns).to_u64()
+    }
+    diff > STRAY_NS
+}
+
+priv fn fs_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_mtime_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?.modified.ns) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn join_leaf(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return name.clone()
+    }
+    let last = dir.byte(dir.len() - 1)
+    if last == 47u8 || last == 92u8 {
+        return "${dir}${name}"
+    }
+    "${dir}/${name}"
+}
+
+// `now_ns` is explicit caller-supplied time; no clock is read. Exact nanosecond age is used
+// like Rust `Duration`, and non-UTF8 names omitted by `Fs.list` cannot match ASCII hex anyway.
+pub fn strays(dir: str, known: Set<str>, lost: str, now_ns: i64) -> Vec<str> needs { std.sys.Fs } {
+    if fs_path_exists(lost) {
+        let lost_old = match fs_mtime_ns(lost) {
+            .Some(mtime) => is_old_ns(mtime, now_ns)
+            .None => false
+        }
+        if !lost_old {
+            return []
+        }
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind == .Symlink || !stray_leaf_ok(e.name, known) {
+            continue
+        }
+        let path = join_leaf(dir, e.name)
+        let old = match fs_mtime_ns(path) {
+            .Some(mtime) => is_old_ns(mtime, now_ns)
+            .None => false
+        }
+        if old {
+            out.push(path)
+        }
+    }
+    out
+}
+
+priv fn cjk_sign(c: u32) -> bool {
+    (c >= 0x3000u32 && c <= 0x30FFu32) || (c >= 0x3400u32 && c <= 0x9FFFu32) || (c >= 0xFF00u32 && c <= 0xFFEFu32)
+}
+
+pub fn read_text(lines: [str]) -> str {
+    let kept: Vec<str> = []
+    for line in lines {
+        let trimmed = rust_trim(line)
+        let chars: Vec<u32> = []
+        for c in trimmed.chars() {
+            let u: u32 = c
+            chars.push(u)
+        }
+        let joined = ""
+        for i in 0..chars.len() {
+            let drop_space = chars[i] == 32u32 && i > 0 && i + 1 < chars.len() &&
+                cjk_sign(chars[i - 1]) && cjk_sign(chars[i + 1])
+            if !drop_space {
+                joined.push_scalar(chars[i])
+            }
+        }
+        if !joined.is_empty() {
+            kept.push(joined)
+        }
+    }
+    std.text.join(kept, "\r\n")
+}
+
+pub fn is_picture(path: str) -> bool {
+    let leaf_start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            leaf_start = i + 1
+        }
+    }
+    let has_dot = false
+    let dot_at: u64 = 0
+    for i in leaf_start..path.len() {
+        if path.byte(i) == 46u8 {
+            has_dot = true
+            dot_at = i
+        }
+    }
+    if !has_dot {
+        return false
+    }
+    let tail = path[(dot_at + 1)..path.len()].clone()
+    let ext = std.text.ascii_lower_str(tail)
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" | "ico" => true
+        _ => false
+    }
+}
+
+pub fn is_shot(program: str, keys: Option<u64>) -> bool {
+    let leaf_start: u64 = 0
+    for i in 0..program.len() {
+        let b = program.byte(i)
+        if b == 92u8 || b == 47u8 {
+            leaf_start = i + 1
+        }
+    }
+    let leaf = program[leaf_start..program.len()].clone()
+    leaf = std.text.ascii_lower_str(leaf)
+    if leaf.ends_with(".exe") {
+        leaf = leaf[0u64..leaf.len() - 4u64].clone()
+    }
+    let p = ""
+    for i in 0..leaf.len() {
+        let b = leaf.byte(i)
+        if b != 45u8 && b != 95u8 && b != 32u8 {
+            p.push_scalar(b.to_u32())
+        }
+    }
+    let takers = [
+        "snippingtool", "screenclippinghost", "screensketch", "sharex", "greenshot", "lightshot",
+        "flameshot", "picpick", "snagit", "snipaste", "pixpin", "snowshot", "sniplite", "ksnip",
+        "gyazo", "monosnap", "fscapture", "winsnap",
+    ]
+    for taker in takers {
+        if p.starts_with(taker) {
+            return true
+        }
+    }
+    let helpers = ["", "explorer", "csrss", "svchost", "dllhost", "shellexperiencehost", "applicationframehost"]
+    for helper in helpers {
+        if p == helper {
+            if keys is .Some(secs) {
+                return secs <= 60
+            }
+            return false
+        }
+    }
+    false
+}
+
+@derive(Eq)
+pub struct Stash {
+    pub items: Vec<StashItem> = []
+    next: u64 = 0
+    pub most: Option<u64> = .None
+}
+
+pub const Stash.OTHERS: u64 = 150
+pub const Stash.PICTURES: u64 = 150 * 2 / 5
+pub const Stash.PICTURE_BYTES: u64 = 400_000_000
+pub const Stash.TEXT_BYTES: u64 = 1_500_000
+
+pub fn Stash.default() -> Stash {
+    Stash {}
+}
+
+pub fn Stash.pictures(others: u64) -> u64 {
+    others * 2 / 5
+}
+
+priv fn images_of(items: [StashItem]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if item.kind is .Image(path) {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+priv fn Stash.trim(mut s: Stash, image: bool) -> Vec<str> {
+    let wanted = if s.most is .Some(m) { m } else { Stash.OTHERS }
+    let most = if image { Stash.pictures(wanted) } else { wanted }
+    let byte_limit = if image { Stash.PICTURE_BYTES } else { Stash.TEXT_BYTES }
+    let gone: Vec<StashItem> = []
+    loop {
+        let unpinned: Vec<u64> = []
+        let sum: u64 = 0
+        for i in 0..s.items.len() {
+            let item = s.items[i]
+            if !item.pinned && item.is_image() == image {
+                unpinned.push(i)
+                sum = std.u64.saturating_add(sum, item.weight())
+            }
+        }
+        if unpinned.len() <= 1 || (unpinned.len() <= most && sum <= byte_limit) {
+            return images_of(gone)
+        }
+        let last = unpinned[unpinned.len() - 1]
+        let .Some(item) = (try s.items.remove(last)).ok() else {
+            return images_of(gone)
+        }
+        gone.push(item)
+    }
+}
+
+pub fn Stash.push(mut s: Stash, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<str> {
+    let found_idx: Option<u64> = .None
+    for i in 0..s.items.len() {
+        if s.items[i].kind == kind {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let next_value = s.next
+    for i in 0..s.items.len() {
+        if s.items[i].id > next_value {
+            next_value = s.items[i].id
+        }
+    }
+    let item = StashItem { id: std.u64.saturating_add(next_value, 1), at: at, pinned: false, kind: kind.clone(), picture: .None }
+    if found_idx is .Some(idx) {
+        let .Some(old) = (try s.items.remove(idx)).ok() else {
+            return []
+        }
+        item = old
+    } else {
+        s.next = item.id
+    }
+    item.at = at
+    if picture is .Some(p) {
+        let shot = p.shot || item.shot()
+        item.picture = .Some(Picture { w: p.w, h: p.h, bytes: p.bytes, shot: shot })
+    }
+    let image = item.is_image()
+    let _ = (try s.items.insert(0, item)).ok()
+    s.trim(image)
+}
+
+pub fn Stash.get(s: Stash, id: u64) -> Option<StashItem> {
+    for i in 0..s.items.len() {
+        if s.items[i].id == id {
+            return s.items.get_cloned(i)
+        }
+    }
+    .None
+}
+
+pub fn Stash.remove(mut s: Stash, id: u64) -> Vec<str> {
+    let keep: Vec<StashItem> = []
+    let gone: Vec<StashItem> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        if item.id == id {
+            gone.push(item)
+        } else {
+            keep.push(item)
+        }
+    }
+    s.items = keep
+    images_of(gone)
+}
+
+pub fn Stash.tidy(mut s: Stash, now: i64, days: u64) -> Option<Vec<str>> {
+    let span: i64 = if days > 106_751_991_167_300 { std.i64.MAX } else { (days * 86_400).to_i64() }
+    let before = std.i64.saturating_sub(now, span)
+    let keep: Vec<StashItem> = []
+    let old_gone: Vec<StashItem> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        if days > 0 && !item.pinned && item.at > 0 && item.at < before {
+            old_gone.push(item)
+        } else {
+            keep.push(item)
+        }
+    }
+    let n = s.items.len()
+    s.items = keep
+    let gone = images_of(old_gone)
+    for path in s.trim(false) {
+        gone.push(path.clone())
+    }
+    for path in s.trim(true) {
+        gone.push(path.clone())
+    }
+    if s.items.len() < n { .Some(gone) } else { .None }
+}
+
+pub fn Stash.forget_codes(mut s: Stash) -> bool {
+    let keep: Vec<StashItem> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        if !item.passing() {
+            keep.push(item)
+        }
+    }
+    let changed = keep.len() < s.items.len()
+    s.items = keep
+    changed
+}
+
+pub fn Stash.clear(mut s: Stash) -> Vec<str> {
+    let keep: Vec<StashItem> = []
+    let gone: Vec<StashItem> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        if item.pinned {
+            keep.push(item)
+        } else {
+            gone.push(item)
+        }
+    }
+    s.items = keep
+    images_of(gone)
+}
+
+priv fn find_labeled(s: Stash, query: str, sort: Sort, code_label: str, picture_label: str, shot_label: str, colour_label: str) -> Vec<u64> {
+    let words: Vec<str> = []
+    for word in rust_words(query) {
+        words.push(tidebar.search.plain(word))
+    }
+    let out: Vec<u64> = []
+    for pinned_pass in [true, false] {
+        for i in 0..s.items.len() {
+            let item = s.items[i]
+            if item.pinned != pinned_pass || !item.is(sort) {
+                continue
+            }
+            if !words.is_empty() {
+                let text = words_labeled(item, code_label, picture_label, shot_label, colour_label)
+                let all = true
+                for w in words {
+                    if !text.contains(w) {
+                        all = false
+                        break
+                    }
+                }
+                if !all {
+                    continue
+                }
+            }
+            out.push(item.id)
+        }
+    }
+    out
+}
+
+pub fn Stash.find(s: Stash, query: str, sort: Sort) -> Vec<u64> {
+    find_labeled(s, query, sort, "Code", "Picture", "Screenshot", "Colours")
+}
+
+pub fn Stash.find_tr(s: Stash, query: str, sort: Sort, tr: tidebar.i18n.Translator) -> Vec<u64> {
+    find_labeled(s, query, sort, tr.tr("Code"), tr.tr("Picture"), tr.tr("Screenshot"), tr.tr("Colours"))
+}
+
+// Serde-compatible compact JSON. `most` is skipped in both directions, and unpinned codes
+// are filtered only from serialization (`lasting`).
+priv fn push_picture_json(mut out: std.bytes.Bytes, p: Picture) {
+    out.push_str("{\"w\":")
+    out.push_u64(p.w.to_u64())
+    out.push_str(",\"h\":")
+    out.push_u64(p.h.to_u64())
+    out.push_str(",\"bytes\":")
+    out.push_u64(p.bytes)
+    out.push_str(",\"shot\":")
+    out.push_str(if p.shot { "true" } else { "false" })
+    out.push_str("}")
+}
+
+priv fn push_kind_json(mut out: std.bytes.Bytes, kind: StashKind) {
+    match kind {
+        .Text(text) => {
+            out.push_str("{\"Text\":")
+            std.json.push_str(mut out, text)
+            out.push_str("}")
+        }
+        .Files(files) => {
+            out.push_str("{\"Files\":[")
+            for i in 0..files.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                std.json.push_str(mut out, files[i])
+            }
+            out.push_str("]}")
+        }
+        .Image(path) => {
+            out.push_str("{\"Image\":")
+            std.json.push_str(mut out, path)
+            out.push_str("}")
+        }
+        .Code { code, from } => {
+            out.push_str("{\"Code\":{\"code\":")
+            std.json.push_str(mut out, code)
+            out.push_str(",\"from\":")
+            std.json.push_str(mut out, from)
+            out.push_str("}}")
+        }
+    }
+}
+
+priv fn push_item_json(mut out: std.bytes.Bytes, item: StashItem) {
+    out.push_str("{\"id\":")
+    out.push_u64(item.id)
+    out.push_str(",\"at\":")
+    out.push_i64(item.at)
+    out.push_str(",\"pinned\":")
+    out.push_str(if item.pinned { "true" } else { "false" })
+    out.push_str(",\"kind\":")
+    push_kind_json(mut out, item.kind)
+    if item.picture is .Some(p) {
+        out.push_str(",\"picture\":")
+        push_picture_json(mut out, p)
+    }
+    out.push_str("}")
+}
+
+pub fn Stash.to_json(s: Stash) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"items\":[")
+    let written: u64 = 0
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if !item.passing() {
+            if written > 0 {
+                out.push_str(",")
+            }
+            push_item_json(mut out, item)
+            written += 1
+        }
+    }
+    out.push_str("],\"next\":")
+    out.push_u64(s.next)
+    out.push_str("}")
+    std.text.from_utf8(out.into_vec()) ?? ""
+}
+
+// Returns `(occurrences, value)` so serde duplicate-field errors are distinguishable from
+// absent optional fields. Repeated unknown fields are ignored, as in serde derive.
+priv fn object_key(v: std.json.Value, key: str) -> (u64, Option<std.json.Value>) {
+    let count: u64 = 0
+    let found: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                count += 1
+                if count == 1 {
+                    found = .Some(values[i].clone())
+                }
+            }
+        }
+    }
+    (count, found)
+}
+
+priv fn required_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let (count, value) = object_key(v, key)
+    if count != 1 {
+        return .None
+    }
+    value
+}
+
+priv fn required_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = required_value(v, key) else { return .None }
+    value.as_str()
+}
+
+priv fn required_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = required_value(v, key) else { return .None }
+    value.as_u64()
+}
+
+priv fn opt_u64(v: std.json.Value, key: str, fallback: u64) -> Option<u64> {
+    let (count, value) = object_key(v, key)
+    if count == 0 {
+        return .Some(fallback)
+    }
+    if count != 1 {
+        return .None
+    }
+    let .Some(found) = value else { return .None }
+    found.as_u64()
+}
+
+priv fn opt_u32(v: std.json.Value, key: str, fallback: u32) -> Option<u32> {
+    let .Some(n) = opt_u64(v, key, fallback.to_u64()) else { return .None }
+    if n > 4_294_967_295u64 {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+priv fn opt_i64(v: std.json.Value, key: str, fallback: i64) -> Option<i64> {
+    let (count, value) = object_key(v, key)
+    if count == 0 {
+        return .Some(fallback)
+    }
+    if count != 1 {
+        return .None
+    }
+    let .Some(found) = value else { return .None }
+    found.as_i64()
+}
+
+priv fn opt_bool(v: std.json.Value, key: str, fallback: bool) -> Option<bool> {
+    let (count, value) = object_key(v, key)
+    if count == 0 {
+        return .Some(fallback)
+    }
+    if count != 1 {
+        return .None
+    }
+    let .Some(found) = value else { return .None }
+    found.as_bool()
+}
+
+priv fn decode_picture(v: std.json.Value) -> Option<Picture> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(w) = opt_u32(v, "w", 0) else { return .None }
+    let .Some(h) = opt_u32(v, "h", 0) else { return .None }
+    let .Some(bytes) = opt_u64(v, "bytes", 0) else { return .None }
+    let .Some(shot) = opt_bool(v, "shot", false) else { return .None }
+    .Some(Picture { w: w, h: h, bytes: bytes, shot: shot })
+}
+
+priv fn decode_kind(v: std.json.Value) -> Option<StashKind> {
+    if !v.is_object() || v.len() != 1 {
+        return .None
+    }
+    let key = ""
+    let payload: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        key = keys[0].clone()
+        payload = .Some(values[0].clone())
+    }
+    let .Some(value) = payload else { return .None }
+    if key == "Text" {
+        let .Some(text) = value.as_str() else { return .None }
+        return .Some(StashKind.Text(text))
+    }
+    if key == "Image" {
+        let .Some(path) = value.as_str() else { return .None }
+        return .Some(StashKind.Image(path))
+    }
+    if key == "Files" {
+        if !value.is_array() {
+            return .None
+        }
+        let files: Vec<str> = []
+        for i in 0..value.len() {
+            let .Some(entry) = (try value.at(i)).ok() else { return .None }
+            let .Some(path) = entry.as_str() else { return .None }
+            files.push(path)
+        }
+        return .Some(StashKind.Files(files))
+    }
+    if key == "Code" {
+        if !value.is_object() {
+            return .None
+        }
+        let .Some(code) = required_str(value, "code") else { return .None }
+        let .Some(from) = required_str(value, "from") else { return .None }
+        return .Some(StashKind.Code { code: code, from: from })
+    }
+    .None
+}
+
+priv fn decode_item(v: std.json.Value) -> Option<StashItem> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(id) = required_u64(v, "id") else { return .None }
+    let .Some(at) = opt_i64(v, "at", 0) else { return .None }
+    let .Some(pinned) = opt_bool(v, "pinned", false) else { return .None }
+    let .Some(kind_value) = required_value(v, "kind") else { return .None }
+    let .Some(kind) = decode_kind(kind_value) else { return .None }
+    let (pic_count, pic_value) = object_key(v, "picture")
+    let picture: Option<Picture> = .None
+    if pic_count > 1 {
+        return .None
+    }
+    if pic_count == 1 {
+        let .Some(pv) = pic_value else { return .None }
+        if !pv.is_null() {
+            let .Some(p) = decode_picture(pv) else { return .None }
+            picture = .Some(p)
+        }
+    }
+    .Some(StashItem { id: id, at: at, pinned: pinned, kind: kind, picture: picture })
+}
+
+pub fn Stash.from_json(text: str) -> Option<Stash> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(items_value) = required_value(root, "items") else { return .None }
+    if !items_value.is_array() {
+        return .None
+    }
+    let .Some(next) = opt_u64(root, "next", 0) else { return .None }
+    let items: Vec<StashItem> = []
+    for i in 0..items_value.len() {
+        let .Some(entry) = (try items_value.at(i)).ok() else { return .None }
+        let .Some(item) = decode_item(entry) else { return .None }
+        items.push(item)
+    }
+    // `most` is serde-skipped and therefore ignored even if present or repeated.
+    .Some(Stash { items: items, next: next, most: .None })
+}
