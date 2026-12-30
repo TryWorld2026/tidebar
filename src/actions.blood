@@ -13,6 +13,7 @@ priv enum ActionJob {
     Clear
     Ocr(tidebar.stash.Item, u64)
     Run
+    ReleaseCheck(u64)
 }
 
 priv enum ActionReply {
@@ -23,9 +24,10 @@ priv enum ActionReply {
     Notes(Option<Vec<tidebar.notify.Note>>)
     Recognized(Option<str>, u64)
     Done(bool)
+    ReleaseCheck(u64, tidebar.update.Answer)
 }
 
-priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, Desktop, std.sys.Fs, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything } {
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, Desktop, std.sys.Fs, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
     // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
@@ -104,6 +106,7 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
                     }
                     .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
                     .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
+                    .ReleaseCheck(seq) => ActionReply.ReleaseCheck(seq, tidebar.update.fetch_latest())
                 }
                 let _ = results.try_send(.Action(reply))
                 let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
@@ -276,6 +279,51 @@ priv fn usage_handle_act(mut st: State, actions: std.sync.Channel<ActionJob>, ac
     ""
 }
 
+/// Enqueues a background release check on the existing `action_worker` channel. Never blocks UI.
+/// On enqueue failure rolls back the `Looking` state so the button is immediately usable again.
+priv fn release_check_start(mut u: tidebar.update.Update, actions: std.sync.Channel<ActionJob>) -> bool {
+    let prev = u.clone()
+    if !tidebar.update.Update.begin(mut u) { return false }
+    if actions.try_send(.ReleaseCheck(u.seq)) is .Ok(_) { return true }
+    u = prev
+    false
+}
+
+/// Only the verified `github.com/TryWorld2026/tidebar/releases/...` page, never a binary URL.
+priv fn release_open_target(u: tidebar.update.Update) -> str {
+    tidebar.update.Update.page_url(u)
+}
+
+/// Explicit user-click action to open the confirmed GitHub Release download page in the browser.
+/// Never downloads or executes anything itself.
+priv fn release_open_page(u: tidebar.update.Update) -> bool needs { Win, Desktop, std.Unsafe } {
+    let url = release_open_target(u)
+    if url.is_empty() || !tidebar.release.page_url_ok(url) { return false }
+    let buf = Win.alloc(4096)
+    if buf == 0 { return false }
+    defer { Win.free(buf) }
+    let _ = wide(buf, 2000, url)
+    Desktop.open_url(0, 0, buf, 0, 0, 1) > 32
+}
+
+/// Pure hit/controller helper for geometry tests. Returns verified target URL for `OpenPage`
+/// without performing any OS or network operation.
+priv fn release_handle_hit(mut u: tidebar.update.Update, actions: std.sync.Channel<ActionJob>, hit: tidebar.update.AboutHit) -> str {
+    match hit {
+        .Check => {
+            let _ = release_check_start(mut u, actions)
+            ""
+        }
+        .Notes => {
+            u.expanded = !u.expanded
+            u.scroll = 0.0
+            ""
+        }
+        .OpenPage => release_open_target(u)
+        .Miss => ""
+    }
+}
+
 priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) needs { Win, Desktop, std.sys.Fs, std.Unsafe } {
     match action {
         .UsageRefresh | .UsageAlerts | .UsageManage | .UsageClear | .UsageRemove(_) | .UsageOpen(_) => {
@@ -289,6 +337,35 @@ priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
                     else { st.error = "未能打开本地会话协议链接" }
                 }
             }
+        }
+        .ReleaseCheck => {
+            if release_check_start(mut st.update, actions) {
+                st.error = ""
+                if st.panel == .Preferences {
+                    st.section = 7
+                    st.update.expanded = true
+                    st.update.scroll = 0.0
+                }
+            } else if !(st.update.stage is .Looking) {
+                st.update.issue = .QueueFailed
+                st.error = release_update_issue_text(mut st)
+            }
+        }
+        .ReleaseOpen => {
+            let url = release_open_target(st.update)
+            if url.is_empty() {
+                st.update.issue = .NoPage
+                st.error = release_update_issue_text(mut st)
+            } else if release_open_page(st.update) {
+                st.error = ""
+                if st.update.issue is .OpenFailed || st.update.issue is .NoPage { st.update.issue = .Clear }
+            } else {
+                st.update.issue = .OpenFailed
+                st.error = release_update_issue_text(mut st)
+            }
+        }
+        .ReleaseNotes => {
+            release_toggle_notes(mut st)
         }
         .Notifications => {
             st.prefs.notifications = !st.prefs.notifications
@@ -364,7 +441,39 @@ priv fn action_result(mut st: State, reply: ActionReply) {
             } else if st.panel == .Clips { st.error = "未识别到文字，请检查 Windows OCR 语言包" }
         }
         .Done(ok) => { if !ok { st.error = "系统未能完成此操作" } }
+        .ReleaseCheck(seq, answer) => {
+            if st.update.apply(seq, answer) {
+                if st.panel == .Preferences && st.section == 7 {
+                    st.update.expanded = true
+                    st.update.scroll = 0.0
+                    if st.update.stage is .Failed {
+                        st.error = release_update_issue_text(mut st)
+                    } else {
+                        st.error = ""
+                    }
+                }
+            }
+        }
     }
+}
+
+priv fn release_update_issue_text(mut st: State) -> str {
+    st.tr_cache.ensure(ui_lang_index(st))
+    tidebar.update.issue_text(st.update.issue, st.tr_cache.tr)
+}
+
+priv fn release_toggle_notes(mut st: State) {
+    let expanding = !st.update.expanded
+    if expanding {
+        if st.panel != .Preferences { navigate(mut st, .Preferences) }
+        st.section = 7
+        st.field = .None
+        st.update.expanded = true
+    } else {
+        st.update.expanded = false
+    }
+    st.update.scroll = 0.0
+    st.error = ""
 }
 
 priv fn refresh_qr(mut st: State) {
