@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.lyrics_online
+
+priv fn test_song(dur: f64, text: str) -> tidebar.lyrics.Song {
+    tidebar.lyrics.Song { duration: dur, lines: [tidebar.lyrics.Line { seconds: 1.0, text: text.clone() }, tidebar.lyrics.Line { seconds: 10.0, text: "${text}2" }] }
+}
+
+priv fn entry_count_for(s: LyricsState, key: str) -> u64 {
+    let n: u64 = 0u64
+    for e in s.entries { if e.key == key { n += 1u64 } }
+    n
+}
+
+test "lyrics_online: default disabled produces no wish and no lines" {
+    let s = LyricsState {}
+    let out = sync(s, false, true, "Song", "Artist", 200.0, true, false, 1000)
+    assert out.state.wish.is_empty() && out.state.due_ms == 0
+    assert !out.wish_changed && out.new_wish.is_empty() && out.lines.is_empty()
+    let drain = due_drain(out.state, false, "Song", "Artist", 200.0, 999999)
+    assert drain.fetch_url.is_empty() && drain.fetch_key.is_empty() && drain.state.entries.is_empty()
+
+    // Enabling then disabling also clears an outstanding wish.
+    let s2 = sync(LyricsState {}, true, true, "Song", "Artist", 200.0, true, false, 1000).state
+    let s3 = set_enabled(s2, false)
+    assert s3.wish.is_empty() && s3.due_ms == 0
+    let out3 = sync(s3, false, true, "Song", "Artist", 200.0, true, false, 2000)
+    assert out3.new_wish.is_empty() && out3.lines.is_empty()
+}
+
+test "lyrics_online: !playing, !has_track and duration<=0 produce no wish" {
+    let base = LyricsState {}
+    let paused = sync(base, true, true, "Song", "Artist", 200.0, false, false, 1000)
+    assert paused.new_wish.is_empty() && paused.state.wish.is_empty() && paused.state.due_ms == 0
+    let no_track = sync(base, true, false, "", "", 200.0, true, false, 1000)
+    assert no_track.new_wish.is_empty() && no_track.state.due_ms == 0
+    let dur0 = sync(base, true, true, "Song", "Artist", 0.0, true, false, 1000)
+    assert dur0.new_wish.is_empty() && dur0.state.due_ms == 0
+    let durneg = sync(base, true, true, "Song", "Artist", -3.0, true, false, 1000)
+    assert durneg.new_wish.is_empty() && durneg.state.due_ms == 0
+}
+
+test "lyrics_online: hands_off never wishes or fetches" {
+    let s = sync(LyricsState {}, true, true, "Song", "Artist", 200.0, true, true, 1000).state
+    assert s.wish.is_empty() && s.due_ms == 0
+    let d = due_drain(s, true, "Song", "Artist", 200.0, 999999)
+    assert d.fetch_url.is_empty() && d.state.entries.is_empty()
+}
+
+test "lyrics_online: 1200ms debounce, loading placeholder and no repeat wish" {
+    let t0 = 10000i64
+    let key = song_key("Song", "Artist")
+    let out = sync(LyricsState {}, true, true, "Song", "Artist", 200.0, true, false, t0)
+    assert out.wish_changed && out.new_wish == key
+    assert out.state.wish == key && out.state.due_ms == t0 + 1200
+
+    let early = due_drain(out.state, true, "Song", "Artist", 200.0, t0 + 1199)
+    assert early.fetch_url.is_empty() && early.fetch_key.is_empty()
+    assert early.state.wish == key && early.state.due_ms == t0 + 1200
+
+    let due = due_drain(out.state, true, "Song", "Artist", 200.0, t0 + 1200)
+    assert due.fetch_key == key && !due.fetch_url.is_empty()
+    assert due.fetch_url.starts_with("https://lrclib.net/api/search?")
+    assert due.state.wish.is_empty() && due.state.due_ms == 0
+    assert due.state.entries.len() == 1u64 && due.state.entries[0].loading
+
+    let after = sync(due.state, true, true, "Song", "Artist", 200.0, true, false, t0 + 1300)
+    assert !after.wish_changed && after.new_wish.is_empty() && after.state.wish.is_empty()
+}
+
+test "lyrics_online: repeated sync same song does not reset due_ms" {
+    let t0 = 2000i64
+    let s1 = sync(LyricsState {}, true, true, "Song", "Artist", 200.0, true, false, t0).state
+    let s2_out = sync(s1, true, true, "Song", "Artist", 200.0, true, false, t0 + 500)
+    assert !s2_out.wish_changed && s2_out.state.due_ms == t0 + 1200
+    let s3 = sync(s2_out.state, true, true, "Song", "Artist", 200.0, true, false, t0 + 1100).state
+    assert s3.due_ms == t0 + 1200
+    assert due_drain(s3, true, "Song", "Artist", 200.0, t0 + 1199).fetch_url.is_empty()
+    assert !due_drain(s3, true, "Song", "Artist", 200.0, t0 + 1200).fetch_url.is_empty()
+}
+
+test "lyrics_online: track switch cancels old wish and stale drain drops request" {
+    let t0 = 5000i64
+    let s1 = sync(LyricsState {}, true, true, "Alpha", "Artist", 200.0, true, false, t0).state
+    let key_b = song_key("Beta", "Artist")
+    let out_b = sync(s1, true, true, "Beta", "Artist", 180.0, true, false, t0 + 800)
+    assert out_b.wish_changed && out_b.state.wish == key_b && out_b.state.due_ms == t0 + 2000
+    assert due_drain(out_b.state, true, "Beta", "Artist", 180.0, t0 + 1999).fetch_url.is_empty()
+    let due_b = due_drain(out_b.state, true, "Beta", "Artist", 180.0, t0 + 2000)
+    assert due_b.fetch_key == key_b && !due_b.fetch_url.is_empty()
+
+    // Track changed between scheduling and timer fire without a sync in between: stale wish dropped.
+    let stale = due_drain(s1, true, "Gamma", "Artist", 190.0, t0 + 1200)
+    assert stale.fetch_url.is_empty() && stale.fetch_key.is_empty()
+    assert stale.state.wish.is_empty() && stale.state.due_ms == 0 && stale.state.entries.is_empty()
+}
+
+test "lyrics_online: cached pick tolerance and paused display" {
+    let key = song_key("Song", "Artist")
+    let songs: Vec<tidebar.lyrics.Song> = [test_song(200.0, "hello")]
+    let s = apply_reply(LyricsState {}, key, .Some(songs), true, 1000)
+    assert entry_count_for(s, key) == 1u64
+
+    let within = sync(s, true, true, "Song", "Artist", 202.5, true, false, 2000)
+    assert within.lines.len() == 2u64 && within.lines[0].text == "hello"
+    assert within.new_wish.is_empty()
+
+    let outside = sync(s, true, true, "Song", "Artist", 203.5, true, false, 2000)
+    assert outside.lines.is_empty()
+
+    // Upstream app.rs:2066 does not filter display on `playing`: paused keeps cached lines.
+    let paused = sync(s, true, true, "Song", "Artist", 202.0, false, false, 2000)
+    assert paused.lines.len() == 2u64 && paused.new_wish.is_empty()
+
+    let off = sync(s, false, true, "Song", "Artist", 202.5, true, false, 2000)
+    assert off.lines.is_empty() && off.new_wish.is_empty()
+}
+
+test "lyrics_online: address None caches empty list and never fetches again" {
+    // Duration 30s is positive (passes `active`) but rejected by `lyrics.address` (<40s).
+    let t0 = 1000i64
+    let s1 = sync(LyricsState {}, true, true, "Short", "Artist", 30.0, true, false, t0).state
+    assert s1.wish == song_key("Short", "Artist") && s1.due_ms == t0 + 1200
+    let d1 = due_drain(s1, true, "Short", "Artist", 30.0, t0 + 1200)
+    assert d1.fetch_url.is_empty() && d1.fetch_key.is_empty()
+    assert d1.state.entries.len() == 1u64
+    assert !d1.state.entries[0].loading && d1.state.entries[0].songs.is_empty()
+    let after = sync(d1.state, true, true, "Short", "Artist", 30.0, true, false, t0 + 5000)
+    assert after.new_wish.is_empty() && after.lines.is_empty()
+
+    // Empty title also rejected by `address` -> cached empty without request.
+    let s2 = sync(LyricsState {}, true, true, "  ", "Artist", 200.0, true, false, t0).state
+    let d2 = due_drain(s2, true, "  ", "Artist", 200.0, t0 + 1200)
+    assert d2.fetch_url.is_empty() && d2.state.entries.len() == 1u64 && !d2.state.entries[0].loading
+    assert sync(d2.state, true, true, "  ", "Artist", 200.0, true, false, t0 + 5000).new_wish.is_empty()
+}
+
+test "lyrics_online: 404 apply_reply Some empty caches permanently" {
+    let key = song_key("Missing", "Artist")
+    let s1 = sync(LyricsState {}, true, true, "Missing", "Artist", 200.0, true, false, 1000).state
+    let loading = due_drain(s1, true, "Missing", "Artist", 200.0, 2200).state
+    let cached = apply_reply(loading, key, .Some([]), true, 2300)
+    assert cached.entries.len() == 1u64 && !cached.entries[0].loading && cached.entries[0].songs.is_empty()
+    assert cached.wish.is_empty() && cached.due_ms == 0
+    let later = sync(cached, true, true, "Missing", "Artist", 200.0, true, false, 3600000)
+    assert later.new_wish.is_empty() && later.lines.is_empty()
+    assert due_drain(later.state, true, "Missing", "Artist", 200.0, 9999999).fetch_url.is_empty()
+}
+
+test "lyrics_online: network None removes cache and keeps 60s retry across sync" {
+    let key = song_key("Song", "Artist")
+    let s1 = sync(LyricsState {}, true, true, "Song", "Artist", 200.0, true, false, 1000).state
+    let loading = due_drain(s1, true, "Song", "Artist", 200.0, 2200).state
+    let fail_now = 10000i64
+    let failed = apply_reply(loading, key, .None, true, fail_now)
+    assert failed.entries.is_empty()
+    assert failed.wish == key && failed.due_ms == fail_now + 60000
+
+    // Next frame's tick (`sync`) must NOT overwrite the 60s backoff back to 1200ms.
+    let tick1 = sync(failed, true, true, "Song", "Artist", 200.0, true, false, fail_now + 16)
+    assert !tick1.wish_changed && tick1.state.due_ms == fail_now + 60000
+    let tick2 = sync(tick1.state, true, true, "Song", "Artist", 200.0, true, false, fail_now + 50000)
+    assert tick2.state.due_ms == fail_now + 60000 && tick2.state.wish == key
+
+    assert due_drain(tick2.state, true, "Song", "Artist", 200.0, fail_now + 59999).fetch_url.is_empty()
+    let retry = due_drain(tick2.state, true, "Song", "Artist", 200.0, fail_now + 60000)
+    assert !retry.fetch_url.is_empty() && retry.fetch_key == key
+    assert retry.state.entries.len() == 1u64 && retry.state.entries[0].loading
+}
+
+test "lyrics_online: non-current None removes entry without retry timer" {
+    let key_a = song_key("A", "Artist")
+    let key_b = song_key("B", "Artist")
+    let loading_b = due_drain(sync(LyricsState {}, true, true, "B", "Artist", 200.0, true, false, 1000).state, true, "B", "Artist", 200.0, 2200).state
+    // Current track is now A, failure arrived for old B: removes B entry, no wish/backoff for B.
+    let s = apply_reply(loading_b, key_b, .None, false, 5000)
+    assert entry_count_for(s, key_b) == 0u64
+    assert s.wish.is_empty() && s.due_ms == 0
+    // `is_current=false` on an empty cache never invents a retry for that key by itself.
+    let s2 = apply_reply(s, key_a, .None, false, 6000)
+    assert s2.entries.is_empty() && s2.wish.is_empty() && s2.due_ms == 0
+}
+
+test "lyrics_online: cache clears strictly above 200 entries" {
+    let t0 = 1000i64
+    let s200 = LyricsState {}
+    for i in 0u64..200u64 {
+        s200.entries.push(LyricsEntry { key: "old-${i}", loading: false, songs: [] })
+    }
+    let wish200 = sync(s200, true, true, "New", "Artist", 200.0, true, false, t0).state
+    let d200 = due_drain(wish200, true, "New", "Artist", 200.0, t0 + 1200)
+    assert d200.state.entries.len() == 201u64
+    assert entry_count_for(d200.state, "old-0") == 1u64
+
+    // Fresh cache with 201 entries already present before drain is cleared to just the new key.
+    let full201 = LyricsState {}
+    for i in 0u64..201u64 {
+        full201.entries.push(LyricsEntry { key: "old-${i}", loading: false, songs: [] })
+    }
+    let wish201 = sync(full201, true, true, "New", "Artist", 200.0, true, false, t0).state
+    let d201 = due_drain(wish201, true, "New", "Artist", 200.0, t0 + 1200)
+    assert !d201.fetch_url.is_empty()
+    assert d201.state.entries.len() == 1u64
+    assert entry_count_for(d201.state, "old-0") == 0u64
+    assert entry_count_for(d201.state, song_key("New", "Artist")) == 1u64
+
+    // Strict >200 rule also applies when `address` returns None.
+    let full200 = LyricsState {}
+    for i in 0u64..200u64 { full200.entries.push(LyricsEntry { key: "k-${i}", loading: false, songs: [] }) }
+    let d200_none = due_drain(sync(full200, true, true, "Short", "Artist", 20.0, true, false, t0).state, true, "Short", "Artist", 20.0, t0 + 1200)
+    assert d200_none.state.entries.len() == 201u64
+}
+
+test "lyrics_online: set_enabled false clears wish/due and step returns empty lines" {
+    let key = song_key("Song", "Artist")
+    let mut_s = apply_reply(LyricsState {}, key, .Some([test_song(200.0, "cached")]), true, 1000)
+    let out_on = sync(mut_s, true, true, "Song", "Artist", 200.0, true, false, 2000)
+    assert !out_on.lines.is_empty()
+    let flow_off = set_enabled(out_on.state, false)
+    let off = sync(flow_off, false, true, "Song", "Artist", 200.0, true, false, 2100)
+    assert off.lines.is_empty() && off.new_wish.is_empty() && off.state.due_ms == 0
+
+    // Full host step: cached lines displayed -> disable clears online captions, local LRC untouched.
+    let view_on = LyricsView { captions: out_on.lines.clone(), caption_track: "Song", caption_artist: "Artist", online_key: key.clone(), local_key: "" }
+    let step_off = step(flow_off, view_on, false, true, true, "Song", "Artist", 200.0, true, false, 2200)
+    assert step_off.changed && step_off.view.captions.is_empty() && step_off.view.online_key.is_empty()
+    assert step_off.fetch_url.is_empty() && step_off.flow.wish.is_empty()
+
+    let view_local = LyricsView { captions: out_on.lines.clone(), caption_track: "Song", caption_artist: "Artist", online_key: "", local_key: key.clone() }
+    let step_local = step(out_on.state, view_local, true, true, true, "Song", "Artist", 200.0, true, false, 2300)
+    assert step_local.view.local_key == key && step_local.view.captions.len() == 2u64
+    assert step_local.fetch_url.is_empty() && step_local.flow.wish.is_empty()
+}

@@ -127,12 +127,33 @@ priv enum DataJob {
     Calendar(str, tidebar.date.Date, i64)
     City(str)
     Github(str)
+    // Online lyrics lookup: (song_key, LRCLIB search URL).
+    Lyrics(str, str)
 }
 
 priv enum DataReply {
     Calendar(str, Option<Vec<tidebar.ics.Event>>)
     Weather(str, Option<tidebar.feeds.Weather>)
     Github(str, Vec<(tidebar.date.Date, u8, u32)>)
+    Lyrics(str, Option<Vec<tidebar.lyrics.Song>>)
+}
+
+priv fn lyrics_url_allowed(url: str) -> bool {
+    url.starts_with("https://lrclib.net/api/search?") && url.len() <= 2048 && !url.contains("@")
+}
+
+/// Mirrors Smooth `jobs::songs` (`crates/shell/src/jobs.rs:431-441`): HTTP 200 untruncated
+/// parses `lyrics::songs`, 404 is a cached missing song (`Some([])`), transport/other HTTP
+/// failures are `.None` (60s retry). Locally rejected URLs return `.Some([])` so a bad URL
+/// is cached as empty rather than retried forever.
+priv fn fetch_lyrics(url: str) -> Option<Vec<tidebar.lyrics.Song>> needs { tidebar.feeds.Web } {
+    if !lyrics_url_allowed(url) { return .Some([]) }
+    let .Some(r) = tidebar.feeds.fetch_http(url, 8388608) else { return .None }
+    if r.status == 404 { return .Some([]) }
+    if r.status == 200 && !r.truncated {
+        return .Some(tidebar.lyrics.songs(std.text.from_utf8_lossy(r.body)))
+    }
+    .None
 }
 
 priv fn calendar_source(source: str, today: tidebar.date.Date, offset: i64) -> Option<Vec<tidebar.ics.Event>> needs { std.sys.Fs, tidebar.feeds.Web } {
@@ -154,6 +175,7 @@ priv fn data_worker(hwnd: u64, stop: std.sync.Atomic<bool>, jobs: std.sync.Chann
             .Calendar(source, today, offset) => DataReply.Calendar(source, calendar_source(source, today, offset))
             .City(city) => DataReply.Weather(city, tidebar.feeds.forecast(city))
             .Github(name) => DataReply.Github(name, tidebar.feeds.github(name))
+            .Lyrics(key, url) => DataReply.Lyrics(key, fetch_lyrics(url))
         }
         let _ = results.try_send(.Data(reply))
         let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
@@ -173,9 +195,46 @@ priv fn refresh_sources(mut st: State, m: u64, queue: std.sync.Channel<DataJob>)
     if !s.github.is_empty() && queue.try_send(.Github(s.github.clone())) is .Ok(_) { st.pending_sources += 1 }
 }
 
+priv fn apply_lyrics_data(mut st: State, key: str, found: Option<Vec<tidebar.lyrics.Song>>) {
+    let title = ""
+    let artist = ""
+    let duration = 0.0f64
+    if st.track is .Some(t) {
+        title = t.title.clone()
+        artist = t.artist.clone()
+        duration = t.duration.to_f64()
+    }
+    let has_track = st.track.is_some()
+    let cur_key = if has_track { tidebar.lyrics_online.song_key(title, artist) } else { "" }
+    let is_current = has_track && cur_key == key
+    st.lyrics_flow = tidebar.lyrics_online.apply_reply(st.lyrics_flow, key.clone(), found, is_current, st.now)
+    let view = tidebar.lyrics_online.LyricsView {
+        captions: st.captions.clone(),
+        caption_track: st.caption_track.clone(),
+        caption_artist: st.caption_artist.clone(),
+        online_key: st.lyrics_online_key.clone(),
+        local_key: st.lyrics_local_key.clone()
+    }
+    let updated = tidebar.lyrics_online.view_on_reply(view, st.lyrics_flow, key, cur_key, has_track, title, artist, duration, st.prefs.lyrics, st.prefs.media)
+    st.captions = updated.captions
+    st.caption_track = updated.caption_track
+    st.caption_artist = updated.caption_artist
+    st.lyrics_online_key = updated.online_key
+}
+
 priv fn apply_data(mut st: State, reply: DataReply) {
+    // Lyrics jobs are never part of `refresh_sources` batches: handle them first and return
+    // immediately so `pending_sources` and source error messages stay untouched.
+    match reply {
+        .Lyrics(key, found) => {
+            apply_lyrics_data(mut st, key, found)
+            return
+        }
+        _ => {}
+    }
     if st.pending_sources > 0 { st.pending_sources -= 1 }
     match reply {
+        .Lyrics(_, _) => {}
         .Calendar(source, events) => {
             if source != st.sources.calendar { return }
             if events is .Some(rows) { st.imported = rows.clone() }

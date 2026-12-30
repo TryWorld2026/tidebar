@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure online lyrics state machine ported from Smooth at upstream commit 1f8b2cc.
+// Verified upstream semantics (paths relative to upstream repo root):
+// - `crates/core/src/config.rs:1182`: `pill.lyrics` defaults to `false`.
+// - `crates/shell/src/app.rs:412-414`: `song_key` is `"{title}\n{artist}"`.
+// - `crates/shell/src/app.rs:2065-2081` (`lyrics`):
+//   * `song` filter is `pill.lyrics && music && duration > 0.0` (line 2066). It does NOT
+//     filter on `playing`, so cached lyrics remain displayed while paused (lines 2067-2068).
+//   * `new_wish` requires `active && playing && !hands_off` and no entry at all in `songs`
+//     (line 2069: `found.is_none()` checks `self.songs.get(...)` outer Option, so an in-flight
+//     `None` placeholder also suppresses a new wish).
+//   * `self.wish` and the timer (`after(Tick::Lyrics, 1200)`) only reset when `wish` changes
+//     (lines 2070-2076), preserving a 60s retry backoff on subsequent `lyrics()` calls.
+// - `crates/shell/src/app.rs:2083-2095` (`ask_lyrics`): clears `wish`, drops stale keys,
+//   clears cache strictly when `len() > 200` (line 2087), and caches `Some(vec![])` without
+//   fetching when `lyrics::address` returns `None` (line 2090).
+// - `crates/shell/src/app.rs:1539-1551` (`Msg::Songs`): `Some(list)` caches (including 404's
+//   empty list from `jobs.rs:435-436`); `None` removes the entry and only for the current
+//   track schedules another ask after 60_000 ms.
+// This module performs no IO; HTTP and channels live in `sources.blood` and `main.blood`.
+namespace tidebar.lyrics_online
+
+pub struct LyricsEntry {
+    pub key: str = ""
+    // `loading=true` is upstream's `Some(None)` in-flight placeholder; `loading=false` is
+    // `Some(Some(list))` cached result (an empty `songs` list means 404 or rejected address).
+    pub loading: bool = true
+    pub songs: Vec<tidebar.lyrics.Song> = []
+}
+
+pub struct LyricsState {
+    pub entries: Vec<LyricsEntry> = []
+    pub wish: str = ""
+    pub due_ms: i64 = 0
+}
+
+pub struct LyricsSyncOut {
+    pub state: LyricsState
+    pub lines: Vec<tidebar.lyrics.Line> = []
+    pub new_wish: str = ""
+    pub wish_changed: bool = false
+}
+
+pub struct LyricsDrainOut {
+    pub state: LyricsState
+    pub fetch_key: str = ""
+    pub fetch_url: str = ""
+}
+
+/// Value-friendly snapshot of `State`'s caption fields for pure host-step testing.
+pub struct LyricsView {
+    pub captions: Vec<tidebar.lyrics.Line> = []
+    pub caption_track: str = ""
+    pub caption_artist: str = ""
+    pub online_key: str = ""
+    pub local_key: str = ""
+}
+
+pub struct LyricsStepOut {
+    pub flow: LyricsState
+    pub view: LyricsView
+    pub changed: bool = false
+    pub fetch_key: str = ""
+    pub fetch_url: str = ""
+}
+
+/// Upstream `app.rs:412` `song_key`: `"${title}\n${artist}"`.
+pub fn song_key(title: str, artist: str) -> str {
+    "${title}\n${artist}"
+}
+
+priv fn has_any_entry(entries: [LyricsEntry], key: str) -> bool {
+    for e in entries {
+        if e.key == key { return true }
+    }
+    false
+}
+
+priv fn put_entry(s: LyricsState, entry: LyricsEntry) -> LyricsState {
+    let out = s.clone()
+    for i in 0..out.entries.len() {
+        if out.entries[i].key == entry.key {
+            out.entries[i] = entry.clone()
+            return out
+        }
+    }
+    out.entries.push(entry.clone())
+    out
+}
+
+priv fn remove_key(s: LyricsState, key: str) -> LyricsState {
+    let entries: Vec<LyricsEntry> = []
+    for e in s.entries {
+        if e.key != key {
+            entries.push(LyricsEntry { key: e.key.clone(), loading: e.loading, songs: e.songs.clone() })
+        }
+    }
+    LyricsState { entries: entries, wish: s.wish.clone(), due_ms: s.due_ms }
+}
+
+priv fn cached_lines(s: LyricsState, key: str, duration: f64) -> Vec<tidebar.lyrics.Line> {
+    for e in s.entries {
+        if e.key == key && !e.loading {
+            let .Some(song) = tidebar.lyrics.pick(e.songs, duration) else { return [] }
+            return song.lines
+        }
+    }
+    []
+}
+
+priv fn lines_equal(a: [tidebar.lyrics.Line], b: [tidebar.lyrics.Line]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].seconds != b[i].seconds || a[i].text != b[i].text { return false }
+    }
+    true
+}
+
+/// Clears pending wish and debounce/backoff timer, keeping cached entries in memory.
+pub fn disable(s: LyricsState) -> LyricsState {
+    LyricsState { entries: s.entries.clone(), wish: "", due_ms: 0 }
+}
+
+pub fn set_enabled(s: LyricsState, enabled: bool) -> LyricsState {
+    if !enabled { return disable(s) }
+    s.clone()
+}
+
+/// Upstream `lyrics()` (`app.rs:2065-2081`).
+pub fn sync(s: LyricsState, enabled: bool, has_track: bool, title: str, artist: str, duration: f64, playing: bool, hands_off: bool, now_ms: i64) -> LyricsSyncOut {
+    let active = enabled && has_track && duration > 0.0
+    let key = song_key(title, artist)
+    // Upstream line 2066 filters display only by enabled + music + duration > 0, so paused
+    // playback still shows cached lyrics once fetched.
+    let lines: Vec<tidebar.lyrics.Line> = if enabled && active { cached_lines(s, key, duration) } else { [] }
+    let want = active && playing && !hands_off && !has_any_entry(s.entries, key)
+    let new_wish: str = if want { key } else { "" }
+    let wish_changed = new_wish != s.wish
+    let out_s = s.clone()
+    if wish_changed {
+        out_s.wish = new_wish.clone()
+        out_s.due_ms = if new_wish.is_empty() { 0 } else { now_ms + 1200 }
+    }
+    LyricsSyncOut { state: out_s, lines: lines, new_wish: new_wish, wish_changed: wish_changed }
+}
+
+/// Upstream `ask_lyrics` (`app.rs:2083-2095`), called when the debounce/retry timer fires.
+pub fn due_drain(s: LyricsState, enabled: bool, title: str, artist: str, duration: f64, now_ms: i64) -> LyricsDrainOut {
+    if s.wish.is_empty() || !(s.due_ms > 0 && now_ms >= s.due_ms) {
+        return LyricsDrainOut { state: s.clone() }
+    }
+    let key = s.wish.clone()
+    let out_s = s.clone()
+    out_s.wish = ""
+    out_s.due_ms = 0
+    if !enabled || song_key(title, artist) != key {
+        // Stale timer or switch-off before the timer fired: nothing is inserted or fetched.
+        return LyricsDrainOut { state: out_s }
+    }
+    let url = tidebar.lyrics.address(title, artist, duration)
+    if out_s.entries.len() > 200 {
+        out_s.entries.clear()
+    }
+    match url {
+        .None => {
+            // Rejected by `address` (empty title/artist, duration <40 or >=1200): upstream stores
+            // `Some(vec![])` immediately so this song is never asked again and no request is made.
+            let next_s = put_entry(out_s, LyricsEntry { key: key, loading: false, songs: [] })
+            return LyricsDrainOut { state: next_s }
+        }
+        .Some(u) => {
+            let next_s = put_entry(out_s, LyricsEntry { key: key.clone(), loading: true, songs: [] })
+            return LyricsDrainOut { state: next_s, fetch_key: key, fetch_url: u }
+        }
+    }
+}
+
+/// Upstream `Msg::Songs` (`app.rs:1539-1551`).
+pub fn apply_reply(s: LyricsState, key: str, found: Option<Vec<tidebar.lyrics.Song>>, is_current: bool, now_ms: i64) -> LyricsState {
+    match found {
+        .Some(list) => {
+            let next_s = put_entry(s, LyricsEntry { key: key.clone(), loading: false, songs: list.clone() })
+            if next_s.wish == key {
+                next_s.wish = ""
+                next_s.due_ms = 0
+            }
+            next_s
+        }
+        .None => {
+            let next_s = remove_key(s, key)
+            if is_current {
+                next_s.wish = key.clone()
+                next_s.due_ms = now_ms + 60000
+            }
+            next_s
+        }
+    }
+}
+
+/// Pure caption ownership + online step used by `main.blood` `lyrics_tick`. Returns
+/// `fetch_key`/`fetch_url` when `due_drain` produced a job for the background worker.
+pub fn step(flow: LyricsState, view: LyricsView, enabled: bool, media_on: bool, has_track: bool, title: str, artist: str, duration: f64, playing: bool, hands_off: bool, now_ms: i64) -> LyricsStepOut {
+    let cur_flow = flow.clone()
+    let v = view.clone()
+    let cur_key: str = if has_track { song_key(title, artist) } else { "" }
+    if !v.local_key.is_empty() && (!has_track || v.local_key != cur_key) {
+        v.local_key = ""
+    }
+    if !v.local_key.is_empty() || !enabled || !media_on {
+        let next_flow = disable(cur_flow)
+        // Local lyrics are showing (`local_key` non-empty and still matched): leave captions alone.
+        if !v.online_key.is_empty() && v.local_key.is_empty() {
+            v.captions = []
+            v.caption_track = ""
+            v.caption_artist = ""
+            v.online_key = ""
+            return LyricsStepOut { flow: next_flow, view: v, changed: true }
+        }
+        return LyricsStepOut { flow: next_flow, view: v, changed: false }
+    }
+
+    let out = sync(cur_flow, enabled, has_track, title, artist, duration, playing, hands_off, now_ms)
+    let synced_flow = out.state
+    let changed = false
+    if !out.lines.is_empty() {
+        if v.online_key != cur_key || v.caption_track != title || v.caption_artist != artist || !lines_equal(v.captions, out.lines) {
+            v.captions = out.lines.clone()
+            v.caption_track = title.clone()
+            v.caption_artist = artist.clone()
+            v.online_key = cur_key.clone()
+            changed = true
+        }
+    } else if !v.online_key.is_empty() && v.local_key.is_empty() {
+        v.captions = []
+        v.caption_track = ""
+        v.caption_artist = ""
+        v.online_key = ""
+        changed = true
+    }
+
+    let drain = due_drain(synced_flow, enabled, title, artist, duration, now_ms)
+    LyricsStepOut {
+        flow: drain.state,
+        view: v,
+        changed: changed,
+        fetch_key: drain.fetch_key,
+        fetch_url: drain.fetch_url
+    }
+}
+
+/// Pure caption refresh after an online `DataReply.Lyrics` arrives (used by `apply_data`).
+/// Never touches local `.lrc` captions when `local_key` is active; only writes when the key
+/// belongs to the current track or captions were already showing that online key.
+pub fn view_on_reply(view: LyricsView, flow: LyricsState, key: str, cur_key: str, has_track: bool, title: str, artist: str, duration: f64, enabled: bool, media_on: bool) -> LyricsView {
+    let v = view.clone()
+    if !enabled || !media_on || !v.local_key.is_empty() { return v }
+    if key != cur_key && v.online_key != key { return v }
+    let lines = cached_lines(flow, key, duration)
+    if !lines.is_empty() && has_track {
+        v.captions = lines
+        v.caption_track = title.clone()
+        v.caption_artist = artist.clone()
+        v.online_key = key.clone()
+    } else if !v.online_key.is_empty() && v.online_key == key {
+        v.captions = []
+        v.caption_track = ""
+        v.caption_artist = ""
+        v.online_key = ""
+    }
+    v
+}
