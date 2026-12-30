@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// original source: crates/shell/src/ask.rs (pure tests and pure halves of the protocol tests).
+// Smooth by fursonek and contributors; licensed GPL-3.0-only. Pure only: no fs, process or credentials.
+namespace tidebar.ask_proto
+
+priv fn proto_due(at: Option<i64>, outcome: Outcome, seen: Option<i64>, by: Audience) -> bool {
+    AskMemory { at: at, outcome: outcome, plan: .None }.due(5000, seen, by)
+}
+
+priv fn proto_assert_ver(v: Option<(u32, u32, u32)>, a: u32, b: u32, c: u32) {
+    let .Some(t) = v else { assert false }
+    assert t.0 == a && t.1 == b && t.2 == c
+}
+
+priv fn proto_expect_ok(got: Result<str, Outcome>, want: str) {
+    match got {
+        .Ok(s) => assert s == want
+        .Err(_) => assert false
+    }
+}
+
+priv fn proto_expect_err(got: Result<str, Outcome>, want: Outcome) {
+    match got {
+        .Ok(_) => assert false
+        .Err(o) => assert o == want
+    }
+}
+
+priv fn proto_check_listen(line: str, now_sec: i64) {
+    let r = codex_feed(line, now_sec)
+    match (r.0, r.1) {
+        (.Listen, .None) => {}
+        _ => assert false
+    }
+}
+
+test "ask_proto: asks_only_when_it_is_worth_it" {
+    assert proto_due(.None, .Idle, .None, .Bar) && proto_due(.None, .Idle, .Some(4000), .Panel)
+    assert !proto_due(.None, .Idle, .None, .Nobody)
+    assert !proto_due(.None, .Idle, .Some(4500), .Panel)
+    for o in [Outcome.Limits, Outcome.Missing, Outcome.Silent, Outcome.Nothing] {
+        assert !proto_due(.Some(4500), o, .None, .Panel) && proto_due(.Some(4400), o, .None, .Panel)
+    }
+    assert proto_due(.Some(3200), .Limits, .None, .Bar) && !proto_due(.Some(3201), .Limits, .None, .Bar)
+    assert proto_due(.Some(9000), .Limits, .Some(9000), .Panel)
+    assert !proto_due(.Some(0), .Spent, .None, .Panel)
+}
+
+test "ask_proto: takes_the_newest_program_that_knows_the_question" {
+    proto_expect_ok(newest_versions(["2.1.99", "2.1.358.0", "2.1.217"]), "2.1.358.0")
+    proto_expect_err(newest_versions(["2.1.168", "1.9.999"]), .Old)
+    proto_expect_ok(newest_versions(["2.1.169"]), "2.1.169")
+    proto_expect_err(newest_versions([]), .Missing)
+    proto_expect_err(newest_versions(["", "2.1", "2.x.400"]), .Missing)
+    proto_assert_ver(version("2.1.358.0"), 2, 1, 358)
+    proto_assert_ver(version(" 2 . 1 . 169 "), 2, 1, 169)
+    assert version("") is .None && version("2.1") is .None && version("2.x.400") is .None
+    assert version("+2.1.169") is .None && version("2 2.1.169") is .None
+    assert version("2.1.169-1") is .None && version("4294967296.1.169") is .None
+    assert ver_less((2, 1, 168), (2, 1, 169)) && !ver_less((2, 1, 169), (2, 1, 169))
+    proto_expect_ok(newest([("first", (2, 1, 200)), ("last", (2, 1, 200))]), "last")
+}
+
+test "ask_proto: claude_args_and_question_text_are_exact" {
+    let args = claude_args()
+    assert args.len() == 9u64
+    assert args[0] == "-p" && args[1] == "/usage"
+    assert args[2] == "--output-format" && args[3] == "stream-json"
+    assert args[4] == "--verbose" && args[5] == "--safe-mode"
+    assert args[6] == "--no-session-persistence" && args[7] == "--tools"
+    assert args[8] == ""
+    let expected = "-p /usage --output-format stream-json --verbose --safe-mode --no-session-persistence --tools \"\""
+    assert claude_question_text() == expected
+    assert claude_question_text().len() == expected.len()
+}
+
+test "ask_proto: claude_finish_matches_upstream_outcomes" {
+    let free = r#"{"usage_report":{"rate_limits":{"limits":[{"group":"session","percent":7}]}}}"#
+    let spent = r#"{"type":"result","num_turns":1,"total_cost_usd":0.01}"#
+    let a1 = claude_finish(free, false, true, 1000)
+    assert ask_is_ok(a1) && ask_outcome(a1) == .Limits
+    let a2 = claude_finish(spent, false, true, 1000)
+    assert ask_is_ok(a2) && ask_outcome(a2) == .Spent
+    let a3 = claude_finish("", false, true, 1000)
+    assert ask_is_ok(a3) && ask_outcome(a3) == .Nothing
+    assert ask_outcome(claude_finish("", false, false, 1000)) == .Silent
+    assert ask_outcome(claude_finish("", true, false, 1000)) == .Silent
+    assert ask_outcome(claude_finish(free, true, false, 1000)) == .Limits
+    assert ask_outcome(claude_finish(spent, true, false, 1000)) == .Spent
+}
+
+test "ask_proto: codex_hello_and_single_feed_rules" {
+    let want_hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"smooth","title":"Smooth","version":"0.3.0"},"capabilities":null}}"#
+    assert codex_hello("0.3.0") == want_hello
+    assert codex_hello("0.3.0\"}") == codex_hello("0.3.0")
+    assert codex_hello("") == codex_hello("0.3.0")
+    assert codex_hello("v1.2-beta+3.4") != codex_hello("0.3.0")
+    assert codex_hello(std.text.repeat("a", 64)) != codex_hello("0.3.0")
+    assert codex_hello(std.text.repeat("a", 65)) == codex_hello("0.3.0")
+    let reply = codex_initialized_reply()
+    assert reply == "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}"
+
+    proto_check_listen("not json", 1000)
+    proto_check_listen("[1,2]", 1000)
+    proto_check_listen("{\"method\":\"news\"}", 1000)
+    proto_check_listen("{\"id\":\"1\",\"result\":{}}", 1000)
+    let init = codex_feed("  {\"id\":1,\"result\":{}}  ", 1000)
+    assert init.1 is .None
+    match init.0 {
+        .Say(t) => assert t == reply
+        _ => assert false
+    }
+}
+
+test "ask_proto: codex_multiline_session_and_error_answers" {
+    proto_check_listen("{\"method\":\"news\"}", 1000)
+    let init = codex_feed(r#"{"id":1,"result":{}}"#, 1000)
+    assert init.1 is .None
+    let parts = match init.0 {
+        .Say(t) => {
+            assert t == codex_initialized_reply()
+            t.split("\n")
+        }
+        _ => { assert false; [""] }
+    }
+    assert parts.len() == 2u64
+    assert parts[0] == "{\"method\":\"initialized\"}"
+    assert parts[1] == "{\"id\":2,\"method\":\"account/rateLimits/read\"}"
+    let combined = parts[0].clone()
+    combined.push(parts[1])
+    assert combined == r#"{"method":"initialized"}{"id":2,"method":"account/rateLimits/read"}"#
+    proto_check_listen(parts[0], 1000)
+    proto_check_listen("{\"method\":\"rateLimits/updated\"}", 1000)
+    let end = codex_feed(r#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":19,"resetsAt":700}}}}"#, 1000)
+    match end.0 {
+        .End => {}
+        _ => assert false
+    }
+    assert end.1 is .Some(_)
+    if end.1 is .Some(rep) {
+        match rep {
+            .Limits(p) => {
+                assert p.id == "codex" && p.windows.len() == 1u64
+                assert std.f32.abs(p.windows[0].used - 0.19) < 0.0001
+            }
+            _ => assert false
+        }
+    }
+    let fin = codex_finish(false, end.1)
+    assert ask_is_ok(fin) && ask_outcome(fin) == .Limits
+
+    let no1 = codex_feed(r#"{"id":1,"error":{"message":"no"}}"#, 1000)
+    assert no1.1 is .Some(r1) && r1 is .Nothing
+    match no1.0 {
+        .End => {}
+        _ => assert false
+    }
+    let nofin = codex_finish(false, no1.1)
+    assert ask_is_ok(nofin) && ask_outcome(nofin) == .Nothing
+    assert ask_outcome(codex_finish(false, .None)) == .Silent
+    assert ask_outcome(codex_finish(true, .None)) == .Silent
+    assert ask_outcome(codex_finish(true, end.1)) == .Silent
+
+    let sess = CodexSession { answer: no1.1.clone(), next: .Listen }
+    assert sess.answer is .Some(_)
+}
+
+test "ask_proto: heard_forget_and_begin_rules" {
+    let free = claude_finish(r#"{"usage_report":{"rate_limits":{"limits":[{"group":"session","percent":7}]}}}"#, false, true, 10)
+    let m1 = AskMemory {}
+    m1.at = .Some(100)
+    m1.heard(free)
+    assert m1.outcome == .Limits && m1.plan is .Some(_) && m1.at == .Some(100)
+    m1.heard(claude_finish("", false, true, 200))
+    assert m1.outcome == .Nothing && m1.plan is .Some(_)
+    m1.heard(ask_err(.Silent))
+    assert m1.outcome == .Silent && m1.plan is .Some(_)
+    m1.forget()
+    assert m1.outcome == .Idle && m1.at is .None && m1.plan is .None
+
+    let m2 = AskMemory {}
+    let claimed = m2.begin(1000, .None, .Panel)
+    assert claimed
+    assert m2.at == .Some(1000) && !m2.begin(1001, .None, .Panel) && !m2.begin(1000, .None, .Nobody)
+    m2.heard(free)
+    assert m2.plan is .Some(_)
+    m2.heard(ask_ok(claude_spend_report()))
+    assert m2.outcome == .Spent && m2.plan is .Some(_)
+    m2.forget()
+    assert m2.outcome == .Spent && m2.plan is .Some(_) && m2.at == .Some(1000)
+}
+
+priv fn claude_spend_report() -> tidebar.usage.Report {
+    tidebar.usage.claude_report(r#"{"type":"result","num_turns":1,"total_cost_usd":0.01}"#, 0)
+}
+
+test "ask_proto: pure_path_candidates_and_named_filters" {
+    let all = claude_candidates_in(["D:\\bin", "D:\\npm"], "C:\\Users\\test", "C:\\Users\\test\\AppData\\Roaming", "C:\\Users\\test\\AppData\\Local")
+    assert all.len() == 8u64
+    assert all[0] == "D:\\bin\\claude.exe"
+    assert all[1] == "D:\\bin\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"
+    assert all[4] == "C:\\Users\\test\\.local\\bin\\claude.exe"
+    assert all[6] == "C:\\Users\\test\\AppData\\Roaming\\npm\\claude.exe"
+    assert path_file_name("C:\\a\\anthropic.claude-code-1") == "anthropic.claude-code-1"
+    assert path_file_name("/a/b") == "b"
+    let named = named_paths(["x/anthropic.claude-code-1", "x/Anthropic.claude-code-2", "y\\other"], "anthropic.claude-code-")
+    assert named.len() == 1u64 && named[0] == "x/anthropic.claude-code-1"
+}
