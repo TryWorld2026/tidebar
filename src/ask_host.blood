@@ -13,19 +13,47 @@ pub struct TalkResult {
     pub done_ok: bool = false
 }
 
+// Port of Rust std `append_bat_arg` (`library/std/src/sys/args/windows.rs:219-290`), which is what
+// upstream `Command::new(exe).args(args)` (`crates/platform/src/ask.rs:57-58`) uses for `.cmd`/`.bat`.
 priv fn quote_cmd_arg(a: str) -> str {
-    if a.is_empty() { return "\"\"" }
-    let needs_quote = false
+    let quote = a.is_empty() || a.ends_with("\\")
     for i in 0..a.len() {
         let b = a.byte(i)
-        if b == 32u8 || b == 9u8 || b == 34u8 { needs_quote = true }
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        // Rust std UNQUOTED: `#$*+-./:?@\_`. Every other ASCII symbol and control char forces quotes.
+        let safe = alnum || b == 35u8 || b == 36u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 63u8 || b == 64u8 || b == 92u8 || b == 95u8
+        if (b < 128u8 && !safe) || b < 32u8 || b == 127u8 { quote = true }
     }
-    if !needs_quote { return a.clone() }
-    "\"${a}\""
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + 16u64)
+    if quote { out.push(34u8) }
+    let bs: u64 = 0
+    for i in 0..a.len() {
+        let ch = a.byte(i)
+        if ch == 92u8 {
+            bs += 1u64
+        } else {
+            if ch == 34u8 {
+                for _ in 0..bs { out.push(92u8) }
+                out.push(34u8)
+            } else if ch == 37u8 || ch == 13u8 {
+                // Rust std `%` guard: `%%cd:~,` followed by the char itself expands to a literal `%` under `/e:ON`.
+                let hack = std.bytes.of_str("%%cd:~,")
+                for hb in hack.view_of() { out.push(hb) }
+            }
+            bs = 0u64
+        }
+        out.push(ch)
+    }
+    if quote {
+        for _ in 0..bs { out.push(92u8) }
+        out.push(34u8)
+    }
+    std.sys.decode_utf8_lossy(out)
 }
 
-// `.cmd`/`.bat` cannot be started directly by CreateProcessW: run via `cmd.exe /d /s /c` using
-// Blood's verbatim `win_shell` builder. Real `.exe` files are spawned directly with exact argv.
+// Upstream `Command::new(exe)` maps `.cmd`/`.bat` to `cmd.exe /e:ON /v:OFF /d /c "<script>" ...`
+// (Rust std `make_bat_command_line`, `sys/process/windows.rs:319-323` and `sys/args/windows.rs:292-348`).
+// Blood refuses direct batch spawning, so pass that exact tail verbatim via `raw_win_args`.
 pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
     let low = exe.lower()
     if low.ends_with(".cmd") || low.ends_with(".bat") {
@@ -34,7 +62,14 @@ pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
             raw.push(" ")
             raw.push(quote_cmd_arg(a))
         }
-        let cmd = std.sys.Command.win_shell("cmd.exe", raw)
+        let wrapped = "\"${raw}\""
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/e:ON")
+        std.sys.arg(mut cmd, "/v:OFF")
+        std.sys.arg(mut cmd, "/d")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, wrapped.clone())
+        cmd.raw_win_args = .Some("/e:ON /v:OFF /d /c ${wrapped}")
         cmd.cwd = dir.clone()
         cmd.stdout = .Capture
         cmd.stderr = .Null
@@ -81,7 +116,8 @@ priv fn child_exited(mut child: std.sys.IoChild) -> bool {
 pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
     let cmd = build_talk_command(exe, args, dir)
     let opts = std.sys.SpawnOptions.piped()
-    opts.stdin = .Pipe
+    // Upstream ask.rs:58: `stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() })`.
+    opts.stdin = if first is .Some(_) { .Pipe } else { .Null }
     opts.stdout = .Capture
     opts.stderr = .Null
     opts.own_group = true
