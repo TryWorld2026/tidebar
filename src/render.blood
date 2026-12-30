@@ -201,6 +201,129 @@ priv fn clip_fixture_dib(seed: u64, shot: bool) -> Vec<u8> {
     b
 }
 
+priv fn clip_dib_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8u32) & 255u32).to_u8())
+    b.push(((v >> 16u32) & 255u32).to_u8())
+    b.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+// Decode one standard Windows wallpaper JPEG through WIC into a top-down BGRA
+// CF_DIB payload (`tw`x`th`, exact 16:10 ratio like 3840x2400). Returns an empty
+// Vec on any failure so callers keep their deterministic synthetic fallback.
+priv fn clip_fixture_wallpaper_dib(factory: u64, path: str, tw: u64, th: u64, pixbuf: u64, scratch: u64) -> Vec<u8> needs { Win, Offscreen, std.Unsafe } {
+    let empty: Vec<u8> = Vec.new()
+    if factory == 0 || pixbuf == 0 { return empty }
+    let bytes = tw * th * 4
+    let byte_len = bytes.to_u32()
+    let _ = wide(scratch + 1024, 1024, path)
+    put(scratch + 128, 0u64)
+    // IWICImagingFactory::CreateDecoderFromFilename (slot 3): GENERIC_READ (0x80000000), metadata cache on demand (0).
+    let hr = Offscreen.call5(slot(factory, 3), factory, scratch + 1024, 0, 0x80000000u64, 0, scratch + 128)
+    let decoder = load(scratch + 128)
+    if hr < 0 || decoder == 0 {
+        release(decoder)
+        return empty
+    }
+    defer { release(decoder) }
+
+    // IWICBitmapDecoder::GetFrame (slot 13, index 0).
+    put(scratch + 128, 0u64)
+    if Win.call2(slot(decoder, 13), decoder, 0, scratch + 128) < 0 { return empty }
+    let frame = load(scratch + 128)
+    if frame == 0 { return empty }
+    defer { release(frame) }
+
+    set32(scratch + 40, 0)
+    set32(scratch + 44, 0)
+    if Win.call2(slot(frame, 3), frame, scratch + 40, scratch + 44) < 0 { return empty }
+    if word(scratch + 40) == 0 || word(scratch + 44) == 0 { return empty }
+
+    // CreateFormatConverter (slot 10) -> 32bpp BGRA.
+    put(scratch + 128, 0u64)
+    if Win.call1(slot(factory, 10), factory, scratch + 128) < 0 { return empty }
+    let converter = load(scratch + 128)
+    if converter == 0 { return empty }
+    defer { release(converter) }
+    let pbgra = guid(scratch + 64, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+    if Win.convert(slot(converter, 8), converter, frame, pbgra, 0, 0, 0.0, 0) < 0 { return empty }
+
+    // CreateBitmapScaler (slot 11) -> WICBitmapInterpolationModeFant (3).
+    put(scratch + 128, 0u64)
+    if Win.call1(slot(factory, 11), factory, scratch + 128) < 0 { return empty }
+    let scaler = load(scratch + 128)
+    if scaler == 0 { return empty }
+    defer { release(scaler) }
+    if Win.call4(slot(scaler, 8), scaler, converter, tw, th, 3) < 0 { return empty }
+
+    // CopyPixels (slot 7) into top-down BGRA buffer, then pack as bottom-up CF_DIB.
+    if Win.call4(slot(scaler, 7), scaler, 0, tw * 4, bytes, pixbuf) < 0 { return empty }
+    let dib: Vec<u8> = Vec.with_capacity(bytes + 40)
+    clip_dib_push_u32(mut dib, 40u32)
+    clip_dib_push_u32(mut dib, tw.to_u32())
+    clip_dib_push_u32(mut dib, th.to_u32())
+    dib.push(1u8)
+    dib.push(0u8)
+    dib.push(32u8)
+    dib.push(0u8)
+    clip_dib_push_u32(mut dib, 0u32)
+    clip_dib_push_u32(mut dib, byte_len)
+    for z in 0..16 { dib.push(0u8) }
+    let src = std.ffi.Ptr.from_raw<u8>(pixbuf)
+    for row in 0..th {
+        let y = th - 1 - row
+        let base = y * tw * 4
+        for x in 0..tw {
+            let at = base + x * 4
+            dib.push(src.read_at(at))
+            dib.push(src.read_at(at + 1))
+            dib.push(src.read_at(at + 2))
+            dib.push(255u8)
+        }
+    }
+    dib
+}
+
+// Mirror Smooth `copy(st)` (`C:\Windows\Web` stock pictures) for offscreen Clips
+// only, after `render_page` built its deterministic item list. Item order,
+// count and timestamps never depend on disk contents; missing/unreadable files
+// keep the synthetic DIB fallback. All WIC objects and buffers are released.
+priv fn clip_fixture_attach_wallpapers(mut st: State, factory: u64) needs { Win, Offscreen, std.Unsafe } {
+    if st.panel != .Clips || factory == 0 { return }
+    let tw: u64 = 240
+    let th: u64 = 150
+    let pixbuf = Win.alloc(tw * th * 4)
+    if pixbuf == 0 { return }
+    defer { Win.free(pixbuf) }
+    let scratch = Win.alloc(8192)
+    if scratch == 0 { return }
+    defer { Win.free(scratch) }
+    let at_secs = [259200u64, 86400u64, 28800u64, 9600u64, 3200u64, 1066u64, 355u64, 118u64]
+    let names = [
+        "Screen/img105",
+        "Wallpaper/ThemeB/img25",
+        "Wallpaper/ThemeC/img30",
+        "Screen/img104",
+        "Wallpaper/ThemeD/img33",
+        "Wallpaper/ThemeA/img21",
+        "Wallpaper/Windows/img19",
+        "Screen/img101"
+    ]
+    for k in 0..st.shelf.items.len() {
+        if st.shelf.items[k].kind != .Image { continue }
+        let ago_ms = st.now - st.shelf.items[k].when
+        for s in 0..8 {
+            if ago_ms != (at_secs[s] * 1000u64).to_i64() { continue }
+            let path = "C:/Windows/Web/${names[s]}.jpg"
+            let dib = clip_fixture_wallpaper_dib(factory, path, tw, th, pixbuf, scratch)
+            if !dib.is_empty() {
+                st.shelf.items[k].image = dib
+                st.shelf.items[k].image_format = tidebar.stash.CF_DIB
+            }
+        }
+    }
+}
+
 priv fn bar_sheet(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, lang: u8) -> Sheet needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
     let q = metrics(s.m, g.writer, st)
     let places = arrange(mut st, q, st.screen_width, 0.0)
@@ -301,7 +424,7 @@ priv fn quick_fixture(mut st: State) {
     st.stats.network = 2
     st.stats.volume = 62
     st.stats.muted = false
-    st.brightness = 72
+    st.brightness = 70
     st.night = .Some(true)
     st.mode = 1
     st.radios.wifi = .Some(true)
@@ -462,6 +585,7 @@ priv fn render_image(args: Vec<str>) needs { Win, Offscreen, tidebar.launcher.La
     // thumbnail-free canvas (gradient thumbs painted by `paint_view_framed`).
     let owned_icons = offscreen_icons(mut st, 64)
     defer { free_icons(owned_icons) }
+    if st.panel == .Clips { clip_fixture_attach_wallpapers(mut st, g.images) }
     let home_cover: u64 = 0u64
     if st.panel == .Home {
         home_fixture(mut st)
