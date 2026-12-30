@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth) at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original upstream source: crates/shell/src/install.rs (with `core/src/removal.rs` split reused from Tidebar).
+// Smooth by fursonek and contributors; licensed GPL-3.0-only, and this port is licensed GPL-3.0-only.
+//
+// Safety boundary: this module is pure planning and path/string logic. It never writes the real
+// registry, never calls MessageBoxW, never stops or starts processes, never executes self-delete
+// shell text, and never touches real %APPDATA%, %LOCALAPPDATA%, user profiles, or Claude settings.
+// Directory and existence facts are explicit parameters. Silent self-install/uninstall and Claude
+// global settings mutation are intentionally NOT exposed to Tidebar UI in this batch.
+namespace tidebar.install_flow
+
+pub const FLAG: str = "--claude-statusline"
+// Upstream APP is "Smooth"; Tidebar uses its own brand in install/uninstall identity values.
+pub const APP_NAME: str = "Tidebar"
+pub const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+pub const REMOVE_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tidebar"
+pub const INSTALL_REL_DIR: str = "Programs\\Tidebar"
+pub const INSTALLED_EXE_NAME: str = "Tidebar.exe"
+// Upstream workspace Cargo.toml `authors = ["Smooth contributors"]` -> CARGO_PKG_AUTHORS.
+pub const PUBLISHER: str = "Smooth contributors"
+
+priv fn join_win(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let last = a.byte(a.len() - 1)
+    if last == 92u8 || last == 47u8 { return "${a}${b}" }
+    "${a}\\${b}"
+}
+
+priv fn last_sep(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 { found = .Some(i) }
+    }
+    found
+}
+
+/// Rust `Path::with_extension` string semantics for a file extension without the leading dot.
+pub fn replace_ext(path: str, ext: str) -> str {
+    let start: u64 = if last_sep(path) is .Some(p) { p + 1 } else { 0 }
+    let dot: Option<u64> = .None
+    for i in start..path.len() {
+        if path.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    let cut = if dot is .Some(d) && d > start { d } else { path.len() }
+    let base = path[..cut]
+    if ext.is_empty() { return base.clone() }
+    "${base}.${ext}"
+}
+
+pub fn home_under(local_app_data: str) -> str {
+    join_win(local_app_data, INSTALL_REL_DIR)
+}
+
+pub fn installed_exe_under(local_app_data: str) -> str {
+    join_win(home_under(local_app_data), INSTALLED_EXE_NAME)
+}
+
+pub fn shortcut_under(appdata: str) -> str {
+    join_win(appdata, "Microsoft\\Windows\\Start Menu\\Programs\\Tidebar.lnk")
+}
+
+/// Upstream `installed()`: PathBuf equality on Windows compares components without case folding.
+pub fn installed_at(exe_path: str, local_app_data: str) -> bool {
+    exe_path == installed_exe_under(local_app_data)
+}
+
+/// Upstream `before_us`: `settings.with_extension("json.before-smooth")`.
+pub fn before_us(settings_path: str) -> str {
+    replace_ext(settings_path, "json.before-smooth")
+}
+
+pub fn earlier_line_under(data_dir: str) -> str {
+    join_win(data_dir, "claude-line.txt")
+}
+
+/// Upstream `starts`, with `exists` standing for `Path::is_file` on the split program path.
+pub fn starts_with(entry: str, exists: str -> bool) -> bool {
+    if entry.trim().is_empty() { return false }
+    let pair = tidebar.uninstall.split(entry, exists)
+    let program = pair.0.trim()
+    if program.is_empty() { return false }
+    exists(program)
+}
+
+pub fn autostart_value(run_value: Option<str>, approved_first: Option<u8>, exists: str -> bool) -> bool {
+    let off = match approved_first {
+        .Some(b) => (b & 1u8) != 0u8
+        .None => false
+    }
+    if off { return false }
+    match run_value {
+        .Some(e) => starts_with(e, exists)
+        .None => false
+    }
+}
+
+/// Upstream `mend_autostart`: an existing Run value that points to a still-present copy stays untouched.
+pub fn mend_autostart_plan(run_value: Option<str>, exe_path: str, exists: str -> bool) -> Option<str> {
+    match run_value {
+        .Some(e) => if starts_with(e, exists) { .None } else { .Some("\"${exe_path}\"") }
+        .None => .None
+    }
+}
+
+pub fn uninstall_reg_texts(exe_path: str, install_dir: str, size_kb: u32, version_text: str) -> Vec<(str, str)> {
+    let _ = size_kb
+    [
+        ("DisplayName", APP_NAME),
+        ("DisplayVersion", version_text.clone()),
+        ("Publisher", PUBLISHER),
+        ("DisplayIcon", exe_path.clone()),
+        ("InstallLocation", install_dir.clone()),
+        ("UninstallString", "\"${exe_path}\" --uninstall"),
+    ]
+}
+
+pub fn uninstall_reg_u32s(size_kb: u32) -> Vec<(str, u32)> {
+    [("EstimatedSize", size_kb), ("NoModify", 1u32), ("NoRepair", 1u32)]
+}
+
+/// Upstream `refresh()`: only the installed copy with a DisplayVersion entry is refreshed.
+/// The tuple carries the version string argument available and `file_len / 1024` for EstimatedSize.
+pub fn refresh_plan(exe_path: str, local_app_data: str, current_display_version: Option<str>, file_len: u64) -> Option<(str, u32)> {
+    if exe_path != installed_exe_under(local_app_data) { return .None }
+    let .Some(ver) = current_display_version else { return .None }
+    .Some((ver.clone(), (file_len / 1024u64).to_u32()))
+}
+
+/// Pure string equivalent of upstream's delayed cmd line. Callers must not execute it here.
+pub fn self_delete_shell_line(exe_path: str, home_dir: str) -> str {
+    "/C ping -n 4 127.0.0.1 >nul & del /q \"${exe_path}\" & rmdir \"${home_dir}\""
+}
+
+pub fn ours_data_dir(home_var_set: bool, data_dir_exists: bool) -> bool {
+    !home_var_set && data_dir_exists
+}
+
+@derive(Copy, Eq)
+pub enum UninstallDataAction {
+    None
+    DeleteDataDir
+    ForgetMemory
+}
+
+pub fn uninstall_data_action(ours: bool, user_chose_delete: bool) -> UninstallDataAction {
+    if !ours { return UninstallDataAction.None }
+    if user_chose_delete { return UninstallDataAction.DeleteDataDir }
+    UninstallDataAction.ForgetMemory
+}
+
+// ---- Claude Code statusLine settings ----
+
+pub fn claude_settings_path(claude_config_dir: Option<str>, user_profile: str) -> str {
+    let dir = match claude_config_dir {
+        .Some(d) => d
+        .None => join_win(user_profile, ".claude")
+    }
+    join_win(dir, "settings.json")
+}
+
+/// Upstream `claude_account()` path choice, delegating to Tidebar's pure account label helper.
+pub fn claude_account_for(claude_config_dir: Option<str>, usual_dir: str) -> str {
+    match claude_config_dir {
+        .Some(d) => if d != usual_dir { tidebar.usage.claude_account(d) } else { "" }
+        .None => ""
+    }
+}
+
+pub enum SettingsInput {
+    Missing
+    Text(str)
+    ReadError(str)
+}
+
+pub struct ParsedMap {
+    pub ok: bool = false
+    pub error: str = ""
+    pub value: std.json.Value = std.json.Value.Null
+    pub present: bool = false
+}
+
+priv fn empty_object() -> std.json.Value {
+    let b = std.json.object()
+    b.finish()
+}
+
+priv fn pretty_line(v: std.json.Value) -> str {
+    let s = std.json.encode_pretty(v)
+    s.push("\n")
+    s
+}
+
+priv fn if_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn parse_settings(input: SettingsInput) -> ParsedMap {
+    match input {
+        .Missing => ParsedMap { ok: true, value: empty_object(), present: false }
+        .ReadError(msg) => ParsedMap { ok: false, error: msg.clone(), present: false }
+        .Text(t) => {
+            if t.trim().is_empty() {
+                return ParsedMap { ok: true, value: empty_object(), present: true }
+            }
+            // Upstream trim_start_matches('\u{feff}') then serde_json::from_str (which skips JSON whitespace).
+            let body = t.clone()
+            while body.starts_with("\u{feff}") {
+                body = body[3..body.len()].clone()
+            }
+            let parsed: std.json.Value = std.json.Value.parse(body.trim()) catch {
+                std.json.Bad { .. } => return ParsedMap { ok: false, error: "settings JSON could not be parsed", present: true }
+            }
+            if !parsed.is_object() {
+                return ParsedMap { ok: false, error: "settings JSON root is not an object", present: true }
+            }
+            ParsedMap { ok: true, value: parsed, present: true }
+        }
+    }
+}
+
+pub fn line_of(v: std.json.Value) -> Option<str> {
+    let .Some(sl) = if_get(v, "statusLine") else { return .None }
+    let .Some(cmd) = if_get(sl, "command") else { return .None }
+    cmd.as_str()
+}
+
+priv fn is_abs_win_path(p: str) -> bool {
+    if p.len() >= 3 && p.byte(1) == 58u8 && (p.byte(2) == 92u8 || p.byte(2) == 47u8) {
+        return true
+    }
+    if p.len() > 2 {
+        let a = p.byte(0)
+        let b = p.byte(1)
+        if (a == 92u8 || a == 47u8) && (b == 92u8 || b == 47u8) { return true }
+    }
+    false
+}
+
+priv fn colon_count(p: str) -> u64 {
+    let n = 0u64
+    for i in 0..p.len() {
+        if p.byte(i) == 58u8 { n += 1 }
+    }
+    n
+}
+
+/// Upstream `copy`: plain path to the executable before FLAG, or None for custom wrappers.
+pub fn copy_of(line: str) -> Option<str> {
+    let at = line.find(FLAG) catch { std.NotFound { .. } => return .None }
+    let before = line[..at].trim()
+    let p = if before.len() >= 2 && before.byte(0) == 34u8 && before.byte(before.len() - 1) == 34u8 {
+        before[1..before.len() - 1].clone()
+    } else {
+        before.clone()
+    }
+    if is_abs_win_path(p) && !p.contains("\"") && colon_count(p) == 1 {
+        return .Some(p)
+    }
+    .None
+}
+
+pub fn claude_ready_with(input: SettingsInput, exists: str -> bool) -> bool {
+    let parsed = parse_settings(input)
+    if !parsed.ok { return false }
+    let .Some(l) = line_of(parsed.value) else { return false }
+    if !l.contains(FLAG) { return false }
+    match copy_of(l) {
+        .None => true
+        .Some(p) => exists(p)
+    }
+}
+
+pub enum EarlierOp {
+    Keep
+    Delete
+    Write(str)
+}
+
+pub struct SetupPlan {
+    pub ok: bool = false
+    pub error: str = ""
+    pub new_settings_text: str = ""
+    pub earlier: EarlierOp = EarlierOp.Keep
+    pub write_backup: bool = false
+    pub backup_path: str = ""
+    pub backup_source_text: str = ""
+}
+
+/// Rebuild `statusLine` keeping every existing child key in place; `type`/`command` are updated or appended.
+priv fn status_object(existing: Option<std.json.Value>, command: str, set_type: bool) -> std.json.Value {
+    let b = std.json.object()
+    let seen_type = false
+    let seen_cmd = false
+    if existing is .Some(ev) {
+        match ev {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    if k == "type" {
+                        if set_type {
+                            b.push("type", std.json.Value.Str { value: "command" })
+                        } else {
+                            b.push(k, values[i].clone())
+                        }
+                        seen_type = true
+                    } else if k == "command" {
+                        b.push(k, std.json.Value.Str { value: command.clone() })
+                        seen_cmd = true
+                    } else {
+                        b.push(k, values[i].clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seen_type && set_type {
+        b.push("type", std.json.Value.Str { value: "command" })
+    }
+    if !seen_cmd {
+        b.push("command", std.json.Value.Str { value: command.clone() })
+    }
+    b.finish()
+}
+
+priv fn top_with_status(v: std.json.Value, line: Option<std.json.Value>, remove_line: bool) -> std.json.Value {
+    let b = std.json.object()
+    let saw = false
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "statusLine" {
+                    if !remove_line {
+                        if line is .Some(lv) { b.push(k, lv.clone()) }
+                    }
+                    saw = true
+                } else {
+                    b.push(k, values[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    if !saw && !remove_line {
+        if line is .Some(lv) { b.push("statusLine", lv.clone()) }
+    }
+    b.finish()
+}
+
+pub fn claude_setup_plan(input: SettingsInput, settings_path: str, parent_is_dir: bool, settings_file_exists: bool, backup_file_exists: bool, exe_short_path: str) -> SetupPlan {
+    let original_text = match input {
+        .Text(t) => t.clone()
+        .Missing => ""
+        .ReadError(_) => ""
+    }
+    let parsed = parse_settings(input)
+    if !parsed.ok { return SetupPlan { ok: false, error: parsed.error, earlier: EarlierOp.Keep } }
+    if !parent_is_dir {
+        // Upstream tr key: "Claude Code was not found on this computer".
+        return SetupPlan { ok: false, error: "Claude Code was not found on this computer", earlier: EarlierOp.Keep }
+    }
+    let earlier: EarlierOp = match line_of(parsed.value) {
+        .Some(c) => if c.contains(FLAG) { EarlierOp.Keep } else { EarlierOp.Write(c) }
+        .None => EarlierOp.Delete
+    }
+    let write_backup = settings_file_exists && !backup_file_exists
+    let fwd = exe_short_path.replace("\\", "/")
+    let quoted = if fwd.contains(" ") { "\"${fwd}\"" } else { fwd }
+    let command = "${quoted} ${FLAG}"
+    let sl = status_object(if_get(parsed.value, "statusLine"), command, true)
+    let next_obj = top_with_status(parsed.value, .Some(sl), false)
+    let text = pretty_line(next_obj)
+    SetupPlan {
+        ok: true
+        new_settings_text: text
+        earlier: earlier
+        write_backup: write_backup
+        backup_path: before_us(settings_path)
+        backup_source_text: if write_backup { original_text } else { "" }
+    }
+}
+
+pub struct UndoPlan {
+    pub ok: bool = false
+    pub write_settings: bool = false
+    pub new_settings_text: str = ""
+    pub error: str = ""
+    /// Upstream removes quota-cache files in data_dir even when settings lack FLAG; file I/O is left to caller.
+    pub remove_cache_files: bool = false
+}
+
+pub fn claude_undo_plan(input: SettingsInput, earlier_line: Option<str>) -> UndoPlan {
+    let parsed = parse_settings(input)
+    if !parsed.ok { return UndoPlan { ok: false, error: parsed.error } }
+    let .Some(current) = line_of(parsed.value) else {
+        return UndoPlan { ok: true, write_settings: false, remove_cache_files: true }
+    }
+    if !current.contains(FLAG) {
+        return UndoPlan { ok: true, write_settings: false, remove_cache_files: true }
+    }
+    match earlier_line {
+        .Some(c) => {
+            let sl = status_object(if_get(parsed.value, "statusLine"), c, false)
+            let next_obj = top_with_status(parsed.value, .Some(sl), false)
+            UndoPlan {
+                ok: true
+                write_settings: true
+                new_settings_text: pretty_line(next_obj)
+                remove_cache_files: true
+            }
+        }
+        .None => {
+            let next_obj = top_with_status(parsed.value, .None, true)
+            UndoPlan {
+                ok: true
+                write_settings: true
+                new_settings_text: pretty_line(next_obj)
+                remove_cache_files: true
+            }
+        }
+    }
+}
+
+pub fn split_win_path(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in path.split(";") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let u = if t.len() >= 2 && t.byte(0) == 34u8 && t.byte(t.len() - 1) == 34u8 {
+            t[1..t.len() - 1].clone()
+        } else {
+            t.clone()
+        }
+        if !u.is_empty() { out.push(u) }
+    }
+    out
+}
+
+priv fn vec_contains_ci(items: Vec<str>, needle: str) -> bool {
+    let low = needle.lower()
+    for item in items {
+        if item.lower() == low { return true }
+    }
+    false
+}
+
+/// Upstream `git_bash`: PATH lookup happens BEFORE `told`, so a missing PATH returns None immediately.
+pub fn git_bash_path(system_root: str, path_var: Option<str>, told_var: Option<str>, existing_files: Vec<str>) -> Option<str> {
+    let root = if system_root.is_empty() { "C:\\Windows" } else { system_root }
+    let windows = root.lower()
+    let .Some(pv) = path_var else { return .None }
+    let candidates: Vec<str> = []
+    if told_var is .Some(t) { candidates.push(t.clone()) }
+    for d in split_win_path(pv) {
+        let low = d.lower()
+        if low.starts_with(windows) || low.contains("windowsapps") { continue }
+        candidates.push(join_win(d, "bash.exe"))
+    }
+    for cand in candidates {
+        // Windows file lookup is case-insensitive; return the candidate path as constructed upstream.
+        if vec_contains_ci(existing_files, cand) { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+pub struct CmdSpec {
+    pub program: str = ""
+    pub args: Vec<str> = []
+}
+
+/// Pure parameter builder for forwarding to the user's earlier status line; never spawned here.
+pub fn earlier_line_command(msystem_set: bool, shell_var_set: bool, git_bash: Option<str>, powershell_exe: str, earlier_line: str) -> CmdSpec {
+    if msystem_set || shell_var_set {
+        if git_bash is .Some(b) {
+            return CmdSpec { program: b.clone(), args: ["-c", earlier_line.clone()] }
+        }
+    }
+    CmdSpec { program: powershell_exe.clone(), args: ["-NoProfile", "-Command", earlier_line.clone()] }
+}
+
+/// Fallback output of upstream `claude_line` (without the trailing newline `println!` adds).
+/// Tidebar `Window.used` is already 0..1, corresponding to upstream `w.used / 100.0`.
+pub fn claude_line_output(json: str, plans: [tidebar.usage.Plan], count_left: bool) -> str {
+    let mut_model: str = "Claude"
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if if_get(v, "model") is .Some(m) {
+            if if_get(m, "display_name") is .Some(d) {
+                if d.as_str() is .Some(name) { mut_model = name }
+            }
+        }
+    }
+    let what = if count_left { "left" } else { "used" }
+    let out = mut_model
+    for p in plans {
+        for w in p.windows {
+            let label = if w.length < 86400 { "5h" } else { "7d" }
+            let u = w.used.to_f64()
+            let shown = if count_left { 1.0 - u } else { u }
+            let pct = std.text.fmt_f64_fixed_ties_even(shown * 100.0, 0)
+            out.push(" · ${label} ${pct}% ${what}")
+        }
+    }
+    out
+}
