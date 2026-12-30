@@ -14,6 +14,8 @@ priv enum ActionJob {
     Ocr(tidebar.stash.Item, u64)
     Run
     ReleaseCheck(u64)
+    Removal(tidebar.removal_host.RemovalJob)
+    StartLayout(u64, Vec<tidebar.launcher.Entry>, tidebar.startpins.StartPins)
 }
 
 priv enum ActionReply {
@@ -25,9 +27,12 @@ priv enum ActionReply {
     Recognized(Option<str>, u64)
     Done(bool)
     ReleaseCheck(u64, tidebar.update.Answer)
+    RemovalMatched(u64, u64, tidebar.removal_host.RemovePlan)
+    RemovalDone(u64, tidebar.removal_host.RunOutcome)
+    StartLayout(u64, Option<tidebar.startpins.StartPins>, str)
 }
 
-priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, Desktop, std.sys.Fs, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web } {
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str, worker_env: Vec<(str, str)>) needs { Win, Dispatch, Desktop, std.sys.Fs, std.sys.Process, tidebar.removal_host.RemovalHost, tidebar.launcher.Launcher, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
     // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
@@ -107,6 +112,32 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
                     .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
                     .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
                     .ReleaseCheck(seq) => ActionReply.ReleaseCheck(seq, tidebar.update.fetch_latest())
+                    .Removal(rjob) => {
+                        match rjob {
+                            .Match(seq, slot, name, target, path, app_id) => {
+                                let all = tidebar.removal_host.entries()
+                                let sysroot = tidebar.start_layout_io.env_lookup(worker_env, "SystemRoot")
+                                let plan = tidebar.removal_host.match_app(name, target, path, app_id, all, sysroot)
+                                ActionReply.RemovalMatched(seq, slot, plan)
+                            }
+                            .Run(seq, plan) => {
+                                ActionReply.RemovalDone(seq, tidebar.removal_host.execute(plan))
+                            }
+                        }
+                    }
+                    .StartLayout(seq, catalog, initial) => {
+                        let exported_res = tidebar.start_layout_io.export_start_layout(worker_env)
+                        match exported_res {
+                            .Ok(json) => {
+                                if tidebar.start_layout_io.merge_catalog_layout(json, initial, catalog, worker_env) is .Some(p) {
+                                    ActionReply.StartLayout(seq, .Some(p), "")
+                                } else {
+                                    ActionReply.StartLayout(seq, .None, "开始布局内容无法合并".clone())
+                                }
+                            }
+                            .Err(err) => ActionReply.StartLayout(seq, .None, tidebar.start_layout_io.export_error_text(err))
+                        }
+                    }
                 }
                 let _ = results.try_send(.Action(reply))
                 let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
@@ -388,6 +419,91 @@ priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
     }
 }
 
+priv fn removal_layout_is_act(act: Act) -> bool {
+    match act {
+        .PinUninstall(_) | .PinUninstallConfirm | .PinUninstallCancel | .StartLayoutImport => true,
+        _ => false
+    }
+}
+
+priv fn pin_catalog_lookup(st: State, slot: u64) -> (str, str, str, str, u32) {
+    if slot >= st.favorites.paths.len() { return ("", "", "", "", 0u32) }
+    let pinned = st.favorites.paths[slot].clone()
+    let folder = st.start_pins.folder_of(pinned) ?? 0u32
+    for e in st.catalog {
+        if std.text.eq_fold(e.path, pinned) {
+            return (e.name.clone(), e.target.clone(), e.path.clone(), e.app_id.clone(), folder)
+        }
+    }
+    let leaf = pinned.replace("/", "\\")
+    let cut: u64 = 0u64
+    for i in 0u64..leaf.len() {
+        if leaf.byte(i) == 92u8 { cut = i + 1u64 }
+    }
+    let tail_name = leaf[cut..].clone()
+    let shown = if tail_name.lower().ends_with(".lnk") { tail_name[..tail_name.len() - 4u64].clone() } else { tail_name }
+    (shown, "".clone(), pinned, "".clone(), folder)
+}
+
+/// Pure-job state transitions for pin menu uninstall/import actions. Never executes an
+/// uninstaller or PowerShell on the UI thread and never runs an uninstall without confirmation.
+priv fn removal_layout_act(mut st: State, actions: std.sync.Channel<ActionJob>, act: Act) -> bool {
+    match act {
+        .PinUninstall(slot) => {
+            if slot >= st.favorites.paths.len() { return true }
+            let parts = pin_catalog_lookup(st, slot)
+            let step = tidebar.removal_host.start_match(st.removal_flow, slot, parts.0, parts.1, parts.2, parts.3)
+            st.removal_flow = step.flow
+            st.pin_menu = .Some(PinMenu { folder: parts.4, app: slot, is_folder: false })
+            st.pin_menu_sel = 0u64
+            st.error = ""
+            if step.job is .Some(job) {
+                if actions.try_send(ActionJob.Removal(job)) is .Err(_) {
+                    st.removal_flow.stage = .Idle
+                    st.pin_menu = .None
+                    st.error = "无法投递卸载查询任务，请稍后重试"
+                }
+            }
+            true
+        }
+        .PinUninstallConfirm => {
+            let step = tidebar.removal_host.confirm(st.removal_flow)
+            let job = step.job
+            st.removal_flow = step.flow
+            if job is .Some(j) {
+                if actions.try_send(ActionJob.Removal(j)) is .Ok(_) {
+                    st.pin_menu = .None
+                    st.error = ""
+                } else {
+                    st.removal_flow.stage = .Idle
+                    st.error = "无法投递卸载任务，请稍后重试"
+                }
+            }
+            true
+        }
+        .PinUninstallCancel => {
+            st.removal_flow = tidebar.removal_host.cancel(st.removal_flow)
+            st.pin_menu_sel = 0u64
+            true
+        }
+        .StartLayoutImport => {
+            if st.layout_importing { return true }
+            let bumped = st.layout_seq + 1u64
+            let seq = if bumped == 0u64 { 1u64 } else { bumped }
+            if actions.try_send(ActionJob.StartLayout(seq, st.catalog.clone(), st.start_pins.clone())) is .Ok(_) {
+                st.layout_seq = seq
+                st.layout_importing = true
+                st.pin_menu = .None
+                st.error = "正在导入 Windows 开始菜单布局…"
+            } else {
+                st.error = "无法投递布局导入任务，请稍后重试"
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn action_result(mut st: State, reply: ActionReply) {
     match reply {
         .Usage(plans) => {
@@ -441,6 +557,31 @@ priv fn action_result(mut st: State, reply: ActionReply) {
             } else if st.panel == .Clips { st.error = "未识别到文字，请检查 Windows OCR 语言包" }
         }
         .Done(ok) => { if !ok { st.error = "系统未能完成此操作" } }
+        .RemovalMatched(seq, slot, plan) => {
+            if seq == 0u64 || seq != st.removal_flow.seq || st.removal_flow.stage != .Matching { return }
+            if slot != st.removal_flow.slot { return }
+            let menu_open = if st.pin_menu is .Some(m) { !m.is_folder && m.app == slot && st.panel == .Start } else { false }
+            let next = tidebar.removal_host.apply_match(st.removal_flow, seq, plan, menu_open)
+            st.removal_flow = next
+            if st.removal_flow.stage == .Confirm {
+                st.pin_menu_sel = 1u64
+                st.error = ""
+            } else if menu_open {
+                st.pin_menu = .None
+                st.error = "未找到可安全卸载的入口，可改用系统应用列表"
+            }
+        }
+        .RemovalDone(seq, outcome) => {
+            if seq != st.removal_flow.seq { return }
+            st.removal_flow.stage = .Idle
+            st.pin_menu = .None
+            match outcome.status {
+                .Started => st.error = if outcome.message.is_empty() { "已发起操作".clone() } else { outcome.message.clone() },
+                .Cancelled => st.error = "",
+                _ => st.error = if outcome.message.is_empty() { "操作失败".clone() } else { outcome.message.clone() }
+            }
+        }
+        .StartLayout(_, _, _) => {} // Applied in `events` via `apply_layout_reply` (needs std.sys.Fs).
         .ReleaseCheck(seq, answer) => {
             if st.update.apply(seq, answer) {
                 if st.panel == .Preferences && st.section == 7 {
