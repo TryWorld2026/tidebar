@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original source: crates/compose/src/parts.rs (glide, push, Frame, Wave, Marquee, Verse,
+// soft_edges, Caret, Lens) and the scalar animation rules from crates/compose/src/glass.rs
+// (`go`, `put`, `fade`, `ease`). Smooth by fursonek and contributors; GPL-3.0-only.
+//
+// Pure data model only: tracks, keyframes, geometry and state transitions. This file never
+// touches COM, D3D, Windows Composition or FFI. Lengths are physical pixels. All timestamps and
+// durations are integer milliseconds (`i64`) unless a field explicitly says `f32` (Marquee's
+// duration is kept fractional so `(rest + go) * 1000` loses no precision).
+namespace tidebar.parts_model
+
+pub const CARET_DURATION_MS: i64 = 1060i64
+pub const MARQUEE_SOFT: f32 = 8.0
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+// Upstream `Rect::inset` also clamps width and height to >= 0.
+pub fn Rect.inset(r: Rect, ix: f32, iy: f32) -> Rect {
+    Rect {
+        x: r.x + ix,
+        y: r.y + iy,
+        w: std.f32.max(r.w - 2.0 * ix, 0.0),
+        h: std.f32.max(r.h - 2.0 * iy, 0.0)
+    }
+}
+
+pub fn Rect.cx(r: Rect) -> f32 { r.x + r.w / 2.0 }
+pub fn Rect.cy(r: Rect) -> f32 { r.y + r.h / 2.0 }
+
+// Windows spring parameters. Upstream `Spring::period()` is `1 / omega` seconds, which is
+// `1000 / omega` milliseconds passed to `SetPeriod`. Prefer `spring_spec(zeta, omega)` so both
+// representations agree.
+@derive(Copy, Eq)
+pub struct SpringSpec {
+    pub zeta: f32 = 0.7
+    pub period_ms: f32 = 0.0
+    pub omega: f32 = 20.0
+}
+
+pub fn spring_spec(zeta: f32, omega: f32) -> SpringSpec {
+    SpringSpec { zeta: zeta, period_ms: 1000.0 / omega, omega: omega }
+}
+
+pub fn spring_from_period(zeta: f32, period_ms: f32) -> SpringSpec {
+    SpringSpec { zeta: zeta, period_ms: period_ms, omega: 1000.0 / period_ms }
+}
+
+// `Plain` = `InsertKeyFrame` (no easing object). `Ease` = glass `ease` cubic bezier
+// control points (0.16, 1.0) and (0.3, 1.0). `Step` = 1-step easing (`Caret`).
+@derive(Copy, Eq) pub enum EaseKind { Plain, Linear, Ease, Step }
+@derive(Copy, Eq) pub enum TrackKind { Put, Spring, Keyframes }
+
+@derive(Copy, Eq)
+pub struct Keyframe {
+    pub progress: f32 = 0.0
+    pub value: f32 = 0.0
+    pub easing: EaseKind = .Plain
+}
+
+// One scalar animation instruction on one named Composition property.
+// - `Put` mirrors glass `put`: 1 ms `(0, to)`-`(1, to)` keyframes (or an immediate static set
+//   after `SetOffset`/`SetOpacity` where the caller notes it). `duration_ms` is 1.
+// - `Spring` carries `spring`, `from` (`None` = current value) and `initial_velocity`.
+// - `Keyframes` carries explicit `keyframes`, `duration_ms`, `delay_ms` and `forever`.
+pub struct Track {
+    pub property: str = ""
+    pub kind: TrackKind = .Put
+    pub from: Option<f32> = .None
+    pub to: f32 = 0.0
+    pub spring: Option<SpringSpec> = .None
+    pub initial_velocity: Option<f32> = .None
+    pub duration_ms: i64 = 1i64
+    pub delay_ms: i64 = 0i64
+    pub delay_sets_initial: bool = false
+    pub keyframes: Vec<Keyframe> = []
+    pub forever: bool = false
+}
+
+priv fn kf(progress: f32, value: f32, easing: EaseKind) -> Keyframe {
+    Keyframe { progress: progress, value: value, easing: easing }
+}
+
+// Exact glass `put`: scalar keyframes `(0.0, v)` and `(1.0, v)` over 1 ms.
+pub fn put_track(property: str, to: f32) -> Track {
+    Track {
+        property: property.clone(),
+        kind: .Put,
+        to: to,
+        duration_ms: 1i64,
+        keyframes: [kf(0.0, to, .Plain), kf(1.0, to, .Plain)]
+    }
+}
+
+// Exact glass `go`: a spring runs only when `on` is Some AND `from != Some(to)`; otherwise it
+// degrades to `put` at `to`. `after_ms` maps to `SetDelayTime` + `SetInitialValueBeforeDelay`.
+pub fn go_track(property: str, from: Option<f32>, to: f32, on: Option<SpringSpec>, after_ms: i64) -> Track {
+    if on is .Some(s) && !(from is .Some(f) && f == to) {
+        return Track {
+            property: property.clone(),
+            kind: .Spring,
+            from: from,
+            to: to,
+            spring: .Some(s),
+            duration_ms: 0i64,
+            delay_ms: after_ms,
+            delay_sets_initial: after_ms != 0i64
+        }
+    }
+    put_track(property, to)
+}
+
+// Exact glass `fade` (with `ease` = cubic bezier (0.16, 1.0)-(0.3, 1.0)). At `time_ms <= 0` the
+// value is applied immediately (`SetOpacity(to)` then `put`), so this is a `Put` track to `to`.
+// Otherwise keyframes are `(0.0, from)` when `from` is given, then `(1.0, to)` with `Ease`.
+pub fn fade_track(from: Option<f32>, to: f32, time_ms: i64, delay_ms: i64) -> Track {
+    if time_ms <= 0i64 {
+        let t = put_track("Opacity", to)
+        t.duration_ms = 0i64
+        return t
+    }
+    let keys: Vec<Keyframe> = []
+    if from is .Some(f) { keys.push(kf(0.0, f, .Plain)) }
+    keys.push(kf(1.0, to, .Ease))
+    Track {
+        property: "Opacity",
+        kind: .Keyframes,
+        from: from,
+        to: to,
+        duration_ms: time_ms,
+        delay_ms: delay_ms,
+        delay_sets_initial: delay_ms != 0i64,
+        keyframes: keys
+    }
+}
+
+// Move to `(x, y)` on springs, or at once (`put` after `SetOffset`).
+pub fn glide(x: f32, y: f32, on: Option<SpringSpec>) -> Vec<Track> {
+    let out: Vec<Track> = []
+    if on is .Some(_) {
+        out.push(go_track("Offset.X", .None, x, on, 0i64))
+        out.push(go_track("Offset.Y", .None, y, on, 0i64))
+    } else {
+        out.push(put_track("Offset.X", x))
+        out.push(put_track("Offset.Y", y))
+    }
+    out
+}
+
+// Upstream `push` always builds a spring directly (it does not go through glass `go`), with
+// `SetInitialVelocity(speed)`, `SetFinalValue(y)` and no explicit initial value.
+pub fn push(y: f32, speed: f32, spring: SpringSpec) -> Track {
+    Track {
+        property: "Offset.Y",
+        kind: .Spring,
+        from: .None,
+        to: y,
+        spring: .Some(spring),
+        initial_velocity: .Some(speed),
+        duration_ms: 0i64
+    }
+}
+
+pub fn shape_tracks(a: Rect, on: Option<SpringSpec>) -> Vec<Track> {
+    let out: Vec<Track> = []
+    let names = ["Offset.X", "Offset.Y", "Size.X", "Size.Y"]
+    let vals = [a.x, a.y, a.w, a.h]
+    for i in 0..4 {
+        out.push(go_track(names[i], .None, vals[i], on, 0i64))
+    }
+    out
+}
+
+pub struct Frame {
+    pub line: f32 = 0.0
+    pub at_rect: Option<Rect> = .None
+    pub end_ms: Option<i64> = .None
+}
+
+pub fn Frame.new(line: f32) -> Frame {
+    Frame { line: line, at_rect: .None, end_ms: .None }
+}
+
+pub struct FrameOut {
+    pub tracks: Vec<Track> = []
+    // Static `SetCornerRadius(q, q)` value when geometry is applied (`None` on early return).
+    pub corner_radius: Option<f32> = .None
+    pub geometry: Option<Rect> = .None
+}
+
+// Upstream `at()`: only while `end` is `None`, even if a deadline has already passed.
+pub fn Frame.at_now(f: Frame, now_ms: i64) -> Option<Rect> {
+    let _ = now_ms
+    if f.end_ms is .None { return f.at_rect }
+    .None
+}
+
+// Upstream `seen()`: while `end` is `None` or `now_ms < end` (strict `<`).
+pub fn Frame.seen(f: Frame, now_ms: i64) -> Option<Rect> {
+    let .Some(r) = f.at_rect else { return .None }
+    if f.end_ms is .None { return .Some(r) }
+    let .Some(end) = f.end_ms else { return .Some(r) }
+    if now_ms < end { .Some(r) } else { .None }
+}
+
+// Upstream `Frame::go`. `was` (`seen`) and `shown` (`at().is_some()`) are sampled BEFORE `at`
+// is overwritten with `(r, None)`. Opacity fade-to-1 is emitted when `!shown` even if the
+// following `was == Some(r)` check returns early before any geometry instruction.
+pub fn Frame.go(mut f: Frame, r: Rect, radius: f32, on: Option<SpringSpec>, time_ms: i64, now_ms: i64) -> FrameOut {
+    let was = f.seen(now_ms)
+    let shown = f.at_now(now_ms) is .Some(_)
+    f.at_rect = .Some(r)
+    f.end_ms = .None
+
+    let tracks: Vec<Track> = []
+    if !shown { tracks.push(fade_track(.None, 1.0, time_ms, 0i64)) }
+    if was == .Some(r) {
+        return FrameOut { tracks: tracks, corner_radius: .None, geometry: .None }
+    }
+
+    let i = f.line / 2.0
+    let a = r.inset(i, i)
+    let q = std.f32.min(std.f32.min(std.f32.max(radius - i, 0.0), a.w / 2.0), a.h / 2.0)
+    let geom_spring: Option<SpringSpec> = if was.is_some() { on } else { .None }
+    for t in shape_tracks(a, geom_spring) {
+        tracks.push(t.clone())
+    }
+    FrameOut { tracks: tracks, corner_radius: .Some(q), geometry: .Some(a) }
+}
+
+// Upstream `squeeze`: animates only when both `at()` and `on` are present. Does not change `at_rect`.
+pub fn Frame.squeeze(f: Frame, by: f32, on: Option<SpringSpec>) -> Vec<Track> {
+    if on is .None { return [] }
+    let .Some(r) = f.at_now(0i64) else { return [] }
+    let i = f.line / 2.0 + by
+    shape_tracks(r.inset(i, i), on)
+}
+
+// `gone = now_ms + wait_ms + time_ms` (monotonic ms). If `end_ms` already exists and
+// `end <= gone` (an existing earlier or equal exit blocks a later one), this call is ignored
+// (deadline unchanged, no fade). A strictly earlier new deadline overrides a later `end_ms`
+// and emits a fade to 0 (duration `time_ms`, delay `wait_ms`).
+pub fn Frame.hide_after(mut f: Frame, time_ms: i64, wait_ms: i64, now_ms: i64) -> Vec<Track> {
+    if f.at_rect is .None { return [] }
+    let gone = now_ms + wait_ms + time_ms
+    match f.end_ms {
+        .Some(end) => { if end <= gone { return [] } }
+        .None => {}
+    }
+    f.end_ms = .Some(gone)
+    [fade_track(.None, 0.0, time_ms, wait_ms)]
+}
+
+pub fn Frame.hide(mut f: Frame, time_ms: i64, now_ms: i64) -> Vec<Track> {
+    f.hide_after(time_ms, 0i64, now_ms)
+}
+
+pub struct WaveBar {
+    pub index: u64 = 0u64
+    pub property: str = ""
+    pub bw: f32 = 2.0
+    pub offset_x: f32 = 0.0
+    // Geometry while the scalar property still holds its initial value 0.
+    pub initial_height: f32 = 0.0
+    pub initial_y: f32 = 0.0
+    // Target geometry for `level` (clamped into `0..1`).
+    pub level: f32 = 0.0
+    pub height: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size: (f32, f32)
+    pub offset: (f32, f32)
+    pub duration_ms: i64 = 0i64
+    pub easing: EaseKind = .Linear
+}
+
+// Upstream `Wave` geometry expressions plus the `set(levels, time)` scalar keyframes on `a..e`.
+// `levels` are clamped to `0..1` and animated linearly over `time_ms`.
+pub fn wave_bars(r: Rect, levels: [f32; 5], time_ms: i64) -> Vec<WaveBar> {
+    let names = ["a", "b", "c", "d", "e"]
+    let step = r.w / 5.0
+    let bw = std.f32.max((step * 0.62).round(), 2.0)
+    let out: Vec<WaveBar> = []
+    for i in 0u64..5u64 {
+        let level = std.f32.clamp(levels[i], 0.0, 1.0)
+        let x = (i.to_f32() * step + (step - bw) / 2.0).round()
+        let height = bw + (r.h - bw) * level
+        let y = (r.h - height) / 2.0
+        out.push(WaveBar {
+            index: i,
+            property: names[i].clone(),
+            bw: bw,
+            offset_x: x,
+            initial_height: bw,
+            initial_y: (r.h - bw) / 2.0,
+            level: level,
+            height: height,
+            y: y,
+            size: (bw, height),
+            offset: (x, y),
+            duration_ms: time_ms,
+            easing: .Linear
+        })
+    }
+    out
+}
+
+pub struct GradientStop {
+    pub offset: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+pub struct MarqueePlan {
+    pub outer: Rect = Rect {}
+    pub one: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub canvas_w: f32 = 0.0
+    pub canvas_h: f32 = 0.0
+    pub draw1: Rect = Rect {}
+    pub draw2: Rect = Rect {}
+    pub mask_w: f32 = 0.0
+    pub mask_h: f32 = 0.0
+    pub mask_stops: Vec<GradientStop> = []
+    pub scroll_keys: Vec<Keyframe> = []
+    pub rest_s: f32 = 3.0
+    pub go_s: f32 = 0.0
+    // `(rest + go) * 1000` in ms, kept as f32 for fractional periods.
+    pub duration_ms: f32 = 0.0
+    pub forever: bool = true
+    pub visual_w: f32 = 0.0
+    pub visual_h: f32 = 0.0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+}
+
+// Upstream `Marquee::new`: one copy of text on the left of a widened visual, two paints on the
+// text layer, soft left mask and a forever scalar animation on `Offset.X` of the brush.
+pub fn marquee_plan(r: Rect, scale: f32, measured_text_w: f32) -> MarqueePlan {
+    let soft = MARQUEE_SOFT
+    let outer = Rect { x: r.x - soft * scale, y: r.y, w: r.w + soft * scale, h: r.h }
+    let one = measured_text_w.ceil() + 36.0
+    let w = outer.w / scale
+    let h = outer.h / scale
+    let rest: f32 = 3.0
+    // Upstream `go` uses `one` (unscaled by `scale`).
+    let go = one / 32.0
+    MarqueePlan {
+        outer: outer,
+        one: one,
+        w: w,
+        h: h,
+        scale: scale,
+        canvas_w: one + w,
+        canvas_h: h,
+        draw1: Rect { x: soft, y: 0.0, w: one, h: h },
+        draw2: Rect { x: soft + one, y: 0.0, w: one, h: h },
+        mask_w: w,
+        mask_h: h,
+        mask_stops: [
+            GradientStop { offset: 0.0, alpha: 0.0 },
+            GradientStop { offset: soft / w, alpha: 1.0 },
+            GradientStop { offset: 0.9, alpha: 1.0 },
+            GradientStop { offset: 1.0, alpha: 0.0 }
+        ],
+        scroll_keys: [
+            kf(0.0, 0.0, .Plain),
+            kf(rest / (rest + go), 0.0, .Plain),
+            kf(1.0, -(one * scale).round(), .Linear)
+        ],
+        rest_s: rest,
+        go_s: go,
+        duration_ms: (rest + go) * 1000.0,
+        forever: true,
+        visual_w: outer.w,
+        visual_h: outer.h,
+        offset_x: outer.x,
+        offset_y: outer.y
+    }
+}
+
+pub struct VerseStep {
+    pub far: f32 = 0.0
+    pub moves: bool = false
+    // `self.gone.take()` runs at the start of every upstream `show`; host removes a kept layer if present.
+    pub remove_previous_gone: bool = true
+    // `has_line && !moves`: old line is removed immediately and never becomes `new_gone`.
+    pub remove_old: bool = false
+    // `has_line && moves`: old line is kept as the new `self.gone`.
+    pub new_gone: bool = false
+    pub old_tracks: Vec<Track> = []
+    pub new_tracks: Vec<Track> = []
+}
+
+// Upstream `Verse::show`. Pure layer identities are represented by the old/new track lists and
+// `new_gone` / `remove_old` flags; `has_line` says whether `self.line` currently exists.
+pub fn verse_show(has_line: bool, size_y: f32, on: Option<SpringSpec>, time_ms: i64) -> VerseStep {
+    let far = (size_y * 0.7).round()
+    let moves = has_line && on is .Some(_)
+    let step = VerseStep {
+        far: far,
+        moves: moves,
+        remove_previous_gone: true,
+        remove_old: has_line && !moves,
+        new_gone: moves
+    }
+    if !moves { return step }
+
+    let out = step
+    if has_line {
+        out.old_tracks.push(go_track("Offset.Y", .None, -far, on, 0i64))
+        out.old_tracks.push(fade_track(.None, 0.0, time_ms, 0i64))
+    }
+    // Upstream `go` on the new layer starts from `Some(far)`, so it degrades to `put` if `far == 0`.
+    out.new_tracks.push(go_track("Offset.Y", .Some(far), 0.0, on, 0i64))
+    out.new_tracks.push(fade_track(.Some(0.0), 1.0, time_ms, 0i64))
+    out
+}
+
+pub struct SoftEdges {
+    pub top: f32 = 0.0
+    pub bottom: f32 = 1.0
+    pub stops: Vec<GradientStop> = []
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+    pub end_x: f32 = 0.0
+    pub end_y: f32 = 0.0
+    pub mapping_absolute: bool = true
+    pub gradient_offset_x: f32 = 0.0
+    pub gradient_offset_y: f32 = 0.0
+    pub top_expr: str = ""
+    pub bottom_expr: str = ""
+    pub gradient_offset_expr: str = ""
+}
+
+// Upstream `soft_edges` expressions (`s.Offset.Y` is the scroller's `Offset.Y`, passed as `offset_y`):
+//   top    = `Clamp(-s.Offset.Y, 0, {soft}) / {view}`
+//   bottom = `1 - Clamp({total} - {view} + s.Offset.Y, 0, {soft}) / {view}`
+//   Offset = `Vector2(0, -s.Offset.Y - {y})`
+// Mapping is Absolute with start `(0, 0)` and end `(0, view)`. `y` is the strip's place on the scroller.
+pub fn soft_edge_stops(offset_y: f32, view: f32, total: f32, soft: f32, y: f32) -> SoftEdges {
+    let top = std.f32.clamp(-offset_y, 0.0, soft) / view
+    let bottom = 1.0 - std.f32.clamp(total - view + offset_y, 0.0, soft) / view
+    SoftEdges {
+        top: top,
+        bottom: bottom,
+        stops: [
+            GradientStop { offset: 0.0, alpha: 0.0 },
+            GradientStop { offset: top, alpha: 1.0 },
+            GradientStop { offset: bottom, alpha: 1.0 },
+            GradientStop { offset: 1.0, alpha: 0.0 }
+        ],
+        start_x: 0.0,
+        start_y: 0.0,
+        end_x: 0.0,
+        end_y: view,
+        mapping_absolute: true,
+        gradient_offset_x: 0.0,
+        gradient_offset_y: -offset_y - y,
+        top_expr: "Clamp(-s.Offset.Y, 0, ${soft}) / ${view}",
+        bottom_expr: "1 - Clamp(${total} - ${view} + s.Offset.Y, 0, ${soft}) / ${view}",
+        gradient_offset_expr: "Vector2(0, -s.Offset.Y - ${y})"
+    }
+}
+
+pub struct CaretPlan {
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub size_w: f32 = 1.0
+    pub size_h: f32 = 0.0
+    pub keyframes: Vec<Keyframe> = []
+    pub duration_ms: i64 = CARET_DURATION_MS
+    pub forever: bool = true
+}
+
+// Upstream `Caret::place`: step easing (1 step) is attached to the 0.5 and 1.0 keyframes, and
+// keyframe 0.0 has no easing. Every placement restarts the 1060 ms forever blink.
+pub fn caret_plan(r: Rect) -> CaretPlan {
+    CaretPlan {
+        offset_x: r.x.round(),
+        offset_y: r.y.round(),
+        size_w: std.f32.max(r.w, 1.0).round(),
+        size_h: r.h.round(),
+        keyframes: [kf(0.0, 1.0, .Plain), kf(0.5, 0.0, .Step), kf(1.0, 1.0, .Step)],
+        duration_ms: CARET_DURATION_MS,
+        forever: true
+    }
+}
+
+// Normalized blink value for a step-count-1 keyframe animation over `[0, 1]`:
+// holds 1 on `[0, 0.5)`, holds 0 on `[0.5, 1)`, and returns to 1 at the loop end.
+pub fn caret_blink_at(progress: f32) -> f32 {
+    if progress < 0.5 { return 1.0 }
+    if progress < 1.0 { return 0.0 }
+    1.0
+}
+
+// Upstream `Lens` expression:
+//   near = Max(0, 1 - Abs(center - pointer) / reach)
+//   scale = 1 + k * (max - 1) * near * near * (3 - 2 * near)
+// `k` is the pointer-presence strength and is not clamped. `reach <= 0` defensively returns 1
+// (the upstream expression would divide by zero for an invalid reach).
+pub fn lens_scale(item_center_pos: f32, pointer_x: f32, reach: f32, max: f32, k: f32) -> f32 {
+    if reach <= 0.0 { return 1.0 }
+    let near = std.f32.max(0.0, 1.0 - std.f32.abs(item_center_pos - pointer_x) / reach)
+    let factor = near * near * (3.0 - 2.0 * near)
+    1.0 + k * (max - 1.0) * factor
+}
+
+// Convenience when the item's top/left offset and length are known: center is `pos + size / 2`.
+pub fn lens_scale_rect(pos: f32, size: f32, pointer_x: f32, reach: f32, max: f32, k: f32) -> f32 {
+    lens_scale(pos + size / 2.0, pointer_x, reach, max, k)
+}
+
+// Upstream `Lens::strength`: a single keyframe `(1.0, k)` (k unclamped), duration `max(time_ms, 1)`.
+pub fn lens_strength(k: f32, time_ms: i64) -> Track {
+    Track {
+        property: "k",
+        kind: .Keyframes,
+        to: k,
+        duration_ms: if time_ms < 1i64 { 1i64 } else { time_ms },
+        keyframes: [kf(1.0, k, .Plain)]
+    }
+}
