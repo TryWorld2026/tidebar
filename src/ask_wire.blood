@@ -12,6 +12,7 @@ pub struct AskJobSpec {
     pub dir: str = ""
     pub now_sec: i64 = 0i64
     pub allow_run: bool = false
+    pub preview_only: bool = false
     pub client_version: str = "0.3.0"
 }
 
@@ -40,11 +41,11 @@ pub fn ask_begin_click(mut st: State, actions: std.sync.Channel<ActionJob>, is_c
         dir: st.folder.clone()
         now_sec: st.wall
         allow_run: !st.trial && !st.notice_test
+        preview_only: st.notice_test
         client_version: tidebar.release.Version.text(tidebar.release.Version.own())
     }
     if actions.try_send(ActionJob.AskQuota(spec)) is .Ok(_) {
-        st.ask_notice = ""
-        st.ask_notice_who = 0u64
+        if is_claude { st.ask_notice_claude = "" } else { st.ask_notice_codex = "" }
         st.error = ""
         return true
     }
@@ -65,25 +66,21 @@ pub fn ask_apply_reply(mut st: State, seq: u64, who: u64, answer: tidebar.ask_pr
         // Refused before running (e.g. trial mode): do not start the 10-minute cooldown.
         m.at = .None
         if is_claude { st.ask_claude = m } else { st.ask_codex = m }
-        st.ask_notice = if note == "试用模式不启动外部 CLI" { "试用不执行".clone() } else { "未执行询问".clone() }
-        st.ask_notice_who = who
+        let label = if note == "试用模式不启动外部 CLI" {
+            "试用不执行".clone()
+        } else if note == "预览模式不启动外部 CLI" {
+            "预览不执行".clone()
+        } else {
+            "未执行询问".clone()
+        }
+        if is_claude { st.ask_notice_claude = label } else { st.ask_notice_codex = label }
         if st.panel == .Usage { st.error = note.clone() }
         return
     }
     m.heard(answer)
     let outcome = m.outcome
-    st.ask_notice = ""
-    st.ask_notice_who = 0u64
-    if outcome == tidebar.ask_proto.Outcome.Limits && m.plan is .Some(p0) {
-        let p = p0.clone()
-        if st.wall > p.seen { p.seen = st.wall }
-        for q in st.quotas {
-            if q.id == p.id && q.seen >= p.seen {
-                p.seen = if q.seen >= i64.MAX { q.seen } else { q.seen + 1 }
-            }
-        }
-        m.plan = .Some(p.clone())
-    }
+    // Upstream `AskMemory.heard` keeps the plan with its original `seen`; never bump it here.
+    if is_claude { st.ask_notice_claude = "" } else { st.ask_notice_codex = "" }
     if is_claude { st.ask_claude = m } else { st.ask_codex = m }
     if outcome == tidebar.ask_proto.Outcome.Limits {
         let base = st.quotas.clone()
@@ -108,10 +105,11 @@ pub fn ask_apply_reply(mut st: State, seq: u64, who: u64, answer: tidebar.ask_pr
 pub fn ask_detail(st: State, is_claude: bool) -> str {
     let who: u64 = if is_claude { 1u64 } else { 2u64 }
     if st.ask_inflight == who { return "询问中…" }
+    if st.notice_test { return "预览不执行" }
     let m = if is_claude { st.ask_claude } else { st.ask_codex }
     if m.outcome == tidebar.ask_proto.Outcome.Spent { return "已锁定" }
-    if st.notice_test { return "预览不执行" }
-    if !st.ask_notice.is_empty() && st.ask_notice_who == who { return st.ask_notice.clone() }
+    let notice = if is_claude { st.ask_notice_claude } else { st.ask_notice_codex }
+    if !notice.is_empty() { return notice.clone() }
     let outcome = m.outcome
     match outcome {
         .Idle => "手动询问",
@@ -124,26 +122,19 @@ pub fn ask_detail(st: State, is_claude: bool) -> str {
     }
 }
 
-/// Re-applies `ask::known`-style in-memory plans (`AskMemory.plan`) after source scans or reports
-/// replace `st.quotas`. Newer local source numbers (`seen > plan.seen`) still win as upstream
-/// `usage::merge` specifies; ties and older sources yield to the known asked plan.
+/// Merges local scan plans with `ask::known`-style remembered plans (`AskMemory.plan`) exactly like
+/// upstream `jobs.rs` `read_limits`: in upstream, local source plans for each maker are pushed into
+/// `all` BEFORE `ask::known` plans, then combined with `in_order(merge(all))`. Here `base_plans`
+/// (local scans) therefore come first, followed by Claude's and Codex's remembered plans.
+/// `usage.merge` replaces an existing entry only on strict `p.seen > o.seen` (ties keep the first
+/// entry in list order) and backfills `reset == 0` windows via `reset_from` from the non-winning
+/// reading when its reset is still in the future. One merged entry per id, never overwritten in place.
 pub fn quotas_with_asks(st: State, base_plans: Vec<tidebar.usage.Plan>) -> Vec<tidebar.usage.Plan> {
-    let out = tidebar.usage.in_order(tidebar.usage.merge(base_plans))
+    let all = base_plans.clone()
     for item in [st.ask_claude.plan.clone(), st.ask_codex.plan.clone()] {
-        if item is .Some(p) {
-            let oi: i64 = -1
-            for i in 0..out.len() {
-                if out[i].id == p.id { oi = i.to_i64(); break }
-            }
-            if oi < 0 {
-                out.push(p.clone())
-            } else {
-                let idx = oi.to_u64()
-                if p.seen >= out[idx].seen { out[idx] = p.clone() }
-            }
-        }
+        if item is .Some(p) { all.push(p.clone()) }
     }
-    tidebar.usage.in_order(out)
+    tidebar.usage.in_order(tidebar.usage.merge(all))
 }
 
 /// Non-blocking hand-off from `action_worker` to the dedicated ask worker. Has no process/filesystem
@@ -156,7 +147,23 @@ pub fn ask_enqueue_spec(jobs: std.sync.Channel<AskJobSpec>, move spec: AskJobSpe
 /// or spawning anything. Claude candidates are filtered to version-resource `ProductName == "Claude Code"`
 /// to exclude the desktop GUI executable, and `newest` enforces the minimum supported version.
 pub fn ask_run_job(spec: AskJobSpec, worker_env: Vec<(str, str)>) -> (tidebar.ask_proto.AskAnswer, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let out = ask_run_job_with_stop(spec, worker_env, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    out
+}
+
+/// Cancellable executor used by `ask_quota_worker`: refuses trial vs preview refusals with their
+/// own notes, checks `stop` before discovery and before spawning, and delegates the external CLI
+/// wait to the cancellable `*_talk_with_stop` functions.
+pub fn ask_run_job_with_stop(spec: AskJobSpec, worker_env: Vec<(str, str)>, stop: std.sync.Atomic<bool>) -> (tidebar.ask_proto.AskAnswer, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    if stop.load(.Relaxed) {
+        return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "")
+    }
     if !spec.allow_run {
+        if spec.preview_only {
+            return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "预览模式不启动外部 CLI")
+        }
         return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "试用模式不启动外部 CLI")
     }
     let path_var = tidebar.start_layout_io.env_lookup(worker_env[..], "PATH")
@@ -168,6 +175,7 @@ pub fn ask_run_job(spec: AskJobSpec, worker_env: Vec<(str, str)>) -> (tidebar.as
         let files = tidebar.ask_discover.claude_candidate_files(path_var, userprofile, appdata, localappdata)
         let pairs: Vec<(str, (u32, u32, u32))> = []
         for p in files {
+            if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
             let .Some(pname) = tidebar.ver_info.file_info_text(p, "ProductName") else { continue }
             if pname != "Claude Code" { continue }
             let pver = tidebar.ver_info.file_info_text(p, "ProductVersion") ?? ""
@@ -176,13 +184,17 @@ pub fn ask_run_job(spec: AskJobSpec, worker_env: Vec<(str, str)>) -> (tidebar.as
             }
         }
         match tidebar.ask_proto.newest(pairs) {
-            .Ok(exe) => return (tidebar.ask_host.claude_talk(exe, spec.dir.clone(), timeout_ms, spec.now_sec), ""),
+            .Ok(exe) => {
+                if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
+                return (tidebar.ask_host.claude_talk_with_stop(exe, spec.dir.clone(), timeout_ms, spec.now_sec, stop), "")
+            }
             .Err(o) => return (tidebar.ask_proto.ask_err(o), "")
         }
     }
     if spec.who == 2u64 {
         if tidebar.ask_discover.find_codex_in_roots(path_var, userprofile, appdata) is .Some(exe) {
-            return (tidebar.ask_host.codex_talk(exe, spec.dir.clone(), timeout_ms, spec.now_sec, spec.client_version.clone()), "")
+            if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
+            return (tidebar.ask_host.codex_talk_with_stop(exe, spec.dir.clone(), timeout_ms, spec.now_sec, spec.client_version.clone(), stop), "")
         }
         return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
     }

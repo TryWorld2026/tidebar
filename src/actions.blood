@@ -39,7 +39,7 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
     defer { if initialized { Win.uninitialize() } }
     scope {
         let ask_jobs = std.sync.Channel.new<AskJobSpec>(0)
-        let ask_task = fork { ask_quota_worker(hwnd, ask_jobs, results, worker_env) }
+        let ask_task = fork { ask_quota_worker(hwnd, ask_jobs, results, worker_env, stop) }
         defer {
             std.sync.Channel.close(ask_jobs)
             std.tasks.Task.join_ok(move ask_task)
@@ -193,24 +193,38 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
 
 }
 
-/// Dedicated ask loop (upstream `jobs.rs` `thread("limits", ...)`): runs at most the explicit ask
-/// jobs handed off by `action_worker` and posts every finished outcome back to the UI thread.
-priv fn ask_quota_worker(hwnd: u64, jobs: std.sync.Channel<AskJobSpec>, results: std.sync.Channel<ResultMsg>, worker_env: Vec<(str, str)>) needs { Dispatch, std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
-    loop {
+/// Take/stop/execute loop shared by `ask_quota_worker` and unit tests (no `Dispatch.post` here).
+/// Unlike Blood's raw `Channel.recv_timeout` after `close` (which drains queued items before
+/// reporting `.Closed`), a stopped worker or a closed queue never starts another queued job.
+/// Idle waits use `recv_timeout` of 200ms, and `stop` is checked again after each executor run.
+priv fn ask_quota_loop(jobs: std.sync.Channel<AskJobSpec>, stop: std.sync.Atomic<bool>, run_one: (AskJobSpec) -> () from { run_one }) {
+    while !stop.load(.Relaxed) && !jobs.is_closed() {
         let got = jobs.recv_timeout(200_000_000u64)
         match got {
             .Ok(spec) => {
-                let seq = spec.seq
-                let who = spec.who
-                let out = ask_run_job(spec, worker_env)
-                let _ = results.try_send(.Action(.AskQuota(seq, who, out.0, out.1)))
-                let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+                if stop.load(.Relaxed) || jobs.is_closed() { break }
+                run_one(spec)
+                if stop.load(.Relaxed) { break }
             }
             .Err(err) => {
                 if err is .Closed { break }
             }
         }
     }
+}
+
+/// Dedicated ask loop (upstream `jobs.rs` `thread("limits", ...)`): runs only explicit ask jobs
+/// while `stop` is unset, and drops UI receipts once window teardown has started.
+priv fn ask_quota_worker(hwnd: u64, jobs: std.sync.Channel<AskJobSpec>, results: std.sync.Channel<ResultMsg>, worker_env: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { Dispatch, std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    ask_quota_loop(jobs, stop, { spec =>
+        let seq = spec.seq
+        let who = spec.who
+        let out = ask_run_job_with_stop(spec, worker_env, stop)
+        if !stop.load(.Relaxed) {
+            let _ = results.try_send(.Action(.AskQuota(seq, who, out.0, out.1)))
+            let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+        }
+    })
 }
 
 priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: ActionJob) {
@@ -310,8 +324,8 @@ priv fn usage_handle_act(mut st: State, actions: std.sync.Channel<ActionJob>, ac
                 st.ask_seq += 1u64
                 if st.ask_seq == 0u64 { st.ask_seq = 1u64 }
                 st.ask_inflight = 0u64
-                st.ask_notice = ""
-                st.ask_notice_who = 0u64
+                st.ask_notice_claude = ""
+                st.ask_notice_codex = ""
             }
         }
         .UsageRemove(idx) => {
@@ -559,7 +573,9 @@ priv fn action_result(mut st: State, reply: ActionReply) {
         .Usage(plans) => {
             st.reading_usage = false
             if !plans.is_empty() {
-                st.quotas = quotas_with_asks(st, plans)
+                // A user-imported report file renders its own rows; remembered session asks only
+                // merge into live source scans (`.SourceScan`), matching upstream report reads.
+                st.quotas = tidebar.usage.in_order(tidebar.usage.merge(plans))
                 if st.panel == .Usage { st.scroll = 0; st.error = "" }
             } else if st.panel == .Usage { st.error = "无法读取报告，请选择 4 MB 内的有效用量文件" }
         }
