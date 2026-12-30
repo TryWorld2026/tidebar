@@ -107,6 +107,14 @@ priv fn render_page(mut st: State, name: str) -> bool {
         ]
         st.recent_icons = [0, 0]
         search(mut st)
+        if name == "start" {
+            // Smooth `demo()` Start lists `st.apps` in catalog order, with no focused field.
+            st.field = .None
+            st.matches.clear()
+            for i in 0..st.catalog.len() { st.matches.push(i) }
+            st.chosen = .None
+            st.scroll = 0
+        }
         st.show_letters = name == "letters"
     } else if st.panel == .Clips {
         // Smooth `render.rs` `pick("clips")`: `demo()` shelf followed by `copy(st)`'s
@@ -217,10 +225,10 @@ priv fn bar_sheet(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tide
 // windows, handles or icons.
 priv fn switcher_fixture(mut st: State) {
     st.apps = [
-        tidebar.apps.App { hwnd: 1, title: "Pictures", icon: 0, active: false, count: 1, key: "fixture-explorer", handles: [1], titles: ["Pictures"] },
-        tidebar.apps.App { hwnd: 21, title: "Calculator", icon: 0, active: true, count: 1, key: "fixture-calculator", handles: [21], titles: ["Calculator"] },
-        tidebar.apps.App { hwnd: 41, title: "cargo build", icon: 0, active: false, count: 2, key: "fixture-terminal", handles: [41, 42], titles: ["cargo build", "~/projects"] },
-        tidebar.apps.App { hwnd: 61, title: "Packing list", icon: 0, active: false, count: 3, key: "fixture-notes", handles: [61, 62, 63], titles: ["Packing list", "Recipes", "Ideas for the garden"] }
+        tidebar.apps.App { hwnd: 1, title: "Pictures", icon: 0, active: false, count: 1, key: "Microsoft.Windows.Explorer", handles: [1], titles: ["Pictures"] },
+        tidebar.apps.App { hwnd: 21, title: "Calculator", icon: 0, active: true, count: 1, key: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", handles: [21], titles: ["Calculator"] },
+        tidebar.apps.App { hwnd: 41, title: "cargo build", icon: 0, active: false, count: 2, key: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", handles: [41, 42], titles: ["cargo build", "~/projects"] },
+        tidebar.apps.App { hwnd: 61, title: "Packing list", icon: 0, active: false, count: 3, key: "Notes", handles: [61, 62, 63], titles: ["Packing list", "Recipes", "Ideas for the garden"] }
     ]
     st.chosen = .Some(1)
 }
@@ -298,7 +306,58 @@ priv fn render_lang_from_args(args: Vec<str>) -> u8 {
     13u8
 }
 
-priv fn render_image(args: Vec<str>) needs { Win, Offscreen, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
+/// Load real shell icons for an offscreen fixture into `st` and return the newly
+/// created owned HICON handles so the caller releases them after rendering.
+/// Catalog keys mirror Smooth `demo()` `st.apps`; `Notes` is intentionally not
+/// substituted with another picture when Windows has no such app id.
+priv fn offscreen_icons(mut st: State, px: u32) -> Vec<u64> needs { tidebar.launcher.Launcher } {
+    let owned: Vec<u64> = []
+    let keys = [
+        "Microsoft.Windows.Explorer",
+        "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        "Microsoft.Paint_8wekyb3d8bbwe!App",
+        "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        "MSEdge",
+        "Notes",
+        "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+    ]
+    for i in 0..st.catalog.len() {
+        if i >= keys.len() { break }
+        // Upstream `layers()` seeds `icons` with `"Notes": None` (or static
+        // `st.wanted` misses on this machine); keep `Notes` deterministic as a
+        // letter tile and never substitute another picture for it.
+        if keys[i] == "Notes" { continue }
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.catalog[i].name.clone(), path: keys[i].clone() }, px)
+        if h != 0 {
+            if st.icons.len() <= i { st.icons.reserve(i + 1 - st.icons.len()) }
+            while st.icons.len() <= i { st.icons.push(0) }
+            st.icons[i] = h
+            owned.push(h)
+        }
+    }
+    if st.recent_icons.len() < st.recent.len() { st.recent_icons.reserve(st.recent.len() - st.recent_icons.len()) }
+    for i in 0..st.recent.len() {
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.recent[i].name.clone(), path: st.recent[i].path.clone() }, px)
+        if h != 0 {
+            while st.recent_icons.len() <= i { st.recent_icons.push(0) }
+            st.recent_icons[i] = h
+            owned.push(h)
+        }
+    }
+    for i in 0..st.apps.len() {
+        let key = st.apps[i].key.clone()
+        if key.is_empty() || key == "Notes" { continue }
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.apps[i].title.clone(), path: key.clone() }, px)
+        if h != 0 {
+            st.apps[i].icon = h
+            owned.push(h)
+        }
+    }
+    owned
+}
+
+priv fn render_image(args: Vec<str>) needs { Win, Offscreen, tidebar.launcher.Launcher, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
     let name = args.get_cloned(1) ?? "bar"
     let path = args.get_cloned(2) ?? "out.png"
     let framed = render_wants_framed(args)
@@ -353,6 +412,10 @@ priv fn render_image(args: Vec<str>) needs { Win, Offscreen, std.Unsafe, std.sys
         export_layers(mut s, g, dir, layer_names_from_args(args), scale, st.dark, st.prefs.twelve, palette, lang)?
         return
     }
+    // Upstream static `--render` loads icons at SIZE = 64 and draws over a
+    // thumbnail-free canvas (gradient thumbs painted by `paint_view_framed`).
+    let owned_icons = offscreen_icons(mut st, 64)
+    defer { free_icons(owned_icons) }
     if st.panel == .Closed {
         if framed {
             paint_bar_framed(mut st, mut s, g, scale, palette, path, lang)?
@@ -435,9 +498,6 @@ priv fn paint_view_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palet
     panel_localized(mut ui, st, lang)
     set_canvas_transform(sheet.p, scale, 0.0, 0.0)
     if st.panel == .Switcher || st.panel == .Peek {
-        if switcher_ring(st, ui.spots) is .Some(sr) {
-            sheet.p.stroke_round(sr.offset(r.x, r.y), 16.0, 2.0, palette.accent)
-        }
         for spot in ui.spots {
             match spot.act {
                 .Window(_) => {
