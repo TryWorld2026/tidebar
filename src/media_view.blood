@@ -33,6 +33,116 @@ priv fn media_view_lyric_target(st: State) -> i32 {
     if st.tab == 3 { 0 } else { 3 }
 }
 
+/// Accent colour of the album cover handle (`Smooth color::accent`), read through
+/// WIC in 32bpp BGRA and passed as RGBA. Pure read of the already-decoded icon;
+/// never touches GSMTC. Returns `.None` for handle 0, unreadable icons or grey art.
+priv fn media_cover_tint(p: Canvas, handle: u64) -> Option<tidebar.shapes.Color> needs { Win, std.Unsafe } {
+    if handle == 0u64 { return .None }
+    let out_ptr = p.m + 2048
+    put(out_ptr, 0)
+    if Win.call2(slot(p.images, 22), p.images, handle, out_ptr) < 0 { return .None }
+    let bmp = load(out_ptr)
+    if bmp == 0 { return .None }
+    defer { release(bmp) }
+
+    let sz_at = p.m + 2064
+    set32(sz_at, 0u32)
+    set32(sz_at + 4, 0u32)
+    if Win.call2(slot(bmp, 3), bmp, sz_at, sz_at + 4) < 0 { return .None }
+    let bw = word(sz_at)
+    let bh = word(sz_at + 4)
+    if bw == 0u32 || bh == 0u32 || bw > 4096u32 || bh > 4096u32 { return .None }
+
+    put(out_ptr, 0)
+    if Win.call1(slot(p.images, 10), p.images, out_ptr) < 0 { return .None }
+    let conv = load(out_ptr)
+    if conv == 0 { return .None }
+    defer { release(conv) }
+    let bgra_guid = guid(p.m + 2080, (0x4bfe4e036fddc324, 0x0fc98d76773d85b1))
+    if Win.convert(slot(conv, 8), conv, bmp, bgra_guid, 0, 0, 0.0, 0) < 0 { return .None }
+
+    let cw = if bw <= 256u32 { bw } else { 256u32 }
+    let ch = if bh <= 256u32 { bh } else { 256u32 }
+    let full = cw == bw && ch == bh
+    let prc = p.m + 2104
+    if !full {
+        set32(prc, (bw - cw) / 2u32)
+        set32(prc + 4, (bh - ch) / 2u32)
+        set32(prc + 8, cw)
+        set32(prc + 12, ch)
+    }
+    let stride = cw * 4u32
+    let bytes = stride.to_u64() * ch.to_u64()
+    let buf = Win.alloc(bytes)
+    if buf == 0 { return .None }
+    defer { Win.free(buf) }
+    if Win.call4(slot(conv, 7), conv, if full { 0 } else { prc }, stride.to_u64(), bytes, buf) < 0 { return .None }
+
+    let px: Vec<u8> = Vec.filled(bytes, 0u8)
+    let count = (cw * ch).to_u64()
+    for i in 0..count {
+        let o = i * 4u64
+        let v = word(buf + o)
+        px[o] = ((v >> 16) & 255u32).to_u8()
+        px[o + 1u64] = ((v >> 8) & 255u32).to_u8()
+        px[o + 2u64] = (v & 255u32).to_u8()
+        px[o + 3u64] = ((v >> 24) & 255u32).to_u8()
+    }
+    tidebar.shapes.accent(px)
+}
+
+/// Horizontal D2D linear-gradient rounded rect matching Smooth `Ui.wash`
+/// (`tint.alpha(0.26)` -> `tint.alpha(to)`). Returns false on failure so the
+/// caller can paint an opaque-card fallback. Uses `Win` COM vtable calls only.
+priv fn media_wash_gradient(p: Canvas, r: tidebar.shapes.Rect, radius: f32, from: tidebar.shapes.Color, to: tidebar.shapes.Color) -> bool needs { Win, std.Unsafe } {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let stops_at = p.m + 2080
+    real(stops_at, 0.0)
+    let _ = pair(stops_at + 4, from.r, from.g)
+    let _ = pair(stops_at + 12, from.b, from.a)
+    real(stops_at + 20, 1.0)
+    let _ = pair(stops_at + 24, to.r, to.g)
+    let _ = pair(stops_at + 32, to.b, to.a)
+    let props = p.m + 2144
+    let _ = pair(props, r.x, r.y)
+    let _ = pair(props + 8, r.right(), r.y)
+    let out_ptr = p.m + 2048
+    put(out_ptr, 0)
+    // CreateGradientStopCollection takes five integer slots (stops, count, gamma,
+    // extendMode, out); `Win.text` is the generic 8-word indirect dispatcher.
+    Win.text(slot(p.dc, 9), p.dc, stops_at, 2u32, 0u64, 0u64, out_ptr, 0u32, 0u32)
+    let stops = load(out_ptr)
+    if stops == 0 { return false }
+    defer { release(stops) }
+    put(out_ptr, 0)
+    if Win.call4(slot(p.dc, 10), p.dc, props, 0, stops, out_ptr) < 0 { return false }
+    let brush = load(out_ptr)
+    if brush == 0 { return false }
+    defer { release(brush) }
+    let q = std.f32.min(radius, std.f32.min(r.w * 0.5, r.h * 0.5))
+    let _ = rect_arg(p.m, r.x, r.y, r.w, r.h)
+    let _ = pair(p.m + 16, q, q)
+    Win.draw(slot(p.dc, 19), p.dc, p.m, brush)
+    true
+}
+
+/// Smooth `music_color` + `Ui.wash`: album tint when covers are available and
+/// not in a high-contrast (`edge`) palette, else `c.accent` (or plain `c.card`).
+priv fn media_view_wash(p: Canvas, st: State, y: f32) -> tidebar.shapes.Color needs { Win, std.Unsafe } {
+    let c = p.c
+    let r = tidebar.shapes.rect(18.0, y, p.w - 36.0, 116.0)
+    if c.edge.is_some() {
+        p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.card)
+        return c.accent
+    }
+    let tint = media_cover_tint(p, st.cover) ?? c.accent
+    if !media_wash_gradient(p, r, 18.0, tint.alpha(0.26), tint.alpha(0.07)) {
+        p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.card)
+        p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, tint.alpha(0.07))
+    }
+    tint
+}
+
 priv fn media_view_lyric_text(st: State, t: tidebar.media.Track, lyrics_expanded: bool) -> str {
     if !lyrics_expanded && media_view_lyric_line(st, t) is .Some(i) {
         let words = st.captions[i].text.trim()
@@ -119,8 +229,7 @@ priv fn media_player(mut ui: Ui, st: State, y: f32, list_height: f32) needs { Wi
     let .Some(t) = st.track else { return }
     let p = ui.p
     let c = p.c
-    p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.card)
-    p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.accent.alpha(0.07))
+    let tint = media_view_wash(p, st, y)
     if !p.cover(st.cover, 30.0, y + 12.0, 92.0, 92.0, 13.0) {
         p.fill(30.0, y + 12.0, 92.0, 92.0, 13.0, c.track)
         p.glyph("\u{E8D6}", 76.0, y + 58.0, 31.0, c.accent)
@@ -142,8 +251,15 @@ priv fn media_player(mut ui: Ui, st: State, y: f32, list_height: f32) needs { Wi
     }
     let cursor_right = right - block_w - 6.0
     let lyric_on = st.tab == 3
-    media_icon_button(mut ui, cursor_right - 14.0, y + 23.0, "\u{E8D2}", .Tab(media_view_lyric_target(st)), lyric_on)
-    let text_w = std.f32.max(20.0, cursor_right - 34.0 - 136.0)
+    let lyric_show = lyric_on || media_view_has_lyrics(st, t)
+    let text_right = if lyric_show { cursor_right - 34.0 } else { cursor_right }
+    if lyric_show {
+        let cx = cursor_right - 17.0
+        if lyric_on { p.fill(cx - 14.0, y + 9.0, 28.0, 28.0, 14.0, tint.alpha(0.3)) }
+        ui.button(cx - 14.0, y + 9.0, 28.0, 28.0, 12.0, .Tab(media_view_lyric_target(st)))
+        p.glyph("\u{E8D2}", cx, y + 23.0, 14.0, c.dim)
+    }
+    let text_w = std.f32.max(20.0, text_right - 136.0)
     let expanded = media_view_lyrics_expanded(st, list_height)
     p.text(t.title, 136.0, y + 12.0, text_w, 21.0, 14.5, 600, LEFT, c.text)
     p.text(media_view_subtitle(st, t, expanded), 136.0, y + 32.0, text_w, 18.0, 12.5, 400, LEFT, c.dim)
@@ -158,8 +274,8 @@ priv fn media_player(mut ui: Ui, st: State, y: f32, list_height: f32) needs { Wi
         p.text(whole, bar_x + bar_w, y + 52.0, tw, 20.0, 11.5, 400, RIGHT, c.dim)
         let v = media_view_fraction(now, t.duration)
         p.fill(bar_x, y + 60.0, bar_w, 4.0, 2.0, c.track)
-        p.fill(bar_x, y + 60.0, std.f32.max(4.0, bar_w * v), 4.0, 2.0, c.accent)
-        p.dot(bar_x + bar_w * v, y + 62.0, 5.0, c.accent.mix(c.text, 0.3))
+        p.fill(bar_x, y + 60.0, std.f32.max(4.0, bar_w * v), 4.0, 2.0, tint)
+        p.dot(bar_x + bar_w * v, y + 62.0, 5.0, tint.mix(c.text, 0.3))
         ui.spot(bar_x, y + 52.0, bar_w, 20.0, .Seek)
     }
 
