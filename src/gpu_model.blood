@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure Blood port of Smooth crates/core/src/gpu.rs at
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786. No GPU or process queries.
+namespace tidebar.gpu_model
+
+@derive(Copy, Eq)
+priv struct Work {
+    pid: u32 = 0
+    card: u64 = 0
+    engine: u32 = 0
+    share: f32 = 0.0
+}
+
+// Private tuple field `Vec<Work>` is represented by `work`. Default is an empty list.
+@derive(Eq)
+pub struct Load {
+    priv work: Vec<Work> = []
+}
+
+// Rust `f32::max` returns the non-NaN operand and prefers +0.0 on equal zeros.
+priv fn f32_max_rust(a: f32, b: f32) -> f32 {
+    if a.is_nan() { return b }
+    if b.is_nan() { return a }
+    if a > b { return a }
+    if a == 0.0 && b == 0.0 { return a + b }
+    b
+}
+
+// Rust `f32::min` returns the non-NaN operand.
+priv fn f32_min_rust(a: f32, b: f32) -> f32 {
+    if a.is_nan() { return b }
+    if b.is_nan() { return a }
+    if a < b { return a }
+    b
+}
+
+priv fn has_pid(pids: [u32], pid: u32) -> bool {
+    for p in pids {
+        if p == pid { return true }
+    }
+    false
+}
+
+priv fn Load.of_filter(l: Load, card: u64, by_card: bool, pids: [u32]) -> f32 {
+    let engines: Vec<(u64, u32, f32)> = []
+    for i in 0u64..l.work.len() {
+        let w = l.work[i]
+        if by_card {
+            if w.card != card { continue }
+        } else {
+            if w.card != card || !has_pid(pids, w.pid) { continue }
+        }
+        let found = false
+        for j in 0u64..engines.len() {
+            if engines[j].0 == w.card && engines[j].1 == w.engine {
+                engines[j].2 = engines[j].2 + w.share
+                found = true
+                break
+            }
+        }
+        if !found {
+            engines.push((w.card, w.engine, w.share))
+        }
+    }
+    let best: f32 = 0.0
+    for j in 0u64..engines.len() {
+        best = f32_max_rust(best, engines[j].2)
+    }
+    f32_min_rust(best, 1.0)
+}
+
+/// Of the busiest engine, as Windows counts it.
+pub fn Load.card(l: Load, card: u64) -> f32 {
+    l.of_filter(card, true, [])
+}
+
+/// What some processes ask of a card together.
+pub fn Load.program(l: Load, card: u64, pids: [u32]) -> f32 {
+    l.of_filter(card, false, pids)
+}
+
+/// Timestamps and engine durations are in 100 ns units (`u64`). `ran` keys are `(pid, card, engine)`.
+pub struct Engines {
+    priv at: u64 = 0
+    priv ran: Map<(u32, u64, u32), u64> = Map.new()
+}
+
+/// The next reading, taken at `at`: shares are in units of 100 ns like `at` and `ran`.
+pub fn Engines.next(mut e: Engines, at: u64, all: [((u32, u64, u32), u64)]) -> Load {
+    let time = std.u64.saturating_sub(at, e.at)
+    e.at = at
+    let load = Load {}
+    for item in all {
+        let key = item.0
+        let ran = item.1
+        let was = e.ran.get_cloned(key)
+        let fresh: u64 = 0
+        if was is .Some(prev) {
+            fresh = std.u64.saturating_sub(ran, prev)
+        }
+        if fresh > 0 && time > 0 {
+            load.work.push(Work { pid: key.0, card: key.1, engine: key.2, share: fresh.to_f32() / time.to_f32() })
+        }
+    }
+    e.ran.clear()
+    for item in all {
+        e.ran.insert(item.0, item.1)
+    }
+    load
+}
+
+priv fn parse_radix_u32(s: str, radix: u32) -> Option<u32> {
+    let i: u64 = 0
+    if s.len() > 0 && s.byte(0) == 43 { i = 1 }
+    if i >= s.len() { return .None }
+    let acc: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u32 = 99
+        if b >= 48 && b <= 57 {
+            d = (b - 48).to_u32()
+        } else if b >= 65 && b <= 90 {
+            d = (b - 65).to_u32() + 10u32
+        } else if b >= 97 && b <= 122 {
+            d = (b - 97).to_u32() + 10u32
+        }
+        if d >= radix { return .None }
+        acc = acc * radix.to_u64() + d.to_u64()
+        if acc > 4294967295 { return .None }
+        i += 1
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn card_name(s: str) -> Option<(u64, u32, str)> {
+    if !s.starts_with("luid_") { return .None }
+    let parts: Vec<str> = []
+    let start: u64 = 5u64
+    for i in 5u64..s.len() {
+        if s.byte(i) == 95u8 && parts.len() < 4u64 {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    if parts.len() < 4u64 { return .None }
+    if parts[2] != "phys" { return .None }
+    let hi_s = parts[0]
+    let lo_s = parts[1]
+    if !hi_s.starts_with("0x") || !lo_s.starts_with("0x") { return .None }
+    let hi = parse_radix_u32(hi_s[2u64..hi_s.len()], 16)
+    let lo = parse_radix_u32(lo_s[2u64..lo_s.len()], 16)
+    if hi is .None || lo is .None { return .None }
+    let part = parse_radix_u32(parts[3], 10)
+    if part is .None { return .None }
+    let id = ((hi ?? 0).to_u64() << 32u64) | (lo ?? 0).to_u64()
+    let rest = if parts.len() >= 5u64 { parts[4].clone() } else { "" }
+    .Some((id, part ?? 0, rest))
+}
+
+/// The card whose memory is counted.
+pub fn memory_of(name: str) -> Option<u64> {
+    let c = card_name(name)
+    if c is .Some(v) { return .Some(v.0) }
+    .None
+}
+
+/// `pid_1328_luid_..._phys_0_eng_13_engtype_VideoDecode`: `(pid, card_id, part << 16 | engine)`.
+pub fn engine(name: str) -> Option<(u32, u64, u32)> {
+    if !name.starts_with("pid_") { return .None }
+    let t = name[4u64..name.len()]
+    let sep: Option<u64> = .None
+    for i in 0u64..t.len() {
+        if t.byte(i) == 95 {
+            sep = .Some(i)
+            break
+        }
+    }
+    if sep is .None { return .None }
+    let s = sep ?? 0
+    let pid = parse_radix_u32(t[0u64..s], 10)
+    let c = card_name(t[s + 1u64..t.len()])
+    if pid is .None || c is .None { return .None }
+    let parsed = c ?? (0u64, 0u32, "")
+    if !parsed.2.starts_with("eng_") { return .None }
+    let er = parsed.2[4u64..parsed.2.len()]
+    let under: u64 = er.len()
+    for i in 0u64..er.len() {
+        if er.byte(i) == 95 {
+            under = i
+            break
+        }
+    }
+    let eng = parse_radix_u32(er[0u64..under], 10)
+    if eng is .None { return .None }
+    .Some((pid ?? 0, parsed.0, (parsed.1 << 16u32) | (eng ?? 0)))
+}
+
+@derive(Eq)
+pub struct Choice {
+    priv now: Option<u64> = .None
+    priv usual: Map<u64, f32> = Map.new()
+}
+
+/// `cards` with their loads; the first is what counts while nothing goes on.
+pub fn Choice.next(mut c: Choice, cards: [(u64, f32)]) -> Option<u64> {
+    let usual_next: Map<u64, f32> = Map.new()
+    for pair in cards {
+        let id = pair.0
+        let v = pair.1
+        let value = v
+        let prev = c.usual.get_cloned(id)
+        if prev is .Some(was) {
+            value = was * 0.7 + v * 0.3
+        }
+        usual_next.insert(id, value)
+    }
+    c.usual = usual_next
+    if cards.is_empty() { return .None }
+    let best = cards[0].0
+    for i in 1u64..cards.len() {
+        let b = cards[i].0
+        if (c.usual.lookup(b) ?? 0.0) > (c.usual.lookup(best) ?? 0.0) {
+            best = b
+        }
+    }
+    let keep = false
+    let cur_now = c.now
+    if cur_now is .Some(cur) {
+        let cur_usual = c.usual.get_cloned(cur)
+        if cur_usual is .Some(v) {
+            let threshold = if v < 0.01 { 0.01 } else { v + 0.1 }
+            keep = (c.usual.lookup(best) ?? 0.0) < threshold
+        }
+    }
+    c.now = if keep { c.now } else { .Some(best) }
+    c.now
+}
+
+/// Has it had nothing to do lately? Then it may be switched off.
+pub fn Choice.sleeps(c: Choice, card: u64) -> bool {
+    let v = c.usual.get_cloned(card)
+    if v is .Some(load) { return load < 0.01 }
+    true
+}
+
+// Stored per-card queues; `Past.of` returns a clone of the stored queue (oldest to newest).
+pub struct Past {
+    priv ids: Vec<u64> = []
+    priv queues: Vec<Vec<f32>> = []
+}
+
+/// One more reading of all cards. Of each the last `n` are kept, and nothing of one that is gone.
+pub fn Past.next(mut p: Past, cards: [(u64, f32)], n: u64) {
+    let was_ids = p.ids.clone()
+    let was_queues = p.queues.clone()
+    let next_ids: Vec<u64> = []
+    let next_queues: Vec<Vec<f32>> = []
+    for pair in cards {
+        let id = pair.0
+        let load = pair.1
+        let q: Vec<f32> = []
+        for i in 0u64..was_ids.len() {
+            if was_ids[i] == id {
+                q = was_queues[i].clone()
+                break
+            }
+        }
+        for i in 0u64..was_ids.len() {
+            if was_ids[i] == id {
+                let _ = (try was_ids.remove(i)).ok()
+                let _ = (try was_queues.remove(i)).ok()
+                break
+            }
+        }
+        q.push(load)
+        while q.len() > n {
+            let _ = (try q.remove(0u64)).ok()
+        }
+        let found_out: Option<u64> = .None
+        for i in 0u64..next_ids.len() {
+            if next_ids[i] == id { found_out = .Some(i); break }
+        }
+        if found_out is .Some(idx2) {
+            next_queues[idx2] = q
+        } else {
+            next_ids.push(id)
+            next_queues.push(q)
+        }
+    }
+    p.ids = next_ids
+    p.queues = next_queues
+}
+
+/// Returns the kept queue as a `Vec<f32>` in oldest-to-newest order (owned clone of the stored deque).
+pub fn Past.of(p: Past, card: u64) -> Vec<f32> {
+    for i in 0u64..p.ids.len() {
+        if p.ids[i] == card { return p.queues[i].clone() }
+    }
+    []
+}
