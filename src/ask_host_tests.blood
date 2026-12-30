@@ -467,28 +467,25 @@ test "ask wire write: Say reply budget timeout is not io_failed or cancelled" {
         defer {
             std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
         }
-        let other = tidebar.ask_proto.join_win(dir, "other.exe")
-        let ping_src = tidebar.ask_proto.join_win(system_root(), "System32\\ping.exe")
-        let _ = std.sys.Fs.copy_file(ping_src, other)?
-        let script = fake_cmd(dir, "ready_then_hang.cmd", "@echo ready\r\n@\"%~dp0other.exe\" -n 60 127.0.0.1 >nul")?
+        // PowerShell never reads stdin after emitting `ready`, so an 8 MiB .Say line fills
+        // the stdin pipe and blocks in `send_line` until the budget expires. It keeps writing
+        // `tick` lines to stdout: if `send_line` is skipped or returns before the budget, the
+        // outer loop reads a `tick` and `heard_count` exceeds 1 (or `.End` sets `done_ok`).
+        let script = powershell_exe()
+        let args = ["-NoProfile", "-NonInteractive", "-Command", r"Write-Output 'ready'; while ($true) { Write-Output 'tick'; Start-Sleep -Milliseconds 50 }"]
         let big = std.text.repeat("x", 8_388_608)
         let start_ns = std.sys.Clock.now()
-        let res = talk_lines(script, [], dir, 1200, .Some("go"), { _ =>
-            tidebar.ask_proto.AskNext.Say(big.clone())
+        let heard_count = 0u64
+        let res = talk_lines(script, args, dir, 2500, .Some("go"), { line =>
+            heard_count += 1u64
+            if line == "ready" { return tidebar.ask_proto.AskNext.Say(big.clone()) }
+            tidebar.ask_proto.AskNext.End
         })
-        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000u64
-        assert elapsed_ms < 5000u64
+        let end_ns = std.sys.Clock.now()
+        let elapsed_ms = (end_ns - start_ns) / 1000000u64
+        assert elapsed_ms < 6000u64
+        assert heard_count == 1u64
+        assert elapsed_ms >= 2300u64
         assert !res.done_ok && !res.io_failed && !res.cancelled
-        let gone = false
-        for _ in 0..50 {
-            if !gone {
-                if remove_file_ok(other) {
-                    gone = true
-                } else {
-                    std.sys.Clock.sleep(std.time.millis(50))
-                }
-            }
-        }
-        assert gone
     }
 }
