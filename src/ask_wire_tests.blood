@@ -477,7 +477,7 @@ test "ask wire review fix: ask plan keeps true seen and merge backfills unexpire
     assert merged_rev[0].seen == 10050 && merged_rev[0].windows[0].reset == 1900000000
 }
 
-test "ask wire review fix: Usage report import is not overridden by session ask while SourceScan merges known" {
+test "ask wire review fix: Usage report import and SourceScan both merge known asks" {
     let st = render_state(false)
     st.panel = .Usage
     st.wall = 10000
@@ -485,7 +485,15 @@ test "ask wire review fix: Usage report import is not overridden by session ask 
     st.ask_claude.plan = .Some(wire_review_plan("claude", 0.90f32, 10050))
     st.ask_claude.outcome = tidebar.ask_proto.Outcome.Limits
 
-    // Explicitly imported report renders its own rows even when remembered ask has a newer `seen`.
+    // Imported report also merges known asks: newer remembered ask (10050) beats older report (10000).
+    action_result(mut st, .Usage([wire_review_plan("claude", 0.33f32, 10000)]))
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.90f32).abs() < 0.0001f32
+    } else { assert false }
+
+    // Older remembered ask does not override a newer report reading; one entry per id.
+    st.ask_claude.plan = .Some(wire_review_plan("claude", 0.80f32, 9500))
     action_result(mut st, .Usage([wire_review_plan("claude", 0.33f32, 10000)]))
     assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
     if wire_review_used(st, "claude") is .Some(u) {
@@ -493,10 +501,38 @@ test "ask wire review fix: Usage report import is not overridden by session ask 
     } else { assert false }
 
     // Live source scan merges known asks with upstream `merge` + `in_order` rules.
+    st.ask_claude.plan = .Some(wire_review_plan("claude", 0.90f32, 10050))
     action_result(mut st, .SourceScan(SourceScan { plans: [wire_review_plan("claude", 0.22f32, 10020)] }, 42, false))
     assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
     if wire_review_used(st, "claude") is .Some(u) {
         assert (u - 0.90f32).abs() < 0.0001f32
+    } else { assert false }
+}
+
+test "ask wire review fix: quotas_with_asks documents T3 same-second tie boundary and strict newer wins" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 10000
+    // T3 `claudeAgent` produces `id == "claude"`, indistinguishable from a local Claude plan once
+    // `base_plans` is a pre-merged `Vec<Plan>` with no origin tag. With equal `seen`, `base_plans`
+    // comes first locally so `merge` keeps the base entry, whereas upstream `read_limits` pushes T3
+    // after `ask::known` and keeps the ask. This asserts the documented local boundary explicitly.
+    st.ask_claude.plan = .Some(wire_review_plan("claude", 0.88f32, 10000))
+    st.ask_claude.outcome = tidebar.ask_proto.Outcome.Limits
+    let t3_tie = wire_review_plan("claude", 0.44f32, 10000)
+    let tied = quotas_with_asks(st, [t3_tie.clone()])
+    assert tied.filter { q => q.id == "claude" }.len() == 1u64
+    if tied[0].windows.len() == 1u64 {
+        assert (tied[0].windows[0].used - 0.44f32).abs() < 0.0001f32
+    } else { assert false }
+
+    // A strictly newer remembered ask still wins over the T3/base entry; ties with main-source
+    // local Claude plans also keep local `base_plans`, matching upstream local-before-known order.
+    st.ask_claude.plan = .Some(wire_review_plan("claude", 0.88f32, 10001))
+    let newer_ask = quotas_with_asks(st, [t3_tie])
+    assert newer_ask.filter { q => q.id == "claude" }.len() == 1u64
+    if newer_ask[0].windows.len() == 1u64 {
+        assert (newer_ask[0].windows[0].used - 0.88f32).abs() < 0.0001f32
     } else { assert false }
 }
 
@@ -628,6 +664,8 @@ test "ask wire review fix: dedicated fork roundtrip runs real ask_quota_loop wit
         }
         let spec = AskJobSpec { who: 2u64, seq: 77u64, dir: dir.clone(), now_sec: 1000, allow_run: false }
         assert ask_enqueue_spec(ask_jobs, spec)
+        // Checked before `fork` so it cannot race with the worker scheduling/sending its reply.
+        assert results.try_recv().is_err()
 
         scope {
             let t = fork {
@@ -644,7 +682,6 @@ test "ask wire review fix: dedicated fork roundtrip runs real ask_quota_loop wit
                 std.sync.Channel.close(ask_jobs)
                 std.tasks.Task.join_ok(move t)
             }
-            assert results.try_recv().is_err()
             match results.recv_timeout(5_000_000_000u64) {
                 .Ok(msg) => {
                     if msg is .Action(ar) && ar is .AskQuota(seq, who, ans, note) {

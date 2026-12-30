@@ -85,6 +85,10 @@ pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
 }
 
 priv fn send_line(mut child: std.sys.IoChild, text: str) -> bool {
+    // Bounded by `cmd.timeout_ns` (set to the talk budget before `spawn_io`): stdlib Windows
+    // `write_all` / `write_some` both check `winp_budget_wait_ms(child.budget)` and drain
+    // cancelled overlapped writes within `WINP_STUCK_REAP_MS` on budget expiry. No separate
+    // `write_all_within` API exists in Blood 0.0.26.
     let bytes = std.bytes.of_str(text)
     bytes.push(10u8)
     child.write_all(bytes.view_of()) catch {
@@ -122,12 +126,21 @@ pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Optio
 }
 
 // Cancellable variant of `talk_lines`: identical spawn and cleanup paths, plus a stop flag checked
-// before processing lines and after each bounded stdout read slice. Read slices are capped at
-// 100ms (plus at most one 10ms EOF sleep), so `stop` is observed within <=110ms of the last check;
-// on cancellation `res.cancelled = true` and `done_ok = false`, and `IoChild.abort` runs the exact
+// before the first `send_line`, at the start of the buffered-line loop, before each `.Say` write and
+// after each bounded stdout read slice. Read slices are capped at 100ms (plus at most one 10ms EOF
+// sleep), so in the normal case `stop` is observed around the next ~100ms slice; extreme cancellation
+// IO completion delays are bounded by stdlib `WINP_STUCK_REAP_MS` (2000ms per stuck pipe drain).
+// On cancellation `res.cancelled = true` and `done_ok = false`, and `IoChild.abort` runs the exact
 // same tree-kill/reap cleanup as the timeout path. Never returns early between spawn and abort.
 pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext, stop: std.sync.Atomic<bool>) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
     let cmd = build_talk_command(exe, args, dir)
+    // Blood 0.0.26 `Command.timeout_ns` is a whole-process deadline from spawn (`RunBudget` with
+    // `started` at spawn and `limit_ns = cmd.timeout_ns`), shared by `write_all` and `read_stdout_within`
+    // (`pipe_effective_deadline` takes min of call deadline and budget deadline). Setting it to the
+    // same `budget_ns` bounds blocking stdin writes without shortening or changing the read budget:
+    // reads still use `read_stdout_within(slice_ns)` with 100ms slices and the same overall deadline.
+    let budget_ns = if timeout_ms > 9223372036854u64 { 9223372036854u64 * 1000000u64 } else { timeout_ms * 1000000u64 }
+    cmd.timeout_ns = budget_ns
     let opts = std.sys.SpawnOptions.piped()
     // Upstream ask.rs:58: `stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() })`.
     opts.stdin = if first is .Some(_) { .Pipe } else { .Null }
@@ -145,11 +158,14 @@ pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, fi
     let total_out: u64 = 0
     let running = true
     let ended_by_exit = false
-    let budget_ns = if timeout_ms > 9223372036854u64 { 9223372036854u64 * 1000000u64 } else { timeout_ms * 1000000u64 }
     let start_ns = std.sys.Clock.now()
 
     if first is .Some(text) {
-        if !send_line(mut child, text) {
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            running = false
+        } else if !send_line(mut child, text) {
             res.io_failed = true
             running = false
         }
@@ -162,6 +178,12 @@ pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, fi
             break
         }
         while true {
+            if stop.load(.Relaxed) {
+                res.cancelled = true
+                res.done_ok = false
+                running = false
+                break
+            }
             let nl_opt = std.bytes.find_byte_opt(pending.view_of(), 10u8)
             if !(nl_opt is .Some(_)) { break }
             let .Some(nl) = nl_opt else { break }
@@ -172,6 +194,12 @@ pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, fi
             match action {
                 .Listen => {}
                 .Say(t) => {
+                    if stop.load(.Relaxed) {
+                        res.cancelled = true
+                        res.done_ok = false
+                        running = false
+                        break
+                    }
                     if !send_line(mut child, t) {
                         res.io_failed = true
                         res.done_ok = false
