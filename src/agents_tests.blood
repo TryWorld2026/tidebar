@@ -14,13 +14,31 @@ priv fn t_one(r: Row) -> Phase {
     v[0].phase
 }
 
+priv fn t_ag(id: str, run: str, phase: Phase, by: Maker) -> Agent {
+    Agent { id: id.clone(), title: "t-$id", project: "proj-$id", run: run.clone(), phase: phase, by: by, within: [3, 7] }
+}
+
 test "agents: each state has its meaning" {
-    for pair in [("running", Phase.Working), ("waiting", .Working), ("completed", .Done), ("failed", .Failed), ("interrupted", .Idle), ("", .Idle)] {
+    for pair in [("running", Phase.Working), ("waiting", .Working), ("completed", .Done), ("failed", .Failed), ("interrupted", .Idle), ("", .Idle), ("preparing", .Working), ("starting", .Working), ("unknown", .Idle)] {
         assert t_one(t_row("a", pair.0)) == pair.1
     }
     assert t_one(Row { request: "user_input", ..t_row("a", "running") }) == .Question
     assert t_one(Row { request: "command", ..t_row("a", "running") }) == .Approval
     assert t_one(Row { request: "auth_refresh", ..t_row("a", "running") }) == .Working
+    for req in ["user_input", "command", "auth_refresh"] {
+        for st in ["running", "completed", "failed", "interrupted"] {
+            let p = t_one(Row { request: req.clone(), status: st.clone(), id: "a" })
+            if req == "user_input" { assert p == .Question }
+            else if req == "command" { assert p == .Approval }
+            else if st == "running" { assert p == .Working }
+            else if st == "completed" { assert p == .Done }
+            else if st == "failed" { assert p == .Failed }
+            else { assert p == .Idle }
+        }
+    }
+    let full = agents([Row { id: "a", title: "  hello  ", project: "proj", run: "r9", status: "running", link: "t3code://t/a" }], .Claude)
+    assert full.len() == 1
+    assert full[0] == Agent { id: "a", title: "hello", project: "proj", run: "r9", phase: .Working, by: .Claude, within: [], link: "t3code://t/a" }
 }
 
 test "agents: it is not done while something goes on" {
@@ -31,14 +49,36 @@ test "agents: it is not done while something goes on" {
     for quiet in [r#"[{"taskId":"x","kind":"command"}]"#, "[]", "null", "", "{", r#"{"kind":"subagent"}"#] {
         assert t_one(Row { background: quiet.clone(), ..t_row("a", "completed") }) == .Done
     }
+    assert t_one(Row { background: r#"[{"kind":"background_task"}]"#, ..t_row("a", "completed") }) == .Working
+    assert t_one(Row { background: r#"[{"kind":"command","awaited":false}]"#, ..t_row("a", "completed") }) == .Done
+    assert t_one(Row { background: r#"[{"needsUserAction":true},{"kind":"subagent"}]"#, ..t_row("a", "running") }) == .Question
+    assert t_one(Row { background: r#"[{"needsUserAction":true}]"#, request: "command", ..t_row("a", "completed") }) == .Approval
+    assert t_one(Row { background: r#"[{"needsUserAction":true}]"#, request: "auth_refresh", ..t_row("a", "running") }) == .Question
+    assert t_one(Row { background: r#"[{"kind":"subagent"}]"#, ..t_row("a", "failed") }) == .Failed
+    assert t_one(Row { queued: true, ..t_row("a", "failed") }) == .Failed
+    assert t_one(Row { queued: true, ..t_row("a", "interrupted") }) == .Idle
 }
 
 test "agents: a helper speaks through its thread and cycles do not loop" {
     let asks = Row { parent: "b", request: "command", ..t_row("c", "running") }
     let v = agents([t_row("a", "running"), Row { parent: "a", ..t_row("b", "running") }, asks.clone()], .T3)
     assert v.len() == 1 && v[0].phase == .Approval && v[0].title == "a"
+    assert v[0] == Agent { id: "a", title: "a", run: "1", phase: .Approval, by: .T3 }
     assert agents([Row { parent: "c", ..t_row("b", "running") }, asks], .T3).is_empty()
-    // Deep chain bounded and duplicate root ids ignored.
+    let chain2: Vec<Row> = [
+        t_row("root", "running"),
+        Row { id: "h1", parent: "root", status: "running" },
+        Row { id: "h2", parent: "h1", request: "user_input", status: "running" },
+    ]
+    let v2 = agents(chain2, .OpenCode)
+    assert v2.len() == 1 && v2[0].id == "root" && v2[0].phase == .Question && v2[0].by == .OpenCode
+    let not_waiting = agents([t_row("root", "running"), Row { id: "h1", parent: "root", status: "completed" }], .T3)
+    assert not_waiting == [Agent { id: "root", title: "root", run: "1", phase: .Working, by: .T3 }]
+    let idle_root = agents([t_row("root", "interrupted"), Row { id: "h1", parent: "root", request: "command", status: "running" }], .T3)
+    assert idle_root.len() == 1 && idle_root[0].phase == .Idle
+    let orphan = agents([Row { id: "h1", parent: "missing", request: "user_input", status: "running" }], .T3)
+    assert orphan.is_empty()
+    // Deep chain bounded and duplicate root ids ignored (Tidebar dedup adaptation).
     let chain: Vec<Row> = [t_row("r", "running"), Row { id: "h1", parent: "r", request: "user_input", status: "running" }, Row { id: "r", title: "dup", status: "failed" }]
     let d = agents(chain, .OpenCode)
     assert d.len() == 1 && d[0].phase == .Question
@@ -53,16 +93,83 @@ test "agents: it can work in a distribution" {
 }
 
 test "agents: only changes are news and wanted modes match" {
-        assert news(t_v("running", "1"), t_v("completed", "1")).len() == 1
-    assert news(t_v("completed", "1"), t_v("completed", "2")).len() == 1
+    let one_done = t_v("completed", "1")
+    assert news(t_v("running", "1"), one_done) == one_done
+    assert news(t_v("running", "1"), one_done)[0] == Agent { id: "a", title: "a", project: "", run: "1", phase: .Done, by: .T3, within: [], link: "" }
+    assert news(t_v("completed", "1"), t_v("completed", "2")) == t_v("completed", "2")
+    assert news(t_v("completed", "1"), t_v("completed", "2"))[0].run == "2"
     assert news(t_v("completed", "1"), t_v("completed", "1")).is_empty()
     assert news([], t_v("completed", "1")).is_empty()
     assert news(t_v("running", "1"), t_v("interrupted", "1")).is_empty()
     let asks = agents([Row { request: "user_input", ..t_row("a", "running") }], .T3)
-    assert news(t_v("running", "1"), asks).len() == 1
-    assert news([], asks).len() == 1
+    assert news(t_v("running", "1"), asks) == asks
+    assert news([], asks) == asks
     assert news(asks, asks).is_empty()
+    assert news(asks, agents([Row { request: "command", ..t_row("a", "running") }], .T3)).len() == 1
     assert !Phase.Done.wanted(.Needed) && Phase.Done.wanted(.All) && !Phase.Question.wanted(.Off)
+    for p in [Phase.Question, Phase.Approval] { assert p.waits() && p.wanted(.Needed) && p.wanted(.All) && !p.wanted(.Off) }
+    for p in [Phase.Idle, Phase.Working, Phase.Done, Phase.Failed] { assert !p.waits() }
+    assert Phase.Failed.wanted(.Needed) && Phase.Failed.wanted(.All) && !Phase.Failed.wanted(.Off)
+    assert !Phase.Idle.wanted(.Needed) && !Phase.Idle.wanted(.All) && !Phase.Working.wanted(.All)
+}
+
+test "agents: news maker independence, first match and phase matrix" {
+    let phases: Vec<Phase> = [.Idle, .Working, .Question, .Approval, .Done, .Failed]
+    let makers: Vec<Maker> = [.T3, .Copilot, .OpenCode, .Claude, .Codex]
+    // Exhaustive 6 x 6 before/after phase matrix, across different makers and runs.
+    for bp in phases {
+        for ap in phases {
+            for bm in makers {
+                for am in makers {
+                    for same_run in [true, false] {
+                        let run_b = if same_run { "r1" } else { "r0" }
+                        let was: Vec<Agent> = [t_ag("x", run_b, bp, bm)]
+                        let now_a = t_ag("x", "r1", ap, am)
+                        let expected = match ap {
+                            .Idle | .Working => false
+                            .Question | .Approval => bp != ap
+                            .Done | .Failed => run_b != "r1" || bp == .Working || bp.waits()
+                        }
+                        let now_one: Vec<Agent> = [now_a.clone()]
+                        let got = news(was, now_one)
+                        if expected {
+                            assert got == [now_a]
+                            assert got[0].by == am && got[0].phase == ap && got[0].run == "r1"
+                        } else {
+                            assert got.is_empty()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // First matching id wins regardless of maker and later duplicate ids.
+    let later = t_ag("x", "r9", .Working, .Codex)
+    let first_question = t_ag("x", "r1", .Question, .T3)
+    let first_done = t_ag("x", "r9", .Done, .T3)
+    let first_working = t_ag("x", "r9", .Working, .Copilot)
+    let q_now = t_ag("x", "r9", .Question, .OpenCode)
+    assert news([first_question.clone(), later.clone()], [q_now.clone()]).is_empty()
+    assert news([later.clone(), first_question.clone()], [q_now.clone()]) == [q_now.clone()]
+    let d_now = t_ag("x", "r9", .Done, .Claude)
+    assert news([first_done.clone(), first_working.clone()], [d_now.clone()]).is_empty()
+    assert news([first_working.clone(), first_done.clone()], [d_now.clone()]) == [d_now.clone()]
+    // was order permutations with distinct ids and duplicate ids in now preserve now order and references.
+    let a1 = t_ag("a", "r2", .Done, .T3)
+    let b1 = t_ag("b", "r1", .Question, .Claude)
+    let c1 = t_ag("c", "r1", .Failed, .Codex)
+    let i1 = t_ag("d", "r1", .Idle, .Copilot)
+    let was_mix: Vec<Agent> = [t_ag("c", "r1", .Working, .T3), t_ag("b", "r1", .Idle, .T3), t_ag("a", "r1", .Idle, .T3), t_ag("b", "r1", .Question, .T3)]
+    let now_mix: Vec<Agent> = [c1.clone(), i1.clone(), a1.clone(), b1.clone(), a1.clone()]
+    let got_mix = news(was_mix, now_mix)
+    assert got_mix == [c1.clone(), a1.clone(), b1.clone(), a1.clone()]
+    assert got_mix[0].id == "c" && got_mix[1].id == "a" && got_mix[2].id == "b" && got_mix[3].id == "a"
+    // Cross-maker same id and same phase still suppresses news, matching upstream id-only lookup.
+    assert news([t_ag("x", "r1", .Question, .T3)], [t_ag("x", "r9", .Question, .Codex)]).is_empty()
+    // Empty inputs and unmatched ids.
+    assert news([], []).is_empty()
+    assert news([], [c1.clone()]).is_empty()
+    assert news([t_ag("z", "r1", .Working, .T3)], [a1.clone(), b1.clone()]) == [b1.clone()]
 }
 
 test "agents: maker identity, alert priority and session summaries" {
@@ -77,9 +184,58 @@ test "agents: maker identity, alert priority and session summaries" {
     assert pick_alert(was, now, .Off) is .None
     let needed = pick_alert(was, now, .Needed)
     assert needed is .Some(n) && n.id == "b"
+    // Ties in alert priority pick the later news item, matching Smooth max_by_key.
+    let q1 = t_ag("q1", "r1", .Question, .T3)
+    let q2 = t_ag("q2", "r1", .Approval, .Copilot)
+    assert pick_alert([], [q1, q2.clone()], .Needed) == .Some(q2.clone())
+    let f1 = t_ag("f1", "r1", .Failed, .T3)
+    assert pick_alert([], [q2.clone(), f1], .Needed) == .Some(q2.clone())
+    assert pick_alert([], [q2.clone()], .All) == .Some(q2.clone())
+    assert pick_alert([t_ag("q2", "r1", .Approval, .Copilot)], [q2], .All) is .None
     let s = summarize(now)
     assert s.total == 3 && s.waiting == 1 && s.working == 0 && s.failed == 1 && s.done == 1
+    assert s.idle == 0
     assert summary_line(s).contains("1 个待处理")
     let shown = display_agents(now)
     assert shown[0].phase.waits()
+    assert shown[0].id == "b" && shown[1].id == "c" && shown[2].id == "a"
+    assert maker_from_str("T3 Code") == .Some(.T3) && maker_from_str(" claude ") == .Some(.Claude)
+}
+
+test "agents: cross maker alert isolation in pick alert" {
+    // Missed alert before fix: T3 already asked x, Copilot also asks x for the first time.
+    let t3_q = t_ag("x", "1", .Question, .T3)
+    let cp_q = t_ag("x", "1", .Question, .Copilot)
+    let got_miss1 = pick_alert([t3_q.clone()], [cp_q.clone()], .Needed)
+    assert got_miss1 == .Some(cp_q.clone())
+    assert got_miss1 is .Some(a) && a.by == .Copilot && a.phase == .Question && a.id == "x"
+    // Even when both makers are in `now`, unchanged T3 must not shadow new CP news.
+    let got_miss2 = pick_alert([t3_q.clone()], [cp_q.clone(), t3_q.clone()], .Needed)
+    assert got_miss2 == .Some(cp_q.clone())
+    let got_miss3 = pick_alert([t3_q.clone()], [t3_q.clone(), cp_q.clone()], .Needed)
+    assert got_miss3 == .Some(cp_q.clone())
+
+    // False alert before fix: T3 was Question (waits), CP was Idle and fails with same run.
+    let t3_y = t_ag("y", "r1", .Question, .T3)
+    let cp_idle = t_ag("y", "r2", .Idle, .Copilot)
+    let cp_fail = t_ag("y", "r2", .Failed, .Copilot)
+    assert pick_alert([t3_y.clone(), cp_idle.clone()], [cp_fail.clone()], .Needed) is .None
+    assert pick_alert([t3_y.clone(), cp_idle.clone()], [t3_y.clone(), cp_fail.clone()], .Needed) is .None
+    // Conversely, a real same-maker Failed transition is still reported.
+    let cp_fail_prev = t_ag("y", "r2", .Working, .Copilot)
+    assert pick_alert([t3_y.clone(), cp_fail_prev], [t3_y.clone(), cp_fail.clone()], .Needed) == .Some(cp_fail.clone())
+
+    // Keep T3 in original state while adding CP with the same id as Question.
+    let t3_s = t_ag("s", "r1", .Idle, .T3)
+    let cp_s = t_ag("s", "r1", .Question, .Copilot)
+    assert pick_alert([t3_s.clone()], [t3_s.clone(), cp_s.clone()], .Needed) == .Some(cp_s.clone())
+    assert pick_alert([t3_s.clone()], [cp_s.clone(), t3_s.clone()], .Needed) == .Some(cp_s)
+
+    // Multi-maker same-score tie picks the later item in `now` order, even when makers interleave.
+    let qt = t_ag("qt", "r1", .Question, .T3)
+    let qc = t_ag("qc", "r1", .Approval, .Copilot)
+    let at = t_ag("at", "r1", .Approval, .T3)
+    assert pick_alert([], [qt.clone(), qc.clone(), at.clone()], .Needed) == .Some(at.clone())
+    assert pick_alert([], [at.clone(), qc.clone(), qt.clone()], .Needed) == .Some(qt.clone())
+    assert pick_alert([], [qt.clone(), at.clone()], .Needed) == .Some(at)
 }
