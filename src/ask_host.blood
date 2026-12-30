@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original sources: crates/platform/src/ask.rs (`talk`, `Next`, process/job cleanup) and
+// crates/shell/src/ask.rs (`claude`, `codex`, `below` discovery depth). Smooth by fursonek and
+// contributors; licensed GPL-3.0-only. Uses Blood std.sys.spawn_io with process groups and abort.
+namespace tidebar.ask_host
+
+pub const MOST: u64 = 8388608
+pub const LINE_CAP: u64 = 8388608
+
+pub struct TalkResult {
+    pub io_failed: bool = false
+    pub done_ok: bool = false
+}
+
+priv fn quote_cmd_arg(a: str) -> str {
+    if a.is_empty() { return "\"\"" }
+    let needs_quote = false
+    for i in 0..a.len() {
+        let b = a.byte(i)
+        if b == 32u8 || b == 9u8 || b == 34u8 { needs_quote = true }
+    }
+    if !needs_quote { return a.clone() }
+    "\"${a}\""
+}
+
+// `.cmd`/`.bat` cannot be started directly by CreateProcessW: run via `cmd.exe /d /s /c` using
+// Blood's verbatim `win_shell` builder. Real `.exe` files are spawned directly with exact argv.
+pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
+    let low = exe.lower()
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let raw = "\"${exe}\""
+        for a in args {
+            raw.push(" ")
+            raw.push(quote_cmd_arg(a))
+        }
+        let cmd = std.sys.Command.win_shell("cmd.exe", raw)
+        cmd.cwd = dir.clone()
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        return cmd
+    }
+    let cmd = std.sys.command(exe)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd
+}
+
+priv fn send_line(mut child: std.sys.IoChild, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(10u8)
+    child.write_all(bytes.view_of()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+// Returns (count, is_eof, is_hard_error); a slice timeout is not an error and not EOF.
+priv fn read_step(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> (u64, bool, bool) {
+    try {
+        let n = child.read_stdout_within(mut into, timeout_ns)?
+        (n, n == 0u64, false)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { (0u64, false, false) } else { (0u64, false, true) }
+        }
+    }
+}
+
+priv fn child_exited(mut child: std.sys.IoChild) -> bool {
+    try {
+        let e = child.try_wait()?
+        e.is_some()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
+    let cmd = build_talk_command(exe, args, dir)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Pipe
+    opts.stdout = .Capture
+    opts.stderr = .Null
+    opts.own_group = true
+    opts.reset_sigpipe = true
+    opts.detached = false
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return TalkResult { io_failed: true, done_ok: false }
+    }
+    let res = TalkResult { io_failed: false, done_ok: false }
+    let pending = std.bytes.Bytes.with_capacity(65536)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total_out: u64 = 0
+    let running = true
+    let ended_by_exit = false
+    let budget_ns = if timeout_ms > 9223372036854u64 { 9223372036854u64 * 1000000u64 } else { timeout_ms * 1000000u64 }
+    let start_ns = std.sys.Clock.now()
+
+    if first is .Some(text) {
+        if !send_line(mut child, text) {
+            res.io_failed = true
+            running = false
+        }
+    }
+
+    while running {
+        while true {
+            let nl_opt = std.bytes.find_byte_opt(pending.view_of(), 10u8)
+            if !(nl_opt is .Some(_)) { break }
+            let .Some(nl) = nl_opt else { break }
+            let raw = pending.view_range(0u64, nl).to_vec()
+            pending.consume(nl + 1u64)
+            let decoded = std.sys.decode_utf8_lossy(raw)
+            let action = hear(decoded.trim())
+            match action {
+                .Listen => {}
+                .Say(t) => {
+                    if !send_line(mut child, t) {
+                        res.io_failed = true
+                        res.done_ok = false
+                        running = false
+                        break
+                    }
+                }
+                .End => {
+                    res.done_ok = true
+                    running = false
+                    break
+                }
+            }
+        }
+        if !running { break }
+        if pending.len() > LINE_CAP {
+            res.done_ok = false
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            res.done_ok = false
+            break
+        }
+        let remaining_ns = budget_ns - elapsed_ns
+        let slice_ns = if remaining_ns < 100000000u64 { remaining_ns } else { 100000000u64 }
+        chunk.clear()
+        let step = read_step(mut child, mut chunk, slice_ns)
+        if step.2 {
+            res.io_failed = true
+            res.done_ok = false
+            break
+        }
+        if step.0 > 0u64 {
+            pending.push_bytes(chunk.view_of())
+            total_out += step.0
+            if total_out >= MOST {
+                res.done_ok = false
+                break
+            }
+            continue
+        }
+        if child_exited(mut child) {
+            res.done_ok = true
+            ended_by_exit = true
+            break
+        }
+        if step.1 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+
+    if res.done_ok && ended_by_exit && pending.len() > 0u64 {
+        let raw = pending.view_range(0u64, pending.len()).to_vec()
+        pending.clear()
+        let decoded = std.sys.decode_utf8_lossy(raw)
+        let last_action = hear(decoded.trim())
+        let _ = last_action
+    }
+    // `abort` closes pipes, kills the process group/tree (own_group, not detached) and reaps.
+    // Like upstream dropping the KILL_ON_JOB_CLOSE job, sleeping children cannot hang the caller.
+    if res.done_ok { child.close_stdin() }
+    std.sys.IoChild.abort(move child)
+    res
+}
+
+pub fn claude_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let all = ""
+    let args = tidebar.ask_proto.claude_args()
+    let res = talk_lines(exe, args, dir, timeout_ms, .None, { line =>
+        all.push(line)
+        all.push("\n")
+        tidebar.ask_proto.AskNext.Listen
+    })
+    tidebar.ask_proto.claude_finish(all, res.io_failed, res.done_ok, now_sec)
+}
+
+pub fn codex_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64, client_version: str) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let answer: Option<tidebar.usage.Report> = .None
+    let args: Vec<str> = ["app-server"]
+    let first: Option<str> = .Some(tidebar.ask_proto.codex_hello(client_version))
+    let res = talk_lines(exe, args, dir, timeout_ms, first, { line =>
+        let fed = tidebar.ask_proto.codex_feed(line, now_sec)
+        if fed.1 is .Some(r) { answer = .Some(r.clone()) }
+        fed.0
+    })
+    tidebar.ask_proto.codex_finish(res.io_failed, answer)
+}
+
+priv fn below_into(root: str, deep: u32, mut found: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        let p = tidebar.ask_proto.join_win(root, e.name)
+        if e.kind == .Dir {
+            if deep > 0u32 { below_into(p, deep - 1u32, mut found) }
+        } else if std.text.ascii_lower_str(e.name) == "codex.exe" {
+            found.push(p)
+        }
+    }
+}
+
+// Upstream `below`: files named `codex.exe` directly in `root` are checked for any `deep`, and
+// subdirectories are entered only while `deep > 0`.
+pub fn below_codex(root: str, deep: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    below_into(root, deep, mut out)
+    out
+}
+
+// Case-sensitive `named(p, start)` applied to directory listing entries (explicit root only).
+pub fn list_named_paths(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return out
+    }
+    for e in entries {
+        if e.name.starts_with(start) { out.push(tidebar.ask_proto.join_win(dir, e.name)) }
+    }
+    out
+}
