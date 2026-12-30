@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure unit tests for tidebar.parts_model (no COM, D3D, Composition, FFI, filesystem or processes).
+namespace tidebar.parts_model
+
+priv fn close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001
+}
+
+priv fn unwrap_rect(o: Option<Rect>) -> Rect {
+    match o {
+        .Some(r) => r
+        .None => {
+            assert false
+            Rect {}
+        }
+    }
+}
+
+priv fn check_four_names(tracks: [Track]) {
+    assert tracks.len() == 4u64
+    assert tracks[0].property == "Offset.X"
+    assert tracks[1].property == "Offset.Y"
+    assert tracks[2].property == "Size.X"
+    assert tracks[3].property == "Size.Y"
+}
+
+test "parts_model: rect_inset_center_spring_and_glide_push" {
+    let r = Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 }
+    let a = r.inset(5.0, 6.0)
+    assert close(a.x, 15.0) && close(a.y, 26.0) && close(a.w, 90.0) && close(a.h, 38.0)
+    assert close(r.cx(), 60.0) && close(r.cy(), 45.0)
+    assert close(r.inset(80.0, 1.0).w, 0.0)
+
+    let s = spring_spec(0.8, 20.0)
+    assert close(s.period_ms, 50.0) && close(s.omega, 20.0) && close(s.zeta, 0.8)
+    assert close(spring_from_period(0.9, 40.0).omega, 25.0)
+
+    let g_spring = glide(120.0, -30.0, .Some(s))
+    assert g_spring.len() == 2u64
+    assert g_spring[0].property == "Offset.X" && g_spring[1].property == "Offset.Y"
+    assert g_spring[0].kind == .Spring && g_spring[1].kind == .Spring
+    assert close(g_spring[0].to, 120.0) && close(g_spring[1].to, -30.0)
+    assert g_spring[0].from is .None && g_spring[0].initial_velocity is .None
+
+    let g_put = glide(120.0, -30.0, .None)
+    assert g_put.len() == 2u64
+    assert g_put[0].kind == .Put && g_put[1].kind == .Put
+    assert close(g_put[0].to, 120.0) && close(g_put[1].to, -30.0)
+    assert g_put[0].keyframes.len() == 2u64 && g_put[0].duration_ms == 1i64
+
+    let p = push(55.0, -320.0, s)
+    assert p.property == "Offset.Y" && p.kind == .Spring
+    assert p.to == 55.0 && p.from is .None
+    assert p.initial_velocity is .Some(v) && v == -320.0
+    assert p.spring is .Some(ps) && close(ps.period_ms, 50.0)
+}
+
+test "parts_model: glass_go_put_fade_degradation_and_easing" {
+    let s = spring_spec(0.75, 24.0)
+    let spring = go_track("Offset.Y", .None, 42.0, .Some(s), 0i64)
+    assert spring.kind == .Spring && spring.to == 42.0 && spring.spring is .Some(_)
+
+    // glass `go` degrades to `put` when `from == Some(to)`, even with a spring.
+    let same = go_track("Offset.Y", .Some(10.0), 10.0, .Some(s), 0i64)
+    assert same.kind == .Put && close(same.to, 10.0) && same.keyframes.len() == 2u64
+    let no_spring = go_track("Offset.Y", .None, 7.0, .None, 0i64)
+    assert no_spring.kind == .Put && no_spring.to == 7.0
+
+    let immediate = fade_track(.Some(0.2), 1.0, 0i64, 50i64)
+    assert immediate.kind == .Put && immediate.to == 1.0 && immediate.duration_ms == 0i64
+
+    let f = fade_track(.Some(0.0), 1.0, 240i64, 60i64)
+    assert f.property == "Opacity" && f.kind == .Keyframes
+    assert f.duration_ms == 240i64 && f.delay_ms == 60i64 && f.delay_sets_initial
+    assert f.keyframes.len() == 2u64
+    assert f.keyframes[0].progress == 0.0 && f.keyframes[0].value == 0.0 && f.keyframes[0].easing == .Plain
+    assert f.keyframes[1].progress == 1.0 && f.keyframes[1].value == 1.0 && f.keyframes[1].easing == .Ease
+
+    let no_from = fade_track(.None, 0.0, 100i64, 0i64)
+    assert !no_from.delay_sets_initial && no_from.keyframes.len() == 1u64
+}
+
+test "parts_model: frame_go_sequence_same_pos_squeeze_and_fade_turnaround" {
+    let s = spring_spec(0.7, 20.0)
+    let f = Frame.new(4.0)
+    let r1 = Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 }
+    assert f.at_now(0i64) is .None && f.seen(0i64) is .None
+
+    // First show: was=None -> fade to 1 plus immediate geometry (no spring), even though on is Some.
+    let out1 = f.go(r1, 20.0, .Some(s), 200i64, 0i64)
+    assert out1.tracks.len() == 5u64
+    assert out1.tracks[0].property == "Opacity" && out1.tracks[0].kind == .Keyframes && close(out1.tracks[0].to, 1.0)
+    assert out1.tracks[1].kind == .Put && out1.tracks[2].kind == .Put
+    assert out1.corner_radius is .Some(q1) && close(q1, 18.0)
+    assert out1.geometry is .Some(a1) && close(a1.x, 12.0) && close(a1.w, 96.0) && close(a1.h, 46.0)
+    assert f.at_now(0i64) == .Some(r1) && f.seen(0i64) == .Some(r1)
+
+    // Second go while already shown: was=Some(r1), shown=true -> only 4 spring geometry tracks.
+    let r2 = Rect { x: 30.0, y: 40.0, w: 120.0, h: 60.0 }
+    let out2 = f.go(r2, 16.0, .Some(s), 200i64, 10i64)
+    assert out2.tracks.len() == 4u64
+    check_four_names(out2.tracks)
+    for t in out2.tracks { assert t.kind == .Spring }
+    assert out2.corner_radius is .Some(q2) && close(q2, 14.0)
+
+    // Same `was` position: early return before geometry or corner radius updates.
+    let out_same = f.go(r2, 99.0, .Some(s), 200i64, 20i64)
+    assert out_same.tracks.is_empty() && out_same.corner_radius is .None && out_same.geometry is .None
+
+    // Squeeze animates only with at_now and a spring, and does not overwrite at_rect.
+    let sq = f.squeeze(3.0, .Some(s))
+    check_four_names(sq)
+    assert sq[0].kind == .Spring && close(sq[0].to, r2.x + 5.0) && close(sq[2].to, r2.w - 10.0)
+    assert f.at_now(30i64) == .Some(r2)
+    assert f.squeeze(3.0, .None).is_empty()
+
+    // Hide then re-go to the SAME position before fade ends: `was` (seen) is Some while `shown`
+    // (at_now) is false, so only the opacity fade to 1 runs and geometry returns early.
+    let hide_tracks = f.hide_after(100i64, 100i64, 100i64)
+    assert hide_tracks.len() == 1u64 && f.at_now(150i64) is .None && f.seen(150i64) == .Some(r2)
+    assert f.squeeze(3.0, .Some(s)).is_empty()
+    let back = f.go(r2, 30.0, .Some(s), 150i64, 150i64)
+    assert back.tracks.len() == 1u64 && back.tracks[0].property == "Opacity" && close(back.tracks[0].to, 1.0)
+    assert back.corner_radius is .None && f.at_now(150i64) == .Some(r2)
+}
+
+test "parts_model: frame_hide_after_deadline_order_at_seen_and_hide" {
+    let f = Frame.new(2.0)
+    assert f.hide_after(100i64, 50i64, 0i64).is_empty() && f.end_ms is .None
+
+    let r = Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+    let _ = f.go(r, 6.0, .None, 50i64, 0i64)
+    let h1 = f.hide_after(100i64, 200i64, 1000i64)
+    assert h1.len() == 1u64 && h1[0].kind == .Keyframes && close(h1[0].to, 0.0)
+    assert h1[0].duration_ms == 100i64 && h1[0].delay_ms == 200i64 && h1[0].delay_sets_initial
+    assert f.end_ms == .Some(1300i64)
+    assert f.at_now(1000i64) is .None && f.at_now(2000i64) is .None
+    assert f.seen(1299i64) == .Some(r)
+    assert f.seen(1300i64) is .None && f.seen(1301i64) is .None
+
+    // Upstream `end.is_some_and(|t| t <= gone)`: an existing earlier end (1300) blocks a later
+    // new gone (1600); an equal end (1300) also blocks. Neither emits a fade or moves end_ms.
+    assert f.hide_after(100i64, 400i64, 1100i64).is_empty() && f.end_ms == .Some(1300i64)
+    assert f.hide_after(100i64, 200i64, 1000i64).is_empty() && f.end_ms == .Some(1300i64)
+    // A strictly earlier new gone (1150) overrides the later deadline (1300) and emits a fade.
+    let h_earlier = f.hide_after(50i64, 100i64, 1000i64)
+    assert h_earlier.len() == 1u64 && f.end_ms == .Some(1150i64)
+
+    // `go` clears end_ms; then `hide` (wait=0) schedules gone = now + time.
+    let _ = f.go(r, 6.0, .None, 50i64, 1900i64)
+    assert f.end_ms is .None
+    let h_now = f.hide(80i64, 2000i64)
+    assert h_now.len() == 1u64 && f.end_ms == .Some(2080i64)
+
+    let f0 = Frame.new(0.0)
+    let zero = f0.hide(0i64, 0i64)
+    assert zero.is_empty() // no `at` yet: nothing happens
+    let _ = f0.go(r, 5.0, .None, 0i64, 0i64)
+    let z2 = f0.hide(0i64, 500i64)
+    assert z2.len() == 1u64 && z2[0].kind == .Put && close(z2[0].to, 0.0) && f0.end_ms == .Some(500i64)
+}
+
+test "parts_model: wave_bars_levels_clamp_geometry_and_centering" {
+    let r = Rect { x: 50.0, y: 20.0, w: 100.0, h: 20.0 }
+    let levels: [f32; 5] = [-1.0, 0.0, 0.5, 1.0, 2.0]
+    let bars = wave_bars(r, levels, 180i64)
+    assert bars.len() == 5u64
+    // step=20, bw=round(12.4)=12, height(0)=12, height(1)=20.
+    assert close(bars[0].bw, 12.0) && close(bars[0].level, 0.0) && close(bars[0].height, 12.0)
+    assert close(bars[0].y, 4.0) && close(bars[0].offset_x, 4.0)
+    assert close(bars[0].size.0, 12.0) && close(bars[0].size.1, 12.0) && close(bars[0].offset.1, 4.0)
+    assert close(bars[0].initial_height, 12.0) && close(bars[0].initial_y, 4.0)
+    assert close(bars[1].height, 12.0)
+    assert close(bars[2].level, 0.5) && close(bars[2].height, 16.0) && close(bars[2].y, 2.0)
+    assert close(bars[3].level, 1.0) && close(bars[3].height, 20.0) && close(bars[3].y, 0.0)
+    assert close(bars[4].level, 1.0) && close(bars[4].height, 20.0)
+    for b in bars {
+        assert close(b.y + b.height / 2.0, r.h / 2.0)
+        assert close(b.size.0, b.bw) && close(b.size.1, b.height)
+        assert b.duration_ms == 180i64 && b.easing == .Linear
+    }
+    assert bars[0].property == "a" && bars[4].property == "e"
+
+    // Minimum bar width 2 is preserved.
+    let tiny = wave_bars(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, [0.0, 0.0, 0.0, 0.0, 0.0], 10i64)
+    assert close(tiny[0].bw, 2.0) && close(tiny[0].height, 2.0)
+}
+
+test "parts_model: marquee_metrics_mask_and_scroll_keyframes" {
+    let r = Rect { x: 100.0, y: 20.0, w: 200.0, h: 30.0 }
+    let p = marquee_plan(r, 2.0, 100.2)
+    assert close(p.outer.x, 84.0) && close(p.outer.y, 20.0) && close(p.outer.w, 216.0) && close(p.outer.h, 30.0)
+    assert close(p.one, 137.0) // ceil(100.2)=101 + 36
+    assert close(p.w, 108.0) && close(p.h, 15.0) && close(p.scale, 2.0)
+    assert close(p.canvas_w, 245.0) && close(p.canvas_h, 15.0)
+    assert close(p.draw1.x, 8.0) && close(p.draw1.y, 0.0) && close(p.draw1.w, 137.0) && close(p.draw1.h, 15.0)
+    assert close(p.draw2.x, 145.0) && close(p.draw2.y, 0.0) && close(p.draw2.w, 137.0) && close(p.draw2.h, 15.0)
+    assert close(p.mask_w, 108.0) && close(p.mask_h, 15.0)
+    assert p.mask_stops.len() == 4u64
+    assert close(p.mask_stops[0].offset, 0.0) && close(p.mask_stops[0].alpha, 0.0)
+    assert close(p.mask_stops[1].offset, 8.0 / 108.0) && close(p.mask_stops[1].alpha, 1.0)
+    assert close(p.mask_stops[2].offset, 0.9) && close(p.mask_stops[2].alpha, 1.0)
+    assert close(p.mask_stops[3].offset, 1.0) && close(p.mask_stops[3].alpha, 0.0)
+
+    let go_s = 137.0 / 32.0
+    assert close(p.rest_s, 3.0) && close(p.go_s, go_s)
+    assert p.scroll_keys.len() == 3u64
+    assert close(p.scroll_keys[0].progress, 0.0) && close(p.scroll_keys[0].value, 0.0) && p.scroll_keys[0].easing == .Plain
+    assert close(p.scroll_keys[1].progress, 3.0 / (3.0 + go_s)) && close(p.scroll_keys[1].value, 0.0) && p.scroll_keys[1].easing == .Plain
+    assert close(p.scroll_keys[2].progress, 1.0) && close(p.scroll_keys[2].value, -274.0) && p.scroll_keys[2].easing == .Linear
+    assert close(p.duration_ms, (3.0 + go_s) * 1000.0) && p.forever
+    assert close(p.visual_w, 216.0) && close(p.visual_h, 30.0) && close(p.offset_x, 84.0) && close(p.offset_y, 20.0)
+}
+
+test "parts_model: verse_show_first_second_static_and_gone_cleanup" {
+    let s = spring_spec(0.8, 18.0)
+    let first = verse_show(false, 40.0, .Some(s), 220i64)
+    assert close(first.far, 28.0) // round(28.0)
+    assert !first.moves && first.remove_previous_gone
+    assert !first.remove_old && !first.new_gone && first.old_tracks.is_empty() && first.new_tracks.is_empty()
+
+    let second = verse_show(true, 40.0, .Some(s), 220i64)
+    assert second.moves && second.remove_previous_gone && !second.remove_old && second.new_gone
+    assert second.old_tracks.len() == 2u64 && second.new_tracks.len() == 2u64
+    assert second.old_tracks[0].kind == .Spring && close(second.old_tracks[0].to, -28.0) && second.old_tracks[0].from is .None
+    assert second.old_tracks[1].kind == .Keyframes && close(second.old_tracks[1].to, 0.0) && second.old_tracks[1].keyframes.len() == 1u64
+    assert second.new_tracks[0].kind == .Spring && second.new_tracks[0].from == .Some(28.0) && close(second.new_tracks[0].to, 0.0)
+    let nf = second.new_tracks[1]
+    assert nf.duration_ms == 220i64 && nf.keyframes.len() == 2u64
+    assert nf.keyframes[0].progress == 0.0 && close(nf.keyframes[0].value, 0.0) && nf.keyframes[0].easing == .Plain
+    assert nf.keyframes[1].progress == 1.0 && close(nf.keyframes[1].value, 1.0) && nf.keyframes[1].easing == .Ease
+
+    // Without a spring: previous `gone` is still cleaned at start, old is removed, new placed static.
+    let plain = verse_show(true, 40.0, .None, 220i64)
+    assert !plain.moves && plain.remove_previous_gone && plain.remove_old && !plain.new_gone
+    assert plain.old_tracks.is_empty() && plain.new_tracks.is_empty()
+
+    // has_line=false with a spring is still static placement (`moves` requires an old line).
+    let first2 = verse_show(false, 40.0, .Some(s), 220i64)
+    assert !first2.moves && first2.new_tracks.is_empty()
+
+    // `far == 0`: glass `go` from Some(0) to 0 degrades the new line's spring to `put`.
+    let zero_h = verse_show(true, 0.0, .Some(s), 100i64)
+    assert zero_h.moves && zero_h.far == 0.0 && zero_h.new_tracks[0].kind == .Put
+}
+
+test "parts_model: soft_edges_top_bottom_interior_and_gradient_offset" {
+    let view: f32 = 200.0
+    let total: f32 = 600.0
+    let soft: f32 = 20.0
+
+    let top_s = soft_edge_stops(0.0, view, total, soft, 30.0)
+    assert close(top_s.top, 0.0)
+    assert close(top_s.bottom, 0.9) // 1 - 20/200
+    assert close(top_s.gradient_offset_y, -30.0) && close(top_s.gradient_offset_x, 0.0)
+    assert top_s.start_x == 0.0 && top_s.start_y == 0.0 && top_s.end_x == 0.0 && close(top_s.end_y, view)
+    assert top_s.mapping_absolute && top_s.stops.len() == 4u64
+    assert close(top_s.stops[0].offset, 0.0) && close(top_s.stops[0].alpha, 0.0)
+    assert close(top_s.stops[1].offset, top_s.top) && close(top_s.stops[1].alpha, 1.0)
+    assert close(top_s.stops[2].offset, top_s.bottom) && close(top_s.stops[2].alpha, 1.0)
+    assert close(top_s.stops[3].offset, 1.0) && close(top_s.stops[3].alpha, 0.0)
+    assert top_s.top_expr.contains("Clamp(-s.Offset.Y") && top_s.gradient_offset_expr.contains("-s.Offset.Y")
+
+    // Scrolled to the very bottom: offset_y = -(total - view) = -400 -> bottom = 1.
+    let bottom_s = soft_edge_stops(-400.0, view, total, soft, 10.0)
+    assert close(bottom_s.bottom, 1.0) && close(bottom_s.top, 20.0 / 200.0)
+    assert close(bottom_s.gradient_offset_y, 400.0 - 10.0)
+
+    // Interior where neither stop is fully clamped: offset_y = -5, total = 215, view = 200.
+    let mid = soft_edge_stops(-5.0, view, 215.0, soft, 12.0)
+    assert close(mid.top, 5.0 / 200.0)
+    assert close(mid.bottom, 1.0 - 10.0 / 200.0) // total - view + offset_y = 15 - 5 = 10
+    assert close(mid.gradient_offset_y, 5.0 - 12.0)
+}
+
+test "parts_model: caret_rounding_min_width_step_keyframes_and_blink" {
+    let c = caret_plan(Rect { x: 10.4, y: 20.6, w: 0.4, h: 12.5 })
+    assert close(c.offset_x, 10.0) && close(c.offset_y, 21.0)
+    assert close(c.size_w, 1.0) && close(c.size_h, 13.0)
+    assert c.keyframes.len() == 3u64 && c.duration_ms == 1060i64 && c.forever
+    assert c.keyframes[0].progress == 0.0 && c.keyframes[0].value == 1.0 && c.keyframes[0].easing == .Plain
+    assert c.keyframes[1].progress == 0.5 && c.keyframes[1].value == 0.0 && c.keyframes[1].easing == .Step
+    assert c.keyframes[2].progress == 1.0 && c.keyframes[2].value == 1.0 && c.keyframes[2].easing == .Step
+
+    let c2 = caret_plan(Rect { x: -2.5, y: 0.0, w: -4.0, h: 20.0 })
+    assert close(c2.size_w, 1.0)
+    assert caret_blink_at(0.0) == 1.0 && caret_blink_at(0.25) == 1.0 && caret_blink_at(0.4999) == 1.0
+    assert caret_blink_at(0.5) == 0.0 && caret_blink_at(0.75) == 0.0 && caret_blink_at(0.9999) == 0.0
+    assert caret_blink_at(1.0) == 1.0
+}
+
+test "parts_model: lens_smoothstep_reach_rect_and_unclamped_strength" {
+    let reach: f32 = 100.0
+    let max: f32 = 1.6
+    let k: f32 = 0.5
+    // At pointer: near=1 -> scale = 1 + k*(max-1).
+    assert close(lens_scale(50.0, 50.0, reach, max, k), 1.0 + k * (max - 1.0))
+    // At or beyond reach: near=0 -> 1.
+    assert close(lens_scale(150.0, 50.0, reach, max, k), 1.0)
+    assert close(lens_scale(180.0, 50.0, reach, max, k), 1.0)
+    assert close(lens_scale(50.0, 50.0, 0.0, max, k), 1.0)
+    assert close(lens_scale(50.0, 50.0, -10.0, max, k), 1.0)
+
+    // Smoothstep symmetry around pointer and exact midpoint value.
+    let left = lens_scale(50.0, 80.0, reach, max, k)
+    let right = lens_scale(50.0, 20.0, reach, max, k)
+    let near: f32 = 0.7
+    let expected = 1.0 + k * (max - 1.0) * near * near * (3.0 - 2.0 * near)
+    assert close(left, right) && close(left, expected)
+
+    // Item offset/size helper uses center = pos + size/2.
+    assert close(lens_scale_rect(40.0, 20.0, 50.0, reach, max, k), lens_scale(50.0, 50.0, reach, max, k))
+
+    let st = lens_strength(1.8, 0i64)
+    assert st.property == "k" && st.kind == .Keyframes && st.duration_ms == 1i64
+    assert st.keyframes.len() == 1u64 && st.keyframes[0].progress == 1.0 && close(st.keyframes[0].value, 1.8)
+    let st2 = lens_strength(-0.3, 250i64)
+    assert st2.duration_ms == 250i64 && close(st2.keyframes[0].value, -0.3) && st2.keyframes[0].easing == .Plain
+}
