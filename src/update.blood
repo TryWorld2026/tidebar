@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth `crates/shell/src/update.rs` and `crates/shell/src/views/update.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Tidebar scope: manual, user-initiated release check against `TryWorld2026/tidebar`
+// only, and opening its confirmed GitHub Release page on an explicit user click.
+// No binary download, execution, self-replacement, or automatic background check.
+
+namespace tidebar.update
+
+pub const CHECK_LIMIT: u64 = 1048576 // 1 MiB release JSON cap.
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Rest
+    Looking
+    Done
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum Issue {
+    Clear
+    NotFound
+    NoAccess
+    RateLimit
+    Offline
+    Malformed
+    TooLarge
+    Http(u32)
+    QueueFailed
+    OpenFailed
+    NoPage
+}
+
+@derive(Eq)
+pub enum Answer {
+    Newest(tidebar.release.Release)
+    Nothing
+    NoAccess
+    Silence
+    Malformed
+    TooLarge
+    RateLimit
+    Http(u32)
+}
+
+pub struct Update {
+    pub release: Option<tidebar.release.Release> = .None
+    pub stage: Stage = .Rest
+    pub seq: u64 = 0
+    pub applied_seq: u64 = 0
+    pub issue: Issue = .Clear
+    pub expanded: bool = false
+    pub scroll: f32 = 0.0
+}
+
+/// Localized Tidebar-only text through `tidebar.i18n`; upstream keys go directly through `t.tr`.
+pub fn ui_text(t: tidebar.i18n.Translator, en: str, zh: str) -> str {
+    if t.idx == tidebar.i18n.ZH_CN { return zh.clone() }
+    t.tr(en)
+}
+
+/// Localized, user-safe explanation for every non-crashing check/open outcome.
+pub fn issue_text(issue: Issue, t: tidebar.i18n.Translator) -> str {
+    match issue {
+        .Clear => ""
+        .NotFound => ui_text(t, "No public Tidebar release was found. The repository may be private, have no public release, or returned HTTP 404.", "未找到 Tidebar 正式发行（仓库可能为私有、暂无公开 Release，或返回 HTTP 404）")
+        .NoAccess => ui_text(t, "No permission to read Tidebar release information. The repository may be private (HTTP 401/403).", "无权限访问 Tidebar 更新信息（仓库可能为私有，HTTP 401/403）")
+        .RateLimit => ui_text(t, "GitHub rate limit or request quota was reached. Please try again later.", "GitHub 请求频率或配额受限，请稍后重试")
+        .Offline => t.tr("GitHub does not answer")
+        .Malformed => ui_text(t, "GitHub returned invalid content, a non-formal release, or data for a different repository.", "GitHub 返回内容无效、非正式发行或不属于 Tidebar")
+        .TooLarge => ui_text(t, "The GitHub response was too large and was discarded.", "GitHub 响应过大，已停止读取并丢弃")
+        .Http(code) => ui_text(t, "GitHub request failed (HTTP ${code}). Please try again later.", "GitHub 请求失败（HTTP ${code}），请稍后重试")
+        .QueueFailed => ui_text(t, "Could not start the background update check. Please try again.", "无法启动后台更新检查，请稍后重试")
+        .OpenFailed => ui_text(t, "Could not open the GitHub Release page in the browser.", "未能调用系统浏览器打开 GitHub Release 页面")
+        .NoPage => ui_text(t, "No confirmed project Release page yet. Check for updates first.", "尚未确认本项目的 Release 页面，请先检查更新")
+    }
+}
+
+/// Starts a manual check if none is already running. Bumps `seq` for stale-reply rejection.
+pub fn Update.begin(mut u: Update) -> bool {
+    if u.stage is .Looking { return false }
+    u.stage = .Looking
+    u.issue = .Clear
+    u.scroll = 0.0
+    u.seq += 1
+    true
+}
+
+/// Applies a worker reply only once for the current `seq`; stale or duplicate replies are ignored.
+/// Returns `true` only when this call changed the update state.
+pub fn Update.apply(mut u: Update, seq: u64, answer: Answer) -> bool {
+    if seq == 0 || seq != u.seq || seq == u.applied_seq { return false }
+    u.applied_seq = seq
+    u.scroll = 0.0
+    match answer {
+        .Newest(r) => {
+            if tidebar.release.page_url_ok(r.page) {
+                u.release = .Some(r.clone())
+                u.stage = .Done
+                u.issue = .Clear
+            } else {
+                u.release = .None
+                u.stage = .Failed
+                u.issue = .Malformed
+            }
+        }
+        .Nothing => {
+            u.release = .None
+            u.stage = .Done
+            u.issue = .NotFound
+        }
+        .NoAccess => {
+            u.release = .None
+            u.stage = .Done
+            u.issue = .NoAccess
+        }
+        .Silence => {
+            u.release = .None
+            u.stage = .Failed
+            u.issue = .Offline
+        }
+        .Malformed => {
+            u.release = .None
+            u.stage = .Failed
+            u.issue = .Malformed
+        }
+        .TooLarge => {
+            u.release = .None
+            u.stage = .Failed
+            u.issue = .TooLarge
+        }
+        .RateLimit => {
+            u.release = .None
+            u.stage = .Failed
+            u.issue = .RateLimit
+        }
+        .Http(code) => {
+            u.release = .None
+            u.stage = .Failed
+            u.issue = .Http(code)
+        }
+    }
+    true
+}
+
+/// Leaving the update page invalidates in-flight sequence numbers so late replies cannot
+/// reopen notes or overwrite newer state, and resets a pending view to idle immediately.
+pub fn Update.leave(mut u: Update) {
+    u.seq += 1
+    if u.stage is .Looking { u.stage = .Rest }
+    u.expanded = false
+    u.scroll = 0.0
+}
+
+pub fn Update.newer(u: Update, own: tidebar.release.Version) -> Option<tidebar.release.Release> {
+    if u.release is .Some(r) {
+        if tidebar.release.Version.less(own, r.version) && tidebar.release.page_url_ok(r.page) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+pub fn Update.busy(u: Update) -> bool {
+    u.stage is .Looking
+}
+
+/// The only URL Tidebar ever opens for an update: a verified GitHub Release tag page of this repo.
+pub fn Update.page_url(u: Update) -> str {
+    if u.release is .Some(r) { return tidebar.release.canonical_page_url(r.page) }
+    ""
+}
+
+/// UTF-8-safe prefix of `bytes` up to `limit` bytes, with a flag indicating truncation.
+pub fn body_prefix(bytes: [u8], limit: u64) -> (str, bool) {
+    let cur = std.num.min(bytes.len(), limit)
+    let truncated = bytes.len() > limit
+    let i: u64 = 0
+    while i < 5 {
+        if cur == 0 { return ("", truncated) }
+        let parsed: Option<str> = try {
+            .Some(std.text.from_utf8_slice(bytes[0..cur])?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if parsed is .Some(s) { return (s, truncated) }
+        cur -= 1
+        i += 1
+    }
+    ("", truncated)
+}
+
+priv fn is_not_found_body(text: str) -> bool {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return false
+    }
+    if !v.is_object() { return false }
+    try {
+        v.get("message")?.as_str() == .Some("Not Found")
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+priv fn json_true_flag(text: str, key: str) -> bool {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return false
+    }
+    if !v.is_object() { return false }
+    let f = v.get(key) catch { std.NotFound { .. } => return false }
+    f.as_bool() == .Some(true)
+}
+
+/// Pure classification of an HTTP result. Tests call this directly (never touches network).
+pub fn classify(status: u32, body: Option<str>) -> Answer {
+    if status == 0 { return .Silence }
+    if status == 404 || status == 410 { return .Nothing }
+    if status == 429 { return .RateLimit }
+    if status == 401 { return .NoAccess }
+    if status == 403 {
+        if body is .Some(text) {
+            if std.text.lower(text).contains("rate limit") { return .RateLimit }
+        }
+        return .NoAccess
+    }
+    if status != 200 { return .Http(status) }
+    let .Some(text) = body else { return .Silence }
+    if is_not_found_body(text) { return .Nothing }
+    if tidebar.release.read(text) is .Some(r) { return .Newest(r) }
+    if json_true_flag(text, "draft") || json_true_flag(text, "prerelease") { return .Nothing }
+    .Malformed
+}
+
+/// Real network fetch to the fixed GitHub API endpoint. Only from background worker
+/// after an explicit user click. Tests never call this.
+pub fn fetch_latest() -> Answer needs { tidebar.feeds.Web } {
+    let .Some(r) = tidebar.feeds.fetch_http(tidebar.release.LATEST_API, CHECK_LIMIT) else {
+        return .Silence
+    }
+    if r.truncated && r.status == 200 { return .TooLarge }
+    let (text, _) = body_prefix(r.body.view_of(), CHECK_LIMIT)
+    classify(r.status, .Some(text))
+}
+
+pub struct CardText {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub check_label: str = ""
+    pub open_label: str = ""
+    pub notes_label: str = ""
+    pub has_page: bool = false
+    pub has_newer: bool = false
+    pub is_error: bool = false
+    pub has_issue: bool = false
+}
+
+/// Localized About-card strings for `Update` state. Release notes are never translated.
+pub fn card_text(u: Update, own: tidebar.release.Version, t: tidebar.i18n.Translator) -> CardText {
+    let shown = if u.release is .Some(r) { r.version } else { own }
+    let has_page = !Update.page_url(u).is_empty()
+    let has_newer = Update.newer(u, own).is_some()
+    let failed = u.stage is .Failed
+    let has_issue = !(u.issue is .Clear)
+    let out = CardText {
+        title: "${t.tr("Version")} ${shown.text()}",
+        subtitle: "",
+        check_label: t.tr("Look for a new one"),
+        open_label: t.tr("Open in the browser"),
+        notes_label: if u.expanded { t.tr("Back") } else { t.tr("See what is new") },
+        has_page: has_page,
+        has_newer: has_newer,
+        is_error: failed,
+        has_issue: has_issue
+    }
+    if u.stage is .Looking {
+        out.subtitle = t.tr("Looking for a new version…")
+        out.check_label = t.tr("Looking for a new version…")
+        return out
+    }
+    if has_issue {
+        out.subtitle = issue_text(u.issue, t)
+        if u.issue is .NotFound {
+            out.subtitle = ui_text(t, "No public release found", "未找到可用正式发行")
+        } else if u.issue is .NoAccess {
+            out.subtitle = ui_text(t, "No permission to view releases", "无权限查看发行信息")
+        }
+        out.check_label = if failed { t.tr("Try again") } else { t.tr("Look again") }
+        return out
+    }
+    if has_newer {
+        out.title = "${t.tr("New version")} ${shown.text()}"
+        out.subtitle = t.tr("You have {}").replace("{}", own.text())
+        out.check_label = t.tr("Look again")
+        return out
+    }
+    if u.release.is_some() {
+        out.subtitle = t.tr("This is the newest version")
+        out.check_label = t.tr("Look again")
+        return out
+    }
+    out.subtitle = ui_text(t, "Manual GitHub check. Never downloads or installs.", "手动查询 GitHub 正式发行，绝不自动下载或安装")
+    out
+}
+
+pub struct NotePlace {
+    pub index: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub size: f32 = 13.0
+    pub weight: u32 = 400
+}
+
+/// Port of `views/update.rs` `places` with upstream `(12.5/13.0, gaps 12/7, x 0/16)` metrics.
+pub fn places(notes: [tidebar.release.Note], w: f32, heights: [f32]) -> (Vec<NotePlace>, f32) {
+    let out: Vec<NotePlace> = []
+    let y = 0.0f32
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let (x, size, weight, gap) = match n {
+            .Head(_) => (0.0f32, 12.5f32, 600u32, if i > 0 { 12.0f32 } else { 0.0f32 })
+            .Item(_) => (16.0f32, 13.0f32, 400u32, 7.0f32)
+            .Text(_) => (0.0f32, 13.0f32, 400u32, 7.0f32)
+        }
+        let raw_h = if i < heights.len() { heights[i] } else { 18.0f32 }
+        let h = std.f32.max(1.0, raw_h)
+        y += if i > 0 { gap } else { 0.0 }
+        out.push(NotePlace {
+            index: i,
+            x: x,
+            y: y,
+            w: std.f32.max(0.0, w - x),
+            h: h,
+            size: size,
+            weight: weight
+        })
+        y += h
+    }
+    (out, y)
+}
+
+pub struct CardRects {
+    pub row: tidebar.shapes.Rect = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+    pub notes_btn: tidebar.shapes.Rect = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+    pub check: tidebar.shapes.Rect = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+    pub open: tidebar.shapes.Rect = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+}
+
+/// Geometry for the 62 DIP About update row at `y` (142 DIP slot), right-to-left buttons.
+pub fn about_rects(panel_w: f32, left: f32, y: f32, notes_w: f32, check_w: f32, open_w: f32, has_page: bool) -> CardRects {
+    let cw = std.f32.max(0.0, panel_w - left - 24.0)
+    let cap = std.f32.max(40.0, cw * 0.3)
+    let nw = std.f32.clamp(notes_w, 40.0, cap)
+    let kw = std.f32.clamp(check_w, 40.0, cap)
+    let ow = std.f32.clamp(open_w, 40.0, cap)
+    let check = tidebar.shapes.rect(left + cw - 14.0 - kw, y + 14.0, kw, 34.0)
+    let open = if has_page {
+        tidebar.shapes.rect(check.x - 8.0 - ow, y + 14.0, ow, 34.0)
+    } else {
+        tidebar.shapes.rect(check.x, y + 14.0, 0.0, 34.0)
+    }
+    let anchor = if has_page { open.x } else { check.x }
+    let notes_btn = tidebar.shapes.rect(anchor - 8.0 - nw, y + 14.0, nw, 34.0)
+    CardRects {
+        row: tidebar.shapes.rect(left, y, cw, 62.0),
+        notes_btn: notes_btn,
+        check: check,
+        open: open
+    }
+}
+
+pub enum AboutHit {
+    Miss
+    Notes
+    Check
+    OpenPage
+}
+
+fn inside(r: tidebar.shapes.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+pub fn about_hit(r: CardRects, has_page: bool, looking: bool, x: f32, y: f32) -> AboutHit {
+    if has_page && inside(r.open, x, y) { return .OpenPage }
+    if !looking && inside(r.check, x, y) { return .Check }
+    if inside(r.notes_btn, x, y) { return .Notes }
+    .Miss
+}

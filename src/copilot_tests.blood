@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth crates/core/src/copilot.rs at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors; GPL-3.0-only.
+namespace tidebar.copilot
+
+priv const START: str = r#"{"type":"assistant.turn_start","data":{"turnId":"0"},"id":"s"}"#
+priv const TOOL: str = r#"{"type":"assistant.message","data":{"content":"x","toolRequests":[{"name":"view"}]},"id":"m"}"#
+priv const TEXT: str = r#"{"type":"assistant.message","data":{"content":"x","toolRequests":[]},"id":"n"}"#
+priv const END: str = r#"{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"e"}"#
+priv const ASK: str = r#"{"type":"tool.execution_start","data":{"toolCallId":"q","toolName":"ask_user","arguments":{}},"id":"a"}"#
+priv const ANSWER: str = r#"{"type":"tool.execution_complete","data":{"toolCallId":"q","success":true},"id":"b"}"#
+priv const MAY_I: str = r#"{"type":"permission.requested","data":{"requestId":"p"},"id":"c"}"#
+priv const YOU_MAY: str = r#"{"type":"permission.completed","data":{"requestId":"p","result":{"kind":"approved"}},"id":"d"}"#
+priv const ABORT: str = r#"{"type":"abort","data":{"reason":"user_initiated"},"id":"f"}"#
+priv const CLOSED: str = r#"{"type":"session.shutdown","data":{},"id":"g"}"#
+
+priv fn after(lines: Vec<str>) -> Session {
+    let s = Session.new(false)
+    for l in lines { s.read(l) }
+    s
+}
+
+priv fn phase_of(lines: Vec<str>) -> tidebar.agents.Phase {
+    after(lines).phase(true)
+}
+
+priv fn helper_line(l: str) -> str {
+    let out = r#"{"agentId":"h","#
+    out.push(l[1..l.len()])
+    out
+}
+
+test "copilot: it is done when no tool is wanted" {
+    assert phase_of([]) == .Idle
+    assert phase_of([START, TOOL]) == .Working
+    assert phase_of([START, TOOL, END]) == .Working
+    assert phase_of([START, TOOL, TEXT, END]) == .Working
+    let s = after([START, TOOL, END, START, TEXT, END])
+    assert s.phase(true) == .Done && s.run_id() == "e"
+    assert phase_of([START, TEXT, END, START]) == .Working
+    assert phase_of([START, TOOL, r#"{"type":"session.task_complete","data":{},"id":"t"}"#, END]) == .Done
+    assert phase_of([START, TEXT, END, r#"{"type":"session.error","data":{},"id":"x"}"#]) == .Failed
+}
+
+test "copilot: it waits until it is answered" {
+    assert phase_of([START, TOOL, ASK]) == .Question
+    assert phase_of([START, TOOL, ASK, ANSWER]) == .Working
+    assert phase_of([START, TOOL, MAY_I]) == .Approval
+    assert phase_of([START, TOOL, MAY_I, YOU_MAY]) == .Working
+    assert phase_of([START, TOOL, MAY_I, ABORT, END]) == .Idle
+}
+
+test "copilot: helpers do not end it except permission requests" {
+    assert phase_of([START, TOOL, helper_line(START), helper_line(TEXT), helper_line(END)]) == .Working
+    assert phase_of([START, TOOL, helper_line(MAY_I)]) == .Approval
+    assert phase_of([START, TOOL, helper_line(MAY_I), helper_line(YOU_MAY)]) == .Working
+    // IgnoredAny semantics: false, 0 and empty string all mark a helper event; null does not.
+    assert phase_of([START, r#"{"type":"assistant.message","agentId":false,"data":{"toolRequests":[]},"id":"x"}"#, END]) == .Done
+    assert phase_of([START, r#"{"type":"assistant.message","agentId":null,"data":{"toolRequests":[]},"id":"x"}"#, END]) == .Done
+}
+
+test "copilot: nothing goes on without the program" {
+    assert after([START, TOOL]).phase(false) == .Idle
+    assert after([START, TOOL, ASK]).phase(false) == .Idle
+    assert after([START, TEXT, END]).phase(false) == .Done
+    assert phase_of([START, TEXT, END, CLOSED]) == .Done
+    assert phase_of([START, TOOL, ASK, CLOSED]) == .Idle
+    assert phase_of([START, TOOL, r#"{"type":"session.resume","data":{"alreadyInUse":false},"id":"r"}"#]) == .Idle
+    assert phase_of([START, TOOL, r#"{"type":"session.resume","data":{"alreadyInUse":true},"id":"r"}"#]) == .Working
+    assert after([START, TEXT, END, r#"{"type":"session.error","id":"err"}"#]).phase(false) == .Failed
+}
+
+test "copilot: it knows when it cannot know and corrupt lines are ignored" {
+    let s = Session.new(true)
+    for l in [r#"ent":"half a line"}"#, TEXT, END] { s.read(l) }
+    assert !s.sure()
+    s.read(START)
+    assert s.sure() && after([]).sure()
+    // Bad id / data shapes reject the whole event like serde.
+    let before = after([START, TOOL]).phase(true)
+    for bad in [
+        r#"{"type":"assistant.turn_end","id":123}"#,
+        r#"{"type":"assistant.turn_end","id":null}"#,
+        r#"{"type":"assistant.turn_end","data":"bad"}"#,
+        r#"{"type":"assistant.message","data":{"toolRequests":"no"}}"#,
+        r#"{"type":12}"#,
+        "not json",
+    ] { s.read(bad) }
+    assert before == .Working
+    let cap = Session.new(false)
+    cap.read(START)
+    cap.read(TOOL)
+    cap.read(r#"{"type":"tool.execution_start","data":{"toolCallId":"keep","toolName":"ask_user"}}"#)
+    for i in 0..4200 {
+        cap.read(r#"{"type":"permission.requested","data":{"requestId":"p${i}"}}"#)
+    }
+    assert cap.phase(true) == .Approval
+}
+
+test "copilot: reads titles" {
+    assert about("id: 1\ncwd: C:\\work\\notes\nname: Dark theme\nrepository: me/smooth\n") == ("Dark theme", "smooth")
+    assert about("cwd: C:\\work\\notes\\\nuser_named: false\n") == ("notes", "")
+    assert about("name: |-\n  Fix the bar\n  and more\ncwd: /a/b") == ("Fix the bar", "b")
+    assert about("name: \"a: \\\"b\\\"\"") == ("a: \"b\"", "")
+    assert about("name: 'it''s'") == ("it's", "")
+    assert about("") == ("GitHub Copilot", "")
+    assert about("name:\nname: Later\ncwd: /a/b") == ("b", "")
+    assert about("name: |\nno-space\n") == ("GitHub Copilot", "") // repository/cwd fallback when block line invalid
+}

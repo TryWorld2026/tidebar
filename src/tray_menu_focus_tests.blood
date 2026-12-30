@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure unit tests for Smooth core/src/tray_menu.rs MenuFocus and shell/src/start.rs Theirs
+// at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus Tidebar focus/race safety guards.
+namespace tidebar.main
+
+test "menu focus upstream second click handoff cases" {
+    assert menu_focus_change(.Waiting, .Panel, false, true) == .KeepWaiting
+    assert menu_focus_change(.Waiting, .Owner, false, true) == .TrackOwner
+    assert menu_focus_change(.App, .Panel, false, true) == .Clear
+}
+
+test "menu focus upstream exit restore vs switch away cases" {
+    assert menu_focus_change(.App, .Elsewhere, false, true) == .WaitForExit
+    assert menu_focus_change(.App, .Elsewhere, true, false) == .Restore
+    assert menu_focus_change(.App, .Elsewhere, true, true) == .Close
+    assert menu_focus_change(.Waiting, .Elsewhere, true, false) == .Close
+}
+
+test "menu focus exhaustive 24-entry upstream truth table" {
+    // Index = m_i * 12 + fg_i * 4 + settled_i * 2 + alive_i
+    let expected: Vec<TrayMenuAction> = [
+        // Waiting, Panel
+        .KeepWaiting, .KeepWaiting, .Clear, .Clear,
+        // Waiting, Owner
+        .TrackOwner, .TrackOwner, .TrackOwner, .TrackOwner,
+        // Waiting, Elsewhere
+        .KeepWaiting, .KeepWaiting, .Close, .Close,
+        // App, Panel
+        .Clear, .Clear, .Clear, .Clear,
+        // App, Owner
+        .TrackOwner, .TrackOwner, .TrackOwner, .TrackOwner,
+        // App, Elsewhere
+        .WaitForExit, .WaitForExit, .Restore, .Close
+    ]
+    let ms: Vec<MenuFocus> = [.Waiting, .App]
+    let fgs: Vec<TrayForeground> = [.Panel, .Owner, .Elsewhere]
+    let booleans: Vec<bool> = [false, true]
+    for mi in 0..2u64 {
+        for fi in 0..3u64 {
+            for si in 0..2u64 {
+                for ai in 0..2u64 {
+                    let idx = mi * 12u64 + fi * 4u64 + si * 2u64 + ai
+                    let got = menu_focus_change(ms[mi], fgs[fi], booleans[si], booleans[ai])
+                    assert got == expected[idx]
+                }
+            }
+        }
+    }
+}
+
+test "theirs upstream the key opens ours and closes it again" {
+    let t = Theirs {}
+    assert !meant_to_close(theirs_ours(t, 10000u64))
+    let t1 = theirs_opened(t, 1000u64)
+    assert theirs_ours(t1, 1100u64) is .Some(100u64)
+    assert !meant_to_close(theirs_ours(t1, 1100u64))
+    let t2 = theirs_closed(t1, 1200u64)
+    assert theirs_ours(t2, 1300u64) is .Some(200u64)
+    assert !meant_to_close(theirs_ours(t2, 1300u64))
+    let t3 = t2
+    t3.went_open_ms = 3000u64
+    assert meant_to_close(theirs_ours(t3, 1400u64))
+    // Closed for JUST_NOW (500ms) or longer: closed for another reason, ours() is None.
+    assert !meant_to_close(theirs_ours(t3, t3.went_ms + 500u64))
+    assert meant_to_close(theirs_ours(t3, t3.went_ms + 499u64))
+}
+
+test "theirs closed without came clears previous went snapshot" {
+    let t = theirs_closed(theirs_opened(Theirs {}, 1000u64), 1100u64)
+    assert t.has_went
+    let t2 = theirs_closed(t, 1200u64)
+    assert !t2.has_went && !t2.has_came
+    assert theirs_ours(t2, 1201u64) is .None
+}
+
+test "theirs replace_start closes theirs and reopens ours from one key press" {
+    // Ours opened at 1000ms, briefly visible 200ms, closed by Windows Start at 1200ms.
+    let base = theirs_opened(Theirs {}, 1000u64)
+    let closed_base = theirs_closed(base, 1200u64)
+    // Foreground becomes Windows Start at 1250ms and IsLauncherVisible is true.
+    let r1 = theirs_replace(closed_base, true, 1250u64, true, true)
+    assert r1.0.has_next && r1.0.next_ours && r1.0.tries == 1u32
+    assert r1.1.close_theirs && !r1.1.open_ours && r1.1.poll_ms == 30u32
+    // Still open on next 30ms look: keep polling without re-posting close_start.
+    let r2 = theirs_replace(r1.0, true, 1280u64, true, true)
+    assert r2.1.poll_ms == 30u32 && !r2.1.close_theirs && !r2.1.open_ours && r2.0.tries == 2u32
+    // Theirs is gone: open ours once, clear next/tries, stop timer.
+    let r3 = theirs_replace(r2.0, true, 1310u64, false, false)
+    assert r3.1.open_ours && !r3.1.close_theirs && r3.1.poll_ms == 0u32
+    assert !r3.0.has_next && r3.0.tries == 0u32
+}
+
+test "theirs replace_start when ours was already open long enough key meant to close ours" {
+    let base = theirs_opened(Theirs {}, 1000u64)
+    let r1 = theirs_replace(base, true, 2500u64, true, true)
+    assert r1.1.close_theirs && r1.0.has_next && !r1.0.next_ours
+    let r2 = theirs_replace(r1.0, true, 2600u64, false, false)
+    assert !r2.1.open_ours && !r2.0.has_next && r2.0.tries == 0u32
+}
+
+test "theirs replace_start bounded TRIES cap stops polling forever" {
+    let t = Theirs { has_next: true, next_ours: true, tries: THEIRS_TRIES }
+    let r = theirs_replace(t, true, 50000u64, true, true)
+    assert !r.0.has_next && !r.1.close_theirs && !r.1.open_ours && r.1.poll_ms == 0u32
+    // Reach TRIES through repeated open polls.
+    let mut_t = Theirs { has_next: true, next_ours: true, tries: 0u32 }
+    let cur = mut_t
+    for _i in 0..15u64 {
+        let step_r = theirs_replace(cur, true, 10000u64 + cur.tries.to_u64() * 30u64, true, true)
+        assert step_r.1.poll_ms == 30u32
+        cur = step_r.0
+    }
+    assert cur.tries == 15u32 && cur.has_next
+    let final_r = theirs_replace(cur, true, 11000u64, true, true)
+    assert !final_r.0.has_next && final_r.1.poll_ms == 0u32
+}
+
+test "theirs disabled or trial never closes or opens Start and drops pending next" {
+    let pending = Theirs { has_next: true, next_ours: true, tries: 3u32, has_came: true, came_ms: 10u64 }
+    let r = theirs_replace(pending, false, 1000u64, true, true)
+    assert !r.1.close_theirs && !r.1.open_ours && r.1.poll_ms == 0u32
+    assert !r.0.has_next && r.0.tries == 0u32
+    // Foreground left Start host while nothing pending: tries resets and no COM poll needed.
+    let other = Theirs { tries: 7u32 }
+    let r2 = theirs_replace(other, true, 1000u64, false, true)
+    assert r2.0.tries == 0u32 && r2.1.poll_ms == 0u32 && !r2.1.close_theirs
+}
+
+test "focus track gate requires shortcuts on and neither trial nor notice_test" {
+    let st = render_state(false)
+    assert !focus_track_enabled(st)
+    st.prefs.shortcuts = true
+    assert focus_track_enabled(st)
+    st.trial = true
+    assert !focus_track_enabled(st)
+    st.trial = false
+    st.notice_test = true
+    assert !focus_track_enabled(st)
+    st.notice_test = false
+    assert focus_track_enabled(st)
+    // Disabled begin produces no active tracking state at all.
+    let track = tray_menu_begin(false, 42u64, 99u64, 77u64, 0i32, 0i32, 1000u64, true)
+    assert !track.active
+}
+
+test "menu track second click on panel while Waiting keeps handoff alive" {
+    let track = tray_menu_begin(true, 100u64, 500u64, 500u64, 10i32, 20i32, 1000u64, true)
+    assert track.active && track.restore_target == 500u64
+    let obs = TrayFocusObs { front: 100u64, front_pid: 7u32, front_alive: true, panel_open: true }
+    let r = menu_track_step(track, true, 1100u64, obs, false)
+    assert r.0.active && r.0.focus == .Waiting
+    assert !r.1.close_panel && r.1.focus_target == 0u64 && r.1.timer_ms == 400u32
+    // Same panel focus on settled timer cancels tracking without touching focus.
+    let r2 = menu_track_step(r.0, true, 1500u64, obs, true)
+    assert !r2.0.active && !r2.1.close_panel && r2.1.focus_target == 0u64 && r2.1.timer_ms == 0u32
+}
+
+test "menu track unbound pid zero never classifies zero pid as Owner" {
+    let track = tray_menu_begin(true, 100u64, 100u64, 300u64, 0i32, 0i32, 1000u64, true)
+    // Unrelated normal non-popup window (e.g. Notepad user switched to): must not bind owner.
+    let notepad = TrayFocusObs { front: 900u64, front_pid: 555u32, front_alive: true }
+    let r1 = menu_track_step(track, true, 1100u64, notepad, false)
+    assert r1.0.active && r1.0.pid == 0u32 && r1.0.focus == .Waiting
+    assert r1.1.timer_ms == 400u32 && r1.1.focus_target == 0u64
+    // Settled timer on non-owner foreground closes panel without focusing.
+    let r2 = menu_track_step(r1.0, true, 1500u64, notepad, true)
+    assert !r2.0.active && r2.1.close_panel && r2.1.focus_target == 0u64 && r2.1.timer_ms == 0u32
+}
+
+test "menu track binds real menu window and tracks owner without stealing focus" {
+    let track = tray_menu_begin(true, 100u64, 100u64, 300u64, 500i32, 900i32, 1000u64, true)
+    // Menu window of pid 555 appears next to the clicked icon (also via near_menu for non-activating menus).
+    let opened = TrayFocusObs {
+        front: 700u64, front_pid: 555u32, front_alive: true, front_is_menu: true, front_is_popup: true,
+        near_menu_hwnd: 700u64, near_menu_pid: 555u32
+    }
+    let r1 = menu_track_step(track, true, 1080u64, opened, false)
+    assert r1.0.pid == 555u32 && r1.0.window == 700u64 && r1.0.focus == .App
+    assert r1.1.focus_target == 0u64 && !r1.1.close_panel
+    // Owner foreground: TrackOwner keeps focus on owner, never focuses ours.
+    let owner_front = TrayFocusObs { front: 700u64, front_pid: 555u32, front_alive: true, owner_alive: true }
+    let r2 = menu_track_step(r1.0, true, 1200u64, owner_front, false)
+    assert r2.0.active && r2.0.focus == .App && r2.1.focus_target == 0u64 && !r2.1.close_panel
+}
+
+test "menu focus app wait-for-exit and guarded restore on menu close" {
+    let app_track = TrayMenuTrack {
+        active: true, focus: .App, input: 100u64, pid: 555u32, window: 700u64,
+        restore_target: 300u64, started_ms: 1000u64
+    }
+    // Menu closed (window dead), foreground moved to Explorer desktop settled -> Restore to restore_target when panel closed.
+    let on_desktop_closed = TrayFocusObs {
+        front: 50u64, front_pid: 10u32, front_alive: true, front_is_desktop: true,
+        panel_open: false, owner_alive: false, restore_alive: true
+    }
+    let rr = menu_track_step(app_track, true, 1400u64, on_desktop_closed, true)
+    assert !rr.0.active && rr.1.focus_target == 300u64 && !rr.1.close_panel
+    // Panel still open: upstream focuses our input window.
+    let panel_still_open = TrayFocusObs { front: 50u64, front_alive: true, front_is_desktop: true, panel_open: true, restore_alive: true }
+    let rr2 = menu_track_step(app_track, true, 1400u64, panel_still_open, true)
+    assert rr2.1.focus_target == 100u64 && !rr2.1.close_panel
+}
+
+test "menu focus race never restores focus over unrelated third party foreground" {
+    let app_track = TrayMenuTrack {
+        active: true, focus: .App, input: 100u64, pid: 555u32, window: 700u64,
+        restore_target: 300u64, started_ms: 1000u64
+    }
+    // Menu died at the same instant another app (pid 888) came to foreground: never focus ours or restore_target.
+    let other_app = TrayFocusObs { front: 8880u64, front_pid: 888u32, front_alive: true, panel_open: true, owner_alive: false, restore_alive: true }
+    let r1 = menu_track_step(app_track, true, 1400u64, other_app, true)
+    assert r1.1.focus_target == 0u64 && r1.1.close_panel && !r1.0.active
+    // Non-settled Elsewhere under App focus waits 120ms rather than restoring immediately.
+    let r2 = menu_track_step(app_track, true, 1350u64, other_app, false)
+    assert r2.0.active && r2.0.focus == .App && r2.1.timer_ms == 120u32 && r2.1.focus_target == 0u64
+    // Owner window still alive and user settled elsewhere: Close (dismiss panel, focus_target 0).
+    let owner_alive_else = TrayFocusObs { front: 8880u64, front_pid: 888u32, front_alive: true, owner_alive: true }
+    let r3 = menu_track_step(app_track, true, 1400u64, owner_alive_else, true)
+    assert r3.1.close_panel && r3.1.focus_target == 0u64 && !r3.0.active
+}
+
+test "menu track toggle off mid tracking cancels everything and session cap cleans up" {
+    let app_track = TrayMenuTrack {
+        active: true, focus: .App, input: 100u64, pid: 555u32, window: 700u64,
+        restore_target: 300u64, started_ms: 1000u64
+    }
+    let obs = TrayFocusObs { front: 50u64, front_is_desktop: true, front_alive: true, panel_open: true }
+    let off = menu_track_step(app_track, false, 1200u64, obs, true)
+    assert !off.0.active && off.1.focus_target == 0u64 && !off.1.close_panel && off.1.timer_ms == 0u32
+    assert !tray_suppress_our_focus(app_track, false)
+    assert tray_suppress_our_focus(app_track, true)
+    let capped = menu_track_step(app_track, true, 1000u64 + TRAY_SESSION_CAP_MS, obs, true)
+    assert !capped.0.active && capped.1.focus_target == 0u64
+}
+
+test "menu focus pre-activate race recheck rejects changed foreground" {
+    assert tray_focus_still_allowed(100u64, 50u64, true, true, 100u64, 300u64, true)
+    // Foreground changed to third-party window before SetForegroundWindow runs.
+    assert !tray_focus_still_allowed(100u64, 8880u64, true, false, 100u64, 300u64, true)
+    assert !tray_focus_still_allowed(100u64, 50u64, true, true, 100u64, 300u64, false)
+    assert tray_focus_still_allowed(300u64, 300u64, true, false, 100u64, 300u64, false)
+    assert !tray_focus_still_allowed(0u64, 0u64, false, true, 100u64, 300u64, true)
+}
+
+test "theirs start_host exe stem matching matches upstream wins.rs" {
+    assert start_host_path("C:\\Windows\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe")
+    assert start_host_path("C:/Windows/SystemApps/MicrosoftWindows.Client.CBS_cw5n1h2txyewy/SearchHost.EXE")
+    assert start_host_path("C:\\Windows\\SystemApps\\SearchApp.exe")
+    assert start_host_path("C:\\Windows\\SearchUI.exe")
+    assert !start_host_path("C:\\Windows\\System32\\ShellExperienceHost.exe")
+    assert !start_host_path("C:\\Windows\\explorer.exe")
+    assert !start_host_path("C:\\Tools\\StartMenuExperienceHost.dll")
+    assert !start_host_path("")
+    assert theirs_open_ours_safe(0u64, false, false, false, false)
+    assert theirs_open_ours_safe(123u64, false, false, true, false)
+    assert !theirs_open_ours_safe(123u64, false, false, false, false)
+    assert theirs_open_ours_safe(123u64, true, false, false, false)
+}
+
+test "menu candidate picker ignores Explorer and self and picks nearest visible menu" {
+    let cands: Vec<MenuWindowInfo> = [
+        MenuWindowInfo { hwnd: 10u64, pid: 1u32, left: 495i32, top: 880i32, right: 600i32, bottom: 950i32, visible: true }, // Explorer's own menu
+        MenuWindowInfo { hwnd: 20u64, pid: 55u32, left: 490i32, top: 860i32, right: 620i32, bottom: 940i32, visible: false }, // invisible
+        MenuWindowInfo { hwnd: 30u64, pid: 55u32, left: 520i32, top: 920i32, right: 650i32, bottom: 1020i32, visible: true }, // self/close
+        MenuWindowInfo { hwnd: 40u64, pid: 77u32, left: 2000i32, top: 100i32, right: 2200i32, bottom: 300i32, visible: true } // too far away
+    ]
+    let (h, pid) = pick_menu_candidate(cands, 500i32, 910i32, 99u32, 1u32)
+    assert h == 30u64 && pid == 55u32
+    let empty = pick_menu_candidate([], 0i32, 0i32, 99u32, 1u32)
+    assert empty.0 == 0u64 && empty.1 == 0u32
+}
+
+test "tray icon matcher exact separator prefix cjk and ambiguity fallback" {
+    let names: Vec<str> = ["OneDrive", "WeChat Work", "WeChat", "微信", "QQ Music", "Steam Beta", "Steam Deck"]
+    assert tray_icon_match("onedrive", names) is .Some(0u64)
+    assert tray_icon_match("OneDrive - Personal", names) is .Some(0u64)
+    assert tray_icon_match("WeChat", names) is .Some(2u64)
+    assert tray_icon_match("WeChat (Main)", names) is .Some(2u64)
+    assert tray_icon_match("微信 - 文件传输助手", names) is .Some(3u64)
+    // "QQ" is only 2 ASCII chars: too short to prefix-match "QQ Music".
+    assert tray_icon_match("QQ", names) is .None
+    // Ambiguous equal-best candidates fall back to the glyph rather than a wrong icon.
+    assert tray_icon_match("Steam", names) is .None
+    assert tray_icon_match("通知", names) is .None
+    assert tray_icon_match("", names) is .None
+}

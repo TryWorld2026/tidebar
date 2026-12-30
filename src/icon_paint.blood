@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth platform/src/image.rs (`trim`), compose/src/painter.rs (`image_fit`)
+// and shell/src/ui.rs (`letter`) ported to Blood/Tidebar.
+// Upstream Smooth by fursonek and contributors (GPL-3.0-only, commit 1f8b2cc).
+// Draws an owned HICON fitted into `r` after trimming transparent margins, with
+// Smooth's letter tile fallback when no system icon is available.
+namespace tidebar.main
+
+/// Smooth `image::trim` opaque bounds: pixels with alpha > 12 are on.
+/// Returns `(x0, y0, x1, y1)` with exclusive upper bounds.
+priv fn icon_opaque_bounds(w: u64, h: u64, opaque: [bool]) -> (u64, u64, u64, u64) {
+    if w == 0 || h == 0 || opaque.len() < w * h { return (0, 0, 0, 0) }
+    let x0 = w
+    let y0 = h
+    let x1 = 0u64
+    let y1 = 0u64
+    for y in 0..h {
+        for x in 0..w {
+            if opaque[y * w + x] {
+                x0 = std.num.min(x0, x)
+                y0 = std.num.min(y0, y)
+                x1 = std.num.max(x1, x + 1)
+                y1 = std.num.max(y1, y + 1)
+            }
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Side of the square crop in Smooth `image::trim`, or 0 when `trim` returns
+/// the original frame (`x1 <= x0` or the opaque span already fills >= 92%).
+priv fn icon_trim_side(x0: u64, y0: u64, x1: u64, y1: u64, w: u64, h: u64) -> u64 {
+    if x1 <= x0 || x1 > w || y1 > h { return 0 }
+    let span = std.num.max(x1 - x0, y1 - y0)
+    if span * 100 >= std.num.max(w, h) * 92 { return 0 }
+    span
+}
+
+/// Source coordinate in `image::trim` for output pixel `index` inside a square
+/// of `side` from `(x0 + x1)` centre sum: `(center_sum + 2*index - side) / 2`
+/// with signed integer division truncating toward zero, just like Rust.
+priv fn icon_trim_src_pos(center_sum: u64, index: u64, side: u64) -> i64 {
+    (center_sum.to_i64() + 2 * index.to_i64() - side.to_i64()) / 2
+}
+
+/// Smooth `image_fit` destination box: uniform scale to fit inside `r`, centred.
+priv fn icon_fit_dest(src: tidebar.shapes.Rect, r: tidebar.shapes.Rect) -> tidebar.shapes.Rect {
+    if src.w <= 0.0 || src.h <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return r }
+    let k = std.f32.min(r.w / src.w, r.h / src.h)
+    r.center(src.w * k, src.h * k)
+}
+
+/// Upload `handle` through WIC as PBGRA pixels, apply Smooth's exact `image::trim`
+/// square crop, upload the resulting bitmap with premultiplied alpha at 96 dpi
+/// and draw it with `image_fit`'s `HIGH_QUALITY_CUBIC` (2) interpolation.
+/// All COM objects and pixel buffers are released before returning.
+priv fn icon_draw_bitmap(p: Canvas, handle: u64, r: tidebar.shapes.Rect) -> bool needs { Win, std.Unsafe } {
+    if handle == 0 || r.w <= 0.0 || r.h <= 0.0 { return false }
+    let out = p.m + 32
+    if Win.call2(slot(p.images, 22), p.images, handle, out) < 0 { return false }
+    let bmp = load(out)
+    if bmp == 0 { return false }
+    defer { release(bmp) }
+    if Win.call1(slot(p.images, 10), p.images, out) < 0 { return false }
+    let converter = load(out)
+    if converter == 0 { return false }
+    defer { release(converter) }
+    let pbgra = guid(p.m + 96, (0x4bfe4e036fddc324, 0x10c98d76773d85b1))
+    if Win.convert(slot(converter, 8), converter, bmp, pbgra, 0, 0, 0.0, 0) < 0 { return false }
+    if Win.call2(slot(converter, 3), converter, p.m + 64, p.m + 68) < 0 { return false }
+    let bw = word(p.m + 64).to_u64()
+    let bh = word(p.m + 68).to_u64()
+    if bw == 0 || bh == 0 || bw > 2048 || bh > 2048 { return false }
+    let stride = bw * 4
+    let bytes = stride * bh
+    let buf = Win.alloc(bytes)
+    if buf == 0 { return false }
+    defer { Win.free(buf) }
+    if Win.call4(slot(converter, 7), converter, 0, stride, bytes, buf) < 0 { return false }
+
+    let flags: Vec<bool> = Vec.with_capacity(bw * bh)
+    for i in 0..bw * bh {
+        flags.push(std.ffi.Ptr.from_raw<u8>(buf + i * 4 + 3).read() > 12u8)
+    }
+    let (x0, y0, x1, y1) = icon_opaque_bounds(bw, bh, flags)
+    let side = icon_trim_side(x0, y0, x1, y1, bw, bh)
+
+    let out_w = if side > 0 { side } else { bw }
+    let out_h = if side > 0 { side } else { bh }
+    let sq = if side > 0 { Win.alloc(side * side * 4) } else { 0u64 }
+    if side > 0 && sq == 0 { return false }
+    defer { if sq != 0 { Win.free(sq) } }
+    if side > 0 {
+        for y in 0..side {
+            let sy = icon_trim_src_pos(y0 + y1, y, side)
+            for x in 0..side {
+                let sx = icon_trim_src_pos(x0 + x1, x, side)
+                let dst = sq + (y * side + x) * 4
+                if sx >= 0 && sy >= 0 && sx < bw.to_i64() && sy < bh.to_i64() {
+                    let sp = buf + (sy.to_u64() * bw + sx.to_u64()) * 4
+                    let v = std.ffi.Ptr.from_raw<u32>(sp).read()
+                    std.ffi.MutPtr.from_raw<u32>(dst).write(v)
+                } else {
+                    set32(dst, 0)
+                }
+            }
+        }
+    }
+    let pixels = if sq != 0 { sq } else { buf }
+
+    // D2D1_BITMAP_PROPERTIES1: B8G8R8A8_UNORM (87), PREMULTIPLIED (1), 96x96 dpi.
+    set32(p.m + 192, 87)
+    set32(p.m + 196, 1)
+    let _ = pair(p.m + 200, 96.0, 96.0)
+    let packed = out_w | (out_h << 32)
+    if Win.pixels(slot(p.dc, 4), p.dc, packed, pixels, (out_w * 4).to_u32(), p.m + 192, p.m + 208) < 0 { return false }
+    let img = load(p.m + 208)
+    if img == 0 { return false }
+    defer { release(img) }
+    let dest = icon_fit_dest(tidebar.shapes.rect(0.0, 0.0, out_w.to_f32(), out_h.to_f32()), r)
+    if dest.w <= 0.0 || dest.h <= 0.0 { return false }
+
+    // Smooth `image_fit` samples with HIGH_QUALITY_CUBIC (= 5 on ID2D1DeviceContext).
+    // Slot 26 (ID2D1RenderTarget::DrawBitmap) only accepts 0/1, so draw via a
+    // bitmap brush (`CreateBitmapBrush` slot 66 + `FillRectangle` slot 17) whose
+    // brush matrix maps bitmap pixels onto the fitted destination rect.
+    set32(p.m + 224, 0) // extendModeX = CLAMP
+    set32(p.m + 228, 0) // extendModeY = CLAMP
+    set32(p.m + 232, 5) // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+    real(p.m + 240, 1.0) // opacity
+    let _ = pair(p.m + 244, dest.w / out_w.to_f32(), 0.0)
+    let _ = pair(p.m + 252, 0.0, dest.h / out_h.to_f32())
+    let _ = pair(p.m + 260, dest.x, dest.y)
+    if Win.call4(slot(p.dc, 66), p.dc, img, p.m + 224, p.m + 240, p.m + 272) < 0 { return false }
+    let brush = load(p.m + 272)
+    if brush == 0 { return false }
+    defer { release(brush) }
+    let _ = rect_arg(p.m + 160, dest.x, dest.y, dest.w, dest.h)
+    Win.draw(slot(p.dc, 17), p.dc, p.m + 160, brush)
+    true
+}
+
+/// Smooth `ui.picture`: fitted icon when present, otherwise `letter` on `c.track`.
+priv fn icon_draw(p: Canvas, handle: u64, label: str, r: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if icon_draw_bitmap(p, handle, r) { return }
+    p.fill(r.x, r.y, r.w, r.h, r.h * 0.26, p.c.track)
+    p.text_exact(tidebar.launcher.initial(label), r.x, r.y, r.w, r.h, r.h * 0.5, 600, CENTER, p.c.dim)
+}

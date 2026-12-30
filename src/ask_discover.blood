@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original source: crates/shell/src/ask.rs (`commands`, `extensions`, `claude_places`,
+// `find_codex` and `below`). Smooth by fursonek and contributors; GPL-3.0-only.
+//
+// Discovery over explicitly supplied roots only: this module never reads process environment
+// variables or user credentials and never executes a discovered program. Version resource
+// reading (`says` / file version FFI) is deliberately left to the host wiring layer.
+namespace tidebar.ask_discover
+
+pub const CODEX_SEARCH_DEPTH: u32 = 8u32
+
+// Windows absolute path: drive letter + `:` + slash, or a UNC prefix (`\\...` / `//...`).
+// `C:a`, `\a` and `.\a` are not absolute.
+pub fn is_abs_win(path: str) -> bool {
+    if path.len() < 2u64 { return false }
+    let b0 = path.byte(0u64)
+    let b1 = path.byte(1u64)
+    if (b0 == 92u8 || b0 == 47u8) && (b1 == 92u8 || b1 == 47u8) {
+        return path.len() > 2u64
+    }
+    if path.len() < 3u64 || b1 != 58u8 { return false }
+    let alpha = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+    if !alpha { return false }
+    let b2 = path.byte(2u64)
+    b2 == 92u8 || b2 == 47u8
+}
+
+priv fn ad_strip_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1u64..t.len() - 1u64].trim()
+    }
+    t
+}
+
+// Upstream `commands` order: absolute PATH entries in order, then `%USERPROFILE%\.local\bin`,
+// then `%APPDATA%\npm`. PATH entries are de-duplicated by exact string keeping first appearance.
+pub fn commands_dirs(path_var: str, userprofile: str, appdata: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path_var.split(";") {
+        let item = ad_strip_quotes(part)
+        if is_abs_win(item) && !out.contains(item) { out.push(item) }
+    }
+    if is_abs_win(userprofile) {
+        out.push(tidebar.ask_proto.join_win(userprofile, ".local\\bin"))
+    }
+    if is_abs_win(appdata) {
+        out.push(tidebar.ask_proto.join_win(appdata, "npm"))
+    }
+    out
+}
+
+priv fn ad_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+}
+
+priv fn ad_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == .File
+}
+
+// Editor extension directories: only `.`-prefixed subdirectories of an absolute `userprofile`,
+// then `extensions` subdirectories whose names start with `start` (case-sensitive).
+pub fn extension_dirs(userprofile: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !is_abs_win(userprofile) { return out }
+    for e in ad_list(userprofile) {
+        if e.kind != .Dir || !e.name.starts_with(".") { continue }
+        let ext_root = tidebar.ask_proto.join_win(tidebar.ask_proto.join_win(userprofile, e.name), "extensions")
+        for sub in ad_list(ext_root) {
+            if sub.kind == .Dir && sub.name.starts_with(start) {
+                out.push(tidebar.ask_proto.join_win(ext_root, sub.name))
+            }
+        }
+    }
+    out
+}
+
+// Existing files from upstream `claude_places()`, in the same construction order.
+// PATH directories are followed by USERPROFILE/APPDATA additions via `commands_dirs`.
+pub fn claude_candidate_files(path_var: str, userprofile: str, appdata: str, localappdata: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for d in commands_dirs(path_var, userprofile, appdata) {
+        all.push(tidebar.ask_proto.join_win(d, "claude.exe"))
+        all.push(tidebar.ask_proto.join_win(d, "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"))
+    }
+    for ext in extension_dirs(userprofile, "anthropic.claude-code-") {
+        all.push(tidebar.ask_proto.join_win(ext, "resources\\native-binary\\claude.exe"))
+    }
+
+    let editions: Vec<str> = []
+    if is_abs_win(localappdata) {
+        let data_root = tidebar.ask_proto.join_win(localappdata, "Claude-Data")
+        for e in ad_list(data_root) {
+            editions.push(tidebar.ask_proto.join_win(data_root, e.name))
+        }
+        let pkg_root = tidebar.ask_proto.join_win(localappdata, "Packages")
+        for e in ad_list(pkg_root) {
+            if e.name.starts_with("Claude_") {
+                let pkg = tidebar.ask_proto.join_win(pkg_root, e.name)
+                editions.push(tidebar.ask_proto.join_win(pkg, "LocalCache\\Roaming\\Claude"))
+            }
+        }
+    }
+    if is_abs_win(appdata) {
+        editions.push(tidebar.ask_proto.join_win(appdata, "Claude"))
+    }
+
+    for d in editions {
+        let code_root = tidebar.ask_proto.join_win(d, "claude-code")
+        for ve in ad_list(code_root) {
+            let version_dir = tidebar.ask_proto.join_win(code_root, ve.name)
+            // Upstream pushes `list(version)` children first, then `version/claude.exe`.
+            for child in ad_list(version_dir) {
+                all.push(tidebar.ask_proto.join_win(tidebar.ask_proto.join_win(version_dir, child.name), "claude.exe"))
+            }
+            all.push(tidebar.ask_proto.join_win(version_dir, "claude.exe"))
+        }
+    }
+
+    let files: Vec<str> = []
+    for p in all {
+        if ad_is_file(p) { files.push(p.clone()) }
+    }
+    files
+}
+
+// Direct command-dir `codex.exe` files plus recursive search (`below`, depth 8) under each
+// command dir's `node_modules\@openai` and each `openai.chatgpt-` extension's `bin`.
+pub fn codex_candidates(path_var: str, userprofile: str, appdata: str) -> Vec<str> needs { std.sys.Fs } {
+    let cmds = commands_dirs(path_var, userprofile, appdata)
+    let out: Vec<str> = []
+    for d in cmds {
+        let direct = tidebar.ask_proto.join_win(d, "codex.exe")
+        if ad_is_file(direct) { out.push(direct) }
+    }
+    let roots: Vec<str> = []
+    for d in cmds {
+        roots.push(tidebar.ask_proto.join_win(d, "node_modules\\@openai"))
+    }
+    for ext in extension_dirs(userprofile, "openai.chatgpt-") {
+        roots.push(tidebar.ask_proto.join_win(ext, "bin"))
+    }
+    for root in roots {
+        for p in tidebar.ask_host.below_codex(root, CODEX_SEARCH_DEPTH) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn ad_mtime_ns(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(st.modified.ns)
+}
+
+// Upstream `max()` on `(modified, path)`: newest mtime wins, and equal mtimes pick the
+// lexicographically larger path string.
+pub fn find_codex_in_roots(path_var: str, userprofile: str, appdata: str) -> Option<str> needs { std.sys.Fs } {
+    let found = false
+    let best_path = ""
+    let best_ns: i64 = 0i64
+    for p in codex_candidates(path_var, userprofile, appdata) {
+        if ad_mtime_ns(p) is .Some(m) {
+            if !found || m > best_ns || (m == best_ns && std.text.cmp(p, best_path) == .Greater) {
+                found = true
+                best_ns = m
+                best_path = p.clone()
+            }
+        }
+    }
+    if found { .Some(best_path) } else { .None }
+}
+
+// Thin wrapper over `ask_proto.newest` (OLDEST = 2.1.169, `.Missing` / `.Old`, ties pick last).
+pub fn claude_newest_from_versions(candidates: [(str, (u32, u32, u32))]) -> Result<str, tidebar.ask_proto.Outcome> {
+    tidebar.ask_proto.newest(candidates)
+}

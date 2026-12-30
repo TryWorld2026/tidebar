@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original sources: crates/platform/src/ask.rs (`talk`, `Next`, process/job cleanup) and
+// crates/shell/src/ask.rs (`claude`, `codex`, `below` discovery depth). Smooth by fursonek and
+// contributors; licensed GPL-3.0-only. Uses Blood std.sys.spawn_io with process groups and abort.
+namespace tidebar.ask_host
+
+pub const MOST: u64 = 8388608
+pub const LINE_CAP: u64 = 8388608
+
+pub struct TalkResult {
+    pub io_failed: bool = false
+    pub done_ok: bool = false
+    pub cancelled: bool = false
+}
+
+// Port of Rust std `append_bat_arg` (`library/std/src/sys/args/windows.rs:219-290`), which is what
+// upstream `Command::new(exe).args(args)` (`crates/platform/src/ask.rs:57-58`) uses for `.cmd`/`.bat`.
+priv fn quote_cmd_arg(a: str) -> str {
+    let quote = a.is_empty() || a.ends_with("\\")
+    for i in 0..a.len() {
+        let b = a.byte(i)
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        // Rust std UNQUOTED: `#$*+-./:?@\_`. Every other ASCII symbol and control char forces quotes.
+        let safe = alnum || b == 35u8 || b == 36u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 63u8 || b == 64u8 || b == 92u8 || b == 95u8
+        if (b < 128u8 && !safe) || b < 32u8 || b == 127u8 { quote = true }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + 16u64)
+    if quote { out.push(34u8) }
+    let bs: u64 = 0
+    for i in 0..a.len() {
+        let ch = a.byte(i)
+        if ch == 92u8 {
+            bs += 1u64
+        } else {
+            if ch == 34u8 {
+                for _ in 0..bs { out.push(92u8) }
+                out.push(34u8)
+            } else if ch == 37u8 || ch == 13u8 {
+                // Rust std `%` guard: `%%cd:~,` followed by the char itself expands to a literal `%` under `/e:ON`.
+                let hack = std.bytes.of_str("%%cd:~,")
+                for hb in hack.view_of() { out.push(hb) }
+            }
+            bs = 0u64
+        }
+        out.push(ch)
+    }
+    if quote {
+        for _ in 0..bs { out.push(92u8) }
+        out.push(34u8)
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+// Upstream `Command::new(exe)` maps `.cmd`/`.bat` to `cmd.exe /e:ON /v:OFF /d /c "<script>" ...`
+// (Rust std `make_bat_command_line`, `sys/process/windows.rs:319-323` and `sys/args/windows.rs:292-348`).
+// Blood refuses direct batch spawning, so pass that exact tail verbatim via `raw_win_args`.
+pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
+    let low = exe.lower()
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let raw = "\"${exe}\""
+        for a in args {
+            raw.push(" ")
+            raw.push(quote_cmd_arg(a))
+        }
+        let wrapped = "\"${raw}\""
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/e:ON")
+        std.sys.arg(mut cmd, "/v:OFF")
+        std.sys.arg(mut cmd, "/d")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, wrapped.clone())
+        cmd.raw_win_args = .Some("/e:ON /v:OFF /d /c ${wrapped}")
+        cmd.cwd = dir.clone()
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        return cmd
+    }
+    let cmd = std.sys.command(exe)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd
+}
+
+// Returns (sent, timed_out); a budget/write timeout is not an IO failure or an external stop.
+priv fn send_line(mut child: std.sys.IoChild, text: str) -> (bool, bool) {
+    // Bounded by `cmd.timeout_ns` (set to the talk budget before `spawn_io`): stdlib Windows
+    // `write_all` / `write_some` both check `winp_budget_wait_ms(child.budget)` and drain
+    // cancelled overlapped writes within `WINP_STUCK_REAP_MS` on budget expiry. No separate
+    // `write_all_within` API exists in Blood 0.0.26.
+    let bytes = std.bytes.of_str(text)
+    bytes.push(10u8)
+    try {
+        child.write_all(bytes.view_of())?
+        (true, false)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { (false, true) } else { (false, false) }
+        }
+    }
+}
+
+// Returns (count, is_eof, is_hard_error); a slice timeout is not an error and not EOF.
+priv fn read_step(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> (u64, bool, bool) {
+    try {
+        let n = child.read_stdout_within(mut into, timeout_ns)?
+        (n, n == 0u64, false)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { (0u64, false, false) } else { (0u64, false, true) }
+        }
+    }
+}
+
+priv fn child_exited(mut child: std.sys.IoChild) -> bool {
+    try {
+        let e = child.try_wait()?
+        e.is_some()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, first, hear, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    res
+}
+
+// Cancellable variant of `talk_lines`: identical spawn and cleanup paths, plus a stop flag checked
+// before the first `send_line`, at the start of the buffered-line loop, before each `.Say` write and
+// after each bounded stdout read slice. Read slices are capped at 100ms (plus at most one 10ms EOF
+// sleep), so in the normal case `stop` is observed around the next ~100ms slice; extreme cancellation
+// IO completion delays are bounded by stdlib `WINP_STUCK_REAP_MS` (2000ms per stuck pipe drain).
+// On cancellation `res.cancelled = true` and `done_ok = false`, and `IoChild.abort` runs the exact
+// same tree-kill/reap cleanup as the timeout path. Never returns early between spawn and abort.
+pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext, stop: std.sync.Atomic<bool>) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
+    let cmd = build_talk_command(exe, args, dir)
+    // Blood 0.0.26 `Command.timeout_ns` is a whole-process deadline from spawn (`RunBudget` with
+    // `started` at spawn and `limit_ns = cmd.timeout_ns`), shared by `write_all` and `read_stdout_within`
+    // (`pipe_effective_deadline` takes min of call deadline and budget deadline). Setting it to the
+    // same `budget_ns` bounds blocking stdin writes without shortening or changing the read budget:
+    // reads still use `read_stdout_within(slice_ns)` with 100ms slices and the same overall deadline.
+    let budget_ns = if timeout_ms > 9223372036854u64 { 9223372036854u64 * 1000000u64 } else { timeout_ms * 1000000u64 }
+    cmd.timeout_ns = budget_ns
+    let opts = std.sys.SpawnOptions.piped()
+    // Upstream ask.rs:58: `stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() })`.
+    opts.stdin = if first is .Some(_) { .Pipe } else { .Null }
+    opts.stdout = .Capture
+    opts.stderr = .Null
+    opts.own_group = true
+    opts.reset_sigpipe = true
+    opts.detached = false
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return TalkResult { io_failed: true, done_ok: false }
+    }
+    let res = TalkResult { io_failed: false, done_ok: false }
+    let pending = std.bytes.Bytes.with_capacity(65536)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total_out: u64 = 0
+    let running = true
+    let ended_by_exit = false
+    let start_ns = std.sys.Clock.now()
+
+    if first is .Some(text) {
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            running = false
+        } else {
+            let sent = send_line(mut child, text)
+            if !sent.0 {
+                res.io_failed = !sent.1
+                res.done_ok = false
+                running = false
+            }
+        }
+    }
+
+    while running {
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            break
+        }
+        while true {
+            if stop.load(.Relaxed) {
+                res.cancelled = true
+                res.done_ok = false
+                running = false
+                break
+            }
+            let nl_opt = std.bytes.find_byte_opt(pending.view_of(), 10u8)
+            if !(nl_opt is .Some(_)) { break }
+            let .Some(nl) = nl_opt else { break }
+            let raw = pending.view_range(0u64, nl).to_vec()
+            pending.consume(nl + 1u64)
+            let decoded = std.sys.decode_utf8_lossy(raw)
+            let action = hear(decoded.trim())
+            match action {
+                .Listen => {}
+                .Say(t) => {
+                    if stop.load(.Relaxed) {
+                        res.cancelled = true
+                        res.done_ok = false
+                        running = false
+                        break
+                    }
+                    let sent = send_line(mut child, t)
+                    if !sent.0 {
+                        res.io_failed = !sent.1
+                        res.done_ok = false
+                        running = false
+                        break
+                    }
+                }
+                .End => {
+                    res.done_ok = true
+                    running = false
+                    break
+                }
+            }
+        }
+        if !running { break }
+        if pending.len() > LINE_CAP {
+            res.done_ok = false
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            res.done_ok = false
+            break
+        }
+        let remaining_ns = budget_ns - elapsed_ns
+        let slice_ns = if remaining_ns < 100000000u64 { remaining_ns } else { 100000000u64 }
+        chunk.clear()
+        let step = read_step(mut child, mut chunk, slice_ns)
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            break
+        }
+        if step.2 {
+            res.io_failed = true
+            res.done_ok = false
+            break
+        }
+        if step.0 > 0u64 {
+            pending.push_bytes(chunk.view_of())
+            total_out += step.0
+            if total_out >= MOST {
+                res.done_ok = false
+                break
+            }
+            continue
+        }
+        if child_exited(mut child) {
+            res.done_ok = true
+            ended_by_exit = true
+            break
+        }
+        if step.1 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+
+    if res.done_ok && ended_by_exit && pending.len() > 0u64 {
+        let raw = pending.view_range(0u64, pending.len()).to_vec()
+        pending.clear()
+        let decoded = std.sys.decode_utf8_lossy(raw)
+        let last_action = hear(decoded.trim())
+        let _ = last_action
+    }
+    // `abort` closes pipes, kills the process group/tree (own_group, not detached) and reaps.
+    // Like upstream dropping the KILL_ON_JOB_CLOSE job, sleeping children cannot hang the caller.
+    if res.done_ok { child.close_stdin() }
+    std.sys.IoChild.abort(move child)
+    res
+}
+
+pub fn claude_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let ans = claude_talk_with_stop(exe, dir, timeout_ms, now_sec, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    ans
+}
+
+pub fn claude_talk_with_stop(exe: str, dir: str, timeout_ms: u64, now_sec: i64, stop: std.sync.Atomic<bool>) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(.Relaxed) { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
+    let all = ""
+    let args = tidebar.ask_proto.claude_args()
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, .None, { line =>
+        all.push(line)
+        all.push("\n")
+        tidebar.ask_proto.AskNext.Listen
+    }, stop)
+    if res.cancelled { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
+    tidebar.ask_proto.claude_finish(all, res.io_failed, res.done_ok, now_sec)
+}
+
+pub fn codex_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64, client_version: str) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let ans = codex_talk_with_stop(exe, dir, timeout_ms, now_sec, client_version, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    ans
+}
+
+pub fn codex_talk_with_stop(exe: str, dir: str, timeout_ms: u64, now_sec: i64, client_version: str, stop: std.sync.Atomic<bool>) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(.Relaxed) { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
+    let answer: Option<tidebar.usage.Report> = .None
+    let args: Vec<str> = ["app-server"]
+    let first: Option<str> = .Some(tidebar.ask_proto.codex_hello(client_version))
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, first, { line =>
+        let fed = tidebar.ask_proto.codex_feed(line, now_sec)
+        if fed.1 is .Some(r) { answer = .Some(r.clone()) }
+        fed.0
+    }, stop)
+    if res.cancelled { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
+    tidebar.ask_proto.codex_finish(res.io_failed, answer)
+}
+
+priv fn below_into(root: str, deep: u32, mut found: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        let p = tidebar.ask_proto.join_win(root, e.name)
+        if e.kind == .Dir {
+            if deep > 0u32 { below_into(p, deep - 1u32, mut found) }
+        } else if std.text.ascii_lower_str(e.name) == "codex.exe" {
+            found.push(p)
+        }
+    }
+}
+
+// Upstream `below`: files named `codex.exe` directly in `root` are checked for any `deep`, and
+// subdirectories are entered only while `deep > 0`.
+pub fn below_codex(root: str, deep: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    below_into(root, deep, mut out)
+    out
+}
+
+// Case-sensitive `named(p, start)` applied to directory listing entries (explicit root only).
+pub fn list_named_paths(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return out
+    }
+    for e in entries {
+        if e.name.starts_with(start) { out.push(tidebar.ask_proto.join_win(dir, e.name)) }
+    }
+    out
+}

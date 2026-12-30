@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// original source: crates/platform/src/badges.rs `the_last_number_of_an_app_counts`, plus row/glyph/cap edges.
+// Smooth by fursonek and contributors; licensed GPL-3.0-only.
+// Uses only synthetic `.sqlite` files in fresh temp directories, removed recursively in `defer`.
+// Never opens the real Windows notification database (`wpndatabase.db`) or reads real app notifications.
+namespace tidebar.badges_store
+
+priv fn bst_zbytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    b
+}
+
+priv fn bst_exec_sql(db: u64, sql: str) -> bool needs { tidebar.picker.Picker, std.Unsafe } {
+    let sql_b = bst_zbytes(sql)
+    let st: u64 = 0
+    if tidebar.picker.Picker.sqlite_prepare_v2(db, sql_b.view_of(), -1, mut st, 0) != 0 || st == 0 {
+        if st != 0 { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+        return false
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+    loop (steps: u64 = 0) {
+        if steps >= 10000u64 { return false }
+        let code = tidebar.picker.Picker.sqlite_step(st)
+        if code == 101 { break }
+        if code != 100 { return false }
+        continue(steps + 1u64)
+    }
+    true
+}
+
+priv fn bst_open_created(path: str) -> Option<u64> needs { tidebar.picker.Picker, std.Unsafe } {
+    let path_b = bst_zbytes(path)
+    let db: u64 = 0
+    if tidebar.picker.Picker.sqlite_open_v2(path_b.view_of(), mut db, 6, 0) != 0 {
+        if db != 0 { let _ = tidebar.picker.Picker.sqlite_close(db) }
+        return .None
+    }
+    .Some(db)
+}
+
+priv fn bst_create_db(path: str, with_tables: bool) -> bool needs { tidebar.picker.Picker, std.Unsafe } {
+    let .Some(db) = bst_open_created(path) else { return false }
+    defer { let _ = tidebar.picker.Picker.sqlite_close(db) }
+    if !with_tables { return true }
+    let statements = [
+        "CREATE TABLE NotificationHandler (RecordId, PrimaryId)",
+        "CREATE TABLE Notification (HandlerId, Type, Payload, ExpiryTime, ArrivalTime)",
+        "INSERT INTO NotificationHandler VALUES (1, 'Mail!App'), (2, 'Chat!App'), (3, 'Old!App'), (4, 'Toast!App')",
+        "INSERT INTO Notification VALUES (1, 'badge', '<badge value=\"3\"/>', 0, 1), (1, 'badge', '<badge value=\"4\"/>', 0, 2), (2, 'badge', '<badge value=\"1\"/>', NULL, 1), (2, 'badge', '<badge value=\"0\"/>', NULL, 2), (3, 'badge', '<badge value=\"9\"/>', 5, 1), (4, 'toast', '<badge value=\"9\"/>', 0, 1)",
+    ]
+    for sql in statements {
+        if !bst_exec_sql(db, sql) { return false }
+    }
+    true
+}
+
+priv fn bst_create_expiry_db(path: str) -> bool needs { tidebar.picker.Picker, std.Unsafe } {
+    let .Some(db) = bst_open_created(path) else { return false }
+    defer { let _ = tidebar.picker.Picker.sqlite_close(db) }
+    if !bst_exec_sql(db, "CREATE TABLE NotificationHandler (RecordId, PrimaryId)") { return false }
+    if !bst_exec_sql(db, "CREATE TABLE Notification (HandlerId, Type, Payload, ExpiryTime, ArrivalTime)") { return false }
+    if !bst_exec_sql(db, "INSERT INTO NotificationHandler VALUES (1, 'Future!App'), (2, 'Expired!App')") { return false }
+    let threshold: i64 = EPOCH_SECS * SECOND_TICKS
+    let hi = threshold + 1i64
+    let lo = threshold - 1i64
+    let sql1 = "INSERT INTO Notification VALUES (1, 'badge', '<badge value=\"5\"/>', ${hi}, 1)"
+    let sql2 = "INSERT INTO Notification VALUES (2, 'badge', '<badge value=\"8\"/>', ${lo}, 2)"
+    bst_exec_sql(db, sql1) && bst_exec_sql(db, sql2)
+}
+
+priv fn bst_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed(tag)
+    let pid = std.sys.Process.pid()
+    let mono = std.sys.Clock.now()
+    let dir = tidebar.ask_proto.join_win(std.sys.temp_dir(), "tidebar-badges-${tag}-${pid}-${seed.1}-${mono}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "badges_store: the_last_number_of_an_app_counts" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { tidebar.picker.Picker } {
+                let dir = bst_temp_dir("last")?
+                defer {
+                    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+                }
+                let empty_path = tidebar.ask_proto.join_win(dir, "different.sqlite")
+                assert bst_create_db(empty_path, false)
+                assert read_badges_at(empty_path, 0) is .None
+
+                let db_path = tidebar.ask_proto.join_win(dir, "badges.sqlite")
+                assert bst_create_db(db_path, true)
+                let got = read_badges_at(db_path, 0)
+                assert got is .Some(_)
+                if got is .Some(map) {
+                    assert map.len() == 1u64
+                    assert map.lookup_str("mail!app") == .Some("4")
+                    assert !map.contains_str("chat!app")
+                    assert !map.contains_str("old!app")
+                    assert !map.contains_str("toast!app")
+                }
+            }
+        }
+    }
+}
+
+test "badges_store: numbers_from_rows_caps_glyphs_and_last_wins" {
+    let xml_cap = r#"<badge value="105"/>"#
+    let glyph = r#"<badge value="alert"/>"#
+    let zero = r#"<badge value="0"/>"#
+    let oops = r#"<badge value="oops"/>"#
+    let n1 = numbers_from_rows([("Mail!App", xml_cap.clone())])
+    assert n1.len() == 1u64 && n1.lookup_str("mail!app") == .Some("99+")
+    let n2 = numbers_from_rows([("Mail!App", glyph.clone())])
+    assert n2.len() == 1u64 && n2.lookup_str("mail!app") == .Some("")
+    let n3 = numbers_from_rows([("Mail!App", xml_cap.clone()), ("mail!app", glyph.clone())])
+    assert n3.len() == 1u64 && n3.lookup_str("mail!app") == .Some("")
+    assert numbers_from_rows([("Mail!App", xml_cap.clone()), ("mail!app", zero.clone())]).is_empty()
+    assert numbers_from_rows([("Mail!App", glyph.clone()), ("MAIL!APP", zero.clone())]).is_empty()
+    assert numbers_from_rows([("Mail!App", xml_cap), ("Mail!App", oops)]).is_empty()
+    assert numbers_from_rows([("A", "<badge value=\"2\"/>"), ("B", "<badge value=\"7\"/>"), ("a", zero)]).len() == 1u64
+}
+
+test "badges_store: read_badges_at_expiry_and_missing_file" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { tidebar.picker.Picker } {
+                let dir = bst_temp_dir("expiry")?
+                defer {
+                    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+                }
+                let missing = tidebar.ask_proto.join_win(dir, "never-created.sqlite")
+                assert read_badges_at(missing, 0) is .None
+
+                let path = tidebar.ask_proto.join_win(dir, "expiry.sqlite")
+                assert bst_create_expiry_db(path)
+                let base_rows = read_badges_at(path, 0)
+                assert base_rows is .Some(_)
+                if base_rows is .Some(map) {
+                    assert map.lookup_str("future!app") == .Some("5")
+                    assert !map.contains_str("expired!app")
+                }
+            }
+        }
+    }
+}

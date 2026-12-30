@@ -232,7 +232,8 @@ priv fn run_pin_act(mut st: State, act: Act, room: f32) -> bool needs { std.sys.
         }
         .PinAppMenu(slot) => {
             if slot >= st.favorites.paths.len() { st.pin_menu = .None; return true }
-            if st.pin_menu is .Some(m) && !m.is_folder && m.app == slot { st.pin_menu = .None; return true }
+            if st.pin_menu is .Some(m) && !m.is_folder && m.app == slot { st.pin_menu = .None; st.removal_flow = tidebar.removal_host.cancel(st.removal_flow); return true }
+            st.removal_flow = tidebar.removal_host.cancel(st.removal_flow)
             let folder = st.start_pins.folder_of(st.favorites.paths[slot]) ?? 0u32
             st.pin_menu = .Some(PinMenu { folder, app: slot, is_folder: false })
             st.pin_menu_sel = 0
@@ -240,13 +241,14 @@ priv fn run_pin_act(mut st: State, act: Act, room: f32) -> bool needs { std.sys.
             return true
         }
         .PinFolderMenu(id) => {
-            if st.pin_menu is .Some(m) && m.is_folder && m.folder == id { st.pin_menu = .None; return true }
+            if st.pin_menu is .Some(m) && m.is_folder && m.folder == id { st.pin_menu = .None; st.removal_flow = tidebar.removal_host.cancel(st.removal_flow); return true }
+            st.removal_flow = tidebar.removal_host.cancel(st.removal_flow)
             st.pin_menu = .Some(PinMenu { folder: id, app: 0, is_folder: true })
             st.pin_menu_sel = 0
             pin_anchor_menu(mut st, .PinFolder(id), h)
             return true
         }
-        .PinMenuClose => { st.pin_menu = .None; return true }
+        .PinMenuClose => { st.pin_menu = .None; st.removal_flow = tidebar.removal_host.cancel(st.removal_flow); return true }
         .PinScroll(by) => {
             let max = pin_max_scroll(st, h).to_i64()
             st.pin_scroll = std.num.clamp(st.pin_scroll.to_i64() + by.to_i64(), 0, max).to_u64()
@@ -254,6 +256,34 @@ priv fn run_pin_act(mut st: State, act: Act, room: f32) -> bool needs { std.sys.
         }
         _ => false
     }
+}
+
+priv fn pin_menu_translator(st: State) -> tidebar.i18n.Translator {
+    let idx = ui_lang_index(st)
+    if st.tr_cache.idx == idx.to_i32() { return st.tr_cache.tr.clone() }
+    tidebar.i18n.Translator.load(idx)
+}
+
+priv fn pin_menu_text(t: tidebar.i18n.Translator, key: str, zh: str) -> str {
+    let s = t.tr(key)
+    if s == key && t.idx != tidebar.i18n.SOURCE { return zh.clone() }
+    s
+}
+
+/// Applies a background layout-import reply on the UI thread, reusing `save_pins` atomic
+/// persistence and rollback. Stale `seq` replies are ignored without touching state.
+priv fn apply_layout_reply(mut st: State, reply: ActionReply) -> bool needs { std.sys.Fs } {
+    let .StartLayout(seq, pins, message) = reply else { return false }
+    if seq == 0u64 || seq != st.layout_seq { return false }
+    st.layout_importing = false
+    if pins is .Some(next) {
+        let copy = next.clone()
+        if !save_pins(mut st, move copy) { return false }
+        st.error = "已导入 Windows 开始菜单布局"
+        return true
+    }
+    st.error = if message.is_empty() { "导入 Windows 开始菜单布局失败".clone() } else { message.clone() }
+    false
 }
 
 priv fn pin_menu_items(st: State) -> Vec<(str, Act)> {
@@ -267,21 +297,36 @@ priv fn pin_menu_items(st: State) -> Vec<(str, Act)> {
         return out
     }
     if m.app >= st.favorites.paths.len() { return out }
+    let t = pin_menu_translator(st)
+    if st.removal_flow.stage == .Confirm && st.removal_flow.slot == m.app {
+        out.push((tidebar.removal_host.question_text(st.removal_flow.plan, st.removal_flow.app_name, t), .None))
+        out.push(("确认卸载 ${st.removal_flow.plan.title}", .PinUninstallConfirm))
+        out.push(("取消卸载", .PinUninstallCancel))
+        return out
+    }
+    if st.removal_flow.stage == .Matching && st.removal_flow.slot == m.app {
+        out.push(("正在查询卸载信息…（点此取消）", .PinMenuClose))
+        return out
+    }
     if m.folder != 0 {
         out.push(("移出文件夹", .PinMoveOut(m.folder, m.app)))
-    } else {
-        let ids = st.start_pins.folder_ids()
-        let limit = std.num.min(3u64, ids.len())
-        for i in 0..limit {
-            if st.start_pins.folder(ids[i]) is .Some(f) {
-                out.push(("移入 ${f.name}", .PinGroupTo(m.app, f.id)))
-            }
-        }
-        if st.start_pins.neighbour(st.favorites.paths[m.app]).is_some() {
-            out.push(("与相邻应用新建文件夹", .PinPairNew(m.app)))
+        out.push(("取消固定", .PinUnpin(m.app)))
+        out.push(("关闭菜单", .PinMenuClose))
+        return out
+    }
+    let ids = st.start_pins.folder_ids()
+    let limit = std.num.min(3u64, ids.len())
+    for i in 0..limit {
+        if st.start_pins.folder(ids[i]) is .Some(f) {
+            out.push(("移入 ${f.name}", .PinGroupTo(m.app, f.id)))
         }
     }
+    if st.start_pins.neighbour(st.favorites.paths[m.app]).is_some() {
+        out.push(("与相邻应用新建文件夹", .PinPairNew(m.app)))
+    }
     out.push(("取消固定", .PinUnpin(m.app)))
+    out.push((pin_menu_text(t, "Uninstall", "卸载"), .PinUninstall(m.app)))
+    out.push(("从 Windows 导入开始布局", .StartLayoutImport))
     out.push(("关闭菜单", .PinMenuClose))
     out
 }
@@ -449,11 +494,18 @@ priv fn pin_menu_key(mut st: State, key: u64, room: f32) -> bool needs { std.sys
     if items.is_empty() { st.pin_menu = .None; return false }
     let n = items.len()
     if st.pin_menu_sel >= n { st.pin_menu_sel = 0 }
-    if key == 38 { st.pin_menu_sel = (st.pin_menu_sel + n - 1) % n; return true }
-    if key == 40 || key == 9 { st.pin_menu_sel = (st.pin_menu_sel + 1) % n; return true }
+    if key == 38 || key == 40 || key == 9 {
+        let next_sel = st.pin_menu_sel
+        for _ in 0..n {
+            if key == 38 { next_sel = (next_sel + n - 1u64) % n } else { next_sel = (next_sel + 1u64) % n }
+            if items[next_sel].1 != .None { st.pin_menu_sel = next_sel; return true }
+        }
+        return true
+    }
     if key == 13 {
         let act = items[st.pin_menu_sel].1
-        if act == .PinMenuClose { st.pin_menu = .None }
+        if act == .None { return true }
+        if act == .PinMenuClose { st.pin_menu = .None; st.removal_flow = tidebar.removal_host.cancel(st.removal_flow) }
         else { let _ = run_pin_act(mut st, act, room) }
         return true
     }
@@ -607,7 +659,7 @@ priv fn pin_menu_paint(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     p.fill(x, y, mw, mh, 14.0, p.c.card)
     for i in 0..items.len() {
         let ry = y + 7.0 + i.to_f32() * 38.0
-        if ui.hot == items[i].1 || i == st.pin_menu_sel { p.fill(x + 6.0, ry, mw - 12.0, 38.0, 10.0, p.c.glow) }
+        if items[i].1 != .None && (ui.hot == items[i].1 || i == st.pin_menu_sel) { p.fill(x + 6.0, ry, mw - 12.0, 38.0, 10.0, p.c.glow) }
         p.text(items[i].0, x + 18.0, ry, mw - 32.0, 38.0, 12.5, 500, LEFT, p.c.text)
     }
 }

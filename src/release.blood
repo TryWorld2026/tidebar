@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth `crates/core/src/release.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Tidebar adaptation: only formal releases of `TryWorld2026/tidebar` are accepted,
+// and the confirmed target is always the project's GitHub Release page (`page`).
+// Tidebar never downloads, verifies-and-runs or replaces its own binary here, so an
+// optional `tidebar.exe` asset (when attached) is checked strictly and never required.
+
+namespace tidebar.release
+
+pub const REPO: str = "TryWorld2026/tidebar"
+pub const ASSET: str = "tidebar.exe"
+pub const LARGEST: u64 = 67108864 // 64 << 20, upstream `LARGEST`.
+pub const MAX_JSON: u64 = 1048576 // 1 MiB release JSON cap.
+pub const LATEST_API: str = "https://api.github.com/repos/TryWorld2026/tidebar/releases/latest"
+pub const OWN_VERSION: str = "0.3.0" // Matches `Tidebar 0.3.0` in main `--version` and About.
+
+pub const PAGE_PREFIX: str = "https://github.com/TryWorld2026/tidebar/releases/"
+pub const DOWNLOAD_PREFIX: str = "https://github.com/TryWorld2026/tidebar/releases/download/"
+
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: u32 = 0
+    pub minor: u32 = 0
+    pub patch: u32 = 0
+}
+
+priv fn part_u32(p: str) -> Option<u32> {
+    if p.is_empty() { return .None }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let n = std.num.parse_u64(p) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n > 4294967295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+/// `0.3.0`, optionally with a leading `v`. Pre-releases and extra parts are `.None`.
+pub fn Version.parse(s: str) -> Option<Version> {
+    let t = s.trim()
+    let start: u64 = 0
+    while start < t.len() && t.byte(start) == 118u8 { // 'v'
+        start += 1
+    }
+    let body = t[start..].clone()
+    let parts = body.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = part_u32(parts[0]) else { return .None }
+    let .Some(minor) = part_u32(parts[1]) else { return .None }
+    let .Some(patch) = part_u32(parts[2]) else { return .None }
+    .Some(Version { major: major, minor: minor, patch: patch })
+}
+
+pub fn Version.own() -> Version {
+    Version.parse(OWN_VERSION) ?? Version {}
+}
+
+pub fn Version.text(v: Version) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+/// `-1` when `a < b`, `0` when equal, `1` when `a > b`.
+pub fn Version.cmp(a: Version, b: Version) -> i32 {
+    if a.major != b.major { return if a.major < b.major { -1 } else { 1 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1 } else { 1 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1 } else { 1 } }
+    0
+}
+
+pub fn Version.less(a: Version, b: Version) -> bool {
+    Version.cmp(a, b) < 0
+}
+
+@derive(Eq)
+pub enum Note {
+    Head(str)
+    Item(str)
+    Text(str)
+}
+
+@derive(Eq)
+pub struct Release {
+    pub version: Version = Version {}
+    pub notes: Vec<Note> = []
+    /// Optional `tidebar.exe` download URL (verified; never auto-downloaded).
+    pub url: str = ""
+    pub size: u64 = 0
+    pub sum: str = ""
+    /// Confirmed GitHub Release page on `github.com/TryWorld2026/tidebar`.
+    pub page: str = ""
+}
+
+fn append_tail(s: str, cap: u64) -> str {
+    let out = ""
+    let n = 0
+    for c in s.chars() {
+        if n >= cap { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+/// Markdown line without bold/backtick marks and with links reduced to their words.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let cur: u64 = 0
+    let search: u64 = 0
+    while search < n {
+        let a = std.text.find_from(s, "[", search) catch {
+            std.NotFound { .. } => break
+        }
+        let b = std.text.find_from(s, "](", a) catch {
+            std.NotFound { .. } => break
+        }
+        let c = std.text.find_from(s, ")", b + 2) catch {
+            std.NotFound { .. } => break
+        }
+        if a < cur || b <= a + 1 || c < b {
+            search = a + 1
+            continue
+        }
+        out.push_str(s[cur..a])
+        out.push_str(s[(a + 1)..b])
+        cur = c + 1
+        search = cur
+    }
+    if cur < n { out.push_str(s[cur..n]) }
+    let text = std.text.from_utf8_lossy(out.view_of()).replace("**", "").replace("`", "").trim()
+    append_tail(text, 400)
+}
+
+fn is_item_or_text(n: Note) -> bool {
+    match n {
+        .Item(_) | .Text(_) => true
+        .Head(_) => false
+    }
+}
+
+/// The Markdown of a release as plain lines (`core/src/release.rs` `notes`).
+pub fn notes(md: str) -> Vec<Note> {
+    let v: Vec<Note> = []
+    let on = false
+    for raw in md.lines() {
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("<!--") {
+            on = false
+            continue
+        }
+        if l.starts_with("#") {
+            let off: u64 = 0
+            while off < l.len() && l.byte(off) == 35u8 { // '#'
+                off += 1
+            }
+            v.push(.Head(plain(l[off..])))
+            on = false
+            continue
+        }
+        if l.starts_with("- ") || l.starts_with("* ") {
+            v.push(.Item(plain(l[2..])))
+            on = true
+            continue
+        }
+        let text = plain(l)
+        if on && v.len() > 0 {
+            let last = v.pop() ?? Note.Text("")
+            match last {
+                .Item(t) => {
+                    v.push(.Item("${t} ${text}"))
+                    on = true
+                    continue
+                }
+                .Text(t) => {
+                    v.push(.Text("${t} ${text}"))
+                    on = true
+                    continue
+                }
+                .Head(h) => { v.push(.Head(h)) }
+            }
+        }
+        v.push(.Text(text))
+        on = true
+    }
+    let out: Vec<Note> = []
+    for n in v {
+        if out.len() >= 60 { break }
+        match n {
+            .Head(t) => { if !t.is_empty() { out.push(.Head(t.clone())) } }
+            .Item(t) => { if !t.is_empty() { out.push(.Item(t.clone())) } }
+            .Text(t) => { if !t.is_empty() { out.push(.Text(t.clone())) } }
+        }
+    }
+    out
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 { out.push_scalar(c + 32u32) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn sha256_hex(digest: str) -> str {
+    let d = ascii_lower(digest)
+    if !d.starts_with("sha256:") { return "" }
+    let hex = d[7..]
+    if hex.len() != 64 { return "" }
+    for i in 0..64 {
+        if !is_hex(hex.byte(i)) { return "" }
+    }
+    hex.clone()
+}
+
+fn tag_segment_ok(tag: str) -> bool {
+    if tag.is_empty() || tag == "." || tag == ".." { return false }
+    if Version.parse(tag) is .None { return false }
+    for ch in tag.chars() {
+        if ch > 127u32 { return false }
+        let b = ch.to_u8()
+        let digit = b >= 48u8 && b <= 57u8
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !digit && !alpha && b != 46u8 && b != 45u8 && b != 95u8 && b != 43u8 { return false }
+    }
+    true
+}
+
+/// A `github.com` page strictly at `TryWorld2026/tidebar/releases/tag/<tag>`.
+/// Rejects non-HTTPS, userinfo, ports, query/fragment tricks, spoof hosts and asset URLs.
+pub fn page_url_ok(url: str) -> bool {
+    if url.len() > 1024 || !url.starts_with(PAGE_PREFIX) { return false }
+    let tail = url[PAGE_PREFIX.len()..]
+    if !tail.starts_with("tag/") { return false }
+    let tag = tail[4..]
+    if !tag_segment_ok(tag) { return false }
+    match tidebar.feeds.https_target(url) {
+        .Some((host, port, path)) => host == "github.com" && port == 443u16 && path == "/TryWorld2026/tidebar/releases/tag/${tag}"
+        .None => false
+    }
+}
+
+/// A `github.com` asset strictly at `TryWorld2026/tidebar/releases/download/<tag>/tidebar.exe`.
+pub fn asset_url_ok(url: str) -> bool {
+    if url.len() > 2048 || !url.starts_with(DOWNLOAD_PREFIX) { return false }
+    let tail = url[DOWNLOAD_PREFIX.len()..]
+    let slash = std.text.find(tail, "/") catch { std.NotFound { .. } => return false }
+    let tag = tail[0..slash]
+    let file = tail[(slash + 1)..]
+    if !tag_segment_ok(tag) || file != ASSET { return false }
+    match tidebar.feeds.https_target(url) {
+        .Some((host, port, path)) => host == "github.com" && port == 443u16 && path == "/TryWorld2026/tidebar/releases/download/${tag}/${file}"
+        .None => false
+    }
+}
+
+pub fn canonical_page_url(url: str) -> str {
+    let u = url.trim()
+    if page_url_ok(u) { u.clone() } else { "" }
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    if jfield(v, key) is .Some(fv) { return fv.as_str() ?? "" }
+    ""
+}
+
+priv fn required_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(fv) = jfield(v, key) else { return .None }
+    fv.as_bool()
+}
+
+/// The answer of `/repos/TryWorld2026/tidebar/releases/latest`.
+/// Non-formal (`draft`/`prerelease`), wrong-repository or malformed payloads are `.None`.
+pub fn read(json: str) -> Option<Release> {
+    if json.is_empty() || json.len() > MAX_JSON { return .None }
+    let v = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !v.is_object() { return .None }
+    if jfield(v, "message").is_some() { return .None }
+    let .Some(draft) = required_bool(v, "draft") else { return .None }
+    let .Some(prerelease) = required_bool(v, "prerelease") else { return .None }
+    if draft || prerelease { return .None }
+    let .Some(tag_v) = jfield(v, "tag_name") else { return .None }
+    let .Some(tag) = tag_v.as_str() else { return .None }
+    let .Some(version) = Version.parse(tag) else { return .None }
+    let .Some(page_v) = jfield(v, "html_url") else { return .None }
+    let .Some(page) = page_v.as_str() else { return .None }
+    if !page_url_ok(page) || page != "${PAGE_PREFIX}tag/${tag}" { return .None }
+    let body: str = ""
+    if jfield(v, "body") is .Some(bv) {
+        if !bv.is_null() {
+            let .Some(bs) = bv.as_str() else { return .None }
+            body = bs.clone()
+        }
+    }
+    let r = Release { version: version, notes: notes(body), page: page }
+
+    let .Some(assets) = jfield(v, "assets") else { return .None }
+    if !assets.is_array() { return .None }
+    let count = std.num.min(assets.len(), 256u64)
+    for i in 0..count {
+        let .Some(asset) = (try assets.at(i)).ok() else { continue }
+        if !asset.is_object() { continue }
+        if jstr(asset, "name") != ASSET { continue }
+        let url = jstr(asset, "browser_download_url")
+        if !asset_url_ok(url) { return .None }
+        let .Some(size_v) = jfield(asset, "size") else { return .None }
+        let .Some(size) = size_v.as_u64() else { return .None }
+        if size < 1 || size > LARGEST { return .None }
+        let sum = sha256_hex(jstr(asset, "digest"))
+        if sum.is_empty() { return .None }
+        r.url = url
+        r.size = size
+        r.sum = sum
+        break
+    }
+    .Some(r)
+}
+
+/// Kept in `update.json` by callers that want launch-time memory; Tidebar's current
+/// update check is manual-only, but the upstream memory semantics are ported intact.
+pub struct Memory {
+    pub ran: str = ""
+    pub told: str = ""
+    pub failed: str = ""
+}
+
+@derive(Eq)
+pub enum News {
+    Updated
+    Failed(str)
+}
+
+/// Called once at start: reports an update once, or a failed version once. Pure on `m`.
+pub fn Memory.begin(mut m: Memory, own: Version) -> Option<News> {
+    let prev_ran = m.ran.clone()
+    m.ran = own.text()
+    let failed = m.failed.clone()
+    if !failed.is_empty() {
+        m.failed = ""
+        return .Some(.Failed(failed))
+    }
+    if Version.parse(prev_ran) is .Some(was) {
+        if Version.less(was, own) { return .Some(.Updated) }
+    }
+    .None
+}
+
+/// Whether this version is still news. It is only once.
+pub fn Memory.tell(mut m: Memory, v: Version) -> bool {
+    let fresh = if Version.parse(m.told) is .Some(told) { Version.less(told, v) } else { true }
+    if fresh { m.told = v.text() }
+    fresh
+}

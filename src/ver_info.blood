@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth) at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original upstream source: crates/platform/src/wins.rs (`says`). Smooth by fursonek and contributors;
+// licensed GPL-3.0-only, and this port is licensed GPL-3.0-only.
+// Read-only version-resource queries and AttachConsole only. Never executes the inspected file.
+namespace tidebar.ver_info
+
+pub shareable extern service WinVer {
+    fn get_size(@ptr path: [u16], handle: u64) -> u32 = "GetFileVersionInfoSizeW";
+    fn get_info(@ptr path: [u16], handle: u32, len: u32, @ptr mut data: [u8]) -> i32 = "GetFileVersionInfoW";
+    fn query_value(@ptr block: [u8], @ptr sub: [u16], mut out_ptr: u64, mut out_len: u32) -> i32 = "VerQueryValueW";
+    fn attach_console(dwProcessId: u32) -> i32 = "AttachConsole";
+}
+
+priv fn hex4(v: u16) -> str {
+    let out = ""
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        let nib = ((v.to_u32() >> shift) & 15u32).to_u8()
+        let b: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        std.text.push_byte(mut out, b)
+    }
+    out
+}
+
+pub fn ver_key_path(lang: u16, codepage: u16, field: str) -> str {
+    "\\StringFileInfo\\${hex4(lang)}${hex4(codepage)}\\${field}"
+}
+
+pub fn clean_ver_text(units: [u16]) -> Option<str> {
+    let cut: Vec<u16> = []
+    for u in units {
+        if u == 0u16 { break }
+        cut.push(u)
+    }
+    let text = std.utf16.utf16_to_utf8_lossy(cut[..])
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Upstream `wins::says`: read `field` from the file's translation table without executing it.
+/// Defensive rejection of path-separator/colon characters in `field` avoids subkey injection.
+pub fn file_info_text(path: str, field: str) -> Option<str> needs { WinVer, std.Unsafe } {
+    if field.is_empty() || field.contains("\\") || field.contains("/") || field.contains(":") {
+        return .None
+    }
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let n = WinVer.get_size(wide[..], 0u64)
+    if n == 0u32 {
+        return .None
+    }
+    let buf: Vec<u8> = []
+    for _ in 0..n.to_u64() {
+        buf.push(0u8)
+    }
+    if WinVer.get_info(wide[..], 0u32, n, mut buf[..]) == 0i32 {
+        return .None
+    }
+    let trans = std.sys.utf8_to_utf16_nul("\\VarFileInfo\\Translation")
+    let q: u64 = 0u64
+    let len: u32 = 0u32
+    if WinVer.query_value(buf[..], trans[..], mut q, mut len) == 0i32 || len < 4u32 || q == 0u64 {
+        return .None
+    }
+    let lang = std.ffi.Ptr.from_raw<u16>(q).read()
+    let codepage = std.ffi.Ptr.from_raw<u16>(q + 2u64).read()
+    let sub = std.sys.utf8_to_utf16_nul(ver_key_path(lang, codepage, field))
+    let value_ptr: u64 = 0u64
+    let value_len: u32 = 0u32
+    if WinVer.query_value(buf[..], sub[..], mut value_ptr, mut value_len) == 0i32 || value_len < 2u32 || value_ptr == 0u64 {
+        return .None
+    }
+    let units: Vec<u16> = []
+    for i in 0..value_len.to_u64() {
+        units.push(std.ffi.Ptr.from_raw<u16>(value_ptr + i * 2u64).read())
+    }
+    clean_ver_text(units[..])
+}
+
+/// Attach only to the caller's parent console (`ATTACH_PARENT_PROCESS`); creates no window.
+pub fn attach_parent() -> bool needs { WinVer } {
+    WinVer.attach_console(0xFFFFFFFFu32) != 0i32
+}

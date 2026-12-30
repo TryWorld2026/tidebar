@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Upstream vectors adapted from Smooth core/src/release.rs (pin 1f8b2cc) plus
+// Tidebar-only repository boundary, offline/malformed and manual-only update tests.
+// All tests are offline: pure functions, fake HTTP responses and in-memory channels.
+// None performs network access, downloads, process execution or desktop opening.
+
+namespace tidebar.main
+
+priv const TEST_SUM: str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+
+priv fn sample_page() -> str {
+    "https://github.com/TryWorld2026/tidebar/releases/tag/v0.3.0"
+}
+
+priv fn sample_asset() -> str {
+    "https://github.com/TryWorld2026/tidebar/releases/download/v0.3.0/tidebar.exe"
+}
+
+priv fn raw_release_json(tag: str, page: str, asset_url: str, extra: str, asset_extra: str) -> str {
+    "{\"tag_name\":\"${tag}\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${page}\",\"body\":\"## New\\r\\n\\r\\n- **Updates** from the [program](https://x.y/z) itself,\\r\\n  with `notes`\\r\\n* Second\\r\\n\\r\\nThanks!\\r\\n\",\"assets\":[{\"name\":\"tidebar.exe\",\"size\":3000000,\"digest\":\"sha256:${TEST_SUM}\",\"browser_download_url\":\"${asset_url}\"${asset_extra}}]${extra}}"
+}
+
+priv fn sample_release_json() -> str {
+    raw_release_json("v0.3.0", sample_page(), sample_asset(), "", "")
+}
+
+priv fn note_eq(n: tidebar.release.Note, want_kind: i32, want: str) -> bool {
+    match n {
+        .Head(t) => want_kind == 0 && t == want
+        .Item(t) => want_kind == 1 && t == want
+        .Text(t) => want_kind == 2 && t == want
+    }
+}
+
+priv fn vp(s: str) -> Option<tidebar.release.Version> {
+    tidebar.release.Version.parse(s)
+}
+
+priv fn v3(a: u32, b: u32, c: u32) -> tidebar.release.Version {
+    tidebar.release.Version { major: a, minor: b, patch: c }
+}
+
+priv fn tide_rel_older() -> tidebar.release.Release {
+    tidebar.release.Release { version: v3(0, 2, 9), page: sample_page() }
+}
+
+priv fn tide_rel_newer() -> tidebar.release.Release {
+    tidebar.release.Release { version: v3(0, 4, 0), notes: [tidebar.release.Note.Head("New"), .Item("Faster start")], page: sample_page() }
+}
+
+test "release: version comparison boundaries v prefix prerelease and equality" {
+    assert vp("1.2.3") == .Some(v3(1, 2, 3))
+    if vp("1.2.3") is .Some(a) && vp("1.10.0") is .Some(b) && vp("v1.2.3") is .Some(c) {
+        assert tidebar.release.Version.less(a, b) && !tidebar.release.Version.less(b, a)
+        assert tidebar.release.Version.cmp(a, b) < 0 && tidebar.release.Version.cmp(b, a) > 0
+        assert tidebar.release.Version.cmp(a, c) == 0 && a == c
+        assert tidebar.release.Version.cmp(a, a) == 0 && !tidebar.release.Version.less(a, a)
+    } else {
+        assert false
+    }
+    if vp("0.2.10") is .Some(a) && vp("0.2.9") is .Some(b) {
+        assert tidebar.release.Version.cmp(a, b) > 0
+    } else {
+        assert false
+    }
+    for bad in ["", "v", "1.2", "1.2.3.4", "0.3.0-beta", "1.2.3-rc.1", "1.2.3+meta", "1.+2.3", "1.2.99999999999", "1.2.4294967296", "1..3", "-1.2.3", "V1.2.3"] {
+        assert vp(bad) == .None
+    }
+    assert vp("  v1.2.3  ") == .Some(v3(1, 2, 3))
+    assert tidebar.release.Version.own().text() == "0.3.0"
+}
+
+test "release: upstream Notes markdown and plain-link vectors" {
+    let md = "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n"
+    let ns = tidebar.release.notes(md)
+    assert ns.len() == 4
+    assert note_eq(ns[0], 0, "New")
+    assert note_eq(ns[1], 1, "Updates from the program itself, with notes")
+    assert note_eq(ns[2], 1, "Second")
+    assert note_eq(ns[3], 2, "Thanks!")
+
+    let md2 = "<!-- comment -->\n# A\n# \n- \n\nunclosed [link](https://example.com\nnext line\n"
+    let ns2 = tidebar.release.notes(md2)
+    assert ns2.len() == 3
+    assert note_eq(ns2[0], 0, "A")
+    assert note_eq(ns2[1], 2, "-")
+    assert note_eq(ns2[2], 2, "unclosed [link](https://example.com next line")
+
+    let long_cjk = "界".repeat(450u64)
+    let char_count = 0u64
+    for c in tidebar.release.plain(long_cjk).chars() { char_count += 1 }
+    assert char_count == 400u64
+    let many: Vec<str> = []
+    for i in 0..90 { many.push("- item ${i}") }
+    let capped = tidebar.release.notes(std.text.join(many, "\n"))
+    assert capped.len() == 60
+}
+
+test "release: formal release JSON acceptance and missing wrong-type draft prerelease rejection" {
+    let r = tidebar.release.read(sample_release_json())
+    assert r is .Some(_)
+    if r is .Some(rel) {
+        assert rel.version.text() == "0.3.0" && rel.size == 3_000_000
+        assert rel.sum.starts_with("ba7816bf") && rel.sum.len() == 64
+        assert rel.page == sample_page() && rel.url == sample_asset()
+        assert rel.notes.len() == 4
+    } else {
+        assert false
+    }
+    let no_asset = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"body\":null,\"assets\":[]}"
+    if tidebar.release.read(no_asset) is .Some(rel2) {
+        assert rel2.url.is_empty() && rel2.page == sample_page() && rel2.notes.is_empty()
+    } else {
+        assert false
+    }
+    let unprefixed = "{\"tag_name\":\"1.2.3\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/TryWorld2026/tidebar/releases/tag/1.2.3\",\"assets\":[]}"
+    assert tidebar.release.read(unprefixed) is .Some(_)
+
+    assert tidebar.release.read(raw_release_json("v0.3.0", sample_page(), sample_asset(), "", "").replace("\"draft\":false", "\"draft\":true")) == .None
+    assert tidebar.release.read(raw_release_json("v0.3.0", sample_page(), sample_asset(), "", "").replace("\"prerelease\":false", "\"prerelease\":true")) == .None
+    let missing_draft = "{\"tag_name\":\"v0.3.0\",\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(missing_draft) == .None
+    let missing_pre = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(missing_pre) == .None
+    let str_draft = "{\"tag_name\":\"v0.3.0\",\"draft\":\"false\",\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(str_draft) == .None
+    let num_pre = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":0,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(num_pre) == .None
+    let no_tag = "{\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(no_tag) == .None
+    let num_tag = "{\"tag_name\":12,\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[]}"
+    assert tidebar.release.read(num_tag) == .None
+    let num_body = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"body\":123,\"assets\":[]}"
+    assert tidebar.release.read(num_body) == .None
+    let no_assets = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\"}"
+    assert tidebar.release.read(no_assets) == .None
+    let bad_assets_type = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":{}}"
+    assert tidebar.release.read(bad_assets_type) == .None
+
+    assert tidebar.release.read(r#"{"message": "Not Found"}"#) == .None
+    assert tidebar.release.read(r#"{"message": "Bad credentials"}"#) == .None
+    assert tidebar.release.read("<html><head><title>404 Not Found</title></head><body>nginx</body></html>") == .None
+    assert tidebar.release.read("{") == .None
+    assert tidebar.release.read("[]") == .None
+
+    let bad_digest = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[{\"name\":\"tidebar.exe\",\"size\":10,\"digest\":\"sha256:12\",\"browser_download_url\":\"${sample_asset()}\"}]}"
+    assert tidebar.release.read(bad_digest) == .None
+    let huge_size = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"assets\":[{\"name\":\"tidebar.exe\",\"size\":1099511627776,\"digest\":\"sha256:${TEST_SUM}\",\"browser_download_url\":\"${sample_asset()}\"}]}"
+    assert tidebar.release.read(huge_size) == .None
+}
+
+test "release: URL whitelist rejects github.com.evil.com tag mismatch and non-tag pages" {
+    assert tidebar.release.page_url_ok(sample_page())
+    assert tidebar.release.asset_url_ok(sample_asset())
+    for bad_page in [
+        "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+        "https://github.com/TryWorld2026/tidebar-shell/releases/tag/v0.3.0",
+        "https://github.com.evil.com/TryWorld2026/tidebar/releases/tag/v0.3.0",
+        "https://evilgithub.com/TryWorld2026/tidebar/releases/tag/v0.3.0",
+        "http://github.com/TryWorld2026/tidebar/releases/tag/v0.3.0",
+        "https://user@github.com/TryWorld2026/tidebar/releases/tag/v0.3.0",
+        "https://github.com:8443/TryWorld2026/tidebar/releases/tag/v0.3.0",
+        "https://github.com/TryWorld2026/tidebar/releases/",
+        "https://github.com/TryWorld2026/tidebar/releases/latest",
+        "https://github.com/TryWorld2026/tidebar/releases/download/v0.3.0/tidebar.exe",
+        "https://github.com/TryWorld2026/tidebar/releases/tag/v0.3.0?download=1",
+        "https://github.com/TryWorld2026/tidebar/releases/tag/v0.3.0#frag",
+        "https://github.com/TryWorld2026/tidebar/releases/tag/..",
+        "https://github.com/TryWorld2026/tidebar/releases/tag/not-a-version",
+        "https://api.github.com/repos/TryWorld2026/tidebar/releases/1"
+    ] {
+        assert !tidebar.release.page_url_ok(bad_page)
+        assert tidebar.release.read(raw_release_json("v0.3.0", bad_page, sample_asset(), "", "")) == .None
+    }
+    assert !tidebar.release.asset_url_ok("https://github.com.evil.com/TryWorld2026/tidebar/releases/download/v0.3.0/tidebar.exe")
+    assert !tidebar.release.asset_url_ok("https://github.com/TryWorld2026/tidebar/releases/download/v0.3.0/other.exe")
+    assert !tidebar.release.asset_url_ok("https://github.com/fursonek/smooth/releases/download/v0.3.0/tidebar.exe")
+
+    // html_url tag segment must match tag_name, preventing a mismatched release page.
+    assert tidebar.release.read(raw_release_json("v0.3.0", "https://github.com/TryWorld2026/tidebar/releases/tag/v9.9.9", sample_asset(), "", "")) == .None
+}
+
+test "release: oversized JSON and UTF-8-safe body truncation offline" {
+    let big = "x".repeat(1048600u64)
+    let big_json = "{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"${sample_page()}\",\"body\":\"${big}\",\"assets\":[]}"
+    assert big_json.len() > tidebar.release.MAX_JSON
+    assert tidebar.release.read(big_json) == .None
+
+    let cjk = std.bytes.of_str("中文测试")
+    let (s0, cut0) = tidebar.update.body_prefix(cjk.view_of(), 0u64)
+    assert s0.is_empty() && cut0
+    let (s4, cut4) = tidebar.update.body_prefix(cjk.view_of(), 4u64)
+    assert s4 == "中" && cut4
+    let (all, cut_all) = tidebar.update.body_prefix(cjk.view_of(), 1000u64)
+    assert all == "中文测试" && !cut_all
+
+    let whole = sample_release_json()
+    let cut_point = whole.len() - 12
+    let whole_bytes = std.bytes.of_str(whole)
+    let (prefix, cut) = tidebar.update.body_prefix(whole_bytes.view_of(), cut_point)
+    assert cut
+    assert tidebar.update.classify(200, .Some(prefix)) is .Malformed
+}
+
+test "release: upstream Memory told_once and after_an_update failure-once vectors" {
+    let m = tidebar.release.Memory {}
+    assert tidebar.release.Memory.tell(mut m, v3(0, 3, 0))
+    assert !tidebar.release.Memory.tell(mut m, v3(0, 3, 0))
+    assert !tidebar.release.Memory.tell(mut m, v3(0, 2, 9))
+    assert tidebar.release.Memory.tell(mut m, v3(0, 3, 1))
+
+    let m2 = tidebar.release.Memory {}
+    assert tidebar.release.Memory.begin(mut m2, v3(0, 2, 0)) is .None
+    assert tidebar.release.Memory.begin(mut m2, v3(0, 3, 0)) is .Some(.Updated)
+    assert tidebar.release.Memory.begin(mut m2, v3(0, 3, 0)) is .None
+    assert tidebar.release.Memory.begin(mut m2, v3(0, 2, 0)) is .None
+    m2.failed = "0.3.1"
+    if tidebar.release.Memory.begin(mut m2, v3(0, 2, 0)) is .Some(.Failed(f)) {
+        assert f == "0.3.1"
+    } else {
+        assert false
+    }
+    assert tidebar.release.Memory.begin(mut m2, v3(0, 2, 0)) is .None
+}
+
+test "update: classify private 404 401 403 rate limit HTML and fixed upstream source boundary" {
+    assert tidebar.release.LATEST_API == "https://api.github.com/repos/TryWorld2026/tidebar/releases/latest"
+    assert tidebar.release.REPO == "TryWorld2026/tidebar"
+    assert tidebar.release.LATEST_API.contains("fursonek") == false
+
+    assert tidebar.update.classify(404, .None) is .Nothing
+    assert tidebar.update.classify(404, .Some(r#"{"message":"Not Found"}"#)) is .Nothing
+    assert tidebar.update.classify(401, .Some(r#"{"message":"Bad credentials"}"#)) is .NoAccess
+    assert tidebar.update.classify(403, .Some(r#"{"message":"Forbidden"}"#)) is .NoAccess
+    assert tidebar.update.classify(403, .Some(r#"{"message":"API rate limit exceeded for 1.2.3.4"}"#)) is .RateLimit
+    assert tidebar.update.classify(429, .Some("{}")) is .RateLimit
+    assert tidebar.update.classify(0, .None) is .Silence
+    assert tidebar.update.classify(200, .None) is .Silence
+    assert tidebar.update.classify(502, .Some("<html>Bad Gateway</html>")) is .Http(502)
+    assert tidebar.update.classify(200, .Some("<!DOCTYPE html><html>error</html>")) is .Malformed
+    assert tidebar.update.classify(200, .Some("not json")) is .Malformed
+    assert tidebar.update.classify(200, .Some(r#"{"message":"Not Found"}"#)) is .Nothing
+    assert tidebar.update.classify(200, .Some(raw_release_json("v0.3.0", sample_page(), sample_asset(), "", "").replace("\"draft\":false", "\"draft\":true"))) is .Nothing
+    let smooth_body = "{\"tag_name\":\"v9.9.9\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/fursonek/smooth/releases/tag/v9.9.9\",\"assets\":[]}"
+    assert tidebar.update.classify(200, .Some(smooth_body)) is .Malformed
+    assert tidebar.update.classify(200, .Some(sample_release_json())) is .Newest(_)
+}
+
+test "update: out-of-order seq duplicate reply and leave-page invalidation" {
+    let own = v3(0, 3, 0)
+    let u = tidebar.update.Update {}
+    assert !tidebar.update.Update.busy(u) && tidebar.update.Update.page_url(u).is_empty()
+    assert u.begin() && u.seq == 1u64
+    assert !u.begin()
+    assert !u.apply(0, .Nothing)
+    assert !u.apply(2, .Nothing)
+    assert u.stage is .Looking
+
+    assert u.apply(1, .Newest(tide_rel_newer()))
+    // Duplicate delivery for the same seq never overwrites the applied state.
+    assert !u.apply(1, .Silence)
+    assert (u.stage is .Done) && u.issue is .Clear && u.page_url() == sample_page()
+    assert u.newer(own) is .Some(_)
+
+    assert u.begin() && u.seq == 2u64
+    assert !u.apply(1, .Newest(tide_rel_older()))
+    assert u.stage is .Looking
+    assert u.apply(2, .Silence)
+    assert (u.stage is .Failed) && u.issue is .Offline && u.page_url().is_empty()
+
+    // Leaving the page invalidates an in-flight check immediately.
+    assert u.begin() && u.seq == 3u64
+    u.leave()
+    assert (u.stage is .Rest) && !u.expanded
+    assert !u.apply(3, .Newest(tide_rel_newer()))
+    assert u.release.is_none() && u.issue is .Clear
+
+    // State + navigate integration: leaving Preferences invalidates seq and blocks late UI writes.
+    let st = render_state(false)
+    st.panel = .Preferences
+    st.section = 7
+    assert st.update.begin() && st.update.seq == 1u64
+    navigate(mut st, .Closed)
+    assert (st.update.stage is .Rest) && !st.update.expanded
+    action_result(mut st, .ReleaseCheck(1, .Newest(tide_rel_newer())))
+    assert st.update.release.is_none() && !st.update.expanded && st.error.is_empty()
+
+    // Tampered stored release URL can never produce an open target.
+    let tampered = tidebar.update.Update {
+        release: .Some(tidebar.release.Release { version: v3(9, 9, 9), page: "https://github.com.evil.com/TryWorld2026/tidebar/releases/tag/v9.9.9" }),
+        stage: .Done
+    }
+    assert tidebar.update.Update.page_url(tampered).is_empty()
+    assert release_open_target(tampered).is_empty()
+}
+
+test "update: 404 and 403 are graceful in state and localized UI text" {
+    let t_zh = tidebar.i18n.Translator.load(tidebar.i18n.ZH_CN)
+    let t_en = tidebar.i18n.Translator.load(tidebar.i18n.SOURCE)
+    for answer in [tidebar.update.Answer.Nothing, .NoAccess] {
+        let u = tidebar.update.Update {}
+        assert u.begin()
+        let s = u.seq
+        assert u.apply(s, answer)
+        assert !(u.stage is .Failed) && !(u.issue is .Clear)
+        let ct_zh = tidebar.update.card_text(u, v3(0, 3, 0), t_zh)
+        let ct_en = tidebar.update.card_text(u, v3(0, 3, 0), t_en)
+        assert !ct_zh.subtitle.is_empty() && !ct_en.subtitle.is_empty()
+        assert !ct_zh.subtitle.contains("崩溃") && !ct_en.subtitle.contains("panic")
+    }
+    let not_found = tidebar.update.issue_text(.NotFound, t_zh)
+    assert not_found.contains("404") && not_found.contains("私有")
+    assert tidebar.update.issue_text(.NotFound, t_en).contains("private")
+    assert tidebar.update.issue_text(.NoAccess, t_zh).contains("权限")
+    assert tidebar.update.issue_text(.Offline, t_en) == "GitHub does not answer"
+    assert tidebar.update.issue_text(.Offline, t_zh) == "GitHub 未响应"
+}
+
+test "update: card text localizes through tidebar.i18n with upstream keys" {
+    let own = v3(0, 3, 0)
+    let u = tidebar.update.Update { release: .Some(tide_rel_newer()), stage: .Done }
+    for idx in 0..16 {
+        let t = tidebar.i18n.Translator.load(idx.to_u8())
+        let ct = tidebar.update.card_text(u, own, t)
+        assert !ct.title.is_empty() && !ct.subtitle.is_empty() && !ct.check_label.is_empty()
+        assert !ct.notes_label.is_empty() && !ct.open_label.is_empty()
+        assert ct.has_page && !ct.is_error && ct.has_newer
+        assert ct.title.contains("0.4.0")
+        if u.release is .Some(r) { assert note_eq(r.notes[1], 1, "Faster start") }
+    }
+    let t_en = tidebar.i18n.Translator.load(tidebar.i18n.SOURCE)
+    let t_zh = tidebar.i18n.Translator.load(tidebar.i18n.ZH_CN)
+    assert tidebar.update.card_text(u, own, t_en).subtitle == "You have 0.3.0"
+    assert tidebar.update.card_text(u, own, t_zh).subtitle == "当前版本 0.3.0"
+    let initial_en = tidebar.update.card_text(tidebar.update.Update {}, own, t_en)
+    assert initial_en.check_label == "Look for a new one"
+    let looking = tidebar.update.Update { stage: .Looking }
+    assert tidebar.update.card_text(looking, own, t_zh).subtitle == "正在检查更新…"
+    let same = tidebar.update.Update { release: .Some(tide_rel_older()), stage: .Done }
+    assert tidebar.update.card_text(same, own, t_en).subtitle == "This is the newest version"
+    assert tidebar.update.card_text(same, own, t_zh).subtitle == "已是最新版本"
+    let failed = tidebar.update.Update { stage: .Failed, issue: .Offline }
+    assert tidebar.update.card_text(failed, own, t_en).check_label == "Try again"
+    for key in ["Version", "Look for a new one", "Look again", "See what is new", "Open in the browser", "Back", "New version", "You have {}", "Looking for a new version…", "This is the newest version", "Try again", "All changes", "GitHub does not answer"] {
+        assert !t_en.tr(key).is_empty()
+        assert t_zh.tr(key) != key
+    }
+}
+
+test "update: notes places and About 142 DIP geometry preserve neighbouring settings hits" {
+    let ns = [tidebar.release.Note.Head("H"), .Item("I"), .Text("T")]
+    let (placed, total) = tidebar.update.places(ns, 396.0, [20.0, 18.0, 40.0])
+    assert placed.len() == 3
+    assert placed[0].y == 0.0 && placed[0].x == 0.0 && placed[0].w == 396.0
+    assert placed[1].y == 27.0 && placed[1].x == 16.0 && placed[1].w == 380.0
+    assert placed[2].y == 52.0 && placed[2].x == 0.0
+    assert total == 92.0
+
+    let rects = tidebar.update.about_rects(880.0, 230.0, 142.0, 110.0, 120.0, 140.0, true)
+    assert rects.row.y == 142.0 && rects.row.y + rects.row.h == 204.0
+    assert rects.notes_btn.right() <= rects.open.x && rects.open.right() <= rects.check.x
+    assert rects.check.y >= 142.0 && rects.check.y + rects.check.h <= 204.0
+    assert tidebar.update.about_hit(rects, true, false, rects.check.x + 10.0, rects.check.y + 10.0) is .Check
+    assert tidebar.update.about_hit(rects, true, false, rects.open.x + 10.0, rects.open.y + 10.0) is .OpenPage
+    assert tidebar.update.about_hit(rects, true, false, rects.notes_btn.x + 10.0, rects.notes_btn.y + 10.0) is .Notes
+    assert tidebar.update.about_hit(rects, false, false, rects.open.x + 10.0, rects.open.y + 10.0) is .Miss
+    assert tidebar.update.about_hit(rects, true, true, rects.check.x + 10.0, rects.check.y + 10.0) is .Miss
+    for y in [210.0f32, 220.0, 290.0, 360.0] {
+        assert tidebar.update.about_hit(rects, true, false, rects.check.x + 10.0, y) is .Miss
+    }
+    let no_page = tidebar.update.about_rects(880.0, 230.0, 142.0, 110.0, 120.0, 140.0, false)
+    assert no_page.open.w == 0.0 && no_page.notes_btn.right() <= no_page.check.x
+
+    // Expanded notes view geometry stays inside its panel and hit-test honours Looking.
+    let vr = release_view_rects(230.0, 206.0, 626.0, 198.0, false, true)
+    assert vr.back.x >= 230.0 && vr.open.right() <= 230.0 + 626.0 - 14.0
+    assert vr.back.right() <= vr.check.x || vr.open.x >= vr.check.right()
+    assert release_view_hit(vr, true, true, vr.check.x + 5.0, vr.check.y + 5.0) is .Miss
+    assert release_view_hit(vr, true, false, vr.open.x + 5.0, vr.open.y + 5.0) is .OpenPage
+}
+
+test "update: worker enqueue rollback on full or closed channel and pure hit controller" {
+    let ch = std.sync.Channel.new<ActionJob>(1)
+    defer { std.sync.Channel.release(move ch) }
+
+    // Fill the bounded channel so the next release check enqueue fails and rolls back.
+    assert ch.try_send(.ReleaseCheck(99)) is .Ok(_)
+    let busy_u = tidebar.update.Update {}
+    assert !release_check_start(mut busy_u, ch)
+    assert busy_u.stage is .Rest && busy_u.seq == 0u64
+    if ch.try_recv() is .Ok(job) {
+        assert job is .ReleaseCheck(99)
+    } else {
+        assert false
+    }
+
+    // Normal enqueue puts a manual job on the existing worker channel; no network in tests.
+    let u = tidebar.update.Update {}
+    assert release_check_start(mut u, ch)
+    assert u.stage is .Looking && u.seq == 1u64
+    assert !release_check_start(mut u, ch)
+    if ch.try_recv() is .Ok(job) {
+        assert job is .ReleaseCheck(1)
+    } else {
+        assert false
+    }
+
+    // Pure hit controller: OpenPage returns only verified GitHub page URL and never queues jobs.
+    let loaded = tidebar.update.Update { release: .Some(tide_rel_newer()), stage: .Done }
+    assert release_handle_hit(mut loaded, ch, .OpenPage) == sample_page()
+    assert release_handle_hit(mut loaded, ch, .Miss).is_empty()
+    assert ch.try_recv().is_err()
+    release_handle_hit(mut loaded, ch, .Notes)
+    assert loaded.expanded
+    let no_rel = tidebar.update.Update {}
+    assert release_handle_hit(mut no_rel, ch, .OpenPage).is_empty()
+
+    // Closed channel rejects enqueue and restores prior Update state; channel still released by defer.
+    std.sync.Channel.close(ch)
+    let closed_u = tidebar.update.Update {}
+    assert !release_check_start(mut closed_u, ch)
+    assert closed_u.stage is .Rest && closed_u.seq == 0u64
+}
+
+test "update: action_result localized failure once stale ignore and notes toggle navigation" {
+    let st = render_state(false)
+    st.quotas = []
+    st.panel = .Preferences
+    st.section = 7
+    st.prefs.ui_language = 13
+    assert st.update.begin() && st.update.seq == 1u64
+    action_result(mut st, .ReleaseCheck(1, .Silence))
+    assert st.update.issue is .Offline && st.error == "GitHub 未响应" && st.update.expanded
+    assert st.quotas.is_empty()
+
+    // Duplicate reply with the same seq cannot overwrite the surfaced failure.
+    action_result(mut st, .ReleaseCheck(1, .Newest(tide_rel_newer())))
+    assert st.update.issue is .Offline && st.error == "GitHub 未响应" && st.update.release.is_none()
+    action_result(mut st, .ReleaseCheck(99, .Newest(tide_rel_newer())))
+    assert st.update.release.is_none()
+
+    assert st.update.begin() && st.update.seq == 2u64
+    action_result(mut st, .ReleaseCheck(2, .Newest(tide_rel_newer())))
+    assert st.error.is_empty() && st.update.issue is .Clear && st.update.page_url() == sample_page()
+
+    // Toggle from another panel navigates to About and keeps expanded=true after navigation.
+    let st2 = render_state(false)
+    st2.panel = .Home
+    st2.update.expanded = false
+    release_toggle_notes(mut st2)
+    assert st2.panel == .Preferences && st2.section == 7 && st2.update.expanded
+    release_toggle_notes(mut st2)
+    assert !st2.update.expanded
+}

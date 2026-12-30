@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage_turn
+
+// Missing pure calculations of Smooth `crates/core/src/usage.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+//   Turn / turn, Window.runs_out, Window.money, Plan.shown (via PlanShown / plan_shown),
+//   seats (and its Showing setting mirror).
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+//
+// Correspondence with `tidebar.usage` (src/usage.blood), which is left untouched:
+// - `tidebar.usage.Window.used` is a fraction 0..1 whereas upstream Rust `Window.used` is
+//   a percentage 0..100. `TurnWindow` mirrors upstream units (`used` in per cent, `resets_at`
+//   instead of `reset`) so upstream constants `1.0` and `90.0` keep their exact meaning.
+//   `window_from_usage` / `plan_from_usage` and the `usage_*` wrappers convert the existing
+//   public Blood types (`w.used * 100.0`, `w.reset` -> `resets_at`, `w.worth` reused directly).
+// - `Window.current`, `Window.gone`, `Plan.main` (on `usage.Window` / `usage.Plan`),
+//   `Window.worth` (field), `merge`, `in_order` already exist in `tidebar.usage` and are not
+//   re-exported there again. `TurnPlan.main` below is the mirror helper required by
+//   upstream `Plan.shown` and follows the same tie-breaking order as `tidebar.usage.Plan.main`.
+// - `Ai.both` and `Ai.number` are passed as `both: bool` and `number: tidebar.usage.Number`.
+// - `Ai.accounts: BTreeMap<String, Showing>` is passed as `Map<str, Showing>`.
+
+const WEEK_SECS: i64 = 7 * tidebar.date.DAY
+const NEARLY: f32 = 90.0
+
+/// Upstream `Turn`: a limit just crossed 90% or dropped back to less than half.
+@derive(Copy, Eq)
+pub enum Turn {
+    NearlyOut
+    Fresh
+}
+
+/// Upstream `config::Showing`: where an account is placed (bar, panel, hidden).
+@derive(Copy, Eq)
+pub enum Showing {
+    Bar
+    Panel
+    Hidden
+}
+
+/// Pure mirror of upstream `Window` (per-cent `used`, Unix-second `resets_at`).
+pub struct TurnWindow {
+    pub label: str = ""
+    pub used: f32 = 0.0
+    pub resets_at: i64 = 0
+    pub length: i64 = 0
+    pub worth: Option<tidebar.usage.Money> = .None
+}
+
+/// Pure mirror of upstream `Plan` fields needed by `shown` and `seats`.
+pub struct TurnPlan {
+    pub id: str = ""
+    pub name: str = ""
+    pub maker: str = ""
+    pub windows: Vec<TurnWindow> = []
+    pub balance: Option<tidebar.usage.Money> = .None
+    pub seen: i64 = 0
+    pub spare: u32 = 0
+}
+
+/// Pure summary view model of upstream `Plan.shown`: the windows the bar shows.
+pub struct PlanShown {
+    pub windows: Vec<TurnWindow> = []
+}
+
+/// Upstream `turn(was, is)`: `was`/`is` are percentages (0..100), threshold `NEARLY` = 90.
+pub fn turn(was: f32, is: f32) -> Option<Turn> {
+    let was_high = was >= NEARLY
+    let is_high = is >= NEARLY
+    if !was_high && is_high { return .Some(.NearlyOut) }
+    if was_high && !is_high && is < was / 2.0 { return .Some(.Fresh) }
+    .None
+}
+
+priv fn current_window(w: TurnWindow, now: i64) -> TurnWindow {
+    let over = w.resets_at > 0 && now >= w.resets_at
+    TurnWindow {
+        label: w.label.clone()
+        used: if over { 0.0 } else { w.used }
+        resets_at: w.resets_at
+        length: w.length
+        worth: w.worth.clone()
+    }
+}
+
+/// Upstream `Window.runs_out`: seconds until used up at current pace, if before reset.
+/// `used` is in per cent (so `used <= 1.0` is the upstream `<= 1%` guard). i64 subtraction
+/// saturates instead of overflowing on extreme synthetic timestamps.
+pub fn TurnWindow.runs_out(w: TurnWindow, now: i64) -> Option<i64> {
+    let left = std.i64.saturating_sub(w.resets_at, now)
+    let gone = std.i64.saturating_sub(w.length, left)
+    // The first moments of a window say little about the rest.
+    if left <= 0 || gone <= w.length / 20 || w.used <= 1.0 {
+        return .None
+    }
+    let empty = ((100.0 - w.used) * gone.to_f32() / w.used).to_i64()
+    if empty < left {
+        let nonneg = if empty < 0 { 0i64 } else { empty }
+        return .Some(nonneg)
+    }
+    .None
+}
+
+/// Upstream `Window.money(share)`: a share (0..1) of `worth` in the same currency unit.
+/// Distinct from the `worth` field itself: `worth` stores the whole window's value, this
+/// method scales its amount by `share` (`share as f64` in Rust, `share.to_f64()` here).
+pub fn TurnWindow.money(w: TurnWindow, share: f32) -> Option<tidebar.usage.Money> {
+    if w.worth is .Some(m) {
+        return .Some(tidebar.usage.Money { amount: m.amount * share.to_f64(), unit: m.unit.clone() })
+    }
+    .None
+}
+
+/// `a >= b` in Rust `f32::total_cmp` order: flip low 31 bits for negative floats
+/// (IEEE-754 bits with sign bit set), then compare as signed i32. Pure bitcast, no FFI/Unsafe.
+priv fn f32_total_ge(a: f32, b: f32) -> bool {
+    let au = std.f32.to_bits(a)
+    let bu = std.f32.to_bits(b)
+    let ak: u32 = if au >= 0x80000000u32 { au ^ 0x7fffffffu32 } else { au }
+    let bk: u32 = if bu >= 0x80000000u32 { bu ^ 0x7fffffffu32 } else { bu }
+    std.u32.cast_signed(ak) >= std.u32.cast_signed(bk)
+}
+priv fn abs_diff_i64(a: i64, b: i64) -> u64 {
+    if a >= b {
+        return a.to_u64().wrapping_sub(b.to_u64())
+    }
+    b.to_u64().wrapping_sub(a.to_u64())
+}
+
+/// Mirror of upstream `Plan.main` on `TurnPlan` (same semantics as `tidebar.usage.Plan.main`,
+/// with per-cent `used` and last-on-tie `Fullest`, first-on-tie `Session`/`Week`).
+pub fn TurnPlan.main(p: TurnPlan, which: tidebar.usage.Number, now: i64) -> Option<TurnWindow> {
+    let has_whole = false
+    for w in p.windows {
+        if w.label.is_empty() { has_whole = true }
+    }
+    let found = false
+    let best = TurnWindow {}
+    for w in p.windows {
+        if has_whole && !w.label.is_empty() { continue }
+        let cur = current_window(w, now)
+        if !found {
+            best = cur.clone()
+            found = true
+            continue
+        }
+        match which {
+            .Fullest => {
+                if f32_total_ge(cur.used, best.used) { best = cur.clone() }
+            }
+            .Session => {
+                if cur.length < best.length { best = cur.clone() }
+            }
+            .Week => {
+                if abs_diff_i64(cur.length, WEEK_SECS) < abs_diff_i64(best.length, WEEK_SECS) {
+                    best = cur.clone()
+                }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn same_money(a: Option<tidebar.usage.Money>, b: Option<tidebar.usage.Money>) -> bool {
+    if a is .Some(ma) {
+        if b is .Some(mb) {
+            return ma.amount == mb.amount && ma.unit == mb.unit
+        }
+        return false
+    }
+    b is .None
+}
+
+priv fn same_window(a: TurnWindow, b: TurnWindow) -> bool {
+    a.label == b.label && a.used == b.used && a.resets_at == b.resets_at && a.length == b.length && same_money(a.worth, b.worth)
+}
+
+/// Upstream `Plan.shown`: `both` is `Ai.both`, `number` is `Ai.number` (default `Fullest`).
+/// When `both` is true it picks `Session` then `Week` and drops a consecutive duplicate.
+pub fn plan_shown(p: TurnPlan, both: bool, number: tidebar.usage.Number, now: i64) -> PlanShown {
+    let out: Vec<TurnWindow> = []
+    if both {
+        if p.main(.Session, now) is .Some(s) { out.push(s) }
+        if p.main(.Week, now) is .Some(w) {
+            if out.is_empty() || !same_window(out[out.len() - 1], w) { out.push(w) }
+        }
+        return PlanShown { windows: out }
+    }
+    if p.main(number, now) is .Some(one) { out.push(one) }
+    PlanShown { windows: out }
+}
+
+/// Convert existing `tidebar.usage.Window` (0..1 `used`, `reset`) into upstream unit mirror.
+pub fn window_from_usage(w: tidebar.usage.Window) -> TurnWindow {
+    TurnWindow {
+        label: w.label.clone()
+        used: w.used * 100.0
+        resets_at: w.reset
+        length: w.length
+        worth: w.worth.clone()
+    }
+}
+
+/// Convert existing `tidebar.usage.Plan` public fields into the `TurnPlan` mirror.
+pub fn plan_from_usage(p: tidebar.usage.Plan) -> TurnPlan {
+    let windows: Vec<TurnWindow> = []
+    for w in p.windows {
+        windows.push(window_from_usage(w))
+    }
+    TurnPlan {
+        id: p.id.clone()
+        name: p.name.clone()
+        maker: p.maker.clone()
+        windows: windows
+        balance: p.balance.clone()
+        seen: p.seen
+        spare: p.spare
+    }
+}
+
+/// `Window.runs_out` directly on `tidebar.usage.Window` (converts 0..1 `used` to per cent).
+pub fn usage_window_runs_out(w: tidebar.usage.Window, now: i64) -> Option<i64> {
+    window_from_usage(w).runs_out(now)
+}
+
+/// `Window.money(share)` directly on `tidebar.usage.Window`.
+pub fn usage_window_money(w: tidebar.usage.Window, share: f32) -> Option<tidebar.usage.Money> {
+    window_from_usage(w).money(share)
+}
+
+/// `Plan.shown` directly on `tidebar.usage.Plan` (`both` = `Ai.both`, `number` = `Ai.number`).
+pub fn plan_shown_from_usage(p: tidebar.usage.Plan, both: bool, number: tidebar.usage.Number, now: i64) -> PlanShown {
+    plan_shown(plan_from_usage(p), both, number, now)
+}
+
+/// Upstream `seats(cfg, plans)`: `accounts` corresponds to `Ai.accounts` overrides.
+/// Without an override, the first account of each of the first three services (counting
+/// first-sighting order of `maker`) goes to the bar; others go to the panel.
+pub fn seats(accounts: Map<str, Showing>, plans: Vec<TurnPlan>) -> Vec<Showing> {
+    let makers: Vec<str> = []
+    let out: Vec<Showing> = []
+    for p in plans {
+        let first = !makers.contains(p.maker.clone())
+        if first { makers.push(p.maker.clone()) }
+        let fallback = if first && makers.len() <= 3 { Showing.Bar } else { Showing.Panel }
+        let picked = accounts.lookup_str(p.id)
+        if picked is .Some(chosen) {
+            out.push(chosen)
+        } else {
+            out.push(fallback)
+        }
+    }
+    out
+}
+
+/// Upstream `seats` directly on `tidebar.usage.Plan` slices and an `Ai.accounts` map.
+pub fn seats_from_usage(accounts: Map<str, Showing>, plans: Vec<tidebar.usage.Plan>) -> Vec<Showing> {
+    let mirrors: Vec<TurnPlan> = []
+    for p in plans { mirrors.push(plan_from_usage(p)) }
+    seats(accounts, mirrors)
+}

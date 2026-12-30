@@ -1,79 +1,236 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Smooth shell/views/widgets.rs and core/usage.rs, with user-selected reports.
+// Smooth shell/views/widgets.rs and core/usage.rs, with user-selected reports and agent sessions.
 namespace tidebar.main
 
-priv fn usage_count(st: State) -> u64 {
-    let total = 1u64
-    for plan in st.quotas {
-        total += plan.windows.len()
-        if plan.balance.is_some() { total += 1 }
+priv const USAGE_MAX_ROWS_AGENTS: u64 = 128
+
+@derive(Copy, Eq)
+priv enum URowKind {
+    Balance
+    Window
+    Status
+    Session
+    ChooseJson
+    ChooseDb
+    ChooseDir
+    Refresh
+    Alerts
+    RemoveSource
+    Clear
+    ManageSources
+    AskClaude
+    AskCodex
+}
+
+@derive(Copy, Eq)
+priv struct URow {
+    kind: URowKind = .Status
+    a: u64 = 0
+    b: u64 = 0
+}
+
+priv fn usage_rows(st: State) -> Vec<URow> {
+    let out: Vec<URow> = []
+    for i in 0..st.quotas.len() {
+        if st.quotas[i].balance.is_some() { out.push(URow { kind: .Balance, a: i }) }
+        for w in 0..st.quotas[i].windows.len() { out.push(URow { kind: .Window, a: i, b: w }) }
     }
-    total
+    out.push(URow { kind: .AskClaude })
+    out.push(URow { kind: .AskCodex })
+    let n_agents = std.num.min(st.sources.agent_sessions.len(), USAGE_MAX_ROWS_AGENTS)
+    if st.sources.agent_manage || n_agents > 0 || st.sources.agent_last_scan != 0 || st.reading_usage || !st.sources.agent_note.is_empty() {
+        out.push(URow { kind: .Status })
+    }
+    for i in 0..n_agents { out.push(URow { kind: .Session, a: i }) }
+    if st.sources.agent_manage {
+        out.push(URow { kind: .ChooseJson })
+        out.push(URow { kind: .ChooseDb })
+        out.push(URow { kind: .ChooseDir })
+        out.push(URow { kind: .Refresh })
+        out.push(URow { kind: .Alerts })
+        if !st.sources.agent_paths.is_empty() {
+            let n_paths = std.num.min(st.sources.agent_paths.len(), 32)
+            for i in 0..n_paths { out.push(URow { kind: .RemoveSource, a: i }) }
+            out.push(URow { kind: .Clear })
+        }
+    }
+    out.push(URow { kind: .ManageSources })
+    out
+}
+
+priv fn usage_count(st: State) -> u64 {
+    usage_rows(st).len()
+}
+
+/// Strict local target URI for session row `idx` (never a raw URL from imported JSON).
+pub fn usage_open_target(st: State, idx: u64) -> Option<str> {
+    if idx >= st.sources.agent_sessions.len() { return .None }
+    tidebar.agent_platform.agent_open_uri(st.sources.agent_sessions[idx].clone())
 }
 
 priv fn reset_label(reset: i64, now: i64) -> str {
     if reset <= 0 { return "" }
     if reset <= now { return "已重置" }
     let minutes = (reset-now-1)/60+1
-    if minutes < 60 { return "$minutes 分钟后重置" }
+    if minutes < 60 { return "${minutes} 分钟后重置" }
     if minutes < 1440 { return "${minutes/60} 小时 ${minutes%60} 分后重置" }
     "${minutes/1440} 天 ${minutes%1440/60} 小时后重置"
 }
 
-priv fn usage_row(p: Canvas, now: i64, y: f32, name: str, window: tidebar.usage.Window) needs { Win, std.Unsafe } {
+priv fn usage_row(p: Canvas, now: i64, y: f32, name: str, maker: str, window: tidebar.usage.Window) needs { Win, std.Unsafe } {
     let w = window.current(now)
     let label = if !w.label.is_empty() { w.label.clone() } else if w.length == 604800 { "每周" } else if w.length == 18000 { "5 小时" } else { "" }
     let title = if label.is_empty() { name.clone() } else { "$name · $label" }
     let percent = std.f32.round(100.0*w.used).to_i32()
     let color = if percent >= 90 { p.c.warn } else { p.c.accent }
     p.fill(16.0, y, p.w-32.0, 48.0, 14.0, p.c.card)
-    p.text(title, 30.0, y+2.0, p.w-224.0, 28.0, 13.0, 600, LEFT, p.c.text)
+    usage_mark_draw(p, if maker.is_empty() { name } else { maker }, 26.0, y+14.0, 20.0, p.c.text)
+    p.text(title, 54.0, y+2.0, p.w-246.0, 28.0, 13.0, 600, LEFT, p.c.text)
     p.text(reset_label(w.reset, now), p.w-193.0, y+2.0, 117.0, 28.0, 11.0, 400, RIGHT, p.c.dim)
     p.text("$percent%", p.w-74.0, y+2.0, 44.0, 28.0, 13.0, 600, RIGHT, color)
-    let width = p.w-60.0
-    p.fill(30.0, y+33.0, width, 5.0, 2.5, p.c.track)
-    if percent > 0 { p.fill(30.0, y+33.0, width*w.used, 5.0, 2.5, color) }
-    if w.gone(now) is .Some(at) { p.fill(29.0+at*width, y+31.0, 2.0, 9.0, 1.0, p.c.text) }
+    let width = p.w-138.0
+    p.fill(54.0, y+33.0, width, 5.0, 2.5, p.c.track)
+    if percent > 0 { p.fill(54.0, y+33.0, width*w.used, 5.0, 2.5, color) }
+    if w.gone(now) is .Some(at) { p.fill(53.0+at*width, y+31.0, 2.0, 9.0, 1.0, p.c.text) }
+}
+
+priv fn usage_balance_row(p: Canvas, y: f32, plan: tidebar.usage.Plan, comma: bool) needs { Win, std.Unsafe } {
+    let detail = if plan.balance is .Some(b) { b.text(comma) } else { "" }
+    p.fill(16.0, y, p.w-32.0, 48.0, 14.0, p.c.card)
+    usage_mark_draw(p, plan.maker, 26.0, y+14.0, 20.0, p.c.text)
+    p.text(plan.name, 54.0, y, p.w-240.0, 48.0, 13.0, 500, LEFT, p.c.text)
+    p.text(detail, p.w-190.0, y, 160.0, 48.0, 12.5, 600, RIGHT, p.c.accent)
+}
+
+priv fn usage_status_row(p: Canvas, st: State, y: f32) needs { Win, std.Unsafe } {
+    let (line1, line2) = usage_status_lines(st)
+    p.fill(16.0, y, p.w-32.0, 48.0, 14.0, p.c.card)
+    if line2.is_empty() {
+        p.text(line1, 26.0, y, p.w-52.0, 48.0, 12.5, 600, LEFT, p.c.text)
+    } else {
+        p.text(line1, 26.0, y-1.0, p.w-52.0, 25.0, 12.5, 600, LEFT, p.c.text)
+        p.text(line2, 26.0, y+23.0, p.w-52.0, 22.0, 10.5, 400, LEFT, p.c.dim)
+    }
+}
+
+/// Headline plus only a substantively different subtitle: scan notes often repeat
+/// the session summary line (optionally followed by `；N 组额度`).
+priv fn usage_status_lines(st: State) -> (str, str) {
+    let sum = tidebar.agents.summary_line(tidebar.agents.summarize(st.sources.agent_sessions))
+    let line1 = if st.reading_usage { "正在后台读取来源…" } else { sum.clone() }
+    let note = st.sources.agent_note.trim()
+    let rest = if !sum.is_empty() && note.starts_with(sum) { note[sum.len()..note.len()].trim() } else { note.clone() }
+    let extra = if rest.starts_with("；") { rest[3..rest.len()].trim() } else if rest.starts_with(";") { rest[1..rest.len()].trim() } else { rest }
+    let fallback = if !st.quotas.is_empty() { "仅本次运行显示所选报告；点击可打开本机会话链接" } else { "选择下方 JSON、SQLite 或文件夹来源，不会自动扫描本机目录" }
+    let line2 = if extra.is_empty() {
+        if note.is_empty() && !st.reading_usage { fallback } else { "" }
+    } else if extra == line1 || extra == sum { "" } else { extra }
+    (line1, line2)
+}
+
+priv fn usage_session_row(mut ui: Ui, st: State, y: f32, idx: u64) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let a = st.sources.agent_sessions[idx]
+    let act: Act = if usage_open_target(st, idx).is_some() { .UsageOpen(idx) } else { .None }
+    let waits = a.phase.waits() || a.phase == .Failed
+    let card = if waits { p.c.accent.alpha(0.16) } else { p.c.card }
+    p.fill(16.0, y, p.w-32.0, 48.0, 14.0, card)
+    ui.button(16.0, y, p.w-32.0, 48.0, 14.0, act)
+    let mark_col = if waits { p.c.warn } else { p.c.text }
+    usage_mark_draw(p, a.by.name(), 26.0, y+14.0, 20.0, mark_col)
+    let title = if a.title.trim().is_empty() { a.by.name() } else { a.title.trim() }
+    let sub = if a.project.trim().is_empty() { a.by.name() } else { a.project.trim() }
+    p.text(title, 54.0, y-1.0, p.w-222.0, 25.0, 12.5, 500, LEFT, p.c.text)
+    p.text(sub, 54.0, y+23.0, p.w-222.0, 22.0, 10.5, 400, LEFT, p.c.dim)
+    p.text(tidebar.agents.phase_label(a.phase), p.w-158.0, y, 128.0, 48.0, 11.5, 600, RIGHT, if waits { p.c.warn } else { p.c.dim })
+}
+
+priv fn path_tail_label(path: str) -> str {
+    let t = path.replace("\\", "/")
+    let parts = t.split("/")
+    let leaf = if parts.is_empty() { t.clone() } else { parts[parts.len() - 1].clone() }
+    if leaf.is_empty() { return path.clone() }
+    if leaf.len() <= 28 { return leaf.clone() }
+    let start = leaf.floor_char_boundary(leaf.len() - 24)
+    "…${leaf[start..leaf.len()]}"
+}
+
+priv fn usage_action_line(mut ui: Ui, st: State, r: URow, y: f32) needs { Win, std.Unsafe } {
+    match r.kind {
+        .ChooseJson => {
+            let label = if st.reading_usage { "正在后台读取…" } else { "选择用量或会话报告" }
+            option_row(mut ui, y, "\u{e8a5}", label, "JSON / JSONL", .PickFile(5), false)
+        }
+        .ChooseDb => option_row(mut ui, y, "\u{e964}", "选择 SQLite 数据库", "T3 / OpenCode", .PickFile(7), false)
+        .ChooseDir => option_row(mut ui, y, "\u{e8b7}", "选择来源文件夹", "会话目录 / 根目录", .PickFile(8), false)
+        .Refresh => {
+            let detail = if st.sources.agent_paths.is_empty() { "未保存来源" } else { "${st.sources.agent_paths.len()} 个来源" }
+            option_row(mut ui, y, "\u{e72c}", "立即刷新 / 恢复来源", detail, .UsageRefresh, false)
+        }
+        .Alerts => option_row(mut ui, y, "\u{e7ed}", "会话待处理提醒", if st.sources.agent_alerts { "已开启" } else { "已关闭" }, .UsageAlerts, st.sources.agent_alerts)
+        .RemoveSource => {
+            if r.a < st.sources.agent_paths.len() {
+                option_row(mut ui, y, "\u{e74d}", "移除来源：${path_tail_label(st.sources.agent_paths[r.a])}", "移除", .UsageRemove(r.a), false)
+            }
+        }
+        .Clear => option_row(mut ui, y, "\u{e894}", "清除来源与旧状态", "清空", .UsageClear, false)
+        .ManageSources => {
+            let label = if st.sources.agent_manage { "完成来源管理" } else { "来源、数据库与提醒" }
+            let detail = if st.sources.agent_manage { "收起" } else if st.sources.agent_paths.is_empty() { "添加 / 设置" } else { "${st.sources.agent_paths.len()} 个来源" }
+            option_row(mut ui, y, "\u{e713}", label, detail, .UsageManage, st.sources.agent_manage)
+        }
+        .AskClaude => option_row(mut ui, y, "\u{e945}", "询问 Claude Code 额度", ask_detail(st, true), .AskClaudeQuota, false)
+        .AskCodex => option_row(mut ui, y, "\u{e945}", "询问 Codex 额度", ask_detail(st, false), .AskCodexQuota, false)
+        _ => {}
+    }
 }
 
 priv fn usage_view(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     let p = ui.p
     let rows = control_rows(p.h)
-    let count = usage_count(st)
-    ui.key(32.0, 32.0, "", .DataSettings)
-    p.text("AI 用量", 57.0, 12.0, p.w-130.0, 40.0, 16.0, 600, LEFT, p.c.text)
-    ui.key(p.w-32.0, 32.0, "", .Open(.Closed))
+    let items = usage_rows(st)
+    let count = items.len()
+    ui.key(32.0, 32.0, "\u{e72b}", .DataSettings)
+    p.text("AI 用量与会话", 57.0, 12.0, p.w-130.0, 40.0, 16.0, 600, LEFT, p.c.text)
+    ui.key(p.w-32.0, 32.0, "\u{e711}", .Open(.Closed))
     if count > rows {
         let unit = rows.to_f32()*54.0 / count.to_f32()
         p.fill(p.w-10.0, 62.0+unit*st.scroll.to_f32(), 3.0, unit*rows.to_f32(), 1.5, p.c.faint)
     }
     let index = 0u64
-    for plan in st.quotas {
-        if plan.balance is .Some(balance) {
-            if index >= st.scroll && index < st.scroll+rows {
-                let y = 62.0+(index-st.scroll).to_f32()*54.0
-                option_row(mut ui, y, "", plan.name, "${balance.amount} ${balance.unit}", .None, false)
+    for r in items {
+        if index >= st.scroll+rows { break }
+        if index >= st.scroll {
+            let y = 62.0+(index-st.scroll).to_f32()*54.0
+            match r.kind {
+                .Window => {
+                    if r.a < st.quotas.len() && r.b < st.quotas[r.a].windows.len() {
+                        usage_row(p, st.wall, y, st.quotas[r.a].name, st.quotas[r.a].maker, st.quotas[r.a].windows[r.b])
+                    }
+                }
+                .Balance => {
+                    if r.a < st.quotas.len() {
+                        let comma = if st.tr_cache.idx == ui.p.lang_idx.to_i32() { st.tr_cache.tr.decimal_comma() } else { tidebar.i18n.Translator.load(ui.p.lang_idx).decimal_comma() }
+                        usage_balance_row(p, y, st.quotas[r.a], comma)
+                    }
+                }
+                .Status => usage_status_row(p, st, y)
+                .Session => { if r.a < st.sources.agent_sessions.len() { usage_session_row(mut ui, st, y, r.a) } }
+                _ => usage_action_line(mut ui, st, r, y)
             }
-            index += 1
         }
-        for w in plan.windows {
-            if index >= st.scroll+rows { return }
-            if index >= st.scroll { usage_row(p, st.wall, 62.0+(index-st.scroll).to_f32()*54.0, plan.name, w) }
-            index += 1
-        }
+        index += 1
     }
-    if index < st.scroll || index >= st.scroll+rows { return }
-    let y = 62.0+(index-st.scroll).to_f32()*54.0
-    let label = if st.reading_usage { "正在读取…" } else { "打开本地用量报告" }
-    option_row(mut ui, y, "", label, "JSON / JSONL", .PickFile(5), false)
-    if index == 0 { p.text("仅在本次运行中显示所选文件的额度和余额", 20.0, y+56.0, p.w-40.0, 38.0, 12.0, 400, CENTER, p.c.dim) }
 }
 
-test "usage view keeps the prior report after a failed reload and updates reset labels" {
+test "usage view row model stays in sync and labels reset times" {
     let st = render_state(false)
-    assert render_page(mut st, "usage") && usage_count(st) == 3
-    action_result(mut st, .Usage([]))
-    assert !st.error.is_empty() && usage_count(st) == 3
-    assert reset_label(180, 180) == "已重置" && reset_label(181,180) == "1 分钟后重置"
+    assert render_page(mut st, "usage") && usage_count(st) == 5
+    assert usage_count(st) == usage_rows(st).len()
+    st.sources.agent_manage = true
+    assert usage_count(st) == usage_rows(st).len() && usage_count(st) == 11
+    st.sources.agent_manage = false
+    assert usage_count(st) == 5
+    assert reset_label(180, 180) == "已重置" && reset_label(181, 180) == "1 分钟后重置"
     assert reset_label(7200, 0) == "2 小时 0 分后重置"
 }

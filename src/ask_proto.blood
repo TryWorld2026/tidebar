@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original source: crates/shell/src/ask.rs. Smooth by fursonek and contributors; GPL-3.0-only.
+// Pure protocol, throttling, outcome and selection rules: no process, filesystem or network effects.
+namespace tidebar.ask_proto
+
+pub const PATIENCE_SECS: i64 = 30
+pub const AGAIN_SECS: i64 = 600
+pub const WATCH_SECS: i64 = 1800
+pub const OLDEST_MAJOR: u32 = 2
+pub const OLDEST_MINOR: u32 = 1
+pub const OLDEST_PATCH: u32 = 169
+
+@derive(Copy, Eq) pub enum Who { Claude, Codex }
+
+// Idle corresponds to upstream `Outcome::None` (nothing asked yet).
+@derive(Copy, Eq) pub enum Outcome { Idle, Limits, Missing, Old, Silent, Nothing, Spent }
+
+@derive(Copy, Eq) pub enum Audience { Nobody, Bar, Panel }
+
+pub enum AskNext { Listen, Say(str), End }
+
+pub struct AskAnswer {
+    pub report: Option<tidebar.usage.Report> = .None
+    pub failure: Option<Outcome> = .None
+}
+
+// Smart constructors keep exactly one of `report` and `failure` set.
+pub fn ask_ok(r: tidebar.usage.Report) -> AskAnswer {
+    AskAnswer { report: .Some(r.clone()), failure: .None }
+}
+
+pub fn ask_err(o: Outcome) -> AskAnswer {
+    AskAnswer { report: .None, failure: .Some(o) }
+}
+
+pub fn ask_outcome(a: AskAnswer) -> Outcome {
+    if a.report is .Some(r) {
+        return match r {
+            .Limits(_) => .Limits
+            .Nothing => .Nothing
+            .Spent => .Spent
+        }
+    }
+    if a.failure is .Some(o) { return o }
+    .Idle
+}
+
+pub fn ask_is_ok(a: AskAnswer) -> bool { a.report is .Some(_) }
+
+pub struct AskMemory {
+    pub at: Option<i64> = .None
+    pub outcome: Outcome = .Idle
+    pub plan: Option<tidebar.usage.Plan> = .None
+}
+
+priv fn ap_recent(now: i64, t: i64, limit: i64) -> bool {
+    now >= t && (now - t) < limit
+}
+
+priv fn ap_within(m: AskMemory, now: i64, seen: Option<i64>, limit: i64) -> bool {
+    for item in [m.at, seen] {
+        if item is .Some(t) && ap_recent(now, t, limit) { return true }
+    }
+    false
+}
+
+pub fn AskMemory.due(m: AskMemory, now: i64, seen: Option<i64>, by: Audience) -> bool {
+    let within = match by {
+        .Bar => ap_within(m, now, seen, WATCH_SECS)
+        .Panel => ap_within(m, now, seen, AGAIN_SECS)
+        .Nobody => false
+    }
+    m.outcome != .Spent && match by {
+        .Nobody => false
+        .Bar | .Panel => !within
+    }
+}
+
+pub fn AskMemory.heard(mut m: AskMemory, answer: AskAnswer) {
+    if answer.report is .Some(r) {
+        match r {
+            .Limits(p) => {
+                m.plan = .Some(p.clone())
+                m.outcome = .Limits
+            }
+            // Upstream `Ok(Report::Nothing)` keeps the previously known plan.
+            .Nothing => m.outcome = .Nothing
+            .Spent => m.outcome = .Spent
+        }
+        return
+    }
+    if answer.failure is .Some(o) { m.outcome = o }
+}
+
+pub fn AskMemory.forget(mut m: AskMemory) {
+    if m.outcome != .Spent {
+        m.at = .None
+        m.outcome = .Idle
+        m.plan = .None
+    }
+}
+
+// Equivalent of the mutex-guarded `m.at = Some(now)` claim before asking.
+pub fn AskMemory.begin(mut m: AskMemory, now: i64, seen: Option<i64>, by: Audience) -> bool {
+    if !AskMemory.due(m, now, seen, by) { return false }
+    m.at = .Some(now)
+    true
+}
+
+pub fn claude_args() -> Vec<str> {
+    ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence", "--tools", ""]
+}
+
+pub fn claude_question_text() -> str {
+    "-p /usage --output-format stream-json --verbose --safe-mode --no-session-persistence --tools \"\""
+}
+
+pub fn claude_finish(all_lines: str, io_failed: bool, done_ok: bool, now_sec: i64) -> AskAnswer {
+    let r = tidebar.usage.claude_report(all_lines, now_sec)
+    if r is .Nothing && (io_failed || !done_ok) { return ask_err(.Silent) }
+    ask_ok(r)
+}
+
+priv fn ap_u32_part(raw: str) -> Option<u32> {
+    let t = raw.trim()
+    // Rust `u32::from_str` accepts one optional leading `+` and ASCII digits (arbitrary leading zeros).
+    let start: u64 = if !t.is_empty() && t.byte(0) == 43u8 { 1u64 } else { 0u64 }
+    if start >= t.len() { return .None }
+    let n: u64 = 0
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if n > 429496729u64 { return .None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    if n > 4294967295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+// First three dot-separated segments (each trimmed, Rust `parse::<u32>()`); 4th+ ignored like Rust `split('.')` + `next()` x3.
+pub fn version(text: str) -> Option<(u32, u32, u32)> {
+    let parts = text.split(".")
+    if parts.len() < 3u64 { return .None }
+    let .Some(a) = ap_u32_part(parts[0]) else { return .None }
+    let .Some(b) = ap_u32_part(parts[1]) else { return .None }
+    let .Some(c) = ap_u32_part(parts[2]) else { return .None }
+    .Some((a, b, c))
+}
+
+pub fn ver_less(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return a.1 < b.1 }
+    a.2 < b.2
+}
+
+// Index of the winning candidate. Like Rust `Iterator::max_by_key`, ties pick the LAST maximum.
+pub fn newest_index(candidates: [(str, (u32, u32, u32))]) -> Result<u64, Outcome> {
+    if candidates.is_empty() { return .Err(.Missing) }
+    let best: u64 = 0
+    for i in 1..candidates.len() {
+        if !ver_less(candidates[i].1, candidates[best].1) { best = i }
+    }
+    if ver_less(candidates[best].1, (OLDEST_MAJOR, OLDEST_MINOR, OLDEST_PATCH)) { return .Err(.Old) }
+    .Ok(best)
+}
+
+pub fn newest(candidates: [(str, (u32, u32, u32))]) -> Result<str, Outcome> {
+    match newest_index(candidates) {
+        .Ok(i) => .Ok(candidates[i].0.clone())
+        .Err(o) => .Err(o)
+    }
+}
+
+// Path strings whose version is their own text, mirroring the upstream unit test's `newest(paths, version)`.
+pub fn newest_versions(paths: [str]) -> Result<str, Outcome> {
+    let parsed: Vec<(str, (u32, u32, u32))> = []
+    for p in paths {
+        if version(p) is .Some(v) { parsed.push((p.clone(), v)) }
+    }
+    newest(parsed)
+}
+
+pub fn path_file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    path[start..].clone()
+}
+
+pub fn join_win(dir: str, leaf: str) -> str {
+    let s = dir.clone()
+    if s.is_empty() { return leaf.clone() }
+    let last = s.byte(s.len() - 1u64)
+    if last != 92u8 && last != 47u8 { s.push("\\") }
+    s.push(leaf)
+    s
+}
+
+// Case-sensitive filename prefix match, matching upstream `named(p, start)`.
+pub fn named_paths(paths: [str], start: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if path_file_name(p).starts_with(start) { out.push(p.clone()) }
+    }
+    out
+}
+
+// Fixed non-recursive `claude_places()` suffixes. Recursive extension/edition directories are
+// enumerated by `ask_host` (which has `std.sys.Fs`), never here.
+pub fn claude_candidates_in(path_dirs: [str], home: str, appdata: str, localappdata: str) -> Vec<str> {
+    let _ = localappdata
+    let dirs: Vec<str> = []
+    for d in path_dirs {
+        if !d.is_empty() { dirs.push(d.clone()) }
+    }
+    if !home.is_empty() { dirs.push(join_win(home, ".local\\bin")) }
+    if !appdata.is_empty() { dirs.push(join_win(appdata, "npm")) }
+    let out: Vec<str> = []
+    for d in dirs {
+        out.push(join_win(d, "claude.exe"))
+        out.push(join_win(d, "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"))
+    }
+    out
+}
+
+priv fn ap_client_version_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 43u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn codex_hello(client_version: str) -> str {
+    let v = if ap_client_version_ok(client_version) { client_version } else { "0.3.0" }
+    "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"smooth\",\"title\":\"Smooth\",\"version\":\"${v}\"},\"capabilities\":null}}"
+}
+
+// Two JSON lines inside one `Say` payload; `talk` appends one final `\n` when writing, exactly as upstream `format!("{t}\n")`.
+pub fn codex_initialized_reply() -> str {
+    "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}"
+}
+
+pub struct CodexSession {
+    pub answer: Option<tidebar.usage.Report> = .None
+    pub next: AskNext = .Listen
+}
+
+priv fn ap_json(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn ap_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn codex_feed(line: str, now_sec: i64) -> (AskNext, Option<tidebar.usage.Report>) {
+    let .Some(v) = ap_json(line.trim()) else { return (.Listen, .None) }
+    if !v.is_object() { return (.Listen, .None) }
+    let .Some(id_value) = ap_field(v, "id") else { return (.Listen, .None) }
+    let .Some(id) = id_value.as_i64() else { return (.Listen, .None) }
+    if id == 1 {
+        if ap_field(v, "result") is .Some(_) { return (.Say(codex_initialized_reply()), .None) }
+    }
+    if id == 1 || id == 2 {
+        let rep = match ap_field(v, "result") {
+            .Some(rv) => tidebar.usage.codex_report(rv, now_sec)
+            .None => tidebar.usage.codex_report_text("null", now_sec)
+        }
+        return (.End, .Some(rep))
+    }
+    (.Listen, .None)
+}
+
+// Upstream `done.ok().and(answer).ok_or(Outcome::Silent)` ignores `fine` (`done_ok`): it only checks
+// that `talk` itself was not `Err` (here `io_failed`). A timeout (`done_ok=false`, `io_failed=false`)
+// still yields Silent when `answer` is None, while a present answer is kept. An `id=1` error object
+// yields `Report::Nothing` inside `answer`, which is returned as Ok(Nothing), NOT Silent.
+pub fn codex_finish(io_failed: bool, answer: Option<tidebar.usage.Report>) -> AskAnswer {
+    if io_failed { return ask_err(.Silent) }
+    if answer is .Some(r) { return ask_ok(r) }
+    ask_err(.Silent)
+}

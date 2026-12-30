@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Original source: crates/core/src/agents.rs
+
+// Tidebar extensions: Maker also includes Claude and Codex for standalone local JSONL
+// session exports; the original three makers keep their ranks and semantics (0, 1, 2).
+namespace tidebar.agents
+
+@derive(Copy, Eq)
+pub enum Maker {
+    T3
+    Copilot
+    OpenCode
+    Claude
+    Codex
+}
+
+pub fn Maker.name(m: Maker) -> str {
+    match m {
+        .T3 => "T3 Code"
+        .Copilot => "GitHub Copilot"
+        .OpenCode => "OpenCode"
+        .Claude => "Claude"
+        .Codex => "Codex"
+    }
+}
+
+pub fn Maker.rank(m: Maker) -> u64 {
+    match m {
+        .T3 => 0
+        .Copilot => 1
+        .OpenCode => 2
+        .Claude => 3
+        .Codex => 4
+    }
+}
+
+pub fn maker_all() -> Vec<Maker> { [.T3, .Copilot, .OpenCode, .Claude, .Codex] }
+
+pub fn maker_from_str(s: str) -> Option<Maker> {
+    let t = s.trim().lower()
+    if t == "t3" || t == "t3code" || t == "t3 code" || t == "t3_code" { return .Some(.T3) }
+    if t == "copilot" || t == "github copilot" || t == "github_copilot" || t == "githubcopilot" { return .Some(.Copilot) }
+    if t == "opencode" || t == "openchamber" || t == "open code" || t == "open_code" { return .Some(.OpenCode) }
+    if t == "claude" || t == "claude code" || t == "claude_code" || t == "claudeagent" { return .Some(.Claude) }
+    if t == "codex" || t == "openai codex" || t == "openai_codex" { return .Some(.Codex) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    Working
+    Question
+    Approval
+    Done
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum AlertMode {
+    Off
+    Needed
+    All
+}
+
+pub fn AlertMode.code(m: AlertMode) -> i32 {
+    match m {
+        .Off => 0
+        .Needed => 1
+        .All => 2
+    }
+}
+
+pub fn alert_mode_of(n: i32) -> AlertMode {
+    if n <= 0 { .Off } else if n == 1 { .Needed } else { .All }
+}
+
+pub fn Phase.waits(p: Phase) -> bool { p == .Question || p == .Approval }
+
+pub fn Phase.wanted(p: Phase, by: AlertMode) -> bool {
+    match by {
+        .Off => false
+        .Needed => p.waits() || p == .Failed
+        .All => p.waits() || p == .Failed || p == .Done
+    }
+}
+
+@derive(Eq)
+pub struct Row {
+    pub id: str = ""
+    pub title: str = ""
+    pub project: str = ""
+    pub parent: str = ""
+    pub run: str = ""
+    pub status: str = ""
+    pub request: str = ""
+    pub background: str = ""
+    pub queued: bool = false
+    pub link: str = ""
+}
+
+@derive(Eq)
+pub struct Agent {
+    pub id: str = ""
+    pub title: str = ""
+    pub project: str = ""
+    pub run: str = ""
+    pub phase: Phase = .Idle
+    pub by: Maker = .T3
+    pub within: Vec<u32> = []
+    pub link: str = ""
+}
+
+@derive(Eq)
+pub struct Wsl {
+    pub distro: Option<str> = .None
+    pub only: bool = false
+}
+
+priv fn parse_obj(text: str) -> Option<std.json.Value> {
+    try {
+        let v = std.json.Value.parse(text)?
+        if v.is_object() { .Some(v) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ag_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() { return .None }
+    try { .Some(v.at(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn get_bool_true(v: std.json.Value, key: str) -> bool {
+    try {
+        let x = v.get(key)?
+        x.as_bool() == .Some(true)
+    } catch { std.NotFound { .. } => false }
+}
+
+/// Same state rules as T3 Code (`core/src/agents.rs::phase`).
+pub fn row_phase(r: Row) -> Phase {
+    if r.request == "user_input" { return .Question }
+    if !r.request.is_empty() && r.request != "auth_refresh" { return .Approval }
+    let tasks: Vec<std.json.Value> = []
+    if !r.background.is_empty() {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(r.background)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(v) && v.is_array() {
+            let cap = std.num.min(v.len(), 4096)
+            for i in 0..cap {
+                if ag_at(v, i) is .Some(t) { tasks.push(move t) }
+            }
+        }
+    }
+    let flag = false
+    for t in tasks {
+        if t.is_object() && get_bool_true(t, "needsUserAction") { flag = true; break }
+    }
+    if flag { return .Question }
+    let more = r.queued
+    if !more {
+        for t in tasks {
+            if t.is_object() && (get_bool_true(t, "awaited") || str_of(t, "kind") == "subagent" || str_of(t, "kind") == "background_task") {
+                more = true
+                break
+            }
+        }
+    }
+    match r.status {
+        "preparing" | "starting" | "running" | "waiting" => .Working
+        "completed" => if more { .Working } else { .Done }
+        "failed" => .Failed
+        _ => .Idle
+    }
+}
+
+priv fn str_of(v: std.json.Value, key: str) -> str {
+    try { v.get(key)?.as_str() ?? "" } catch { std.NotFound { .. } => "" }
+}
+
+priv fn row_index(rows: [Row], id: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Root threads the user started, and a waiting helper speaks through its root thread.
+pub fn agents(rows: Vec<Row>, by: Maker) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    let seen: Vec<str> = []
+    let cap = std.num.min(rows.len(), 20000)
+    for i in 0..cap {
+        let r = rows[i]
+        if !r.parent.is_empty() || seen.contains(r.id) { continue }
+        seen.push(r.id.clone())
+        out.push(Agent {
+            id: r.id.clone(), title: r.title.trim().clone(), project: r.project.clone(),
+            run: r.run.clone(), phase: row_phase(r), by: by, within: [], link: r.link.clone()
+        })
+    }
+    for i in 0..cap {
+        let r = rows[i]
+        if r.parent.is_empty() || r.id.is_empty() { continue }
+        let asks = row_phase(r)
+        if !asks.waits() { continue }
+        let top = i
+        let step = 0u64
+        while step < cap {
+            let .Some(next) = row_index(rows.view_of(), rows[top].parent) else { break }
+            top = next
+            step += 1
+        }
+        for j in 0..out.len() {
+            if out[j].id == rows[top].id && out[j].phase == .Working {
+                out[j].phase = asks
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn wsl(settings: str) -> Option<Wsl> {
+    let .Some(v) = parse_obj(settings) else { return .None }
+    if !get_bool_true(v, "wslBackendEnabled") { return .None }
+    let distro = try { v.get("wslDistro")?.as_str() } catch { std.NotFound { .. } => .None }
+    let clean: Option<str> = if distro is .Some(d) && !d.is_empty() { .Some(d) } else { .None }
+    .Some(Wsl { distro: clean, only: get_bool_true(v, "wslOnly") })
+}
+
+pub fn news(was: Vec<Agent>, now: Vec<Agent>) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    for a in now {
+        let found = false
+        let before = a.clone()
+        for b in was {
+            if b.id == a.id && b.by == a.by { found = true; before = b.clone(); break }
+        }
+        let is_news = match a.phase {
+            .Idle | .Working => false
+            .Question | .Approval => !found || before.phase != a.phase
+            .Done | .Failed => found && (before.run != a.run || before.phase == .Working || before.phase.waits())
+        }
+        if is_news { out.push(a.clone()) }
+    }
+    out
+}
+
+pub fn doing(p: Phase) -> str {
+    match p {
+        .Question => "等待你的回答"
+        .Approval => "等待你的授权"
+        .Failed => "因错误停止"
+        .Done => "已完成"
+        .Working | .Idle => "正在工作"
+    }
+}
+
+pub fn phase_label(p: Phase) -> str {
+    match p {
+        .Idle => "空闲"
+        .Working => "工作中"
+        .Question => "等待回答"
+        .Approval => "等待授权"
+        .Done => "已完成"
+        .Failed => "出错停止"
+    }
+}
+
+@derive(Eq)
+pub struct Summary {
+    pub total: u64 = 0
+    pub waiting: u64 = 0
+    pub working: u64 = 0
+    pub failed: u64 = 0
+    pub done: u64 = 0
+    pub idle: u64 = 0
+}
+
+pub fn summarize(items: Vec<Agent>) -> Summary {
+    let s = Summary {}
+    for a in items {
+        s.total += 1
+        match a.phase {
+            .Question | .Approval => s.waiting += 1
+            .Working => s.working += 1
+            .Failed => s.failed += 1
+            .Done => s.done += 1
+            .Idle => s.idle += 1
+        }
+    }
+    s
+}
+
+pub fn summary_line(s: Summary) -> str {
+    if s.total == 0 { return "暂无会话" }
+    let out = "${s.total} 个会话"
+    if s.waiting > 0 { out.push(" · ${s.waiting} 个待处理") }
+    if s.working > 0 { out.push(" · ${s.working} 个工作") }
+    if s.failed > 0 { out.push(" · ${s.failed} 个出错") }
+    out
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) < b.byte(i) { return .Less }
+        if a.byte(i) > b.byte(i) { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn phase_rank(p: Phase) -> u64 {
+    match p {
+        .Question | .Approval => 0
+        .Failed => 1
+        .Working => 2
+        .Done => 3
+        .Idle => 4
+    }
+}
+
+priv fn agent_order(a: Agent, b: Agent) -> std.Ordering {
+    let pr = phase_rank(a.phase).cmp(phase_rank(b.phase))
+    if pr != .Equal { return pr }
+    let mr = a.by.rank().cmp(b.by.rank())
+    if mr != .Equal { return mr }
+    let tr = cmp_str(a.title, b.title)
+    if tr != .Equal { return tr }
+    cmp_str(a.id, b.id)
+}
+
+/// Order used by the session panel: what needs the user first.
+pub fn display_agents(items: Vec<Agent>) -> Vec<Agent> {
+    let out = items.clone()
+    out.sort_by(agent_order)
+    out
+}
+
+pub fn replace_by_maker(prev: Vec<Agent>, incoming: Vec<Agent>, by: Maker) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    for a in prev {
+        if a.by != by { out.push(a.clone()) }
+    }
+    for a in incoming {
+        let c = a.clone()
+        c.by = by
+        out.push(c)
+    }
+    out
+}
+
+/// Highest-priority news (`waits`, then `failed`), matching Smooth's max_by_key tie choice.
+pub fn pick_alert(was: Vec<Agent>, now: Vec<Agent>, mode: AlertMode) -> Option<Agent> {
+    if was == now { return .None }
+    let fresh = news(was, now)
+    let found = false
+    let best = Agent {}
+    let best_score = -1i32
+    for a in fresh {
+        if !a.phase.wanted(mode) { continue }
+        let score: i32 = if a.phase.waits() { 2 } else if a.phase == .Failed { 1 } else { 0 }
+        if !found || score >= best_score { found = true; best = a.clone(); best_score = score }
+    }
+    if found { .Some(best) } else { .None }
+}

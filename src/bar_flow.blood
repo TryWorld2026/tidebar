@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Flow text metrics, bar status chunks, app slots/badges and CPU curve geometry
+// from Smooth `crates/shell/src/views/bar.rs` and `crates/compose/src/painter.rs`
+// (`Flow`, `Status`, `Badge.place`, `place`, `mark`, `curve`, `spaced`, `sky_glyph`,
+// `battery_glyph`, `battery_color`) at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Licensed GPL-3.0-only.
+namespace tidebar.main
+
+priv fn bar_lang_idx(st: State) -> u8 {
+    // Shares `ui_lang_index(st)` (`resolve_pref` on `Prefs.ui_language` and
+    // `system_locale`) so explicit choices and `auto` follow the live UI.
+    ui_lang_index(st)
+}
+
+// Smooth `Shared::baseline`: GetLineMetrics baseline - height/2 on a tnum layout.
+priv fn bar_baseline(p: Canvas, text: str, size: f32, weight: u32) -> f32 needs { Win, std.Unsafe } {
+    let f = font_locale(p.m, p.writer, size, weight, LEFT, tidebar.i18n.font_tag(p.lang_idx))
+    if f == 0 { return 0.0 }
+    defer { release(f) }
+    let n = wide(p.m + 512, 3840, text)
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, 100000.0, 100000.0, p.m + 32) < 0 { return 0.0 }
+    let layout = load(p.m + 32)
+    defer { release(layout) }
+    let typo = text_typography(p.m, p.writer)
+    defer { if typo != 0 { release(typo) } }
+    if typo != 0 {
+        let range: u64 = 0xffffffff00000000
+        let _ = Win.call2(slot(layout, 40), layout, typo, range)
+    }
+    put(p.m + 280, 0)
+    if Win.call3(slot(layout, 59), layout, p.m + 256, 1, p.m + 280) < 0 { return 0.0 }
+    let height = std.ffi.Ptr.from_raw<f32>(p.m + 256 + 12).read()
+    let base = std.ffi.Ptr.from_raw<f32>(p.m + 256 + 16).read()
+    base - height * 0.5
+}
+
+// Smooth Flow::sized non-down branch: Painter::text into rect(x, -up, w, h) at Align::Left.
+priv fn bar_sized_text(p: Canvas, label: str, x: f32, w: f32, size: f32, weight: u32, col: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    let up = 0.0f32
+    if size < 14.0 {
+        up = bar_baseline(p, label, size, weight) - bar_baseline(p, "0", 13.0, 400)
+    }
+    p.text_exact(label, x, -up, w, p.h, size, weight, LEFT, col)
+}
+
+// Smooth `Painter::icon`: centered Segoe Fluent Icons text in `r.inset(-size, -size)`
+// drawn with `D2D1_DRAW_TEXT_OPTIONS_NONE` and `DWRITE_MEASURING_MODE_NATURAL`.
+priv fn bar_smooth_icon(p: Canvas, symbol: str, r: tidebar.shapes.Rect, size: f32, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if symbol.is_empty() || r.w <= 0.0 || r.h <= 0.0 { return }
+    let f = font_locale(p.m, p.writer, size, 400, ICON, tidebar.i18n.font_tag(p.lang_idx))
+    if f == 0 { return }
+    defer { release(f) }
+    let n = wide(p.m + 512, 3840, symbol)
+    color(p, c)
+    let box = rect_arg(p.m, r.x - size, r.y - size, r.w + 2.0 * size, r.h + 2.0 * size)
+    Win.text(slot(p.dc, 27), p.dc, p.m + 512, n, f, box, p.ink, 0, 0)
+}
+
+priv fn bar_flow_width(p: Canvas, s: str, like: str, size: f32, weight: u32) -> f32 needs { Win, std.Unsafe } {
+    std.f32.ceil(std.f32.max(measure_exact(p, s, size, weight), measure_exact(p, like, size, weight))) + 1.0
+}
+
+// Smooth `spaced`: 482913 -> 482 913; codes shorter than 5 or with separators stay as-is.
+priv fn bar_spaced(d: str) -> str {
+    let n = 0u64
+    for c in d.chars() { let _ = c; n += 1 }
+    if n < 5 || d.contains("-") || d.contains(" ") { return d.clone() }
+    let half = n / 2
+    let out = ""
+    let i = 0u64
+    for c in d.chars() {
+        if i == half { out.push(" ") }
+        out.push(std.text.from_scalar(c))
+        i += 1
+    }
+    out
+}
+
+// Real one-time-code digits surfaced by Tidebar's reminder pill path (digits only).
+priv fn bar_code_digits(st: State) -> Option<str> {
+    if st.prefs.side != 0 || st.now >= st.remind_until || st.now < st.level_until || st.alarm { return .None }
+    let s = st.reminder.trim()
+    if s.len() < 4 || s.len() > 12 { return .None }
+    for c in s.chars() {
+        if c < 48u32 || c > 57u32 { return .None }
+    }
+    .Some(s)
+}
+
+// Smooth `sky_glyph`: text emoji, not Segoe Fluent Icons glyphs.
+priv fn bar_sky_emoji(sky: tidebar.feeds.Sky, day: bool) -> str {
+    match sky {
+        .Clear => if day { "\u{2600}\u{FE0F}" } else { "\u{1F319}" }
+        .Partly => if day { "\u{26C5}" } else { "\u{2601}\u{FE0F}" }
+        .Cloudy => "\u{2601}\u{FE0F}"
+        .Fog => "\u{1F32B}\u{FE0F}"
+        .Rain => "\u{1F327}\u{FE0F}"
+        .Snow => "\u{1F328}\u{FE0F}"
+        .Storm => "\u{26C8}\u{FE0F}"
+    }
+}
+
+priv fn bar_net_glyph(network: i32) -> str {
+    if network < 0 { return "" }
+    let bars = std.num.min((network + 1).to_u64(), 4u64)
+    ["\u{EB5E}", "\u{E872}", "\u{E873}", "\u{E874}", "\u{E701}"][bars].clone()
+}
+
+priv fn bar_battery_glyph(s: tidebar.stats.Snapshot) -> str {
+    let idx = std.num.clamp((s.battery + 5) / 10, 0, 10).to_u64()
+    if s.plugged {
+        ["\u{E85A}", "\u{E85B}", "\u{E85C}", "\u{E85D}", "\u{E85E}", "\u{E85F}", "\u{E860}", "\u{E861}", "\u{E862}", "\u{E83E}", "\u{EA93}"][idx].clone()
+    } else if s.battery_saver {
+        ["\u{E863}", "\u{E864}", "\u{E865}", "\u{E866}", "\u{E867}", "\u{E868}", "\u{E869}", "\u{E86A}", "\u{E86B}", "\u{EA94}", "\u{EA95}"][idx].clone()
+    } else {
+        ["\u{E850}", "\u{E851}", "\u{E852}", "\u{E853}", "\u{E854}", "\u{E855}", "\u{E856}", "\u{E857}", "\u{E858}", "\u{E859}", "\u{E83F}"][idx].clone()
+    }
+}
+
+priv fn bar_battery_color(c: tidebar.shapes.Palette, s: tidebar.stats.Snapshot) -> tidebar.shapes.Color {
+    if s.battery <= 10 && !s.plugged { return c.bad }
+    if s.battery_saver { return c.warn }
+    if s.charging { return c.good }
+    c.text
+}
+
+@derive(Copy)
+priv struct BarStatusWidths {
+    w_sky: f32 = 0.0, w_deg: f32 = 0.0, lang_w: f32 = 0.0,
+    bat_pct_w: f32 = 0.0, date_w: f32 = 0.0, clock_w: f32 = 0.0
+}
+
+priv fn bar_status_date_str(t: tidebar.i18n.Translator, st: State) -> str {
+    "${t.weekday_short(st.today.weekday())} ${st.today.d}"
+}
+
+priv fn bar_status_widths(p: Canvas, st: State, t: tidebar.i18n.Translator) -> BarStatusWidths needs { Win, std.Unsafe } {
+    let ws = BarStatusWidths {}
+    if st.weather is .Some(w) {
+        ws.w_sky = bar_flow_width(p, bar_sky_emoji(w.sky, w.day), bar_sky_emoji(w.sky, w.day), 14.0, 400)
+        ws.w_deg = bar_flow_width(p, temperature(w.temp), temperature(w.temp), 13.0, 600)
+    }
+    if !st.language.is_empty() {
+        ws.lang_w = bar_flow_width(p, st.language, st.language, 12.5, 600)
+    }
+    if st.stats.battery >= 0 {
+        ws.bat_pct_w = bar_flow_width(p, "${st.stats.battery}%", percent(1.0), 12.5, 400)
+    }
+    let dstr = bar_status_date_str(t, st)
+    ws.date_w = bar_flow_width(p, dstr, dstr, 13.0, 400)
+    ws.clock_w = bar_flow_width(p, clock_text(st, st.minute, 0), clock_text(st, 1200, 0), 13.5, 600)
+    ws
+}
+
+@derive(Copy)
+priv struct BarStatusPlan {
+    total: f32 = 0.0,
+    has_weather: bool = false, weather_from: f32 = 0.0, weather_w: f32 = 0.0,
+    sky_x: f32 = 0.0, sky_w: f32 = 0.0, deg_x: f32 = 0.0, deg_w: f32 = 0.0,
+    has_lang: bool = false, lang_from: f32 = 0.0, lang_w: f32 = 0.0, lang_x: f32 = 0.0, lang_slot_w: f32 = 0.0,
+    has_priv: bool = false, priv_from: f32 = 0.0, priv_w: f32 = 0.0, priv_cx: f32 = 0.0,
+    has_quick: bool = false, quick_from: f32 = 0.0, quick_w: f32 = 0.0,
+    has_net: bool = false, net_slot_x: f32 = 0.0,
+    has_vol: bool = false, vol_slot_x: f32 = 0.0,
+    has_bat: bool = false, bat_slot_x: f32 = 0.0, bat_pct_x: f32 = 0.0, bat_pct_w: f32 = 0.0,
+    home_from: f32 = 0.0, home_w: f32 = 0.0,
+    date_x: f32 = 0.0, date_w: f32 = 0.0, clock_x: f32 = 0.0, clock_w: f32 = 0.0
+}
+
+// Horizontal Smooth `Island::Status` Flow with side=9, spot inset 4, outer gaps 6.
+priv fn bar_status_plan(st: State, ws: BarStatusWidths) -> BarStatusPlan {
+    let plan = BarStatusPlan {}
+    let s = st.stats
+    let x = 6.0f32
+
+    if st.weather is .Some(_) {
+        let from = x
+        let cur = from + 9.0
+        plan.sky_x = cur
+        plan.sky_w = ws.w_sky
+        cur += ws.w_sky + 5.0
+        plan.deg_x = cur
+        plan.deg_w = ws.w_deg
+        cur += ws.w_deg
+        x = cur + 9.0
+        plan.has_weather = true
+        plan.weather_from = from
+        plan.weather_w = x - from
+    }
+    if !st.language.is_empty() {
+        let from = x
+        plan.lang_x = from + 9.0
+        plan.lang_slot_w = ws.lang_w
+        x = plan.lang_x + ws.lang_w + 9.0
+        plan.has_lang = true
+        plan.lang_from = from
+        plan.lang_w = x - from
+    }
+    if !privacy_mark(st).is_empty() {
+        let from = x
+        plan.priv_cx = from + 9.0 + 8.5
+        x = from + 9.0 + 17.0 + 9.0
+        plan.has_priv = true
+        plan.priv_from = from
+        plan.priv_w = x - from
+    }
+
+    plan.has_net = s.network >= 0
+    plan.has_vol = s.volume >= 0
+    plan.has_bat = s.battery >= 0
+    if plan.has_net || plan.has_vol || plan.has_bat {
+        let from = x
+        let inner = from + 9.0
+        let cur = inner
+        if plan.has_net {
+            plan.net_slot_x = cur
+            cur += 17.0
+        }
+        if plan.has_vol {
+            if cur > inner { cur += 8.0 }
+            plan.vol_slot_x = cur
+            cur += 17.0
+        }
+        if plan.has_bat {
+            if cur > inner { cur += 8.0 }
+            plan.bat_slot_x = cur
+            cur += 19.0
+            cur += 3.0
+            plan.bat_pct_x = cur
+            plan.bat_pct_w = ws.bat_pct_w
+            cur += ws.bat_pct_w
+        }
+        x = cur + 9.0
+        plan.has_quick = true
+        plan.quick_from = from
+        plan.quick_w = x - from
+    }
+
+    let hfrom = x
+    plan.home_from = hfrom
+    plan.date_x = hfrom + 9.0
+    plan.date_w = ws.date_w
+    plan.clock_x = plan.date_x + ws.date_w + 7.0
+    plan.clock_w = ws.clock_w
+    x = plan.clock_x + ws.clock_w + 9.0
+    plan.home_w = x - hfrom
+    plan.total = (x + 6.0).ceil()
+    plan
+}
+
+// Pure app slot geometry: Smooth `apps` starts with gap 5, Start slot 42, then 42-wide app slots.
+priv fn bar_app_slot_x(index: u64) -> f32 { 47.0 + index.to_f32() * 42.0 }
+
+priv fn bar_app_slot_rect(slot_x: f32) -> tidebar.shapes.Rect {
+    tidebar.shapes.rect(slot_x, 0.0, 42.0, 40.0)
+}
+
+// Smooth `recent(t) = t.windows.is_empty() && !t.pinned`.
+priv fn bar_item_recent(item: DockItem) -> bool {
+    item.count <= 0 && !(item.action is .Pinned(_))
+}
+
+// Smooth `place` for Bottom edge (`edge.inward(1.0)` -> y offset -1) with default 26px icons.
+priv fn bar_app_icon_rect(slot_x: f32) -> tidebar.shapes.Rect {
+    tidebar.shapes.rect(slot_x + (42.0 - 26.0) / 2.0, 20.0 - 13.0 - 1.0, 26.0, 26.0)
+}
+
+priv struct BarBadgeSpec {
+    kind: i32 = 0, label: str = "" // 0 none, 1 number, 2 picture dot
+}
+
+// Notification-backed badge/attention view of State: asks map to attention (picture dot
+// when unread notes also exist for the app), plain unread counts map to number badges.
+priv fn bar_item_notes(st: State, item: DockItem) -> (i32, bool) {
+    let count = 0i32
+    let asks = false
+    let title = item.title.lower()
+    let key = item.key.lower()
+    for note in st.notes {
+        let app_match = !title.is_empty() && note.app.lower() == title
+        let id_match = !key.is_empty() && !note.aumid.is_empty() && note.aumid.lower() == key
+        if app_match || id_match {
+            count += 1
+            if note.asks { asks = true }
+        }
+    }
+    (count, asks)
+}
+
+priv fn bar_dock_badge(st: State, item: DockItem) -> BarBadgeSpec {
+    let (count, asks) = bar_item_notes(st, item)
+    if count <= 0 { return BarBadgeSpec {} }
+    if asks { return BarBadgeSpec { kind: 2, label: "" } }
+    BarBadgeSpec { kind: 1, label: if count > 99 { "99+" } else { "${count}" } }
+}
+
+// Smooth `Badge::place` for a horizontal bar icon rect.
+priv fn bar_badge_rect(ir: tidebar.shapes.Rect, label: str, picture: bool) -> tidebar.shapes.Rect {
+    let n = std.f32.round(ir.w * 0.62)
+    let w = n
+    let h = n
+    if !picture {
+        if label.is_empty() {
+            w = n * 0.65
+            h = n * 0.65
+        } else {
+            let len = label.len()
+            w = n * if len <= 1 { 1.0 } else if len == 2 { 1.25 } else { 1.6 }
+        }
+    }
+    tidebar.shapes.rect(
+        std.f32.round(ir.right() + ir.w * 0.2 - w),
+        std.f32.round(ir.y - ir.w * 0.16),
+        std.f32.round(w),
+        std.f32.round(h)
+    )
+}
+
+// Exact 32x32 round badge bitmap from Smooth `render.rs` demo() (`[60,60,230,255]` inside r<15).
+priv fn bar_badge_picture(p: Canvas, r: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let buf = Win.alloc(4096)
+    if buf == 0 { return }
+    defer { Win.free(buf) }
+    for i in 0..1024u64 {
+        let dx = (i % 32u64).to_i32() * 2 - 31
+        let dy = (i / 32u64).to_i32() * 2 - 31
+        if dx * dx + dy * dy < 900 {
+            set32(buf + i * 4, 0xffe63c3c)
+        } else {
+            set32(buf + i * 4, 0)
+        }
+    }
+    // D2D1_BITMAP_PROPERTIES1: B8G8R8A8_UNORM (87), PREMULTIPLIED (1), 96x96 dpi.
+    set32(p.m + 192, 87)
+    set32(p.m + 196, 1)
+    let _ = pair(p.m + 200, 96.0, 96.0)
+    if Win.pixels(slot(p.dc, 4), p.dc, 32u64 | (32u64 << 32), buf, 128u32, p.m + 192, p.m + 208) < 0 { return }
+    let img = load(p.m + 208)
+    if img == 0 { return }
+    defer { release(img) }
+    // image_fit is a 1:2 scale into the square badge rect (32x32 source is square).
+    set32(p.m + 224, 0)
+    set32(p.m + 228, 0)
+    set32(p.m + 232, 5) // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+    real(p.m + 240, 1.0)
+    let _ = pair(p.m + 244, r.w / 32.0, 0.0)
+    let _ = pair(p.m + 252, 0.0, r.h / 32.0)
+    let _ = pair(p.m + 260, r.x, r.y)
+    if Win.call4(slot(p.dc, 66), p.dc, img, p.m + 224, p.m + 240, p.m + 272) < 0 { return }
+    let brush = load(p.m + 272)
+    if brush == 0 { return }
+    defer { release(brush) }
+    let _ = rect_arg(p.m + 288, r.x, r.y, r.w, r.h)
+    Win.draw(slot(p.dc, 17), p.dc, p.m + 288, brush)
+}
+
+// Offscreen icon + badge pass; live APPS icons remain on the compositor icon layer (`pictures`).
+priv fn bar_app_icons(p: Canvas, st: State) needs { Win, std.Unsafe } {
+    for i in 0..st.shown {
+        if i >= st.dock.len() { break }
+        let item = st.dock[i]
+        let slot_x = bar_app_slot_x(i)
+        let ir = bar_app_icon_rect(slot_x)
+        icon_draw(p, item.icon, item.title, ir)
+        let badge = bar_dock_badge(st, item)
+        if badge.kind == 1 {
+            let r = bar_badge_rect(ir, badge.label, false)
+            p.fill(r.x, r.y, r.w, r.h, r.h * 0.5, tidebar.shapes.rgb(0xd92d3a))
+            p.text_exact(badge.label, r.x, r.y, r.w, r.h, r.h * 0.68, 700, CENTER, tidebar.shapes.rgb(0xffffff))
+        } else if badge.kind == 2 {
+            let r = bar_badge_rect(ir, "", true)
+            bar_badge_picture(p, r)
+        }
+    }
+}
+
+// Builds one of Smooth `Painter::chart`'s path geometries (fill or hollow stroke curve).
+priv fn bar_curve_path(fac: u64, m: u64, vals: [f32], x: f32, y: f32, w: f32, h: f32, fill: bool) -> u64 needs { Win, std.Unsafe } {
+    if vals.len() < 2 || Win.call1(slot(fac, 10), fac, m + 32) < 0 { return 0u64 }
+    let pg = load(m + 32)
+    if pg == 0 { return 0u64 }
+    if Win.call1(slot(pg, 17), pg, m + 32) < 0 {
+        release(pg)
+        return 0u64
+    }
+    let sink = load(m + 32)
+    if sink == 0 {
+        release(pg)
+        return 0u64
+    }
+    let bottom = y + h
+    let right = x + w
+    let step = w / (vals.len() - 1).to_f32()
+    if fill {
+        let _ = Win.call1(slot(sink, 3), sink, 1) // D2D1_FILL_MODE_WINDING
+        let _ = Win.call2(slot(sink, 5), sink, pair(m, x, bottom), 0u64) // BEGIN_FILLED
+        let y0 = bottom - std.f32.clamp(vals[0], 0.0, 1.0) * h
+        let _ = Win.call1(slot(sink, 10), sink, pair(m, x, y0))
+    } else {
+        let y0 = bottom - std.f32.clamp(vals[0], 0.0, 1.0) * h
+        let _ = Win.call2(slot(sink, 5), sink, pair(m, x, y0), 1u64) // BEGIN_HOLLOW
+    }
+    for i in 1..vals.len() {
+        let px0 = x + (i - 1).to_f32() * step
+        let py0 = bottom - std.f32.clamp(vals[i - 1], 0.0, 1.0) * h
+        let px1 = x + i.to_f32() * step
+        let py1 = bottom - std.f32.clamp(vals[i], 0.0, 1.0) * h
+        let mx = (px0 + px1) * 0.5
+        let _ = pair(m + 256, mx, py0)
+        let _ = pair(m + 264, mx, py1)
+        let _ = pair(m + 272, px1, py1)
+        let _ = Win.call1(slot(sink, 11), sink, m + 256)
+    }
+    if fill {
+        let _ = Win.call1(slot(sink, 10), sink, pair(m, right, bottom))
+        let _ = Win.call1(slot(sink, 8), sink, 1u64) // END_CLOSED
+    } else {
+        let _ = Win.call1(slot(sink, 8), sink, 0u64) // END_OPEN
+    }
+    let _ = Win.call(slot(sink, 9), sink) // Close
+    release(sink)
+    pg
+}
+
+// Smooth `Painter.round` stroke style (round start/end caps, flat dash cap, round join,
+// miter limit 1, solid dashes). Returns an owned COM reference (0 on failure).
+priv fn bar_round_stroke_style(p: Canvas) -> u64 needs { Win, std.Unsafe } {
+    let m = p.m
+    if Win.call1(slot(p.dc, 3), p.dc, m + 96) < 0 { return 0u64 }
+    let fac = load(m + 96)
+    if fac == 0 { return 0u64 }
+    set32(m + 64, 2)  // startCap ROUND
+    set32(m + 68, 2)  // endCap ROUND
+    set32(m + 72, 0)  // dashCap FLAT
+    set32(m + 76, 2)  // lineJoin ROUND
+    real(m + 80, 1.0) // miterLimit
+    set32(m + 84, 0)  // dashStyle SOLID
+    real(m + 88, 0.0) // dashOffset
+    let hr = Win.call4(slot(fac, 11), fac, m + 64, 0, 0, m + 96)
+    release(fac)
+    if hr < 0 { return 0u64 }
+    load(m + 96)
+}
+
+// Smooth `Painter::arc`: from 12 o'clock clockwise in turns (0..1), round stroke.
+priv fn bar_arc(p: Canvas, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: tidebar.shapes.Color, style: u64) needs { Win, std.Unsafe } {
+    let len = std.f32.clamp(to - from, 0.0, 1.0)
+    if len <= 0.002 { return }
+    if len >= 0.999 {
+        color(p, col)
+        let _ = pair(p.m + 64, x, y)
+        let _ = pair(p.m + 72, radius, radius)
+        Win.stroke(slot(p.dc, 20), p.dc, p.m + 64, p.ink, width, 0)
+        return
+    }
+    let m = p.m
+    if Win.call1(slot(p.dc, 3), p.dc, m + 96) < 0 { return }
+    let fac = load(m + 96)
+    if fac == 0 { return }
+    defer { release(fac) }
+    if Win.call1(slot(fac, 10), fac, m + 96) < 0 { return }
+    let pg = load(m + 96)
+    if pg == 0 { return }
+    defer { release(pg) }
+    if Win.call1(slot(pg, 17), pg, m + 96) < 0 { return }
+    let sink = load(m + 96)
+    if sink == 0 { return }
+
+    let (sn0, cs0) = std.f32.sin_cos(from * 6.2831855)
+    let (sn1, cs1) = std.f32.sin_cos((from + len) * 6.2831855)
+    let _ = Win.call2(slot(sink, 5), sink, pair(m + 96, x + radius * sn0, y - radius * cs0), 1u64) // BEGIN_HOLLOW
+    // D2D1_ARC_SEGMENT (28 bytes): point, size, rotationAngle, sweepDirection, arcSize.
+    let _ = pair(m + 64, x + radius * sn1, y - radius * cs1)
+    let _ = pair(m + 72, radius, radius)
+    real(m + 80, 0.0)
+    set32(m + 84, 1) // CLOCKWISE
+    set32(m + 88, if len > 0.5 { 1u32 } else { 0u32 })
+    let _ = Win.call1(slot(sink, 14), sink, m + 64)
+    let _ = Win.call1(slot(sink, 8), sink, 0u64) // END_OPEN
+    let _ = Win.call(slot(sink, 9), sink)
+    release(sink)
+
+    color(p, col)
+    Win.stroke(slot(p.dc, 22), p.dc, pg, p.ink, width, style)
+}
+
+// Smooth `Painter::ring`: full track ellipse then value arc with round caps.
+priv fn bar_ring(p: Canvas, x: f32, y: f32, radius: f32, width: f32, v: f32, col: tidebar.shapes.Color, track: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    let style = bar_round_stroke_style(p)
+    defer { if style != 0 { release(style) } }
+    bar_arc(p, x, y, radius, width, 0.0, 1.0, track, style)
+    bar_arc(p, x, y, radius, width, 0.0, std.f32.clamp(v, 0.0, 1.0), col, style)
+}
+
+// Smooth `curve(ui, r, loads, 30, 1.6)`: 30 samples (zero-padded on the left),
+// cubic segments with shared midpoint x, soft area fill and round-cap 1.6 stroke.
+priv fn bar_curve(p: Canvas, loads: [f32], x: f32, y: f32, w: f32, h: f32) needs { Win, std.Unsafe } {
+    let n = loads.len()
+    let vals: Vec<f32> = []
+    if n < 30 {
+        for k in 0..(30u64 - n) { let _ = k; vals.push(0.0) }
+    }
+    let start = if n > 30 { n - 30u64 } else { 0u64 }
+    for i in start..n { vals.push(loads[i]) }
+    let last = if n > 0 { loads[n - 1] } else { 0.0 }
+    let col = load_color(p.c, last)
+    let dc = p.dc
+    let m = p.m
+    if Win.call1(slot(dc, 3), dc, m + 32) < 0 { return } // GetFactory
+    let fac = load(m + 32)
+    if fac == 0 { return }
+    defer { release(fac) }
+
+    let fill_pg = bar_curve_path(fac, m, vals, x, y, w, h, true)
+    if fill_pg != 0 {
+        // Painter::chart fill: vertical linear gradient col.a*0.35 -> 0 from a.y to a.bottom().
+        let c0 = col.alpha(col.a * 0.35)
+        let c1 = col.alpha(0.0)
+        let stops = m + 64 // two D2D1_GRADIENT_STOP (20 bytes each)
+        real(stops, 0.0)
+        let _ = pair(stops + 4, c0.r, c0.g)
+        let _ = pair(stops + 12, c0.b, c0.a)
+        real(stops + 20, 1.0)
+        let _ = pair(stops + 24, c1.r, c1.g)
+        let _ = pair(stops + 32, c1.b, c1.a)
+        let props = m + 112
+        let _ = pair(props, x, y)
+        let _ = pair(props + 8, x, y + h)
+        if Win.pixels(slot(dc, 9), dc, stops, 2, 0u32, 0, m + 32) >= 0 {
+            let coll = load(m + 32)
+            if coll != 0 {
+                if Win.call4(slot(dc, 10), dc, props, 0, coll, m + 32) >= 0 {
+                    let brush = load(m + 32)
+                    if brush != 0 {
+                        let _ = Win.call3(slot(dc, 23), dc, fill_pg, brush, 0) // FillGeometry
+                        release(brush)
+                    }
+                }
+                release(coll)
+            }
+        }
+        release(fill_pg)
+    }
+
+    let line_pg = bar_curve_path(fac, m, vals, x, y, w, h, false)
+    if line_pg == 0 { return }
+    let style = bar_round_stroke_style(p)
+    if style != 0 {
+        color(p, col)
+        Win.stroke(slot(dc, 22), dc, line_pg, p.ink, 1.6, style) // DrawGeometry
+        release(style)
+    }
+    release(line_pg)
+}

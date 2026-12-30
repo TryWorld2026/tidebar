@@ -4,6 +4,8 @@ namespace tidebar.main
 
 priv enum ActionJob {
     Usage(str, i64)
+    UsageSource(str, i64, u64)
+    UsageRefresh(Vec<str>, i64, u64)
     Jumps(str, str)
     Files(str)
     Notes(bool)
@@ -11,60 +13,218 @@ priv enum ActionJob {
     Clear
     Ocr(tidebar.stash.Item, u64)
     Run
+    ReleaseCheck(u64)
+    Removal(tidebar.removal_host.RemovalJob)
+    StartLayout(u64, Vec<tidebar.launcher.Entry>, tidebar.startpins.StartPins)
+    AskQuota(AskJobSpec)
 }
 
 priv enum ActionReply {
     Usage(Vec<tidebar.usage.Plan>)
+    SourceScan(SourceScan, u64, bool)
     Jumps(str, Vec<tidebar.jumps.Jump>)
     Files(str, Vec<tidebar.filehits.Hit>)
     Notes(Option<Vec<tidebar.notify.Note>>)
     Recognized(Option<str>, u64)
     Done(bool)
+    ReleaseCheck(u64, tidebar.update.Answer)
+    RemovalMatched(u64, u64, tidebar.removal_host.RemovePlan)
+    RemovalDone(u64, tidebar.removal_host.RunOutcome)
+    StartLayout(u64, Option<tidebar.startpins.StartPins>, str)
+    AskQuota(u64, u64, tidebar.ask_proto.AskAnswer, str)
 }
 
-priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, std.sys.Fs, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything } {
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str, worker_env: Vec<(str, str)>) needs { Win, Dispatch, Desktop, std.sys.Fs, std.sys.Process, std.sys.Clock, tidebar.ver_info.WinVer, tidebar.removal_host.RemovalHost, tidebar.launcher.Launcher, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web, std.tasks.Tasks } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
-    while !stop.load(.Relaxed) {
-        let job = actions.recv() catch { std.sync.ChannelClosed { .. } => break }
-        if stop.load(.Relaxed) { break }
-        let reply = match job {
-            .Usage(path, now) => {
-                let body = tidebar.ics.read_file(path, 4194304) ?? ""
-                let plans = tidebar.usage.parse(body, now)
-                // Bound the per-account merge and layout work of imported reports.
-                let windows = 0u64
-                for plan in plans { windows += plan.windows.len() }
-                if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
-                else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
-            }
-            .Jumps(group, id) => {
-                let groups = tidebar.jumps.read(roaming, id)
-                let items: Vec<tidebar.jumps.Jump> = []
-                for section in tidebar.jumps.fit(groups, 10, []) {
-                    for jump in section.jumps { items.push(jump.clone()) }
-                }
-                ActionReply.Jumps(group.clone(), items)
-            }
-            .Files(query) => {
-                let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
-                ActionReply.Files(query.clone(), hits)
-            }
-            .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
-            .Dismiss(id) => {
-                let _ = tidebar.notify.remove(id)
-                ActionReply.Notes(tidebar.notify.list(false))
-            }
-            .Clear => {
-                let _ = tidebar.notify.clear()
-                ActionReply.Notes(tidebar.notify.list(false))
-            }
-            .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
-            .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
+    scope {
+        let ask_jobs = std.sync.Channel.new<AskJobSpec>(0)
+        let ask_task = fork { ask_quota_worker(hwnd, ask_jobs, results, worker_env, stop) }
+        defer {
+            std.sync.Channel.close(ask_jobs)
+            std.tasks.Task.join_ok(move ask_task)
+            std.sync.Channel.release(move ask_jobs)
         }
-        let _ = results.try_send(.Action(reply))
-        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+        // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
+        let time_buf = Win.alloc(64)
+        defer { if time_buf != 0 { Win.free(time_buf) } }
+        // Picker is root-provided and carries the read-only SQLite / process bridge symbols.
+        let tracker = UsageTracker {}
+        let copilot_cache: Map<str, CopilotKept> = Map.new()
+        let current_seq = 0u64
+        let last_now_unix = 0i64
+        let next_periodic_ms = Desktop.now() + 15_000u64
+        while !stop.load(.Relaxed) {
+            // Bounded 200ms wait keeps stop responsive and lets the monotonic deadline run
+            // regardless of unrelated job traffic on `actions`.
+            let got = actions.recv_timeout(200_000_000u64)
+            match got {
+                .Ok(job) => {
+                    if stop.load(.Relaxed) { break }
+                    let reply = match job {
+                        .UsageSource(path, now_unix, seq) => {
+                            if seq != 0 { current_seq = seq }
+                            last_now_unix = now_unix
+                            let note = ""
+                            if path.len() <= 1024 && (!path.is_empty()) && (tracker.order.contains(path) || tracker.order.len() < 32) {
+                                let stamp = source_stamp(path)
+                                let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
+                                note = sc.note.clone()
+                                tracker.set_at(path, sc, stamp, Desktop.now())
+                            }
+                            ActionReply.SourceScan(tracker.aggregate(note), seq, false)
+                        }
+                        .UsageRefresh(paths, now_unix, seq) => {
+                            if seq != 0 { current_seq = seq }
+                            last_now_unix = now_unix
+                            // Never pre-push `tracker.order`: UsageTracker.set appends new slots
+                            // itself and caps at 32. retain + set keeps clean order without duplicates.
+                            let clean = usage_clean_paths(paths)
+                            tracker.retain(clean)
+                            for p in clean {
+                                if stop.load(.Relaxed) { break }
+                                let stamp = source_stamp(p)
+                                let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                                tracker.set_at(p, sc, stamp, Desktop.now())
+                            }
+                            ActionReply.SourceScan(tracker.aggregate(""), seq, true)
+                        }
+                        .Usage(path, now) => {
+                            last_now_unix = now
+                            let body = tidebar.ics.read_file(path, 4194304) ?? ""
+                            let plans = tidebar.usage.parse(body, now)
+                            let windows = 0u64
+                            for plan in plans { windows += plan.windows.len() }
+                            if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
+                            else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
+                        }
+                        .Jumps(group, id) => {
+                            let groups = tidebar.jumps.read(roaming, id)
+                            let items: Vec<tidebar.jumps.Jump> = []
+                            for section in tidebar.jumps.fit(groups, 10, []) {
+                                for jump in section.jumps { items.push(jump.clone()) }
+                            }
+                            ActionReply.Jumps(group.clone(), items)
+                        }
+                        .Files(query) => {
+                            let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
+                            ActionReply.Files(query.clone(), hits)
+                        }
+                        .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
+                        .Dismiss(id) => {
+                            let _ = tidebar.notify.remove(id)
+                            ActionReply.Notes(tidebar.notify.list(false))
+                        }
+                        .Clear => {
+                            let _ = tidebar.notify.clear()
+                            ActionReply.Notes(tidebar.notify.list(false))
+                        }
+                        .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
+                        .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
+                        .ReleaseCheck(seq) => ActionReply.ReleaseCheck(seq, tidebar.update.fetch_latest())
+                        .Removal(rjob) => {
+                            match rjob {
+                                .Match(seq, slot, name, target, path, app_id) => {
+                                    let all = tidebar.removal_host.entries()
+                                    let sysroot = tidebar.start_layout_io.env_lookup(worker_env, "SystemRoot")
+                                    let plan = tidebar.removal_host.match_app(name, target, path, app_id, all, sysroot)
+                                    ActionReply.RemovalMatched(seq, slot, plan)
+                                }
+                                .Run(seq, plan) => {
+                                    ActionReply.RemovalDone(seq, tidebar.removal_host.execute(plan))
+                                }
+                            }
+                        }
+                        .StartLayout(seq, catalog, initial) => {
+                            let exported_res = tidebar.start_layout_io.export_start_layout(worker_env)
+                            match exported_res {
+                                .Ok(json) => {
+                                    if tidebar.start_layout_io.merge_catalog_layout(json, initial, catalog, worker_env) is .Some(p) {
+                                        ActionReply.StartLayout(seq, .Some(p), "")
+                                    } else {
+                                        ActionReply.StartLayout(seq, .None, "开始布局内容无法合并".clone())
+                                    }
+                                }
+                                .Err(err) => ActionReply.StartLayout(seq, .None, tidebar.start_layout_io.export_error_text(err))
+                            }
+                        }
+                        .AskQuota(spec) => {
+                            let seq = spec.seq
+                            let who = spec.who
+                            if ask_enqueue_spec(ask_jobs, move spec) { continue }
+                            ActionReply.AskQuota(seq, who, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "无法投递额度询问任务".clone())
+                        }
+                    }
+                    let _ = results.try_send(.Action(reply))
+                    let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+                }
+                .Err(err) => {
+                    if err is .Closed { break }
+                }
+            }
+            if stop.load(.Relaxed) { break }
+            let now_mono = Desktop.now()
+            if now_mono >= next_periodic_ms {
+                next_periodic_ms = now_mono + 15_000u64
+                if !tracker.order.is_empty() && current_seq != 0 && !stop.load(.Relaxed) {
+                    let now_unix = if time_buf != 0 { utc(time_buf) } else { last_now_unix }
+                    let before = tracker.aggregate("")
+                    let order_copy = tracker.order.clone()
+                    let round_now_ms = Desktop.now()
+                    for p in order_copy {
+                        if stop.load(.Relaxed) { break }
+                        let stamp = source_stamp(p)
+                        if tracker.due(p, stamp, round_now_ms) {
+                            let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                            tracker.set_at(p, sc, stamp, Desktop.now())
+                        }
+                    }
+                    if !stop.load(.Relaxed) {
+                        let agg = tracker.aggregate("")
+                        if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
+                            let _ = results.try_send(.Action(.SourceScan(agg, current_seq, true)))
+                            let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+                        }
+                    }
+                }
+            }
+        }
     }
+
+}
+
+/// Take/stop/execute loop shared by `ask_quota_worker` and unit tests (no `Dispatch.post` here).
+/// Unlike Blood's raw `Channel.recv_timeout` after `close` (which drains queued items before
+/// reporting `.Closed`), a stopped worker or a closed queue never starts another queued job.
+/// Idle waits use `recv_timeout` of 200ms, and `stop` is checked again after each executor run.
+priv fn ask_quota_loop(jobs: std.sync.Channel<AskJobSpec>, stop: std.sync.Atomic<bool>, run_one: (AskJobSpec) -> () from { run_one }) {
+    while !stop.load(.Relaxed) && !jobs.is_closed() {
+        let got = jobs.recv_timeout(200_000_000u64)
+        match got {
+            .Ok(spec) => {
+                if stop.load(.Relaxed) || jobs.is_closed() { break }
+                run_one(spec)
+                if stop.load(.Relaxed) { break }
+            }
+            .Err(err) => {
+                if err is .Closed { break }
+            }
+        }
+    }
+}
+
+/// Dedicated ask loop (upstream `jobs.rs` `thread("limits", ...)`): runs only explicit ask jobs
+/// while `stop` is unset, and drops UI receipts once window teardown has started.
+priv fn ask_quota_worker(hwnd: u64, jobs: std.sync.Channel<AskJobSpec>, results: std.sync.Channel<ResultMsg>, worker_env: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { Dispatch, std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    ask_quota_loop(jobs, stop, { spec =>
+        let seq = spec.seq
+        let who = spec.who
+        let out = ask_run_job_with_stop(spec, worker_env, stop)
+        if !stop.load(.Relaxed) {
+            let _ = results.try_send(.Action(.AskQuota(seq, who, out.0, out.1)))
+            let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+        }
+    })
 }
 
 priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: ActionJob) {
@@ -73,8 +233,235 @@ priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: 
     if actions.try_send(action.clone()) is .Ok(_) { st.notes_pending += 1 }
 }
 
-priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) {
+priv fn usage_clean_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if out.len() >= 32 { break }
+        if p.is_empty() || p.len() > 1024 || out.contains(p) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Queues a refresh of the already-saved sources on startup or explicit refresh.
+/// Never blocks the UI thread and rolls back the sequence bump if enqueue fails.
+priv fn restore_usage_sources(mut st: State, actions: std.sync.Channel<ActionJob>) -> bool {
+    if st.reading_usage || st.sources.agent_paths.is_empty() { return false }
+    let clean = usage_clean_paths(st.sources.agent_paths)
+    if clean.is_empty() { return false }
+    let prev_seq = st.sources.agent_seq
+    let prev_note = st.sources.agent_note.clone()
+    let seq = prev_seq + 1
+    st.sources.agent_seq = seq
+    st.sources.agent_note = "正在后台恢复已选来源…"
+    if actions.try_send(.UsageRefresh(clean, st.wall, seq)) is .Ok(_) {
+        st.reading_usage = true
+        return true
+    }
+    st.sources.agent_seq = prev_seq
+    st.sources.agent_note = prev_note
+    st.error = "无法启动后台来源刷新，请稍后重试"
+    false
+}
+
+/// Pure state/action handler for the Usage panel's formal `Act` variants.
+/// Mutates State and queues background jobs, returning a strictly validated local
+/// protocol URI if an external open was requested. Never opens URLs itself.
+priv fn usage_handle_act(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) -> str needs { std.sys.Fs } {
+    if st.panel != .Usage { return "" }
     match action {
+        .UsageRefresh => { let _ = restore_usage_sources(mut st, actions) }
+        .UsageAlerts => {
+            let prev = st.sources.clone()
+            st.sources.agent_alerts = !st.sources.agent_alerts
+            st.sources.agent_note = if st.sources.agent_alerts { "已开启会话待处理提醒（仅增量变化时提醒）" } else { "已关闭会话待处理提醒" }
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev
+                st.error = "提醒设置保存失败，已恢复原设置"
+            } else {
+                st.error = ""
+            }
+        }
+        .UsageManage => {
+            st.sources.agent_manage = !st.sources.agent_manage
+            st.scroll = 0
+        }
+        .UsageClear => {
+            let prev_sources = st.sources.clone()
+            let prev_quotas = st.quotas.clone()
+            let prev_scroll = st.scroll
+            let prev_reading = st.reading_usage
+            let seq = st.sources.agent_seq + 1
+            st.sources.agent_seq = seq
+            st.sources.agent_paths = []
+            st.sources.agent_sessions = []
+            st.sources.agent_last_scan = 0
+            st.quotas = []
+            st.scroll = 0
+            st.reading_usage = false
+            st.error = ""
+            st.sources.agent_note = "已清除本地来源与旧状态"
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev_sources
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                st.error = "清除来源保存失败，已恢复原状态"
+                return ""
+            }
+            if actions.try_send(.UsageRefresh([], st.wall, seq)) is .Err(_) {
+                st.sources = prev_sources.clone()
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                let _ = save_sources(prev_sources, st.folder)
+                st.error = "无法停止后台来源扫描，已恢复原状态"
+            } else {
+                st.ask_claude.forget()
+                st.ask_codex.forget()
+                st.ask_claude.plan = .None
+                st.ask_codex.plan = .None
+                st.ask_seq += 1u64
+                if st.ask_seq == 0u64 { st.ask_seq = 1u64 }
+                st.ask_inflight = 0u64
+                st.ask_notice_claude = ""
+                st.ask_notice_codex = ""
+            }
+        }
+        .UsageRemove(idx) => {
+            if idx >= st.sources.agent_paths.len() { return "" }
+            let prev_sources = st.sources.clone()
+            let prev_quotas = st.quotas.clone()
+            let prev_scroll = st.scroll
+            let prev_reading = st.reading_usage
+            let next: Vec<str> = []
+            for i in 0..st.sources.agent_paths.len() {
+                if i != idx && !next.contains(st.sources.agent_paths[i]) { next.push(st.sources.agent_paths[i].clone()) }
+            }
+            st.sources.agent_paths = next.clone()
+            let seq = st.sources.agent_seq + 1
+            st.sources.agent_seq = seq
+            st.sources.agent_note = "正在移除来源并更新会话…"
+            st.error = ""
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev_sources
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                st.error = "移除来源保存失败，已恢复原状态"
+                return ""
+            }
+            if actions.try_send(.UsageRefresh(next, st.wall, seq)) is .Ok(_) {
+                st.reading_usage = true
+            } else {
+                st.sources = prev_sources.clone()
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                let _ = save_sources(prev_sources, st.folder)
+                st.error = "无法启动移除后的来源刷新，已恢复原状态"
+            }
+        }
+        .UsageOpen(idx) => {
+            if usage_open_target(st, idx) is .Some(u) {
+                if tidebar.agent_platform.strict_agent_uri(u) { return u }
+            }
+        }
+        .AskClaudeQuota => { let _ = ask_begin_click(mut st, actions, true) }
+        .AskCodexQuota => { let _ = ask_begin_click(mut st, actions, false) }
+        _ => {}
+    }
+    ""
+}
+
+/// Enqueues a background release check on the existing `action_worker` channel. Never blocks UI.
+/// On enqueue failure rolls back the `Looking` state so the button is immediately usable again.
+priv fn release_check_start(mut u: tidebar.update.Update, actions: std.sync.Channel<ActionJob>) -> bool {
+    let prev = u.clone()
+    if !tidebar.update.Update.begin(mut u) { return false }
+    if actions.try_send(.ReleaseCheck(u.seq)) is .Ok(_) { return true }
+    u = prev
+    false
+}
+
+/// Only the verified `github.com/TryWorld2026/tidebar/releases/...` page, never a binary URL.
+priv fn release_open_target(u: tidebar.update.Update) -> str {
+    tidebar.update.Update.page_url(u)
+}
+
+/// Explicit user-click action to open the confirmed GitHub Release download page in the browser.
+/// Never downloads or executes anything itself.
+priv fn release_open_page(u: tidebar.update.Update) -> bool needs { Win, Desktop, std.Unsafe } {
+    let url = release_open_target(u)
+    if url.is_empty() || !tidebar.release.page_url_ok(url) { return false }
+    let buf = Win.alloc(4096)
+    if buf == 0 { return false }
+    defer { Win.free(buf) }
+    let _ = wide(buf, 2000, url)
+    Desktop.open_url(0, 0, buf, 0, 0, 1) > 32
+}
+
+/// Pure hit/controller helper for geometry tests. Returns verified target URL for `OpenPage`
+/// without performing any OS or network operation.
+priv fn release_handle_hit(mut u: tidebar.update.Update, actions: std.sync.Channel<ActionJob>, hit: tidebar.update.AboutHit) -> str {
+    match hit {
+        .Check => {
+            let _ = release_check_start(mut u, actions)
+            ""
+        }
+        .Notes => {
+            u.expanded = !u.expanded
+            u.scroll = 0.0
+            ""
+        }
+        .OpenPage => release_open_target(u)
+        .Miss => ""
+    }
+}
+
+priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) needs { Win, Desktop, std.sys.Fs, std.Unsafe } {
+    match action {
+        .UsageRefresh | .UsageAlerts | .UsageManage | .UsageClear | .UsageRemove(_) | .UsageOpen(_) | .AskClaudeQuota | .AskCodexQuota => {
+            let uri = usage_handle_act(mut st, actions, action)
+            if !uri.is_empty() && tidebar.agent_platform.strict_agent_uri(uri) {
+                let buf = Win.alloc(4096)
+                if buf != 0 {
+                    defer { Win.free(buf) }
+                    let _ = wide(buf, 2000, uri)
+                    if Desktop.open_url(0, 0, buf, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+                    else { st.error = "未能打开本地会话协议链接" }
+                }
+            }
+        }
+        .ReleaseCheck => {
+            if release_check_start(mut st.update, actions) {
+                st.error = ""
+                if st.panel == .Preferences {
+                    st.section = 7
+                    st.update.expanded = true
+                    st.update.scroll = 0.0
+                }
+            } else if !(st.update.stage is .Looking) {
+                st.update.issue = .QueueFailed
+                st.error = release_update_issue_text(mut st)
+            }
+        }
+        .ReleaseOpen => {
+            let url = release_open_target(st.update)
+            if url.is_empty() {
+                st.update.issue = .NoPage
+                st.error = release_update_issue_text(mut st)
+            } else if release_open_page(st.update) {
+                st.error = ""
+                if st.update.issue is .OpenFailed || st.update.issue is .NoPage { st.update.issue = .Clear }
+            } else {
+                st.update.issue = .OpenFailed
+                st.error = release_update_issue_text(mut st)
+            }
+        }
+        .ReleaseNotes => {
+            release_toggle_notes(mut st)
+        }
         .Notifications => {
             st.prefs.notifications = !st.prefs.notifications
             st.notes_denied = false
@@ -96,14 +483,126 @@ priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, acti
     }
 }
 
+priv fn removal_layout_is_act(act: Act) -> bool {
+    match act {
+        .PinUninstall(_) | .PinUninstallConfirm | .PinUninstallCancel | .StartLayoutImport => true,
+        _ => false
+    }
+}
+
+priv fn pin_catalog_lookup(st: State, slot: u64) -> (str, str, str, str, u32) {
+    if slot >= st.favorites.paths.len() { return ("", "", "", "", 0u32) }
+    let pinned = st.favorites.paths[slot].clone()
+    let folder = st.start_pins.folder_of(pinned) ?? 0u32
+    for e in st.catalog {
+        if std.text.eq_fold(e.path, pinned) {
+            return (e.name.clone(), e.target.clone(), e.path.clone(), e.app_id.clone(), folder)
+        }
+    }
+    let leaf = pinned.replace("/", "\\")
+    let cut: u64 = 0u64
+    for i in 0u64..leaf.len() {
+        if leaf.byte(i) == 92u8 { cut = i + 1u64 }
+    }
+    let tail_name = leaf[cut..].clone()
+    let shown = if tail_name.lower().ends_with(".lnk") { tail_name[..tail_name.len() - 4u64].clone() } else { tail_name }
+    (shown, "".clone(), pinned, "".clone(), folder)
+}
+
+/// Pure-job state transitions for pin menu uninstall/import actions. Never executes an
+/// uninstaller or PowerShell on the UI thread and never runs an uninstall without confirmation.
+priv fn removal_layout_act(mut st: State, actions: std.sync.Channel<ActionJob>, act: Act) -> bool {
+    match act {
+        .PinUninstall(slot) => {
+            if slot >= st.favorites.paths.len() { return true }
+            let parts = pin_catalog_lookup(st, slot)
+            let step = tidebar.removal_host.start_match(st.removal_flow, slot, parts.0, parts.1, parts.2, parts.3)
+            st.removal_flow = step.flow
+            st.pin_menu = .Some(PinMenu { folder: parts.4, app: slot, is_folder: false })
+            st.pin_menu_sel = 0u64
+            st.error = ""
+            if step.job is .Some(job) {
+                if actions.try_send(ActionJob.Removal(job)) is .Err(_) {
+                    st.removal_flow.stage = .Idle
+                    st.pin_menu = .None
+                    st.error = "无法投递卸载查询任务，请稍后重试"
+                }
+            }
+            true
+        }
+        .PinUninstallConfirm => {
+            let step = tidebar.removal_host.confirm(st.removal_flow)
+            let job = step.job
+            st.removal_flow = step.flow
+            if job is .Some(j) {
+                if actions.try_send(ActionJob.Removal(j)) is .Ok(_) {
+                    st.pin_menu = .None
+                    st.error = ""
+                } else {
+                    st.removal_flow.stage = .Idle
+                    st.error = "无法投递卸载任务，请稍后重试"
+                }
+            }
+            true
+        }
+        .PinUninstallCancel => {
+            st.removal_flow = tidebar.removal_host.cancel(st.removal_flow)
+            st.pin_menu_sel = 0u64
+            true
+        }
+        .StartLayoutImport => {
+            if st.layout_importing { return true }
+            let bumped = st.layout_seq + 1u64
+            let seq = if bumped == 0u64 { 1u64 } else { bumped }
+            if actions.try_send(ActionJob.StartLayout(seq, st.catalog.clone(), st.start_pins.clone())) is .Ok(_) {
+                st.layout_seq = seq
+                st.layout_importing = true
+                st.pin_menu = .None
+                st.error = "正在导入 Windows 开始菜单布局…"
+            } else {
+                st.error = "无法投递布局导入任务，请稍后重试"
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn action_result(mut st: State, reply: ActionReply) {
     match reply {
         .Usage(plans) => {
             st.reading_usage = false
             if !plans.is_empty() {
-                st.quotas = plans.clone()
+                // Like `.SourceScan`, merge remembered manual-ask plans into the report via
+                // `quotas_with_asks`, matching upstream `read_limits` which combines local plans
+                // and `ask::known` plans with `merge` + `in_order`.
+                st.quotas = quotas_with_asks(st, plans)
                 if st.panel == .Usage { st.scroll = 0; st.error = "" }
             } else if st.panel == .Usage { st.error = "无法读取报告，请选择 4 MB 内的有效用量文件" }
+        }
+        .SourceScan(sc, seq, allow_alert) => {
+            // Periodic and queued replies all carry the originating sequence; seq 0 and
+            // stale replies after clear/remove/selection never touch current state.
+            if seq == 0 || seq != st.sources.agent_seq { return }
+            let keep_note = st.sources.agent_paths.is_empty() && !st.reading_usage && !st.sources.agent_note.is_empty()
+            let prev = st.sources.agent_sessions.clone()
+            let first = st.sources.agent_last_scan == 0
+            st.sources.agent_sessions = sc.agents.clone()
+            if !keep_note { st.sources.agent_note = sc.note.clone() }
+            st.sources.agent_last_scan = if st.wall > 0 { st.wall } else { 1 }
+            st.quotas = quotas_with_asks(st, sc.plans)
+            st.reading_usage = false
+            if st.panel == .Usage {
+                st.error = if sc.readable { "" } else { sc.note.clone() }
+                let count = usage_count(st)
+                if count == 0 { st.scroll = 0 }
+                else if st.scroll >= count { st.scroll = count - 1 }
+            }
+            if allow_alert && !first && st.sources.agent_alerts {
+                if tidebar.agents.pick_alert(prev, sc.agents, .Needed) is .Some(a) {
+                    notify(mut st, "${a.by.name()} · ${tidebar.agents.doing(a.phase)}", .None)
+                }
+            }
         }
         .Jumps(group, jumps) => {
             if st.panel == .Group && st.group == group { st.jumps = jumps.clone() }
@@ -125,7 +624,65 @@ priv fn action_result(mut st: State, reply: ActionReply) {
             } else if st.panel == .Clips { st.error = "未识别到文字，请检查 Windows OCR 语言包" }
         }
         .Done(ok) => { if !ok { st.error = "系统未能完成此操作" } }
+        .RemovalMatched(seq, slot, plan) => {
+            if seq == 0u64 || seq != st.removal_flow.seq || st.removal_flow.stage != .Matching { return }
+            if slot != st.removal_flow.slot { return }
+            let menu_open = if st.pin_menu is .Some(m) { !m.is_folder && m.app == slot && st.panel == .Start } else { false }
+            let next = tidebar.removal_host.apply_match(st.removal_flow, seq, plan, menu_open)
+            st.removal_flow = next
+            if st.removal_flow.stage == .Confirm {
+                st.pin_menu_sel = 1u64
+                st.error = ""
+            } else if menu_open {
+                st.pin_menu = .None
+                st.error = "未找到可安全卸载的入口，可改用系统应用列表"
+            }
+        }
+        .RemovalDone(seq, outcome) => {
+            if seq != st.removal_flow.seq { return }
+            st.removal_flow.stage = .Idle
+            st.pin_menu = .None
+            match outcome.status {
+                .Started => st.error = if outcome.message.is_empty() { "已发起操作".clone() } else { outcome.message.clone() },
+                .Cancelled => st.error = "",
+                _ => st.error = if outcome.message.is_empty() { "操作失败".clone() } else { outcome.message.clone() }
+            }
+        }
+        .StartLayout(_, _, _) => {} // Applied in `events` via `apply_layout_reply` (needs std.sys.Fs).
+        .ReleaseCheck(seq, answer) => {
+            if st.update.apply(seq, answer) {
+                if st.panel == .Preferences && st.section == 7 {
+                    st.update.expanded = true
+                    st.update.scroll = 0.0
+                    if st.update.stage is .Failed {
+                        st.error = release_update_issue_text(mut st)
+                    } else {
+                        st.error = ""
+                    }
+                }
+            }
+        }
+        .AskQuota(seq, who, ans, note) => { ask_apply_reply(mut st, seq, who, ans, note) }
     }
+}
+
+priv fn release_update_issue_text(mut st: State) -> str {
+    st.tr_cache.ensure(ui_lang_index(st))
+    tidebar.update.issue_text(st.update.issue, st.tr_cache.tr)
+}
+
+priv fn release_toggle_notes(mut st: State) {
+    let expanding = !st.update.expanded
+    if expanding {
+        if st.panel != .Preferences { navigate(mut st, .Preferences) }
+        st.section = 7
+        st.field = .None
+        st.update.expanded = true
+    } else {
+        st.update.expanded = false
+    }
+    st.update.scroll = 0.0
+    st.error = ""
 }
 
 priv fn refresh_qr(mut st: State) {

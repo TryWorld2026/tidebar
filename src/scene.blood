@@ -2,7 +2,7 @@
 // Smooth crates/shell/src/{overlay,surface}.rs. Only repaint dirty surfaces.
 namespace tidebar.main
 
-priv const ALL_TILES: u32 = 0xffe
+priv const ALL_TILES: u32 = 0x1ffe
 
 priv fn bit(kind: i32) -> u32 { 1u32 << kind.to_u32() }
 
@@ -15,8 +15,10 @@ priv struct Tile {
 priv struct Scene {
     tiles: Vec<Tile>, window: Pair, palette: tidebar.shapes.Palette,
     upright: bool = false, concealed: bool = false, outside_since: i64 = 0,
+    primary: bool = false,
     measured: Option<Metrics> = .None,
-    start: u64, hot: Act = .None, active: Panel = .Closed
+    start: u64, hot: Act = .None, active: Panel = .Closed,
+    lang: u8 = 13
 }
 
 priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs { Win, std.Unsafe, Desktop } fails { NativeError } {
@@ -26,7 +28,7 @@ priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs
     let tiles: Vec<Tile> = []
     // Optional bar islands keep one tile each and toggle via `found`, so settings switches do
     // not rebuild every glass window and never create duplicate tiles on later renders.
-    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL, DESKTOP, FLYOUT, BAR_AI, BAR_GITHUB, BAR_WALLPAPER] {
+    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL, DESKTOP, FLYOUT, BAR_AI, BAR_GITHUB, BAR_WALLPAPER, NOTE_CARD] {
         if kind == DESKTOP && !st.prefs.show_desktop { continue }
         if kind == FLYOUT && !st.prefs.peek && !st.prefs.floating && !edge.upright() { continue }
         let rect = bounds(-100.0, -100.0, 1.0, 1.0, 0.5)
@@ -146,6 +148,13 @@ priv fn target(scene: Scene, x: f32, y: f32) -> (Act, f32) {
     (.None, 0.0)
 }
 
+// `Pair.top`/`left` come from the monitor work area, which can be non-zero (e.g. a top
+// taskbar or reserved strip). Monitor identity must come from `Display.primary`, never
+// from work-area coordinates relative to the virtual origin.
+priv fn note_card_visible_on(scene: Scene, st: State) -> bool {
+    !scene.concealed && scene.primary && st.panel == .Closed && note_active(st)
+}
+
 /// Pure projection of a tile-local interactive spot into physical screen pixels for UIA.
 /// `tile_x`/`tile_y` are input-client coordinates (`tile.rect`); `origin_x`/`origin_y` are the
 /// physical screen position of the input HWND's top-left corner. Spots are clipped to the
@@ -198,7 +207,11 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
     let width = window.width.to_f32() / scale
     st.screen_width = width
     let room = window.room()
-    let q = if repaint & (bit(PILL) | bit(STATUS) | bit(DISK)) == 0 && scene.measured is .Some(last) {
+    let lang = ui_lang_index(st)
+    st.tr_cache.ensure(lang)
+    let lang_changed = scene.lang != lang
+    scene.lang = lang
+    let q = if !lang_changed && repaint & (bit(PILL) | bit(STATUS) | bit(DISK)) == 0 && scene.measured is .Some(last) {
         last
     } else {
         let measured = metrics(s.m, g.writer, st)
@@ -229,7 +242,49 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
     let changed = false
     let closing = scene.active != .Closed && st.panel == .Closed
     let motion = if closing { st.motion.retreat() } else { st.motion.panel() }
+    let card_visible = note_card_visible_on(scene, st)
     for tile in mut scene.tiles {
+        if tile.kind == NOTE_CARD {
+            // Independent card lives on the primary monitor's overlay tile so it never stacks
+            // duplicate windows across monitors. Bounds avoid the bar strip on every edge.
+            let found = card_visible
+            if found {
+                if st.toast is .Some(t) {
+                    let layout = note_card_layout(t)
+                    let rect = note_card_rect(window, layout.h, st.prefs)
+                    let moved = !tile.visible || rect != tile.rect
+                    if moved {
+                        tile.glass.move_to(mut s, g, rect, now, .None)?
+                        tile.layer.resize(s.m, rect.w, rect.h)?
+                        tile.rect = rect
+                        changed = true
+                    }
+                    let dirty = lang_changed || repaint & bit(NOTE_CARD) != 0 || moved || !tile.visible
+                    if !dirty && scene.hot != st.hot {
+                        for spot in tile.spots {
+                            if spot.act == scene.hot || spot.act == st.hot { dirty = true; break }
+                        }
+                    }
+                    if dirty {
+                        let mark = s.refs.len()
+                        let p = tile.layer.begin(mut s, g, scale, rect.w/scale, rect.h/scale, scene.palette)?
+                        p.lang_idx = lang
+                        let ui = Ui { p, hot: st.hot }
+                        note_card_draw(mut ui, st)
+                        tile.spots = ui.spots
+                        tile.layer.end()?
+                        s.rewind(mark)
+                    }
+                }
+            }
+            if found != tile.visible {
+                set(tile.visual, 19, if found { 1 } else { 0 })?
+                tile.visible = found
+                changed = true
+                if !found { tile.spots.clear() }
+            }
+            continue
+        }
         let found = false
         for place in places {
             if tile.kind != place.kind || (center && tile.kind != owner(st.panel)) { continue }
@@ -252,7 +307,7 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
                 tile.rect = rect
                 changed = true
             }
-            let dirty = repaint & bit(tile.kind) != 0 || switching || resized || (tile.kind == FLYOUT && repaint & bit(owner(st.panel)) != 0)
+            let dirty = lang_changed || repaint & bit(tile.kind) != 0 || switching || resized || (tile.kind == FLYOUT && repaint & bit(owner(st.panel)) != 0)
             if scene.hot != st.hot {
                 for spot in tile.spots {
                     if spot.act == scene.hot || spot.act == st.hot { dirty = true; break }
@@ -261,8 +316,9 @@ priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u
             if dirty {
                 let mark = s.refs.len()
                 let p = tile.layer.begin(mut s, g, scale, rect.w/scale, rect.h/scale, scene.palette)?
+                p.lang_idx = lang
                 let ui = Ui { p, hot: st.hot }
-                if opened == .Closed { bar(mut ui, tile.kind, st, q) } else { panel(mut ui, st) }
+                if opened == .Closed { bar(mut ui, tile.kind, st, q) } else { panel_localized(mut ui, st, lang) }
                 tile.spots = ui.spots
                 tile.layer.end()?
                 s.rewind(mark)

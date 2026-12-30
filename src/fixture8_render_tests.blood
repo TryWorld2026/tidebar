@@ -1,0 +1,124 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Offline tests for PR #8 fixture wiring, bar live language cache and notices fixture bounds.
+namespace tidebar.main
+
+test "fixture8: home fixture state deterministic and isolated to Home" {
+    let home = render_state(true)
+    assert render_page(mut home, "home")
+    assert home.panel == .Home
+    assert home.players.len() == 3u64 && media_view_source_index(home) == 1u64
+    assert home.sound.sessions.len() == 1u64 && home.sound.sessions[0].volume == 65
+    assert home.shelf.items[0].code_from == "Messages"
+    assert home.book.events.len() == 1u64 && home.imported.len() == 4u64
+    assert home.track is .Some(t) && t.title == "Northern Lights"
+
+    home_fixture_state(mut home)
+    home_fixture_state(mut home)
+    assert home.shelf.items.len() == 4u64 && home.book.events.len() == 1u64
+    assert home.imported.len() == 4u64 && home.players.len() == 3u64
+    assert home.sound.sessions.len() == 1u64
+
+    let other = render_state(true)
+    assert render_page(mut other, "quick")
+    assert other.panel == .Quick
+    assert other.sound.sessions.is_empty()
+    assert other.book.events.len() == 3u64
+
+    let b1 = home_fixture_bgra()
+    let b2 = home_fixture_bgra()
+    assert b1.len() == 96u64 * 96u64 * 4u64 && b1.len() == b2.len()
+    assert b1[0] == b2[0] && b1[b1.len() - 2u64] == b2[b2.len() - 2u64]
+}
+
+test "fixture8: home cover HICON roundtrip release and offscreen tint" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen, tidebar.media.Media } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+
+            let bgra = home_fixture_bgra()
+            for i in 0..3u64 {
+                let h = tidebar.media.icon_from_bgra(bgra, 96u32, 96u32)
+                assert h != 0u64
+                home_fixture_release(h)
+            }
+
+            let s = new_scope()?
+            defer { s.close() }
+            let m = s.m
+            let writer = s.take(Win.writer(0, guid(m, IID_IDWriteFactory), m + 32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(m, IID_WicClass), 0, 1, guid(m + 16, IID_IWICImagingFactory), m + 32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+
+            let st = render_state(true)
+            assert render_page(mut st, "home")
+            home_fixture(mut st)
+            defer { home_fixture_release(st.cover) }
+            assert st.cover != 0u64
+            let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+            let sheet = offscreen(mut s, g, 1.0, 456.0, 796.0, palette)?
+            let tint = media_cover_tint(sheet.p, st.cover)
+            assert tint is .Some(c) && c.hex() == "#cf9c59"
+        }
+    }
+}
+
+test "fixture8: bar live language follows explicit and auto via warm cache" {
+    let st = render_state(true)
+    st.track = .None
+    st.system_locale = "de-DE"
+    assert apply_ui_language(mut st, -1)
+    assert bar_lang_idx(st) == ui_lang_index(st)
+    let de_label = bar_island_tr(st, "AI limits")
+    assert de_label == st.tr_cache.tr.tr("AI limits")
+    let de_pill = pill_label(st)
+
+    let warm_loads = st.tr_cache.loads
+    let _a = bar_island_tr(st, "today")
+    let _b = pill_label(st)
+    assert bar_lang_idx(st) == ui_lang_index(st)
+    assert st.tr_cache.loads == warm_loads
+
+    let zh = tidebar.i18n.ZH_CN.to_i32()
+    assert apply_ui_language(mut st, zh)
+    assert bar_lang_idx(st) == tidebar.i18n.ZH_CN
+    assert bar_island_tr(st, "AI limits") != de_label || tidebar.i18n.ZH_CN == tidebar.i18n.SOURCE
+    let zh_pill = pill_label(st)
+    assert zh_pill != de_pill
+    let zh_loads = st.tr_cache.loads
+    assert bar_island_tr(st, "AI limits") == st.tr_cache.tr.tr("AI limits")
+    assert st.tr_cache.loads == zh_loads
+
+    let sys_en = st.system_locale
+    st.system_locale = "en-US"
+    assert apply_ui_language(mut st, -1)
+    assert bar_lang_idx(st) == tidebar.i18n.SOURCE
+    assert ui_lang_index(st) == tidebar.i18n.SOURCE
+    st.system_locale = sys_en
+}
+
+test "fixture8: notices lang resolution and pure shot decision without clipboard" {
+    let de = tidebar.i18n.find_index("de")
+    assert de >= 0
+    assert render_lang_from_args(["--render", "notice-card", "out.png", "de"]) == de.to_u8()
+    assert render_lang_from_args(["--render", "notice", "out.png", "lang=zh-cn"]) == tidebar.i18n.ZH_CN
+    assert render_lang_from_args(["--render", "notice-pill", "out.png"]) == 13u8
+
+    // `note_shot_decision` is pure in-memory and never queries clipboard owner.
+    let st = render_state(true)
+    st.prefs.stash = false
+    let text_item = st.shelf.items[0]
+    assert !note_shot_decision(mut st, "SnippingTool.exe", .None, text_item)
+    st.prefs.stash = true
+    assert !note_shot_decision(mut st, "SnippingTool.exe", .None, text_item)
+}
+
+test "fixture8: layers home plan and pure state fixture fields" {
+    let .Some(plan) = layer_plan_lang("home", true, false, tidebar.i18n.ZH_CN) else { assert false; return }
+    assert plan.target == .View && plan.st.panel == .Home
+    assert plan.st.prefs.ui_language == tidebar.i18n.ZH_CN.to_i32()
+    home_fixture_state(mut plan.st)
+    assert plan.st.players.len() == 3u64 && plan.st.imported.len() == 4u64
+    assert media_view_next_source(plan.st) == 2u64
+}
