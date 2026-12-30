@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage
+
+priv fn aop_share_bits(pct_f32: f32) -> u32 {
+    std.f32.to_bits(pct_f32 / 100.0f32)
+}
+
+test "usage app own precision: claude_app narrows percent to f32 before dividing by 100" {
+    let json = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":9.9627,\"sd\":33.3333}}]}"
+    let .Some(p) = claude_app(json, 200) else { assert false; return }
+    assert p.windows.len() == 2
+    assert std.f32.to_bits(p.windows[0].used) == 0x3dcc093du32
+    assert std.f32.to_bits(p.windows[1].used) == 0x3eaaaaa0u32
+    assert std.f32.to_bits(p.windows[0].used) != 0x3dcc093eu32
+    assert p.windows[0].length == 18000
+    assert p.windows[1].length == 604800
+
+    let one = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":19.2634}}]}"
+    let .Some(p2) = claude_app(one, 200) else { assert false; return }
+    assert std.f32.to_bits(p2.windows[0].used) == 0x3e4541d8u32
+}
+
+test "usage app own precision: own computes u / denom * 100 then narrows before dividing by 100" {
+    let json = "{\"name\":\"A\",\"windows\":[{\"used\":19.2634},{\"used\":1,\"of\":3},{\"used\":2,\"of\":3},{\"used\":1,\"of\":49}]}"
+    let plans = own(json, "local", 100)
+    assert plans.len() == 1
+    assert plans[0].windows.len() == 4
+    assert std.f32.to_bits(plans[0].windows[0].used) == 0x3e4541d8u32
+    assert std.f32.to_bits(plans[0].windows[1].used) == 0x3eaaaaaau32
+    assert std.f32.to_bits(plans[0].windows[2].used) == 0x3f2aaaaau32
+    assert std.f32.to_bits(plans[0].windows[3].used) == 0x3ca72f05u32
+    assert std.f32.to_bits(plans[0].windows[1].used) != 0x3eaaaaabu32
+    assert std.f32.to_bits(plans[0].windows[2].used) != 0x3f2aaaabu32
+}
+
+test "usage app own precision: claude_app and own clamp to 0..100 and keep 0 and 1 shares exact" {
+    let app_hi = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":0,\"sd\":100}}]}"
+    let .Some(p_hi) = claude_app(app_hi, 200) else { assert false; return }
+    assert std.f32.to_bits(p_hi.windows[0].used) == 0u32
+    assert std.f32.to_bits(p_hi.windows[1].used) == 0x3f800000u32
+    let app_clamp = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":-5,\"sd\":137}}]}"
+    let .Some(p_clamp) = claude_app(app_clamp, 200) else { assert false; return }
+    assert std.f32.to_bits(p_clamp.windows[0].used) == 0u32
+    assert std.f32.to_bits(p_clamp.windows[1].used) == 0x3f800000u32
+
+    let own_json = "{\"name\":\"B\",\"windows\":[{\"used\":300},{\"used\":-5},{\"used\":50,\"of\":200},{\"used\":50,\"of\":0},{\"used\":50,\"of\":-3},{\"used\":50,\"of\":-0.0}]}"
+    let op = own(own_json, "local", 0)
+    assert op.len() == 1
+    assert op[0].windows.len() == 6
+    assert std.f32.to_bits(op[0].windows[0].used) == 0x3f800000u32
+    assert std.f32.to_bits(op[0].windows[1].used) == 0u32
+    assert std.f32.to_bits(op[0].windows[2].used) == 0x3e800000u32
+    for i in 3..6u64 {
+        assert std.f32.to_bits(op[0].windows[i].used) == 0x3f000000u32
+    }
+    let own_empty_of = own("{\"name\":\"C\",\"windows\":\"bad\",\"balance\":5,\"currency\":\"USD\"}", "local", 0)
+    assert own_empty_of.len() == 1 && own_empty_of[0].windows.is_empty()
+}
+
+test "usage app own precision: claude_app expiry boundaries at seen plus length" {
+    let json = "{\"samples\":[{\"t\":100999,\"u\":{\"fh\":9.9627,\"sd\":19.2634}}]}"
+    let before_fh = claude_app(json, 100 + 17999)
+    if before_fh is .Some(p) {
+        assert std.f32.to_bits(p.windows[0].used) == 0x3dcc093du32
+        assert std.f32.to_bits(p.windows[1].used) == 0x3e4541d8u32
+    } else { assert false }
+    let at_fh = claude_app(json, 100 + 18000)
+    if at_fh is .Some(p) {
+        assert std.f32.to_bits(p.windows[0].used) == 0u32
+        assert std.f32.to_bits(p.windows[1].used) == 0x3e4541d8u32
+    } else { assert false }
+    let before_sd = claude_app(json, 100 + 604799)
+    if before_sd is .Some(p) {
+        assert std.f32.to_bits(p.windows[1].used) == 0x3e4541d8u32
+    } else { assert false }
+    let at_sd = claude_app(json, 100 + 604800)
+    if at_sd is .Some(p) {
+        assert std.f32.to_bits(p.windows[1].used) == 0u32
+    } else { assert false }
+}
+
+test "usage app own precision: claude_app extreme now follows Rust release wrapping subtraction" {
+    let json = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":9.9627}}]}"
+    for now in [std.i64.MIN, std.i64.MIN + 1, std.i64.MIN + 99, std.i64.MAX] {
+        let .Some(p) = claude_app(json, now) else { assert false; return }
+        assert std.f32.to_bits(p.windows[0].used) == 0u32
+    }
+    for now in [std.i64.MIN + 100, std.i64.MIN + 18100, -1i64, 0i64] {
+        let .Some(p) = claude_app(json, now) else { assert false; return }
+        assert std.f32.to_bits(p.windows[0].used) == 0x3dcc093du32
+    }
+}
+
+test "usage app own precision: claude_app max_by_key keeps last tied second and skips invalid samples" {
+    let json = "{\"samples\":[{\"t\":100999,\"u\":{\"fh\":9.9627}},{\"t\":100001,\"u\":{\"fh\":55}},{\"t\":100500,\"u\":{\"fh\":33.3333}},{\"t\":\"bad\",\"u\":{\"fh\":88}},{\"t\":200000}]}"
+    let .Some(p) = claude_app(json, 101) else { assert false; return }
+    assert p.seen == 100
+    assert p.windows.len() == 1
+    assert std.f32.to_bits(p.windows[0].used) == 0x3eaaaaa0u32
+}
+
+test "usage app own precision: claude codex and t3 remain unclamped with unchanged share bits" {
+    let .Some(c) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":137.5,\"resets_at\":5000}}}", 100) else { assert false; return }
+    assert std.f32.to_bits(c.windows[0].used) == aop_share_bits(137.5f32)
+    assert std.f32.to_bits(c.windows[0].used) == 0x3fb00000u32
+    let .Some(cn) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":-20,\"resets_at\":5000}}}", 100) else { assert false; return }
+    assert std.f32.to_bits(cn.windows[0].used) == aop_share_bits(-20.0f32)
+
+    let .Some(cx) = codex("{\"payload\":{\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":137.5,\"resets_at\":900}}}}", 10) else { assert false; return }
+    assert std.f32.to_bits(cx.windows[0].used) == 0x3fb00000u32
+    let .Some(tp) = t3("{\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"label\":\"Session\",\"usedPercent\":137.5,\"windowDurationMins\":300}]}}") else { assert false; return }
+    assert std.f32.to_bits(tp.windows[0].used) == 0x3fb00000u32
+}
+
+test "usage app own precision: own prefers t3 branch without clamping t3 shares" {
+    let doc = "{\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"label\":\"Session\",\"usedPercent\":137.5,\"windowDurationMins\":300}]},\"name\":\"Own\",\"windows\":[{\"used\":9.9627}]}"
+    let plans = own(doc, "local", 0)
+    assert plans.len() == 1
+    assert plans[0].windows.len() == 1
+    assert std.f32.to_bits(plans[0].windows[0].used) == 0x3fb00000u32
+}
+
+test "usage app own precision: Plan.main and current preserve exact share bits" {
+    let .Some(p) = claude_app("{\"samples\":[{\"t\":100000,\"u\":{\"fh\":9.9627,\"sd\":33.3333}}]}", 200) else { assert false; return }
+    let m = p.main(.Fullest, 200)
+    if m is .Some(w) {
+        assert std.f32.to_bits(w.used) == 0x3eaaaaa0u32
+        assert std.f32.to_bits(w.current(200).used) == 0x3eaaaaa0u32
+    } else { assert false }
+    let s = p.main(.Session, 200)
+    if s is .Some(w) {
+        assert std.f32.to_bits(w.used) == 0x3dcc093du32
+        assert std.f32.to_bits(w.current(100 + 18000).used) == 0x3dcc093du32
+    } else { assert false }
+}
