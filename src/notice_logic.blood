@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure notification state machines and card/pill geometry ported from Smooth at commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (https://github.com/fursonek/smooth), GPL-3.0-only:
+// - crates/core/src/banner.rs (`Banner`, BEFORE = 2 s)
+// - crates/core/src/bubble.rs (`Bubble`, TOGETHER = 400 ms, GOES_ON = 1500 ms, `brightness`)
+// - crates/core/src/stash.rs (`ShotOffers`, 1250 ms content identity cooldown, 5000 ms recent window;
+//   `is_shot` screenshot program/helper rules)
+// - crates/platform/src/notify.rs (`still_gone` pruning of dismissed ids while Windows keeps listing them)
+// - crates/shell/src/views/note.rs (`W=360`, `X=66`, `WORDS=276`, `TOP=54`, four-line `MOST=68`,
+//   close/folder buttons and `+5 min` / `Join` extra button) and views/bar.rs `Pill::Toast`.
+// Tidebar never hides Windows banners or volume bubbles from this state: they only feed Tidebar's own card/pill rules.
+namespace tidebar.main
+
+priv const NOTICE_BEFORE_MS: i64 = 2000i64
+priv const NOTICE_TOGETHER_MS: i64 = 400i64
+priv const NOTICE_GOES_ON_MS: i64 = 1500i64
+priv const SNIPPING_PREFIX: str = "Microsoft.ScreenSketch_"
+
+// Rust `Instant::saturating_duration_since`: never negative for future timestamps.
+priv fn saturating_since(now: i64, then: i64) -> i64 {
+    if now > then { now - then } else { 0i64 }
+}
+
+@derive(Copy)
+priv struct BannerState {
+    shown: Option<i64> = .None
+    told: Option<i64> = .None
+    asked: Option<i64> = .None
+}
+
+priv fn banner_shown(mut b: BannerState, now: i64) -> bool {
+    b.shown = .Some(now)
+    if b.asked is .Some(a) {
+        b.asked = .None
+        return saturating_since(now, a) <= NOTICE_BEFORE_MS
+    }
+    false
+}
+
+priv fn banner_told(mut b: BannerState, now: i64) { b.told = .Some(now) }
+
+priv fn banner_asked(mut b: BannerState, now: i64) { b.asked = .Some(now) }
+
+priv fn banner_missed(mut b: BannerState) -> bool {
+    if b.shown is .Some(s) {
+        b.shown = .None
+        if b.told is .Some(t) { return t + NOTICE_BEFORE_MS < s }
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct BubbleState {
+    volume: Option<i64> = .None
+    window: Option<i64> = .None
+    taken: Option<i64> = .None
+}
+
+priv fn bubble_within(t: Option<i64>, now: i64, d: i64) -> bool {
+    if t is .Some(v) { return saturating_since(now, v) <= d }
+    false
+}
+
+priv fn bubble_take(mut b: BubbleState, now: i64) -> bool {
+    let ours = (bubble_within(b.volume, now, NOTICE_TOGETHER_MS) && bubble_within(b.window, now, NOTICE_TOGETHER_MS)) || bubble_within(b.taken, now, NOTICE_GOES_ON_MS)
+    if ours { b.taken = .Some(now) }
+    ours
+}
+
+priv fn bubble_volume(mut b: BubbleState, now: i64) -> bool {
+    b.volume = .Some(now)
+    bubble_take(mut b, now)
+}
+
+priv fn bubble_window(mut b: BubbleState, now: i64) -> bool {
+    b.window = .Some(now)
+    bubble_take(mut b, now)
+}
+
+priv fn bubble_ago_within(t: Option<i64>, limit: i64) -> bool {
+    if t is .Some(ms) { return ms >= 0i64 && ms <= limit }
+    false
+}
+
+priv fn bubble_brightness(told: Option<i64>, taken: Option<i64>, ends: bool, w: f32, h: f32) -> bool {
+    let slider = w >= 160.0 && w <= 220.0 && h >= 55.0 && h <= 67.0
+    bubble_ago_within(told, NOTICE_TOGETHER_MS) || (slider && (ends || bubble_ago_within(taken, NOTICE_GOES_ON_MS)))
+}
+
+@derive(Copy)
+priv struct ShotOffersState {
+    last: Option<(u64, i64)> = .None
+}
+
+priv fn shot_offer_accept(mut s: ShotOffersState, key: u64, now: i64) -> bool {
+    if s.last is .Some(pair) {
+        if pair.0 == key && saturating_since(now, pair.1) < 1250i64 { return false }
+    }
+    s.last = .Some((key, now))
+    true
+}
+
+priv fn shot_offer_recent(s: ShotOffersState, now: i64) -> bool {
+    if s.last is .Some(pair) { return saturating_since(now, pair.1) < 5000i64 }
+    false
+}
+
+priv fn is_shot_program(program: str, keys: Option<i64>) -> bool {
+    let start: u64 = 0u64
+    for i in 0u64..program.len() {
+        let b = program.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    let base = program[start..program.len()].lower()
+    let stem = if base.ends_with(".exe") { base[0u64..base.len() - 4u64].clone() } else { base }
+    let clean = stem.replace("-", "").replace("_", "").replace(" ", "")
+    for taker in [
+        "snippingtool", "screenclippinghost", "screensketch", "sharex", "greenshot", "lightshot",
+        "flameshot", "picpick", "snagit", "snipaste", "pixpin", "snowshot", "sniplite", "ksnip",
+        "gyazo", "monosnap", "fscapture", "winsnap"
+    ] {
+        if clean.starts_with(taker) { return true }
+    }
+    let helper = clean.is_empty() || clean == "explorer" || clean == "csrss" || clean == "svchost" ||
+        clean == "dllhost" || clean == "shellexperiencehost" || clean == "applicationframehost"
+    if helper {
+        if keys is .Some(k) { return k >= 0i64 && k <= 60i64 }
+    }
+    false
+}
+
+priv fn told_by_shot(aumid: str, offers: ShotOffersState, now: i64) -> bool {
+    aumid.starts_with(SNIPPING_PREFIX) && shot_offer_recent(offers, now)
+}
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn same_note_message(a: tidebar.notify.Note, b: tidebar.notify.Note) -> bool {
+    if a.title != b.title || a.body != b.body { return false }
+    if abs_i64(a.at - b.at) > 5i64 { return false }
+    if !a.aumid.is_empty() && !b.aumid.is_empty() { return a.aumid == b.aumid }
+    if a.aumid.is_empty() && b.aumid.is_empty() { return !a.app.is_empty() && a.app == b.app }
+    true
+}
+
+priv fn u32_contains(v: [u32], id: u32) -> bool {
+    for x in v { if x == id { return true } }
+    false
+}
+
+priv fn note_ids(list: [tidebar.notify.Note]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in list { out.push(n.id) }
+    out
+}
+
+priv fn prune_gone(gone: [u32], present: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in gone {
+        if u32_contains(present, id) && !u32_contains(out, id) { out.push(id) }
+    }
+    out
+}
+
+priv fn note_active(st: State) -> bool {
+    if st.toast is .Some(t) { return st.now < t.until }
+    false
+}
+
+priv fn note_is_notice_act(act: Act) -> bool {
+    act is .NoteOpen(_) || act is .NoteDismiss(_) || act is .NoteExtra(_) || act is .NoteFolder(_)
+}
+
+// Pure width/line estimates for layout geometry shared by card, pill, scene and tests.
+// Actual glyphs still use DirectWrite (`Canvas.text`/`clip_wrap_text`).
+priv fn notice_est_width(s: str, size: f32) -> f32 {
+    let units: f32 = 0.0
+    for cp in s.chars() {
+        if cp == 10u32 || cp == 13u32 { continue }
+        if cp < 128u32 {
+            if cp >= 65u32 && cp <= 90u32 { units += 0.62 } else { units += 0.53 }
+        } else {
+            units += 1.0
+        }
+    }
+    units * size
+}
+
+priv fn notice_max_line_width(s: str, size: f32) -> f32 {
+    let best: f32 = 0.0
+    for line in s.replace("\r\n", "\n").split("\n") {
+        let w = notice_est_width(line, size)
+        if w > best { best = w }
+    }
+    best
+}
+
+priv fn notice_body_height(body: str) -> f32 {
+    if body.is_empty() { return 0.0 }
+    let w: f32 = 276.0
+    let lines: f32 = 0.0
+    for line in body.replace("\r\n", "\n").split("\n") {
+        let lw = notice_est_width(line, 12.5)
+        let n = std.f32.ceil(lw / w)
+        lines += std.f32.max(1.0, n)
+    }
+    std.f32.min(68.0, std.f32.ceil(lines * 16.5) + 1.0)
+}
+
+priv fn notice_extra_label(to: NoticeTarget) -> str {
+    match to {
+        .Timer(_) => "+5 分钟"
+        .Event(link) => {
+            if link is .Some(url) {
+                if tidebar.notify.openable_link(url) { return "加入" }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn notice_has_folder(to: NoticeTarget) -> bool {
+    to is .File(_) || to is .Folder
+}
+
+priv fn notice_extra_w(label: str) -> f32 {
+    if label.is_empty() { return 0.0 }
+    std.f32.max(52.0, std.f32.ceil(notice_est_width(label, 13.0) * 1.08) + 24.0)
+}
+
+@derive(Copy)
+priv struct NoteCardLayout {
+    w: f32 = 360.0
+    body_h: f32 = 0.0
+    h: f32 = 0.0
+    extra_w: f32 = 0.0
+    extra_y: f32 = 0.0
+    has_extra: bool = false
+    has_folder: bool = false
+}
+
+priv fn note_card_layout(t: NoticeToast) -> NoteCardLayout {
+    let body_h = notice_body_height(t.note.body)
+    let content_bottom = 54.0 + body_h
+    let label = notice_extra_label(t.to)
+    let has_extra = !label.is_empty()
+    let extra_w = notice_extra_w(label)
+    let h = content_bottom + if has_extra { 56.0 } else { 14.0 }
+    NoteCardLayout {
+        w: 360.0, body_h: body_h, h: h, extra_w: extra_w,
+        extra_y: h - 42.0, has_extra: has_extra, has_folder: notice_has_folder(t.to)
+    }
+}
+
+// `tile.rect` is physical pixels relative to the input HWND client origin, exactly like `physical()`.
+priv fn note_card_rect(window: Pair, h_dip: f32, prefs: tidebar.prefs.Prefs) -> BoxRect {
+    let k = if window.scale > 0.0 { window.scale } else { 1.0 }
+    let sw = window.width.to_f32() / k
+    let sh = (window.bottom - window.top).to_f32() / k
+    let w = std.f32.min(360.0, std.f32.max(120.0, sw - 32.0))
+    let h = std.f32.min(h_dip, std.f32.max(48.0, sh - 32.0))
+    let (x, y) = match bar_edge(prefs) {
+        .Bottom => (sw - w - 16.0, sh - h - 78.0)
+        .Top => (sw - w - 16.0, 78.0f32)
+        .Left => (78.0f32, sh - h - 16.0)
+        .Right => (sw - w - 78.0, sh - h - 16.0)
+    }
+    let cx = std.f32.clamp(x, 8.0, std.f32.max(8.0, sw - w - 8.0))
+    let cy = std.f32.clamp(y, 8.0, std.f32.max(8.0, sh - h - 8.0))
+    bounds(
+        window.left.to_f32() + std.f32.round(cx * k),
+        window.top.to_f32() + std.f32.round(cy * k),
+        std.f32.round(w * k),
+        std.f32.round(h * k),
+        16.0 * k
+    )
+}
+
+priv fn note_card_spots(t: NoticeToast, w: f32, h: f32) -> Vec<Spot> {
+    let layout = note_card_layout(t)
+    let out: Vec<Spot> = []
+    out.push(Spot { r: tidebar.shapes.rect(w - 38.0, 8.0, 28.0, 28.0), act: .NoteDismiss(t.key) })
+    if layout.has_folder {
+        out.push(Spot { r: tidebar.shapes.rect(w - 68.0, 8.0, 28.0, 28.0), act: .NoteFolder(t.key) })
+    }
+    if layout.has_extra {
+        out.push(Spot { r: tidebar.shapes.rect(w - layout.extra_w - 14.0, layout.extra_y, layout.extra_w, 28.0), act: .NoteExtra(t.key) })
+    }
+    out.push(Spot { r: tidebar.shapes.rect(0.0, 0.0, w, h), act: .NoteOpen(t.key) })
+    out
+}
+
+@derive(Copy)
+priv struct NotePillParts {
+    text_w: f32 = 150.0
+    extra_w: f32 = 0.0
+    has_extra: bool = false
+    has_folder: bool = false
+    total: f32 = 240.0
+}
+
+priv fn note_pill_parts(t: NoticeToast) -> NotePillParts {
+    let body_flat = t.note.body.replace("\r\n", " · ").replace("\n", " · ")
+    let sub = if body_flat.is_empty() { t.note.app } else { body_flat }
+    let head = if t.note.title.is_empty() { t.note.app } else { t.note.title }
+    let tw = std.f32.max(notice_est_width(head, 13.5) * 1.05, notice_est_width(sub, 12.5) * 1.05)
+    let text_w = std.f32.clamp(tw, 150.0, 280.0).ceil() + 2.0
+    let label = notice_extra_label(t.to)
+    let has_extra = !label.is_empty()
+    let extra_w = notice_extra_w(label)
+    let has_folder = notice_has_folder(t.to)
+    let extra_part = if has_extra { extra_w + 8.0 } else { 0.0 }
+    let folder_part = if has_folder { 36.0 } else { 0.0 }
+    // 61 = 16 left gap + 32 face + 13 gap; 8 gap after text; 50 = 8 gap + 30 close slot + 12 right margin (+ gap reserve).
+    let total = 61.0 + text_w + 8.0 + extra_part + folder_part + 50.0
+    NotePillParts { text_w, extra_w, has_extra, has_folder, total }
+}
+
+priv fn note_pill_width(t: NoticeToast) -> f32 { note_pill_parts(t).total }
+
+priv fn note_pill_for_state(st: State) -> f32 {
+    if st.toast is .Some(t) { return note_pill_width(t) }
+    210.0
+}
+
+// Matches `note_pill_parts` right-to-left button layout for any drawn pill width `w`.
+priv fn note_pill_spots(t: NoticeToast, w: f32) -> Vec<Spot> {
+    let parts = note_pill_parts(t)
+    let out: Vec<Spot> = []
+    out.push(Spot { r: tidebar.shapes.rect(w - 42.0, 9.0, 28.0, 28.0), act: .NoteDismiss(t.key) })
+    let cur: f32 = w - 50.0
+    if parts.has_extra {
+        out.push(Spot { r: tidebar.shapes.rect(cur - parts.extra_w, 9.0, parts.extra_w, 28.0), act: .NoteExtra(t.key) })
+        cur -= parts.extra_w + 8.0
+    }
+    if parts.has_folder {
+        out.push(Spot { r: tidebar.shapes.rect(cur - 28.0, 9.0, 28.0, 28.0), act: .NoteFolder(t.key) })
+    }
+    out.push(Spot { r: tidebar.shapes.rect(0.0, 0.0, w, 46.0), act: .NoteOpen(t.key) })
+    out
+}
+
+// Pure decision of what an explicit click on a card body may do. Empty plan = only close the card.
+priv struct NoteClickPlan {
+    dismiss_id: bool = false
+    dismiss_note_id: u32 = 0
+    open_url: str = ""
+    tell_words: str = ""
+    tell_aumid: str = ""
+    activate_aumid: str = ""
+    open_folder: bool = false
+    open_file_leaf: str = ""
+    snooze_timer: bool = false
+    timer_focus: bool = false
+    open_home: bool = false
+    home_tab: i32 = -1
+    clips_when: i64 = -1
+    has_clips_when: bool = false
+}
+
+priv fn note_plan_is_empty(p: NoteClickPlan) -> bool {
+    !p.dismiss_id && p.open_url.is_empty() && p.tell_words.is_empty() && p.activate_aumid.is_empty() &&
+        !p.open_folder && p.open_file_leaf.is_empty() && !p.snooze_timer && !p.open_home && !p.has_clips_when
+}
+
+priv fn notice_open_plan(st: State, key: u64) -> NoteClickPlan {
+    let out = NoteClickPlan {}
+    if st.toast is .Some(t) {
+        if t.key != key || st.now >= t.until { return out }
+        if t.to is .Sender {
+            if t.note.id != 0u32 {
+                out.dismiss_id = true
+                out.dismiss_note_id = t.note.id
+            }
+            if t.note.click is .Some(c) {
+                match c {
+                    .Open(link) => {
+                        if tidebar.notify.openable_link(link) { out.open_url = link.clone(); return out }
+                    }
+                    .Tell(words) => {
+                        if tidebar.notify.valid_aumid(t.note.aumid) && !words.is_empty() && words.len() <= 16384u64 && !words.contains("\0") {
+                            out.tell_words = words.clone()
+                            out.tell_aumid = t.note.aumid.clone()
+                            return out
+                        }
+                    }
+                }
+            }
+            if tidebar.notify.valid_aumid(t.note.aumid) { out.activate_aumid = t.note.aumid.clone() }
+            return out
+        }
+        if t.to is .Timer(focus) {
+            out.timer_focus = focus
+            out.open_home = focus
+            out.home_tab = -1
+            return out
+        }
+        if t.to is .Event(link) {
+            if link is .Some(url) {
+                if tidebar.notify.openable_link(url) { out.open_url = url.clone(); return out }
+            }
+            return out
+        }
+        if t.to is .File(name) {
+            if tidebar.downloads.starts_something(name) { out.open_folder = true } else { out.open_file_leaf = name.clone() }
+            return out
+        }
+        if t.to is .Folder {
+            out.open_folder = true
+            return out
+        }
+        if t.to is .Shot(when) {
+            if st.prefs.stash { out.has_clips_when = true; out.clips_when = when } else { out.open_home = true }
+            return out
+        }
+        out.open_home = true
+    }
+    out
+}
+
+priv fn notice_extra_plan(st: State, key: u64) -> NoteClickPlan {
+    let out = NoteClickPlan {}
+    if st.toast is .Some(t) {
+        if t.key != key || st.now >= t.until { return out }
+        if t.to is .Timer(focus) {
+            out.snooze_timer = true
+            out.timer_focus = focus
+            return out
+        }
+        if t.to is .Event(link) {
+            if link is .Some(url) {
+                if tidebar.notify.openable_link(url) { out.open_url = url.clone() }
+            }
+        }
+    }
+    out
+}
+
+// Path or folder a download card may open. Executable/script leaves never open directly.
+priv fn notice_download_path(root: str, open_folder: bool, leaf: str) -> str {
+    if root.is_empty() || root.contains("\"") || root.contains("\0") { return "" }
+    if open_folder || tidebar.downloads.starts_something(leaf) { return root.clone() }
+    tidebar.downloads.path_for(root, leaf) ?? ""
+}
+
+// Upstream `dismiss`: a synthetic card (id 0) also dismisses the matching filed notification.
+priv fn note_dismiss_targets(t: NoticeToast, notes: [tidebar.notify.Note]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.to is .Sender {
+        if t.note.id != 0u32 {
+            out.push(t.note.id)
+        } else {
+            for n in notes {
+                if same_note_message(t.note, n) && !u32_contains(out, n.id) { out.push(n.id) }
+            }
+        }
+    }
+    out
+}

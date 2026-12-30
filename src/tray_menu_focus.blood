@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Port of Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - crates/core/src/tray_menu.rs (MenuFocus, Foreground, Action, MenuFocus::change)
+// - crates/shell/src/app.rs (begin_tray_menu, tray_foreground, in_tray_menu focus contract)
+// - crates/shell/src/start.rs (Theirs, TOGETHER, JUST_NOW, TRIES, replace_start)
+// - crates/platform/src/wins.rs (start_host, start_open) and taskbar.rs (close_start)
+// Smooth by fursonek and contributors and this port are GPL-3.0-only (see LICENSE).
+//
+// Tidebar safety contract:
+// - Everything runs only when `focus_track_enabled(st)` is true: the user explicitly enabled
+//   `prefs.shortcuts` (the Win-key opt-in) and the process is neither `--try` nor `--notice-test`.
+//   Disabled or trial always clears tracking state, kills timers 10/11, and never focuses.
+// - Read-only OS queries only: GetForegroundWindow, GetWindowThreadProcessId, GetGUIThreadInfo,
+//   GetClassNameW, IsWindow, IsWindowVisible, IsIconic, FindWindowExW("#32768"), GetWindowRect,
+//   QueryFullProcessImageNameW and IAppVisibility::IsLauncherVisible. No injection, no
+//   ReadProcessMemory/WriteProcessMemory, no SendInput key synthesis (no upstream keys::Right::earn).
+// - Restore focus is emitted only when foreground is empty/dead/desktop/taskbar/ours and is
+//   re-checked immediately before SetForegroundWindow. A third-party foreground app never loses focus.
+namespace tidebar.main
+
+// ---------- Pure MenuFocus port (crates/core/src/tray_menu.rs) ----------
+
+@derive(Copy, Eq)
+priv enum MenuFocus {
+    Waiting
+    App
+}
+
+@derive(Copy, Eq)
+priv enum TrayForeground {
+    Panel
+    Owner
+    Elsewhere
+}
+
+@derive(Copy, Eq)
+priv enum TrayMenuAction {
+    KeepWaiting
+    TrackOwner
+    WaitForExit
+    Clear
+    Close
+    Restore
+}
+
+// Exact upstream MenuFocus::change truth table.
+priv fn menu_focus_change(m: MenuFocus, foreground: TrayForeground, settled: bool, owner_alive: bool) -> TrayMenuAction {
+    if foreground == .Owner { return .TrackOwner }
+    if (m == .App && foreground == .Panel) || (foreground == .Panel && settled) { return .Clear }
+    if m == .Waiting && !settled { return .KeepWaiting }
+    if m == .App && foreground == .Elsewhere && !settled { return .WaitForExit }
+    if m == .App && foreground == .Elsewhere && !owner_alive { return .Restore }
+    .Close
+}
+
+priv const TRAY_BIND_WINDOW_MS: u64 = 1500
+priv const TRAY_PANEL_SETTLE_MS: u64 = 500
+priv const TRAY_BAR_SETTLE_MS: u64 = 3000
+priv const TRAY_EXIT_RETRY_MS: u64 = 120
+priv const TRAY_SESSION_CAP_MS: u64 = 15000
+priv const MENU_NEAR_ICON_MAX_PX: i32 = 600
+
+@derive(Copy, Eq)
+priv struct TrayMenuTrack {
+    active: bool = false
+    focus: MenuFocus = .Waiting
+    input: u64 = 0
+    pid: u32 = 0
+    window: u64 = 0
+    restore_target: u64 = 0
+    icon_cx: i32 = 0
+    icon_cy: i32 = 0
+    started_ms: u64 = 0
+    next_ms: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct TrayFocusObs {
+    front: u64 = 0
+    front_pid: u32 = 0
+    front_alive: bool = false
+    front_is_own: bool = false
+    front_is_menu: bool = false
+    front_is_popup: bool = false
+    front_is_desktop: bool = false
+    front_is_bar: bool = false
+    front_is_start_host: bool = false
+    front_is_overlay: bool = false
+    panel_open: bool = false
+    near_menu_hwnd: u64 = 0
+    near_menu_pid: u32 = 0
+    owner_alive: bool = false
+    restore_alive: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct TrayMenuStep {
+    close_panel: bool = false
+    focus_target: u64 = 0
+    timer_ms: u32 = 0
+}
+
+priv fn ms_since(now_ms: u64, then_ms: u64) -> u64 {
+    if now_ms >= then_ms { now_ms - then_ms } else { 0u64 }
+}
+
+priv fn focus_track_enabled(st: State) -> bool {
+    st.prefs.shortcuts && !st.trial && !st.notice_test
+}
+
+priv fn tray_suppress_our_focus(track: TrayMenuTrack, enabled: bool) -> bool {
+    enabled && track.active
+}
+
+priv fn tray_menu_begin(enabled: bool, input: u64, foreground: u64, typing_target: u64, icon_cx: i32, icon_cy: i32, now_ms: u64, from_panel: bool) -> TrayMenuTrack {
+    if !enabled || input == 0u64 { return TrayMenuTrack {} }
+    let restore = if foreground != 0u64 && foreground != input { foreground } else { typing_target }
+    let settle = if from_panel { TRAY_PANEL_SETTLE_MS } else { TRAY_BAR_SETTLE_MS }
+    TrayMenuTrack {
+        active: true, focus: .Waiting, input: input, restore_target: restore,
+        icon_cx: icon_cx, icon_cy: icon_cy, started_ms: now_ms, next_ms: now_ms + settle
+    }
+}
+
+@derive(Copy, Eq)
+priv struct MenuWindowInfo {
+    hwnd: u64 = 0
+    pid: u32 = 0
+    left: i32 = 0
+    top: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+    visible: bool = false
+}
+
+priv fn menu_point_distance(item: MenuWindowInfo, px: i32, py: i32) -> i64 {
+    let x: i64 = px.to_i64()
+    let y: i64 = py.to_i64()
+    let l: i64 = item.left.to_i64()
+    let r: i64 = item.right.to_i64()
+    let t: i64 = item.top.to_i64()
+    let b: i64 = item.bottom.to_i64()
+    let dx = if x < l { l - x } else if x > r { x - r } else { 0i64 }
+    let dy = if y < t { t - y } else if y > b { y - b } else { 0i64 }
+    dx + dy
+}
+
+// Nearest visible "#32768" menu window to the clicked tray icon, excluding Tidebar and Explorer.
+priv fn pick_menu_candidate(cands: [MenuWindowInfo], icon_cx: i32, icon_cy: i32, self_pid: u32, explorer_pid: u32) -> (u64, u32) {
+    let best_hwnd: u64 = 0u64
+    let best_pid: u32 = 0u32
+    let best_d: i64 = MENU_NEAR_ICON_MAX_PX.to_i64() + 1i64
+    for c in cands {
+        if !c.visible || c.hwnd == 0u64 || c.pid == 0u32 { continue }
+        if c.pid == self_pid || (explorer_pid != 0u32 && c.pid == explorer_pid) { continue }
+        let d = menu_point_distance(c, icon_cx, icon_cy)
+        if d > MENU_NEAR_ICON_MAX_PX.to_i64() { continue }
+        if d < best_d || (d == best_d && best_hwnd != 0u64 && c.hwnd < best_hwnd) {
+            best_d = d
+            best_hwnd = c.hwnd
+            best_pid = c.pid
+        }
+    }
+    (best_hwnd, best_pid)
+}
+
+priv fn menu_track_bind(track: TrayMenuTrack, now_ms: u64, obs: TrayFocusObs) -> TrayMenuTrack {
+    let t = track
+    if t.pid != 0u32 { return t }
+    if ms_since(now_ms, t.started_ms) > TRAY_BIND_WINDOW_MS { return t }
+    if obs.near_menu_hwnd != 0u64 && obs.near_menu_pid != 0u32 {
+        t.pid = obs.near_menu_pid
+        t.window = obs.near_menu_hwnd
+        return t
+    }
+    let clean_front = obs.front != 0u64 && obs.front != t.input && !obs.front_is_own &&
+        !obs.front_is_desktop && !obs.front_is_bar && !obs.front_is_start_host && !obs.front_is_overlay && obs.front_pid != 0u32
+    if clean_front && (obs.front_is_menu || obs.front_is_popup) {
+        t.pid = obs.front_pid
+        t.window = obs.front
+    }
+    t
+}
+
+priv fn menu_track_fg(t: TrayMenuTrack, obs: TrayFocusObs) -> TrayForeground {
+    if obs.front != 0u64 && obs.front == t.input {
+        if t.pid != 0u32 && obs.near_menu_hwnd != 0u64 && obs.near_menu_pid == t.pid { return .Owner }
+        return .Panel
+    }
+    if t.pid != 0u32 && obs.front_pid == t.pid { return .Owner }
+    .Elsewhere
+}
+
+// Pure guard for the upstream Restore action: never focus over a live third-party foreground window.
+priv fn tray_restore_choice(t: TrayMenuTrack, obs: TrayFocusObs) -> u64 {
+    let front_vacant = obs.front == 0u64 || !obs.front_alive || obs.front_is_desktop || obs.front_is_bar || obs.front == t.input
+    if !front_vacant { return 0u64 }
+    if obs.panel_open && t.input != 0u64 { return t.input }
+    if t.restore_target != 0u64 && t.restore_target != t.input && obs.restore_alive { return t.restore_target }
+    0u64
+}
+
+// Pure pre-focus race recheck used immediately before Desktop.activate.
+priv fn tray_focus_still_allowed(target: u64, front_now: u64, front_now_alive: bool, front_now_vacant: bool, input: u64, restore_target: u64, allow_input: bool) -> bool {
+    if target == 0u64 || input == 0u64 { return false }
+    let target_ok = (allow_input && target == input) || (target == restore_target && target != input)
+    if !target_ok { return false }
+    front_now == 0u64 || !front_now_alive || front_now_vacant || front_now == target || front_now == input
+}
+
+priv fn menu_track_step(track: TrayMenuTrack, enabled: bool, now_ms: u64, obs: TrayFocusObs, settled: bool) -> (TrayMenuTrack, TrayMenuStep) {
+    if !enabled || !track.active { return (TrayMenuTrack {}, TrayMenuStep {}) }
+    if ms_since(now_ms, track.started_ms) >= TRAY_SESSION_CAP_MS {
+        return (TrayMenuTrack {}, TrayMenuStep { close_panel: true, timer_ms: 0u32 })
+    }
+    let t = menu_track_bind(track, now_ms, obs)
+    let fg = menu_track_fg(t, obs)
+    let owner_alive = if t.window != 0u64 { obs.owner_alive } else { false }
+    let action = menu_focus_change(t.focus, fg, settled, owner_alive)
+    if action == .KeepWaiting {
+        let rem = if t.next_ms > now_ms { t.next_ms - now_ms } else { TRAY_EXIT_RETRY_MS }
+        return (t, TrayMenuStep { timer_ms: rem.to_u32() })
+    }
+    if action == .TrackOwner {
+        t.focus = .App
+        // Non-activating menus (owner never took foreground) need a bounded poll to notice closure.
+        let poll = if obs.near_menu_hwnd != 0u64 { TRAY_EXIT_RETRY_MS.to_u32() } else { 0u32 }
+        return (t, TrayMenuStep { timer_ms: poll })
+    }
+    if action == .WaitForExit {
+        t.next_ms = now_ms + TRAY_EXIT_RETRY_MS
+        return (t, TrayMenuStep { timer_ms: TRAY_EXIT_RETRY_MS.to_u32() })
+    }
+    if action == .Clear {
+        return (TrayMenuTrack {}, TrayMenuStep {})
+    }
+    if action == .Close {
+        return (TrayMenuTrack {}, TrayMenuStep { close_panel: true, timer_ms: 0u32 })
+    }
+    // .Restore
+    let target = tray_restore_choice(t, obs)
+    if target == 0u64 {
+        // Focus settled on another live app: dismiss our panel without stealing focus.
+        return (TrayMenuTrack {}, TrayMenuStep { close_panel: true, timer_ms: 0u32 })
+    }
+    (TrayMenuTrack {}, TrayMenuStep { focus_target: target, timer_ms: 0u32 })
+}
+
+// ---------- Pure Theirs port (crates/shell/src/start.rs) ----------
+
+priv const THEIRS_TOGETHER_MS: u64 = 800
+priv const THEIRS_JUST_NOW_MS: u64 = 500
+priv const THEIRS_TRIES: u32 = 15
+priv const THEIRS_POLL_MS: u32 = 30
+
+@derive(Copy, Eq)
+priv struct Theirs {
+    has_came: bool = false
+    came_ms: u64 = 0
+    has_went: bool = false
+    went_ms: u64 = 0
+    went_open_ms: u64 = 0
+    has_next: bool = false
+    next_ours: bool = false
+    tries: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv struct TheirsStep {
+    close_theirs: bool = false
+    open_ours: bool = false
+    poll_ms: u32 = 0
+}
+
+priv fn theirs_opened(t: Theirs, now_ms: u64) -> Theirs {
+    let out = t
+    out.has_came = true
+    out.came_ms = now_ms
+    out
+}
+
+priv fn theirs_closed(t: Theirs, now_ms: u64) -> Theirs {
+    let out = t
+    out.has_came = false
+    // Upstream `self.went = self.came.take().map(...)`: None came clears went as well.
+    if t.has_came {
+        out.has_went = true
+        out.went_ms = now_ms
+        out.went_open_ms = ms_since(now_ms, t.came_ms)
+    } else {
+        out.has_went = false
+    }
+    out
+}
+
+priv fn theirs_ours(t: Theirs, now_ms: u64) -> Option<u64> {
+    if t.has_came { return .Some(ms_since(now_ms, t.came_ms)) }
+    if t.has_went && ms_since(now_ms, t.went_ms) < THEIRS_JUST_NOW_MS { return .Some(t.went_open_ms) }
+    .None
+}
+
+priv fn meant_to_close(ours: Option<u64>) -> bool {
+    if ours is .Some(ms) { return ms >= THEIRS_TOGETHER_MS }
+    false
+}
+
+// Exact upstream replace_start decisions, with `enabled` also dropping pending `next`
+// when disabled so toggling preferences off mid-handoff can never reopen later.
+priv fn theirs_replace(t: Theirs, enabled: bool, now_ms: u64, front_is_start_host: bool, start_open: bool) -> (Theirs, TheirsStep) {
+    let out = t
+    if !enabled {
+        out.has_next = false
+        out.tries = 0
+        return (out, TheirsStep {})
+    }
+    if !out.has_next && !front_is_start_host {
+        out.tries = 0
+        return (out, TheirsStep {})
+    }
+    let open = start_open
+    if out.has_next && !open {
+        let reopen = out.next_ours
+        out.has_next = false
+        out.tries = 0
+        return (out, TheirsStep { open_ours: reopen, poll_ms: 0u32 })
+    }
+    if out.tries >= THEIRS_TRIES {
+        out.has_next = false
+        return (out, TheirsStep {})
+    }
+    out.tries += 1
+    let step = TheirsStep { poll_ms: THEIRS_POLL_MS }
+    if open && !out.has_next {
+        out.has_next = true
+        out.next_ours = !meant_to_close(theirs_ours(out, now_ms))
+        step.close_theirs = true
+    }
+    (out, step)
+}
+
+// Pure `wins::start_host` (crates/platform/src/wins.rs is_start_host, excludes ShellExperienceHost).
+priv fn start_host_path(path: str) -> bool {
+    let s = path.trim()
+    if s.is_empty() { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let lower = s[start..s.len()].clone().lower()
+    let stem = if lower.ends_with(".exe") { lower[0..lower.len() - 4u64].clone() } else { lower }
+    stem == "startmenuexperiencehost" || stem == "searchhost" || stem == "searchapp" || stem == "searchui"
+}
+
+// Pure race check before opening our Start during compensation.
+priv fn theirs_open_ours_safe(front: u64, front_is_ours: bool, front_is_start_host: bool, front_is_explorer_bar: bool, front_is_desktop: bool) -> bool {
+    front == 0u64 || front_is_ours || front_is_start_host || front_is_explorer_bar || front_is_desktop
+}
+
+// ---------- Tray icon name matching (pure; fallback glyph when uncertain) ----------
+
+priv fn tray_boundary_sep(c: u32) -> bool {
+    c == 32u32 || c == 45u32 || c == 95u32 || c == 40u32 || c == 58u32 || c == 124u32 ||
+        c == 44u32 || c == 46u32 || c == 0x2014u32 || c == 0x2013u32 || c == 0x00B7u32 || c == 0xFF08u32
+}
+
+priv fn tray_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+priv fn tray_has_non_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) >= 128u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tray_prefix_ok(shorter: str, longer: str) -> bool {
+    if shorter.is_empty() || !longer.starts_with(shorter) || longer.len() <= shorter.len() { return false }
+    let chars = tray_char_count(shorter)
+    if chars < 4u64 && !(chars >= 2u64 && tray_has_non_ascii(shorter)) { return false }
+    for c in longer[shorter.len()..longer.len()].chars() { return tray_boundary_sep(c) }
+    false
+}
+
+priv fn tray_generic_name(s: str) -> bool {
+    s.is_empty() || s == "通知" || s == "通知区域" || s == "系统托盘" || s == "任务栏" ||
+        s == "溢出" || s == "溢出区" || s == "chevron" || s == "show hidden icons" || s == "notification area"
+}
+
+priv fn tray_icon_score(a: str, b: str) -> u64 {
+    if a.is_empty() || b.is_empty() { return 0u64 }
+    if a == b { return 2000u64 }
+    if b.starts_with(a) && tray_prefix_ok(a, b) {
+        let n = tray_char_count(a)
+        return 500u64 + (if n > 100u64 { 100u64 } else { n })
+    }
+    if a.starts_with(b) && tray_prefix_ok(b, a) {
+        let n = tray_char_count(b)
+        return 500u64 + (if n > 100u64 { 100u64 } else { n })
+    }
+    0u64
+}
+
+priv fn tray_icon_match(name: str, names: [str]) -> Option<u64> {
+    let norm = name.trim().lower()
+    if tray_generic_name(norm) || tray_char_count(norm) < 2u64 { return .None }
+    let best_score: u64 = 0u64
+    let best_idx: u64 = 0u64
+    let best_norm = ""
+    let ambiguous = false
+    for i in 0..names.len() {
+        let cand = names[i].trim().lower()
+        if tray_generic_name(cand) { continue }
+        let sc = tray_icon_score(norm, cand)
+        if sc == 0u64 { continue }
+        if sc > best_score {
+            best_score = sc
+            best_idx = i
+            best_norm = cand
+            ambiguous = false
+        } else if sc == best_score && cand != best_norm {
+            ambiguous = true
+        }
+    }
+    if best_score > 0u64 && !ambiguous { .Some(best_idx) } else { .None }
+}
+
+// ---------- OS read helpers (called on demand only while feature enabled/tracking) ----------
+
+priv fn wide_to_str_local(buf: [u16], count: u64) -> str {
+    let s = ""
+    let limit = if count < buf.len() { count } else { buf.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        let c = buf[i].to_u32()
+        i += 1u64
+        if c == 0u32 { break }
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < limit {
+            let low = buf[i].to_u32()
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                i += 1u64
+                c = 0x10000u32 + ((c - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+            } else {
+                c = 0xFFFDu32
+            }
+        } else if c >= 0xD800u32 && c < 0xE000u32 {
+            c = 0xFFFDu32
+        }
+        s.push_scalar(c)
+    }
+    s
+}
+
+priv fn focus_class(hwnd: u64) -> str needs { Desktop } {
+    if hwnd == 0u64 { return "" }
+    let buf = Vec.filled<u16>(128u64, 0u16)
+    let n = Desktop.class_name(hwnd, mut buf, 128i32)
+    if n <= 0i32 { return "" }
+    wide_to_str_local(buf, n.to_u64())
+}
+
+priv fn focus_window_pid(hwnd: u64) -> u32 needs { Desktop } {
+    if hwnd == 0u64 { return 0u32 }
+    let pv: Vec<u32> = [0u32]
+    let _ = Desktop.window_pid(hwnd, mut pv)
+    pv[0]
+}
+
+// GUIDs verified against SDK 10.0.26100.0 ShObjIdl_core.idl:
+// CLSID_AppVisibility = 7E5FE3D9-985F-4908-91F9-EE19F9FD1514
+// IID_IAppVisibility  = 2246EA2D-CAEA-4444-A3C4-6DE827E44313
+// IAppVisibility vtable: 0 QueryInterface, 1 AddRef, 2 Release, 3 GetAppVisibilityOnMonitor, 4 IsLauncherVisible.
+priv fn start_open_read(m: u64, mut cached: u64, mut bad: bool) -> bool needs { Win, std.Unsafe } {
+    if bad { return false }
+    if cached == 0u64 {
+        let clsid: (u64, u64) = (0x4908985f7e5fe3d9, 0x1415fdf919eef991)
+        let iid: (u64, u64) = (0x4444caea2246ea2d, 0x1343e427e86dc4a3)
+        guid(m + 128u64, clsid)
+        guid(m + 144u64, iid)
+        put(m + 160u64, 0u64)
+        let clsctx_all: u32 = 23u32
+        let hr = Win.create(m + 128u64, 0u64, clsctx_all, m + 144u64, m + 160u64)
+        if hr < 0 || load(m + 160u64) == 0u64 {
+            bad = true
+            return false
+        }
+        cached = load(m + 160u64)
+    }
+    put(m + 168u64, 0u64)
+    let hr2 = Win.call1(slot(cached, 4u64), cached, m + 168u64)
+    hr2 >= 0 && word(m + 168u64) != 0u32
+}
+
+priv fn collect_near_menu(m: u64, icon_cx: i32, icon_cy: i32, self_pid: u32, explorer_pid: u32) -> (u64, u32) needs { Desktop, std.Unsafe } {
+    // "#32768" as UTF-16 code units: 35, 50, 55, 54, 56.
+    let cls_w: Vec<u16> = [35u16, 50u16, 55u16, 54u16, 56u16, 0u16]
+    let cands: Vec<MenuWindowInfo> = []
+    let after: u64 = 0u64
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        steps += 1u64
+        let h = Desktop.find_ex(0u64, after, cls_w, 0u64)
+        if h == 0u64 { break }
+        after = h
+        let vis = Desktop.visible(h) != 0i32
+        let pid = if vis { focus_window_pid(h) } else { 0u32 }
+        if pid == 0u32 || pid == self_pid || (explorer_pid != 0u32 && pid == explorer_pid) { continue }
+        Desktop.window_rect(h, m + 192u64)
+        cands.push(MenuWindowInfo {
+            hwnd: h, pid: pid,
+            left: signed(m + 192u64), top: signed(m + 196u64),
+            right: signed(m + 200u64), bottom: signed(m + 204u64),
+            visible: true
+        })
+    }
+    pick_menu_candidate(cands, icon_cx, icon_cy, self_pid, explorer_pid)
+}
+
+priv fn menu_track_obs(m: u64, track: TrayMenuTrack, input: u64, show: u64, panel_open: bool) -> TrayFocusObs needs { Desktop, tidebar.shellbar.Shell, std.Unsafe } {
+    let front = Desktop.foreground()
+    let self_pid = Desktop.current_pid()
+    let explorer_pid = tidebar.shellbar.explorer_pid()
+    let (near_h, near_pid) = collect_near_menu(m, track.icon_cx, track.icon_cy, self_pid, explorer_pid)
+    let cls = focus_class(front)
+    let pid = focus_window_pid(front)
+    let tid = if front != 0u64 {
+        let tv: Vec<u32> = [0u32]
+        Desktop.window_pid(front, mut tv)
+    } else { 0u32 }
+    let gui: Vec<u64> = Vec.filled<u64>(16u64, 0u64)
+    gui[0] = 72u64
+    let has_gui = tid != 0u32 && Desktop.gui_info(tid, mut gui) != 0i32
+    let menu_flags = if has_gui { ((gui[0] >> 32u64).to_u32() & 0x14u32) != 0u32 } else { false }
+    let style = if front != 0u64 { Desktop.style(front, -16) } else { 0i64 }
+    let ws_popup: i64 = 0x80000000
+    let owner_hwnd = if front != 0u64 { Desktop.win_get(front, 4u32) } else { 0u64 }
+    let front_visible = front != 0u64 && Desktop.visible(front) != 0i32
+    let front_is_popup = front != 0u64 && (style & ws_popup != 0i64 || owner_hwnd != 0u64) && front_visible && Desktop.iconic(front) == 0i32
+    let front_is_desktop = cls == "Progman" || cls == "WorkerW"
+    let front_is_bar = front != 0u64 && tidebar.shellbar.is_explorer_bar(front)
+    let front_is_own = front != 0u64 && (pid == self_pid || front == input || front == show)
+    let skip_path = front == 0u64 || front_is_own || front_is_bar || front_is_desktop
+    let path = if skip_path { "" } else { tidebar.shellbar.window_process_path(front) }
+    let front_is_start_host = if skip_path { false } else { start_host_path(path) }
+    let front_is_overlay = cls == "TopLevelWindowForOverflowXamlIsland" || cls == "NotifyIconOverflowWindow" ||
+        cls == "ShellExperienceHost" || cls == "Shell_SystemDialogProxy"
+    TrayFocusObs {
+        front: front, front_pid: pid, front_alive: front != 0u64 && Desktop.alive(front) != 0i32,
+        front_is_own: front_is_own, front_is_menu: cls == "#32768" || menu_flags, front_is_popup: front_is_popup,
+        front_is_desktop: front_is_desktop, front_is_bar: front_is_bar, front_is_start_host: front_is_start_host,
+        front_is_overlay: front_is_overlay, panel_open: panel_open,
+        near_menu_hwnd: near_h, near_menu_pid: near_pid,
+        owner_alive: if track.window != 0u64 { Desktop.alive(track.window) != 0i32 } else { false },
+        restore_alive: if track.restore_target != 0u64 { Desktop.alive(track.restore_target) != 0i32 } else { false }
+    }
+}
+
+// Runs one MenuFocus observation on the UI thread. Returns true when focus side effects
+// were handled/suppressed this pass so main's tail must not auto-activate another window.
+priv fn menu_track_os_check(mut st: State, m: u64, input: u64, show: u64, settled: bool) -> bool needs { Desktop, tidebar.shellbar.Shell, std.Unsafe } {
+    let enabled = focus_track_enabled(st)
+    if !st.menu_track.active || !enabled {
+        st.menu_track = TrayMenuTrack {}
+        let _ = Desktop.kill_timer(input, 11)
+        return enabled
+    }
+    let restore_target = st.menu_track.restore_target
+    let panel_open_at_step = st.panel != .Closed
+    let obs = menu_track_obs(m, st.menu_track, input, show, panel_open_at_step)
+    let r = menu_track_step(st.menu_track, true, st.now.to_u64(), obs, settled)
+    st.menu_track = r.0
+    let step = r.1
+    if step.timer_ms > 0u32 && st.menu_track.active {
+        let _ = Desktop.timer(input, 11, step.timer_ms, 0)
+    } else {
+        let _ = Desktop.kill_timer(input, 11)
+    }
+    if step.close_panel && st.panel != .Closed {
+        st.activate_after_close = 0u64
+        navigate(mut st, .Closed)
+        st.activate_after_close = 0u64
+    }
+    if step.focus_target != 0u64 {
+        let front_now = Desktop.foreground()
+        let front_alive = front_now != 0u64 && Desktop.alive(front_now) != 0i32
+        let cls_now = focus_class(front_now)
+        let front_vacant = cls_now == "Progman" || cls_now == "WorkerW" || (front_now != 0u64 && tidebar.shellbar.is_explorer_bar(front_now))
+        if focus_track_enabled(st) && tray_focus_still_allowed(step.focus_target, front_now, front_alive, front_vacant, input, restore_target, panel_open_at_step) {
+            let _ = Desktop.activate(step.focus_target)
+            if step.focus_target == input { let _ = Desktop.focus(input) }
+        }
+    }
+    true
+}
+
+// Runs one Theirs (replace_start) evaluation with strict pre-side-effect checks.
+priv fn theirs_os_check(mut st: State, m: u64, input: u64, show: u64, mut app_vis: u64, mut app_vis_bad: bool) -> bool needs { Desktop, Win, tidebar.shellbar.Shell, std.Unsafe } {
+    let enabled = focus_track_enabled(st)
+    if !enabled {
+        st.theirs = theirs_replace(st.theirs, false, st.now.to_u64(), false, false).0
+        let _ = Desktop.kill_timer(input, 10)
+        return false
+    }
+    let now_ms = st.now.to_u64()
+    let front = Desktop.foreground()
+    let front_other = front != 0u64 && front != input && front != show
+    let front_is_start_host = if front_other { start_host_path(tidebar.shellbar.window_process_path(front)) } else { false }
+    if !st.theirs.has_next && !front_is_start_host {
+        st.theirs = theirs_replace(st.theirs, true, now_ms, false, false).0
+        let _ = Desktop.kill_timer(input, 10)
+        return false
+    }
+    let open = start_open_read(m, mut app_vis, mut app_vis_bad)
+    let r = theirs_replace(st.theirs, true, now_ms, front_is_start_host, open)
+    st.theirs = r.0
+    let step = r.1
+    if step.poll_ms > 0u32 && focus_track_enabled(st) {
+        let _ = Desktop.timer(input, 10, step.poll_ms, 0)
+    } else {
+        let _ = Desktop.kill_timer(input, 10)
+    }
+    if step.close_theirs && focus_track_enabled(st) {
+        // Re-verify Start is still open AND foreground is still a Start/Search host before toggling.
+        let front_now = Desktop.foreground()
+        if front_now != 0u64 && start_host_path(tidebar.shellbar.window_process_path(front_now)) {
+            let open_now = start_open_read(m, mut app_vis, mut app_vis_bad)
+            if open_now { let _ = tidebar.shellbar.close_start() }
+        }
+    }
+    let opened = false
+    if step.open_ours && focus_track_enabled(st) {
+        let front_now = Desktop.foreground()
+        let is_ours = front_now != 0u64 && (front_now == input || front_now == show)
+        let host = !is_ours && front_now != 0u64 && start_host_path(tidebar.shellbar.window_process_path(front_now))
+        let bar = !is_ours && front_now != 0u64 && tidebar.shellbar.is_explorer_bar(front_now)
+        let cls_now = focus_class(front_now)
+        let desk = cls_now == "Progman" || cls_now == "WorkerW"
+        if theirs_open_ours_safe(front_now, is_ours, host, bar, desk) {
+            navigate(mut st, .Start)
+            opened = true
+            let after = Desktop.foreground()
+            if focus_track_enabled(st) && (after == 0u64 || after == front_now || after == input || after == show) {
+                let _ = Desktop.activate(input)
+                let _ = Desktop.focus(input)
+            }
+        }
+    }
+    opened
+}
+
+priv fn update_focus_hook(st: State, hook: u64) -> u64 needs { Desktop } {
+    if !focus_track_enabled(st) {
+        if hook != 0u64 { let _ = Desktop.unhook_win_event(hook) }
+        return 0u64
+    }
+    if hook != 0u64 { return hook }
+    let min_ev: u32 = 0x3u32
+    let flags: u32 = 0u32
+    Desktop.win_event_hook(min_ev, min_ev, 0u64, Desktop.focus_event_cb().raw(), 0u32, 0u32, flags)
+}
+
+// begin_tray_menu equivalent for Tidebar's .Tray panel row click (primary or secondary).
+priv fn begin_tray_click_track(mut st: State, input: u64, index: u64) -> bool needs { Desktop } {
+    if !focus_track_enabled(st) {
+        st.menu_track = TrayMenuTrack {}
+        let _ = Desktop.kill_timer(input, 11)
+        return false
+    }
+    if index >= st.tray.len() { return false }
+    let icon = st.tray[index]
+    let cx = icon.x + icon.width / 2
+    let cy = icon.y + icon.height / 2
+    st.menu_track = tray_menu_begin(true, input, Desktop.foreground(), st.typing_target, cx, cy, st.now.to_u64(), true)
+    if !st.menu_track.active { return false }
+    st.activate_after_close = 0u64
+    let ms = TRAY_PANEL_SETTLE_MS.to_u32()
+    let _ = Desktop.timer(input, 11, ms, 0)
+    true
+}
+
+// ---------- Tray panel real-icon cache (owned HICONs only; fallback glyph stays) ----------
+
+priv fn free_tray_icons(mut st: State) needs { tidebar.launcher.Launcher } {
+    for h in st.tray_icon_handles { tidebar.launcher.release(h) }
+    st.tray_icon_handles.clear()
+    st.tray_icon_names.clear()
+    st.tray_icon_catalog_len = 0u64
+}
+
+priv fn same_icon_names(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn refresh_tray_icons(mut st: State) needs { tidebar.launcher.Launcher } {
+    let names: Vec<str> = []
+    for icon in st.tray { names.push(icon.name.clone()) }
+    if same_icon_names(names, st.tray_icon_names) && st.tray_icon_handles.len() == names.len() && st.tray_icon_catalog_len == st.catalog.len() { return }
+    free_tray_icons(mut st)
+    st.tray_icon_catalog_len = st.catalog.len()
+    let catalog_names: Vec<str> = []
+    for entry in st.catalog { catalog_names.push(entry.name.clone()) }
+    st.tray_icon_names = names
+    for n in st.tray_icon_names {
+        let h = match tray_icon_match(n, catalog_names) {
+            .Some(idx) => {
+                if idx < st.catalog.len() { tidebar.launcher.icon(st.catalog[idx], 32u32) } else { 0u64 }
+            }
+            .None => 0u64
+        }
+        st.tray_icon_handles.push(h)
+    }
+}

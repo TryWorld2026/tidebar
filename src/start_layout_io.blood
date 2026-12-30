@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows Start layout export and catalog-aware merge.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), GPL-3.0-only.
+// Sources:
+// - crates/platform/src/apps.rs `start_layout`: Export-StartLayout to a unique file under TEMP,
+//   output path passed via an environment variable (never interpolated into the command string),
+//   system-directory powershell.exe absolute path, -NoLogo -NoProfile -NonInteractive -Command,
+//   CREATE_NO_WINDOW (stdout/stderr .Null), bounded wait (10s here, then terminated/reaped by std
+//   process timeout), temporary file read with a 4 MiB cap and deleted on every exit via defer.
+// - crates/core/src/start.rs `Exported` / `StartPins.mend` (via `start_layout` and `start_pins`).
+//
+// Conversion and environment-variable expansion are pure. Export IO accepts an optional fake
+// runner so unit tests run entirely offline in `MemFs` and never execute PowerShell.
+namespace tidebar.start_layout_io
+
+pub const LAYOUT_ENV: str = "TIDEBAR_LAYOUT"
+pub const LAYOUT_TIMEOUT_MS: u64 = 10000u64
+pub const LAYOUT_MAX_BYTES: u64 = 4194304u64
+pub const LAYOUT_PS_COMMAND: str = "Export-StartLayout -Path $$env:TIDEBAR_LAYOUT"
+
+pub enum ExportError { BadTempPath, BadProgram, Timeout, SpawnFailed, NonZero(u32), MissingFile, TooLarge, BadEncoding, InvalidJson }
+
+pub fn export_error_text(e: ExportError) -> str {
+    match e {
+        .BadTempPath => "无法创建安全的临时文件路径，未导出布局".clone(),
+        .BadProgram => "未找到系统目录下的 PowerShell 程序，未导出布局".clone(),
+        .Timeout => "导出 Windows 开始布局超时（10 秒），已终止并回收子进程".clone(),
+        .SpawnFailed => "未能启动系统布局导出进程".clone(),
+        .NonZero(code) => "导出 Windows 开始布局失败（退出码 ${code}）".clone(),
+        .MissingFile => "布局导出未生成可读取的文件".clone(),
+        .TooLarge => "开始布局文件超过 4 MB 大小限制，已拒绝读取".clone(),
+        .BadEncoding => "开始布局文件不是有效的 UTF-8 文本".clone(),
+        .InvalidJson => "导出的内容不是有效的 Windows 开始布局 JSON".clone()
+    }
+}
+
+@derive(Eq)
+pub struct ExportSpec {
+    pub program: str = ""
+    pub command: str = LAYOUT_PS_COMMAND
+    pub env_name: str = LAYOUT_ENV
+    pub env_value: str = ""
+    pub timeout_ms: u64 = LAYOUT_TIMEOUT_MS
+}
+
+@derive(Eq)
+pub struct RunResult {
+    pub spawned: bool = true
+    pub timed_out: bool = false
+    pub code: u32 = 0u32
+}
+
+/// Test-only stand-in for the external process runner; never used when `fake` is `.None`.
+pub struct FakeRunner {
+    pub result: RunResult = RunResult {}
+    pub write_file: bool = false
+    pub content: str = ""
+}
+
+/// Expands leading `%VAR%` segments from an explicit key/value list (pure, case-insensitive).
+pub fn expand_env(input: str, vars: [(str, str)]) -> str {
+    let cur = input.clone()
+    for _ in 0..4 {
+        if !cur.starts_with("%") { break }
+        let close = cur.find_from("%", 1u64) catch { std.NotFound { .. } => break }
+        if close <= 1u64 || close > 65u64 { break }
+        let key = cur[1u64..close].clone()
+        let val: Option<str> = .None
+        for kv in vars {
+            if std.text.eq_fold(kv.0, key) {
+                val = .Some(kv.1.clone())
+                break
+            }
+        }
+        let .Some(v) = val else { break }
+        let next = "${v}${cur[close + 1u64..]}"
+        if next == cur { break }
+        cur = next
+    }
+    cur
+}
+
+priv fn leaf_of(p: str) -> str {
+    let s = p.replace("/", "\\")
+    let last = last_slash(s)
+    if last is .Some(at) { return s[at + 1u64..].clone() }
+    s
+}
+
+/// Pure mapping of a Windows layout id (shortcut link, AUMID, desktopAppId or exe path) to the
+/// real catalog `Entry.path` pinned by Tidebar. Uses `std.text.eq_fold` case-insensitive matching.
+/// Unknown entries map to `""` so they can be filtered out before the final `repair`.
+pub fn catalog_path_for(id: str, catalog: [tidebar.launcher.Entry]) -> str {
+    let q = id.trim()
+    if q.is_empty() { return "" }
+    for e in catalog {
+        if !e.path.is_empty() && std.text.eq_fold(e.path, q) { return e.path.clone() }
+    }
+    for e in catalog {
+        if !e.target.is_empty() && std.text.eq_fold(e.target, q) && !e.path.is_empty() { return e.path.clone() }
+    }
+    for e in catalog {
+        if !e.app_id.is_empty() && std.text.eq_fold(e.app_id, q) && !e.path.is_empty() { return e.path.clone() }
+        let shell_id = "shell:AppsFolder\\${q}"
+        if !e.path.is_empty() && std.text.eq_fold(e.path, shell_id) { return e.path.clone() }
+    }
+    // Fallback by shortcut/file leaf name only when it identifies exactly one catalog entry.
+    let leaf = leaf_of(q)
+    if leaf.is_empty() { return "" }
+    let is_name = q.contains("\\") || q.contains("/") || q.lower().ends_with(".lnk") || q.lower().ends_with(".exe")
+    if !is_name { return "" }
+    let found = ""
+    let hits: u64 = 0
+    for e in catalog {
+        let el = leaf_of(if !e.target.is_empty() { e.target } else { e.path })
+        if std.text.eq_fold(el, leaf) && !e.path.is_empty() {
+            if found.is_empty() { found = e.path.clone() }
+            hits += 1u64
+        }
+    }
+    if hits == 1u64 { found } else { "".clone() }
+}
+
+priv fn mapped_value(pairs: [(str, str)], key: str) -> str {
+    for kv in pairs {
+        if std.text.eq_fold(kv.0, key) { return kv.1.clone() }
+    }
+    "".clone()
+}
+
+priv fn strip_blank_pins(p: tidebar.startpins.StartPins) -> tidebar.startpins.StartPins {
+    let items: Vec<tidebar.startpins.Pin> = []
+    for item in p.items {
+        match item {
+            .App(a) => { if !a.trim().is_empty() { items.push(.App(a.clone())) } }
+            .Folder(f) => {
+                let apps: Vec<str> = []
+                for a in f.apps {
+                    if !a.trim().is_empty() { apps.push(a.clone()) }
+                }
+                items.push(.Folder(tidebar.startpins.Folder { id: f.id, name: f.name.clone(), apps }))
+            }
+        }
+    }
+    let out = tidebar.startpins.StartPins { items }
+    out.repair()
+    out
+}
+
+/// Pure layout merge: `exported` -> `merge_exported` -> `StartPins.mend` -> explicit blank removal -> `repair`.
+/// Items already in `initial` (including folder members) stay untouched; new exported ids go through
+/// `resolve`. Unresolved ids map to `""` and are filtered out before `repair`, so no blank paths remain
+/// and existing valid folders survive.
+pub fn merge_layout_with(json: str, initial: tidebar.startpins.StartPins, resolve: str -> str) -> Option<tidebar.startpins.StartPins> {
+    let list = tidebar.start_layout.exported(json) ?? return .None
+    let base = initial.clone()
+    let pairs: Vec<(str, str)> = []
+    for item in list {
+        let raw: str = match item {
+            .App(a) => a.clone(),
+            .Link(l) => l.clone()
+        }
+        if !base.contains(raw) {
+            let mapped = resolve(raw).trim().clone()
+            pairs.push((raw, mapped))
+        }
+    }
+    let next = tidebar.start_layout.merge_exported(initial, list)
+    next.mend({ s => if base.contains(s) { s.clone() } else { mapped_value(pairs, s) } })
+    .Some(strip_blank_pins(next))
+}
+
+pub fn merge_catalog_layout(json: str, initial: tidebar.startpins.StartPins, catalog: [tidebar.launcher.Entry], vars: [(str, str)]) -> Option<tidebar.startpins.StartPins> {
+    merge_layout_with(json, initial, { id => catalog_path_for(expand_env(id, vars), catalog) })
+}
+
+// ---- Pure path/spec validation ----
+
+priv fn absolute_dir_ok(dir: str) -> bool {
+    if dir.is_empty() || dir.contains("\0") || dir.len() > 240u64 { return false }
+    if dir.starts_with("\\\\") { return true }
+    dir.len() >= 3u64 && dir.byte(1) == 58u8 && (dir.byte(2) == 92u8 || dir.byte(2) == 47u8)
+}
+
+priv fn absolute_file_ok(p: str) -> bool {
+    if p.is_empty() || p.contains("\0") || p.len() > 1024u64 { return false }
+    p.len() >= 3u64 && p.byte(1) == 58u8 && (p.byte(2) == 92u8 || p.byte(2) == 47u8)
+}
+
+pub fn powershell_path_from_system(system_dir: str) -> str {
+    let t = system_dir.trim()
+    if !absolute_dir_ok(t) { return "" }
+    let root = strip_dir_tail(t)
+    "${root}\\WindowsPowerShell\\v1.0\\powershell.exe"
+}
+
+pub fn layout_temp_path(temp_dir: str, pid: u32, nonce: u64) -> Option<str> {
+    if !absolute_dir_ok(temp_dir) { return .None }
+    let root = strip_dir_tail(temp_dir)
+    let leaf = "tidebar-start-layout-${pid}-${nonce}.json"
+    let path = "${root}\\${leaf}"
+    if !absolute_file_ok(path) { return .None }
+    .Some(path)
+}
+
+priv fn strip_dir_tail(t: str) -> str {
+    let end = t.len()
+    while end > 2u64 && (t.byte(end - 1u64) == 92u8 || t.byte(end - 1u64) == 47u8) {
+        end -= 1u64
+    }
+    t[..end].clone()
+}
+
+pub fn valid_spec(spec: ExportSpec) -> bool {
+    if spec.command != LAYOUT_PS_COMMAND || spec.env_name != LAYOUT_ENV { return false }
+    if spec.command.contains(spec.env_value) || spec.env_value.is_empty() { return false }
+    if !absolute_file_ok(spec.env_value) || !spec.env_value.ends_with(".json") { return false }
+    if !absolute_file_ok(spec.program) || !spec.program.lower().ends_with("\\windowspowershell\\v1.0\\powershell.exe") { return false }
+    if spec.program.contains("\"") { return false }
+    spec.timeout_ms > 0u64 && spec.timeout_ms <= LAYOUT_TIMEOUT_MS
+}
+
+// ---- Controlled IO ----
+
+pub fn env_lookup(vars: [(str, str)], name: str) -> str {
+    for kv in vars {
+        if std.text.eq_fold(kv.0, name) { return kv.1.clone() }
+    }
+    "".clone()
+}
+
+/// Child environment list inheriting `base` (SystemRoot, TEMP, PATH intact) with `spec.env_name` replaced.
+pub fn build_export_env(base: [(str, str)], spec: ExportSpec) -> Vec<str> {
+    let envs: Vec<str> = []
+    for kv in base {
+        if !std.text.eq_fold(kv.0, spec.env_name) { envs.push("${kv.0}=${kv.1}") }
+    }
+    envs.push("${spec.env_name}=${spec.env_value}")
+    envs
+}
+
+pub fn make_export_spec(temp_path: str, ps_exe: str) -> ExportSpec {
+    ExportSpec { program: ps_exe.clone(), env_value: temp_path.clone() }
+}
+
+priv fn read_layout_file(path: str, r: RunResult) -> Result<str, ExportError> needs { std.sys.Fs } {
+    if r.timed_out { return .Err(.Timeout) }
+    if !r.spawned { return .Err(.SpawnFailed) }
+    if r.code != 0u32 { return .Err(.NonZero(r.code)) }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err(.MissingFile) }
+    if st.len > LAYOUT_MAX_BYTES { return .Err(.TooLarge) }
+    if st.len == 0u64 { return .Err(.InvalidJson) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, LAYOUT_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .Err(.MissingFile)
+    }
+    if bytes.len() > LAYOUT_MAX_BYTES { return .Err(.TooLarge) }
+    if bytes.len() == 0u64 { return .Err(.InvalidJson) }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return .Err(.BadEncoding)
+    }
+    if tidebar.start_layout.exported(text) is .None { return .Err(.InvalidJson) }
+    .Ok(text)
+}
+
+/// Runs `Export-StartLayout` through the shareable std process API (system absolute executable,
+/// path via `TIDEBAR_LAYOUT` env var, null stdio, 10s timeout). Worker-thread safe; never tested live.
+pub fn run_export_spec(spec: ExportSpec, base_env: [(str, str)]) -> RunResult needs { std.sys.Process } {
+    if !valid_spec(spec) { return RunResult { spawned: false } }
+    let cmd = std.sys.command(spec.program)
+    std.sys.arg(mut cmd, "-NoLogo")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, spec.command)
+    cmd.env = .Some(build_export_env(base_env, spec))
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, LAYOUT_TIMEOUT_MS * 1000000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return RunResult { spawned: false }
+    }
+    let code = match out.status {
+        .Code { code } => code.to_u32(),
+        _ => 1u32
+    }
+    RunResult { spawned: true, timed_out: out.timed_out, code }
+}
+
+/// Post-run IO boundary with `defer` temp-file deletion and a 4 MiB read cap. Tests inject a fake
+/// `RunResult` (and optional fake file content written into `MemFs`) here; no process is ever spawned.
+pub fn finish_export(temp_path: str, run: RunResult, fake_content: Option<str>) -> Result<str, ExportError> needs { std.sys.Fs } {
+    let leaf = if last_slash(temp_path) is .Some(at) { temp_path[at + 1u64..].clone() } else { "".clone() }
+    if !absolute_file_ok(temp_path) || !leaf.starts_with("tidebar-start-layout-") || !leaf.ends_with(".json") || leaf.len() < 29u64 {
+        return .Err(.BadTempPath)
+    }
+    defer {
+        std.sys.Fs.remove(temp_path) catch { std.sys.IoError { .. } => {} }
+    }
+    if fake_content is .Some(content) {
+        std.sys.Fs.write(temp_path, std.bytes.of_str(content)) catch {
+            std.sys.IoError { .. } => return .Err(.MissingFile)
+        }
+    }
+    read_layout_file(temp_path, run)
+}
+
+/// Background-worker entry point using pre-captured environment values (never calls non-shareable
+/// `std.sys.Env` on the worker). Never called at startup and never run by unit tests.
+pub fn export_start_layout(base_env: [(str, str)]) -> Result<str, ExportError> needs { std.sys.Fs, std.sys.Process, tidebar.removal_host.RemovalHost } {
+    let temp = env_lookup(base_env, "TEMP")
+    if temp.is_empty() { temp = env_lookup(base_env, "TMP") }
+    let ps = tidebar.removal_host.system_dir_path(r"WindowsPowerShell\v1.0\powershell.exe")
+    let pid = std.sys.Process.pid()
+    let seed = std.sys.Fs.temp_seed("tidebar-start-layout")
+    let nonce = seed.1
+    for attempt in 0u64..16u64 {
+        let path = layout_temp_path(temp, pid, nonce + attempt) ?? ""
+        if !path.is_empty() && !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) {
+            let spec = make_export_spec(path, ps)
+            let run = run_export_spec(spec, base_env)
+            return finish_export(path, run, .None)
+        }
+    }
+    .Err(.BadTempPath)
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..s.len() {
+        if s.byte(i) == 92u8 { found = .Some(i) }
+    }
+    found
+}

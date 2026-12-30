@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.textbox
+
+// Pure single-line text field state machine ported from Smooth `crates/core/src/edit.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+//
+// Index unit: upstream `usize` positions count `str.chars()`, i.e. Unicode scalar values
+// (Rust `char`), not UTF-8 bytes, not UTF-16 code units, and not grapheme clusters.
+// Blood `str.len()` and `str[a..b]` are UTF-8 byte based, so all character ranges here are
+// built with `chars()` / `push_scalar()` and never byte-sliced at an unverified offset.
+// Indices are `u64` (`usize` equivalent). Out-of-range public field values never trap:
+// character slices clamp to the end of `text` the same way `chars().skip/take` does.
+
+const MOST_CHARS: u64 = 2000
+
+/// Upstream `Preedit`: inline input-method composition, caret counted in characters.
+pub struct Preedit {
+    /// Text being composed by an input method, shown inline at the caret.
+    pub text: str = ""
+    /// Caret position inside `text`, in characters.
+    pub cursor: u64 = 0
+}
+
+pub struct TextBox {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// The other end of the selection.
+    pub anchor: u64 = 0
+    /// Active input-method composition, not yet committed to `text`.
+    pub preedit: Option<Preedit> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Move {
+    Left
+    Right
+    WordLeft
+    WordRight
+    Start
+    End
+}
+
+priv fn is_accent(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0xfe20 && c <= 0xfe2f)
+}
+
+priv fn is_picture(c: u32) -> bool {
+    (c >= 0x2190 && c <= 0x2bff) || (c >= 0x1f000 && c <= 0x1faff)
+}
+
+priv fn is_flag(c: u32) -> bool {
+    c >= 0x1f1e6 && c <= 0x1f1ff
+}
+
+// Rust `char::is_control`: Unicode general category Cc (C0 U+0000..001F and C1 U+007F..009F).
+priv fn is_control_char(c: u32) -> bool {
+    c <= 0x1f || (c >= 0x7f && c <= 0x9f)
+}
+
+// Upstream `joined`: whether position `i` stays inside the same multi-codepoint sign.
+priv fn joined(c: Vec<u32>, i: u64) -> bool {
+    if i == 0 || i >= c.len() { return false }
+    let cur = c[i]
+    if cur == 0x200d || (cur >= 0xfe00 && cur <= 0xfe0f) || (cur >= 0x20d0 && cur <= 0x20ff) || (cur >= 0x1f3fb && cur <= 0x1f3ff) || (cur >= 0xe0020 && cur <= 0xe007f) {
+        return true
+    }
+    if is_accent(cur) { return true }
+    if c[i - 1] == 0x200d { return is_picture(cur) }
+    if !is_flag(cur) { return false }
+    let count = 0u64
+    let j = i
+    while j > 0 {
+        if !is_flag(c[j - 1]) { break }
+        count += 1
+        j -= 1
+    }
+    count % 2 == 1
+}
+
+priv fn code_points(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch: u32 in text.chars() { out.push(ch) }
+    out
+}
+
+// Upstream `clean_line`: trim trailing CR/LF, turn CRLF into one space, map controls to space.
+priv fn clean_line(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b != 10 && b != 13 { break }
+        end -= 1
+    }
+    let flat = s[0..end].clone().replace("\r\n", " ")
+    let out = ""
+    for ch: u32 in flat.chars() {
+        if is_control_char(ch) {
+            out.push(" ")
+        } else {
+            out.push_scalar(ch)
+        }
+    }
+    out
+}
+
+pub fn TextBox.new(text: str) -> TextBox {
+    let n = std.text.char_count(text)
+    TextBox { text: text.clone(), caret: n, anchor: n, preedit: .None }
+}
+
+/// Number of characters (Unicode scalar values), matching upstream `text.chars().count()`.
+pub fn TextBox.len(t: TextBox) -> u64 {
+    std.text.char_count(t.text)
+}
+
+pub fn TextBox.is_empty(t: TextBox) -> bool {
+    t.text.is_empty()
+}
+
+pub fn TextBox.composing(t: TextBox) -> bool {
+    if t.preedit is .Some(p) { return !p.text.is_empty() }
+    false
+}
+
+pub fn TextBox.set(mut t: TextBox, text: str) {
+    let n = std.text.char_count(text)
+    t.text = text.clone()
+    t.caret = n
+    t.anchor = n
+    t.preedit = .None
+}
+
+/// Ordered selection `(start, end)` in character indices; `caret`/`anchor` are not pre-clamped.
+pub fn TextBox.selection(t: TextBox) -> (u64, u64) {
+    (std.num.min(t.caret, t.anchor), std.num.max(t.caret, t.anchor))
+}
+
+pub fn TextBox.selected(t: TextBox) -> str {
+    let sel = t.selection()
+    let out = ""
+    let i = 0u64
+    for ch in t.text.chars() {
+        if i >= sel.1 { break }
+        if i >= sel.0 { out.push_scalar(ch) }
+        i += 1
+    }
+    out
+}
+
+/// The first `at` characters of `text` (all of `text` when `at` exceeds its length).
+pub fn TextBox.before(t: TextBox, at: u64) -> str {
+    let out = ""
+    let i = 0u64
+    for ch in t.text.chars() {
+        if i >= at { break }
+        out.push_scalar(ch)
+        i += 1
+    }
+    out
+}
+
+/// Text as drawn, with non-empty preedit inserted at selection start in place of the selection.
+pub fn TextBox.display_text(t: TextBox) -> str {
+    if t.preedit is .Some(p) {
+        if !p.text.is_empty() {
+            let sel = t.selection()
+            let out = t.before(sel.0)
+            out.push(p.text)
+            let i = 0u64
+            for ch in t.text.chars() {
+                if i >= sel.1 { out.push_scalar(ch) }
+                i += 1
+            }
+            return out
+        }
+    }
+    t.text.clone()
+}
+
+/// Caret position inside `display_text()`, in characters.
+pub fn TextBox.display_caret(t: TextBox) -> u64 {
+    if t.preedit is .Some(p) {
+        if !p.text.is_empty() {
+            let a = t.selection().0
+            let inside = std.num.min(p.cursor, std.text.char_count(p.text))
+            return std.u64.saturating_add(a, inside)
+        }
+    }
+    t.caret
+}
+
+/// Character range of active non-empty preedit inside `display_text()`.
+pub fn TextBox.preedit_range(t: TextBox) -> Option<(u64, u64)> {
+    if t.preedit is .Some(p) {
+        if !p.text.is_empty() {
+            let a = t.selection().0
+            let b = std.u64.saturating_add(a, std.text.char_count(p.text))
+            return .Some((a, b))
+        }
+    }
+    .None
+}
+
+pub fn TextBox.set_preedit(mut t: TextBox, s: str, cursor: u64) {
+    let clean = clean_line(s)
+    if clean.is_empty() {
+        t.preedit = .None
+        return
+    }
+    let n = std.text.char_count(clean)
+    t.preedit = .Some(Preedit { text: clean, cursor: std.num.min(cursor, n) })
+}
+
+pub fn TextBox.commit_preedit(mut t: TextBox, s: str) {
+    t.preedit = .None
+    if !s.is_empty() {
+        t.insert(s)
+    }
+}
+
+pub fn TextBox.end_preedit(mut t: TextBox) {
+    t.preedit = .None
+}
+
+priv fn TextBox.replace(mut t: TextBox, a: u64, b: u64, with: str) {
+    let next = t.before(a)
+    next.push(with)
+    let i = 0u64
+    for ch in t.text.chars() {
+        if i >= b { next.push_scalar(ch) }
+        i += 1
+    }
+    t.text = next
+    t.caret = std.u64.saturating_add(a, std.text.char_count(with))
+    t.anchor = t.caret
+    t.preedit = .None
+}
+
+pub fn TextBox.insert(mut t: TextBox, s: str) {
+    let clean = clean_line(s)
+    let sel = t.selection()
+    let tlen = t.len()
+    let span = sel.1 - sel.0
+    // Upstream `MOST.saturating_sub(self.len() - (b - a))` in character counts; guarded
+    // against underflow if public `caret`/`anchor` were set past the text length.
+    let kept = if span >= tlen { 0u64 } else { tlen - span }
+    let room = if kept >= MOST_CHARS { 0u64 } else { MOST_CHARS - kept }
+    let limited = ""
+    let n = 0u64
+    for ch in clean.chars() {
+        if n >= room { break }
+        limited.push_scalar(ch)
+        n += 1
+    }
+    t.replace(sel.0, sel.1, limited)
+}
+
+priv fn TextBox.to(t: TextBox, m: Move) -> u64 {
+    let c = code_points(t.text)
+    let n = c.len()
+    let i = std.num.min(t.caret, n)
+    match m {
+        .Left => {
+            let k = i
+            while k > 0 {
+                let idx = k - 1
+                if !joined(c, idx) { return idx }
+                k -= 1
+            }
+            0
+        }
+        .Right => {
+            let k = i + 1
+            while k < n {
+                if !joined(c, k) { return k }
+                k += 1
+            }
+            n
+        }
+        .Start => 0
+        .End => n
+        .WordLeft => {
+            let j = i
+            while j > 0 && std.text.is_whitespace(std.text.Char(c[j - 1])) {
+                j -= 1
+            }
+            while j > 0 && !std.text.is_whitespace(std.text.Char(c[j - 1])) {
+                j -= 1
+            }
+            j
+        }
+        .WordRight => {
+            let j = i
+            while j < n && !std.text.is_whitespace(std.text.Char(c[j])) {
+                j += 1
+            }
+            while j < n && std.text.is_whitespace(std.text.Char(c[j])) {
+                j += 1
+            }
+            j
+        }
+    }
+}
+
+pub fn TextBox.go(mut t: TextBox, m: Move, select: bool) {
+    t.preedit = .None
+    let sel = t.selection()
+    let next = 0u64
+    if m == .Left && !select && sel.0 != sel.1 {
+        next = sel.0
+    } else if m == .Right && !select && sel.0 != sel.1 {
+        next = sel.1
+    } else {
+        next = t.to(m)
+    }
+    t.caret = next
+    if !select { t.anchor = next }
+}
+
+pub fn TextBox.place(mut t: TextBox, at: u64, select: bool) {
+    t.preedit = .None
+    t.caret = std.num.min(at, t.len())
+    if !select { t.anchor = t.caret }
+}
+
+pub fn TextBox.select_all(mut t: TextBox) {
+    t.preedit = .None
+    t.anchor = 0
+    t.caret = t.len()
+}
+
+/// Delete the selection, or what `m` jumps over (in characters).
+pub fn TextBox.delete(mut t: TextBox, m: Move) {
+    t.preedit = .None
+    let sel = t.selection()
+    if sel.0 != sel.1 {
+        t.replace(sel.0, sel.1, "")
+        return
+    }
+    let c = code_points(t.text)
+    let target = 0u64
+    // An accent goes before its letter does; `nth(caret.wrapping_sub(1))` needs `0 < caret < n+1`.
+    if m == .Left && t.caret > 0 && t.caret - 1 < c.len() && is_accent(c[t.caret - 1]) {
+        target = t.caret - 1
+    } else {
+        target = t.to(m)
+    }
+    t.replace(std.num.min(target, t.caret), std.num.max(target, t.caret), "")
+}

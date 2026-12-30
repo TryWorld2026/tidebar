@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-/// Local LRC timed-text parsing for user-supplied files.
+/// LRC timed-text parsing, LRCLIB search address construction and recording selection from caller-supplied text.
 /// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
 /// - smooth/crates/core/src/lyrics.rs: `time` (`mm:ss`, `mm:ss.xx` or `mm:ss:xx` with seconds in 0..60),
 ///   `parse` (multiple leading `[time]` tags per line, `[offset:ms]` metadata offset in milliseconds with positive values
 ///   meaning words come sooner and clamped at 0, non-time/non-offset `[...]` tags end tag scanning so the bracket text
 ///   stays part of the line, lines sorted stably by timestamp), and `line_at` (`partition_point(at <= t) - 1`).
-/// Only pure local text parsing is ported: Smooth's online LRCLIB query/selection helpers (`plain`, `address`, `songs`, `pick`)
-/// are intentionally NOT ported. Callers supply local LRC text; this module never fetches music or lyrics and never touches
-/// files, network, or media playback.
+/// Also ports the remaining pure `lyrics.rs` helpers: `Song`, `plain` (shop/video title decorations), `address`
+/// (LRCLIB search URL string with `tidebar.search.encode`, identical to upstream `search::encode`), `songs` (JSON array
+/// of synced recordings) and `pick` (closest recording within 3 seconds, ties keeping the first).
+/// Pure string/JSON functions only: callers supply LRC and JSON text and perform any HTTP request elsewhere; this module
+/// never fetches music or lyrics and never touches files, network, or media playback.
 /// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.lyrics
 
@@ -134,4 +136,185 @@ pub fn line_at(lines: [Line], seconds: f64) -> Option<u64> {
     }
     if low == 0u64 { return .None }
     .Some(low - 1u64)
+}
+
+/// One recording of a song (upstream `lines: Arc<[Line]>` is an owned `Vec<Line>` here).
+pub struct Song {
+    pub duration: f64 = 0.0
+    pub lines: Vec<Line> = []
+}
+
+priv fn extra_title_part(s: str) -> bool {
+    let low = s.lower()
+    let i: u64 = 0
+    while i < low.len() {
+        while i < low.len() {
+            let dec = std.text.decode_char(low, i)
+            if std.text.is_alphanumeric(dec.c) { break }
+            i += dec.len
+        }
+        let start = i
+        while i < low.len() {
+            let dec = std.text.decode_char(low, i)
+            if !std.text.is_alphanumeric(dec.c) { break }
+            i += dec.len
+        }
+        if i > start {
+            let w = low[start..i].clone()
+            match w {
+                "feat" | "featuring" | "ft" | "audio" | "áudio" | "explicit" | "4k" | "hd" => return true,
+                _ => {}
+            }
+            if w.starts_with("official") || w.starts_with("video") || w.starts_with("vídeo") || w.starts_with("clipe") || w.starts_with("lyric") || w.starts_with("remaster") || w.starts_with("visuali") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn close_bracket_end(t: str, open: u64) -> u64 {
+    for i in open..t.len() {
+        let b = t.byte(i)
+        if b == 41u8 || b == 93u8 { return i + 1 }
+    }
+    t.len()
+}
+
+/// The title without what shops and video sites add to it (upstream `plain`).
+pub fn plain(title: str) -> str {
+    let t = title.trim().clone()
+    while true {
+        let found_open: Option<u64> = .None
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == 40u8 || b == 91u8 {
+                if extra_title_part(t[i..]) {
+                    found_open = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(open) = found_open else { break }
+        let end = close_bracket_end(t, open)
+        let next = t[..open].clone()
+        next.push(t[end..].clone())
+        t = next
+    }
+    // Upstream `rsplit_once(" - ")`: the last separator decides whether the tail is decoration.
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0
+    while i + 3 <= t.len() {
+        if t.byte(i) == 32u8 && t.byte(i + 1) == 45u8 && t.byte(i + 2) == 32u8 {
+            last_sep = .Some(i)
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    if last_sep is .Some(at) {
+        if extra_title_part(t[at + 3..]) { t = t[..at].clone() }
+    }
+    let joined = std.text.join(std.text.split_whitespace(t), " ")
+    if joined.is_empty() { return title.trim().clone() }
+    joined
+}
+
+priv fn squash_lower(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), "").lower()
+}
+
+priv fn trim_end_str(t: str, suffix: str) -> str {
+    let out = t.clone()
+    while out.len() >= suffix.len() && out.ends_with(suffix) {
+        out = out[..out.len() - suffix.len()].clone()
+    }
+    out
+}
+
+/// Where to ask for a song; `None` for what is hardly one. Only builds a URL string; performs no request.
+pub fn address(title: str, artist: str, duration: f64) -> Option<str> {
+    let artist_trim = artist.trim()
+    let a1 = trim_end_str(artist_trim, " - Topic")
+    let a2 = trim_end_str(a1, "VEVO")
+    let clean_artist = a2.trim()
+    if title.trim().is_empty() || clean_artist.is_empty() || (duration > 0.0 && !(duration >= 40.0 && duration < 1200.0)) {
+        return .None
+    }
+    let use_artist: str = clean_artist.clone()
+    let use_title: str = title.clone()
+    if title.contains(" - ") {
+        let sep = std.text.find(title, " - ") catch { std.NotFound { .. } => title.len() }
+        if sep < title.len() && squash_lower(title[..sep]) == squash_lower(clean_artist) {
+            use_artist = title[..sep].clone()
+            use_title = title[sep + 3..].clone()
+        }
+    }
+    let track_enc = tidebar.search.encode(plain(use_title))
+    let artist_enc = tidebar.search.encode(use_artist.trim())
+    .Some("https://lrclib.net/api/search?track_name=${track_enc}&artist_name=${artist_enc}")
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn json_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() { return .None }
+    try {
+        .Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// The recordings in an answer that say when each line is sung. Non-array or malformed JSON gives an empty list.
+pub fn songs(json: str) -> Vec<Song> {
+    let root = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<Song> = []
+    if !root.is_array() { return out }
+    for i in 0..root.len() {
+        let .Some(item) = json_at(root, i) else { continue }
+        let .Some(lrc_val) = json_field(item, "syncedLyrics") else { continue }
+        if !lrc_val.is_str() { continue }
+        let .Some(lrc_text) = lrc_val.as_str() else { continue }
+        let lines = parse(lrc_text)
+        if lines.len() <= 1 { continue }
+        let .Some(dur_val) = json_field(item, "duration") else { continue }
+        // Upstream `Value::as_f64` accepts JSON numbers (integers and floats) only, not strings.
+        if !dur_val.is_number() { continue }
+        let .Some(dur) = dur_val.as_f64() else { continue }
+        out.push(Song { duration: dur, lines: lines })
+    }
+    out
+}
+
+priv fn copy_song(s: Song) -> Song {
+    Song { duration: s.duration, lines: s.lines.clone() }
+}
+
+/// The recording as long as what is playing (`duration > 0.0` and difference `<= 3.0` s, ties keep the first).
+pub fn pick(songs: [Song], duration: f64) -> Option<Song> {
+    if !(duration > 0.0) { return .None }
+    let best: Option<Song> = .None
+    let best_off: f64 = 0.0
+    let found = false
+    for s in songs {
+        let diff = s.duration - duration
+        let off = if diff < 0.0 { -diff } else { diff }
+        if !(off <= 3.0) { continue }
+        if !found || off < best_off {
+            found = true
+            best_off = off
+            best = .Some(copy_song(s))
+        }
+    }
+    best
 }

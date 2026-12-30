@@ -75,3 +75,104 @@ test "lyrics stable order for equal timestamps and line_at edge cases" {
     assert parse("").is_empty()
     assert parse("\r\n  \n\t").is_empty()
 }
+
+test "lyrics reads_lines_in_order exact upstream labels and timestamps" {
+    let l = parse("[ar:Somebody]\n[00:12.50] First\n[01:02.00][00:30:25] Again \n[00:20.00]\nno time\n[99] [00:61.0] odd\n[00:01.5")
+    assert l.len() == 4
+    assert l[0].seconds == 12.5 && l[0].text == "First"
+    assert l[1].seconds == 20.0 && l[1].text == ""
+    assert l[2].seconds == 30.25 && l[2].text == "Again"
+    assert l[3].seconds == 62.0 && l[3].text == "Again"
+    let offset_l = parse("[offset:500]\n[00:02.00]a\n[00:00.10]b")
+    assert offset_l.len() == 2 && offset_l[0].seconds == 0.0 && offset_l[1].seconds == 1.5
+    assert line_at(l, 0.0) == .None
+    assert line_at(l, 12.5) == .Some(0u64)
+    assert line_at(l, 29.0) == .Some(1u64)
+    assert line_at(l, 500.0) == .Some(3u64)
+}
+
+test "lyrics asks_for_the_song_itself plain and address" {
+    assert plain("Song (feat. Other) [Official Video]") == "Song"
+    assert plain("Song - 2011 Remaster") == "Song"
+    assert plain("Song (Part 2)") == "Song (Part 2)"
+    assert plain("Song - Live") == "Song - Live"
+    assert plain("Canção (Clipe Oficial") == "Canção"
+    assert plain("(Official Video)") == "(Official Video)"
+    assert plain("Song (Defeated)") == "Song (Defeated)"
+    assert plain("Song (Remastered 2009) [HD]") == "Song"
+
+    assert address("Band - A Song (Official Audio)", "Band - Topic", 200.0) == .Some("https://lrclib.net/api/search?track_name=A%20Song&artist_name=Band")
+    assert address("A Band - Video Games (Official Video)", "A Band", 200.0) == .Some("https://lrclib.net/api/search?track_name=Video%20Games&artist_name=A%20Band")
+    assert address("A Band - Song", "ABandVEVO", 200.0) == .Some("https://lrclib.net/api/search?track_name=Song&artist_name=A%20Band")
+    assert address("Talk", "", 200.0) is .None
+    assert address("Talk", "Channel", 5000.0) is .None
+    assert address(" ", "x", 200.0) is .None
+}
+
+priv fn picked_first(s: [Song], duration: f64) -> Option<str> {
+    let .Some(song) = pick(s, duration) else { return .None }
+    if song.lines.is_empty() { return .None }
+    .Some(song.lines[0].text.clone())
+}
+
+test "lyrics takes_the_recording_of_the_same_length" {
+    let s = songs(r#"[{"duration":200.0,"syncedLyrics":"[00:01.00]a\n[00:02.00]b"},{"duration":203.4,"syncedLyrics":"[00:03.00]c\n[00:04.00]d"},{"duration":201,"syncedLyrics":null},{"duration":201,"syncedLyrics":""}]"#)
+    assert s.len() == 2
+    assert picked_first(s, 199.0) == .Some("a")
+    assert picked_first(s, 202.9) == .Some("c")
+    assert picked_first(s, 210.0) == .None
+    assert picked_first(s, 0.0) == .None
+    assert songs("<html>").is_empty()
+}
+
+test "lyrics address non-ascii percent encoding and duration range edges" {
+    assert address("Canção", "São", 40.0) == .Some("https://lrclib.net/api/search?track_name=Can%C3%A7%C3%A3o&artist_name=S%C3%A3o")
+    assert address("Song ~ #1", "Band", 0.0) == .Some("https://lrclib.net/api/search?track_name=Song%20~%20%231&artist_name=Band")
+    assert address("Song", "Band", 39.9) is .None
+    assert address("Song", "Band", 1200.0) is .None
+    assert address("Other - Song", "Band", 200.0) == .Some("https://lrclib.net/api/search?track_name=Other%20-%20Song&artist_name=Band")
+    assert address("Song (Part 2)", "Band", 200.0) == .Some("https://lrclib.net/api/search?track_name=Song%20%28Part%202%29&artist_name=Band")
+}
+
+test "lyrics pick tie keeps first and exact three-second window" {
+    let list: Vec<Song> = [
+        Song { duration: 197.0, lines: parse("[00:01.00]first\n[00:02.00]b") },
+        Song { duration: 203.0, lines: parse("[00:01.00]second\n[00:02.00]b") }
+    ]
+    assert picked_first(list, 200.0) == .Some("first")
+    assert pick(list, 0.0) is .None
+    assert pick(list, -10.0) is .None
+    assert pick(list, 193.999) is .None
+    let exact = pick(list, 200.0)
+    if exact is .Some(s) { assert s.duration == 197.0 } else { assert false }
+}
+
+test "lyrics songs duration types and syncedLyrics validation" {
+    let json = r#"[
+        {"duration":200,"syncedLyrics":"[00:01.00]int\n[00:02.00]ok"},
+        {"duration":"201","syncedLyrics":"[00:01.00]str\n[00:02.00]no"},
+        {"duration":null,"syncedLyrics":"[00:01.00]null\n[00:02.00]no"},
+        {"syncedLyrics":"[00:01.00]missing\n[00:02.00]no"},
+        {"duration":201,"syncedLyrics":null},
+        {"duration":201,"syncedLyrics":123},
+        {"duration":201,"syncedLyrics":"[00:01.00]only-one"},
+        42,
+        null
+    ]"#
+    let s = songs(json)
+    assert s.len() == 1
+    assert s[0].duration == 200.0 && s[0].lines.len() == 2
+    assert s[0].lines[0].text == "int"
+    assert songs("not an array").is_empty()
+    assert songs("{}").is_empty()
+    assert songs("null").is_empty()
+}
+
+test "lyrics songs malformed and deeply nested json handled safely" {
+    assert songs("{\"a\":[{{{{").is_empty()
+    assert songs("[[[[[[[[[[[[[[[").is_empty()
+    assert songs("{\"nested\":{\"array\":[]}}").is_empty()
+    let mixed = songs(r#"[[1,2,{"deep":[null,true,"x"]}],{"duration":181.5,"syncedLyrics":"[00:01.00]一\n[00:02.00]二"}]"#)
+    assert mixed.len() == 1
+    assert mixed[0].duration == 181.5 && mixed[0].lines[0].text == "一"
+}

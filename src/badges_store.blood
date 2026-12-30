@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original sources: crates/platform/src/badges.rs (`Numbers`, `read` and its unit test) and
+// crates/platform/src/notify.rs (`EPOCH`, `SECOND` file-time conversion constants).
+// Smooth by fursonek and contributors; licensed GPL-3.0-only.
+// Read-only explicit SQLite query only: never locates or opens the real user notification database.
+namespace tidebar.badges_store
+
+pub const BADGES_SQL: str = "SELECT h.PrimaryId, n.Payload FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'badge' AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1) ORDER BY n.ArrivalTime"
+pub const EPOCH_SECS: i64 = 11644473600
+pub const SECOND_TICKS: i64 = 10000000
+
+priv fn bs_zbytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    b
+}
+
+priv fn bs_column_text(st: u64, col: i32) -> Option<str> needs { tidebar.picker.Picker, std.Unsafe } {
+    let n = tidebar.picker.Picker.sqlite_column_bytes(st, col)
+    if n <= 0 { return .Some("") }
+    if n > 2097152 { return .None }
+    let p = tidebar.picker.Picker.sqlite_column_blob(st, col)
+    if p == 0 { return .Some("") }
+    let bytes: Vec<u8> = []
+    for i in 0..n.to_u64() {
+        bytes.push(std.ffi.Ptr.from_raw<u8>(p + i).read())
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+// Rows must already be ordered by `ArrivalTime` ascending; the last row per app id wins,
+// and a row without a badge (`badge` -> None) removes an earlier number/glyph for that app.
+pub fn numbers_from_rows(rows: [(str, str)]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for row in rows {
+        let key = row.0.lower()
+        match tidebar.notify.badge(row.1) {
+            .Some(v) => { let _ = out.put(key, v) }
+            .None => { let _ = out.remove(key) }
+        }
+    }
+    out
+}
+
+// Read-only query of an explicit DB path. `.None` means the database cannot be read right now
+// or its schema differs (open/prepare/readonly/bind/step failure), never an empty badge map.
+pub fn read_badges_at(db_path: str, now_unix: i64) -> Option<Map<str, str>> needs { tidebar.picker.Picker, std.Unsafe } {
+    if db_path.is_empty() || db_path.contains("\u{0}") { return .None }
+    if now_unix > 922337203685 || now_unix < -922337203685 { return .None }
+    let path_b = bs_zbytes(db_path)
+    let db: u64 = 0
+    let open_flags = 1 | 0x01000000
+    let rc = tidebar.picker.Picker.sqlite_open_v2(path_b.view_of(), mut db, open_flags, 0)
+    if rc != 0 {
+        if db != 0 { let _ = tidebar.picker.Picker.sqlite_close(db) }
+        return .None
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_close(db) }
+    let sql_b = bs_zbytes(BADGES_SQL)
+    let st: u64 = 0
+    if tidebar.picker.Picker.sqlite_prepare_v2(db, sql_b.view_of(), -1, mut st, 0) != 0 || st == 0 {
+        if st != 0 { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+        return .None
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+    if tidebar.picker.Picker.sqlite_stmt_readonly(st) != 1 { return .None }
+    if tidebar.picker.Picker.sqlite_bind_int64(st, 1, (now_unix + EPOCH_SECS) * SECOND_TICKS) != 0 { return .None }
+    let rows: Vec<(str, str)> = []
+    loop (steps: u64 = 0) {
+        if steps >= 100000u64 { return .None }
+        let code = tidebar.picker.Picker.sqlite_step(st)
+        if code == 101 { break }
+        if code != 100 { return .None }
+        let .Some(app) = bs_column_text(st, 0) else { return .None }
+        let .Some(xml) = bs_column_text(st, 1) else { return .None }
+        rows.push((app, xml))
+        continue(steps + 1u64)
+    }
+    .Some(numbers_from_rows(rows))
+}

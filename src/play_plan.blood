@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure data model of Smooth `compose/src/play.rs` and the animation helpers it calls in
+// `compose/src/glass.rs` at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// No COM / D3D / Composition objects or vtables are touched. Durations and delays are in
+// milliseconds (`f32`) and `Carrier.gone_ms` is monotonic milliseconds (`Option<i64>` for `Instant`).
+namespace tidebar.play_plan
+
+/// How far something is from its place, and how large (upstream `Away`).
+@derive(Copy, Eq)
+pub struct Away {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+/// Upstream `smooth_motion::Spring`. `omega` is undamped angular frequency in rad/s,
+/// `zeta` the damping ratio. Upstream `Spring.period()` returns `Duration::from_secs_f32(1.0 / omega)`.
+@derive(Copy, Eq)
+pub struct SpringParams {
+    pub omega: f32 = 15.0
+    pub zeta: f32 = 1.0
+}
+
+/// Upstream `Spring.period()` converted to milliseconds (`1000 / omega`).
+pub fn SpringParams.period_ms(s: SpringParams) -> f32 {
+    1000.0 / s.omega
+}
+
+/// Cubic bezier control points `(x1, y1)` and `(x2, y2)`; endpoints are fixed `(0,0)` and `(1,1)`.
+@derive(Copy, Eq)
+pub struct Ease {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+/// One Composition scalar keyframe. `at` is normalized progress in `[0, 1]`.
+/// `ease` is attached to this keyframe and drives the segment ENDING at this keyframe
+/// (`InsertKeyFrameWithEasingFunction`). `ease = .None` is `InsertKeyFrame` (linear segment).
+@derive(Copy, Eq)
+pub struct KeyFrame {
+    pub at: f32
+    pub value: f32
+    pub ease: Option<Ease> = .None
+}
+
+/// Pure description of a `CreateSpringScalarAnimation`.
+/// `omega_or_period` stores `SpringParams.omega` (rad/s); use `spring_period_ms` to read the
+/// Windows `period` (`1 / omega` seconds). `set_initial_value_before_delay` mirrors
+/// `AnimationDelayBehavior::SetInitialValueBeforeDelay` (set whenever `delay_ms != 0`).
+@derive(Copy, Eq)
+pub struct SpringTrack {
+    pub from: Option<f32> = .None
+    pub to: f32 = 0.0
+    pub omega_or_period: f32 = 15.0
+    pub zeta: f32 = 1.0
+    pub initial_velocity: Option<f32> = .None
+    pub delay_ms: f32 = 0.0
+    pub set_initial_value_before_delay: bool = false
+}
+
+/// Pure description of a `CreateScalarKeyFrameAnimation` on one scalar property.
+/// `duration_ms` is already converted to milliseconds from `span(time)` (`time_ms` itself;
+/// `zoom` clamps it to at least `1.0` ms before building this struct).
+@derive(Eq)
+pub struct KeyframeTrack {
+    pub keys: Vec<KeyFrame> = []
+    pub duration_ms: f32 = 0.0
+    pub delay_ms: f32 = 0.0
+    pub set_initial_value_before_delay: bool = false
+}
+
+/// Instruction started on one visual property.
+/// `Set` corresponds to upstream `put` (an immediate constant target, ignoring from/speed/delay).
+@derive(Eq)
+pub enum TrackOp {
+    Set(f32)
+    Spring(SpringTrack)
+    Keyframes(KeyframeTrack)
+}
+
+/// One started instruction tagged with its scalar visual property name
+/// (`Offset.X`, `Offset.Y`, `Scale.X`, `Scale.Y`, `Opacity`).
+@derive(Eq)
+pub struct Track {
+    pub target: str
+    pub op: TrackOp
+}
+
+/// `glass.rs::span`: `Duration` to `TimeSpan` 100-nanosecond ticks (`as_nanos() / 100`).
+/// `duration_ms` is milliseconds, so one millisecond is `10_000` ticks.
+pub fn span(duration_ms: f32) -> i64 {
+    (duration_ms.to_f64() * 10000.0).to_i64()
+}
+
+/// Windows spring period (`SetPeriod(span(s.period()))`) in milliseconds.
+pub fn spring_period_ms(omega: f32) -> f32 {
+    1000.0 / omega
+}
+
+/// `glass.rs::ease` — quick start, long soft landing: `(0.16, 1.0)-(0.3, 1.0)`.
+pub fn ease() -> Ease {
+    Ease { x1: 0.16, y1: 1.0, x2: 0.3, y2: 1.0 }
+}
+
+fn bezier_axis(t: f32, p1: f32, p2: f32) -> f32 {
+    let u = 1.0 - t
+    3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
+}
+
+/// Evaluate cubic bezier `(0,0)-(x1,y1)-(x2,y2)-(1,1)` at horizontal progress `x`.
+/// Pure function: clamps `x` to `[0, 1]` (exact endpoints) and runs 40 bisection steps on `t`.
+pub fn bezier(e: Ease, x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let t: f32 = 0.5
+    for _ in 0..40 {
+        let bx = bezier_axis(t, e.x1, e.x2)
+        if bx < x {
+            lo = t
+        } else {
+            hi = t
+        }
+        t = (lo + hi) / 2.0
+    }
+    bezier_axis(t, e.y1, e.y2)
+}
+
+/// Sample one `KeyframeTrack` at `elapsed_ms`.
+/// Segment `[keys[i], keys[i+1]]` is evaluated with `keys[i+1].ease` when present, else linear.
+/// Composition implicit-start assumption: if the first keyframe is not at `0` (e.g. `hop` at `0.08`
+/// or `fade_late` with only `(1.0, to)`), times before the first key hold `keys[0].value`; for a
+/// single key at `1.0` (`fade_late`) the implicit start value lives on the compositor, so the
+/// pure sampler returns that sole key's value. Exact keyframe values are returned at key times.
+pub fn sample_keyframes(track: KeyframeTrack, elapsed_ms: f32) -> f32 {
+    let n = track.keys.len()
+    if n == 0u64 { return 0.0 }
+    let effective = elapsed_ms - track.delay_ms
+    let first = track.keys[0]
+    let last = track.keys[n - 1u64]
+    if track.duration_ms <= 0.0 { return last.value }
+    if effective <= first.at * track.duration_ms { return first.value }
+    if effective >= last.at * track.duration_ms || effective >= track.duration_ms { return last.value }
+    let span_ms = track.duration_ms
+    for i in 0u64..(n - 1u64) {
+        let a = track.keys[i]
+        let b = track.keys[i + 1u64]
+        let ta = a.at * span_ms
+        let tb = b.at * span_ms
+        if tb <= ta { continue }
+        if effective <= tb {
+            let raw = (effective - ta) / (tb - ta)
+            let eased = if b.ease is .Some(e) { bezier(e, raw) } else { raw }
+            return a.value + (b.value - a.value) * eased
+        }
+    }
+    last.value
+}
+
+/// Sample one `SpringTrack` with the exact analytic damped-spring formula of `tidebar.motion.Spring`
+/// (identical to Smooth `motion::Spring::sample`). Assumption for `from = .None` (compositor starts
+/// from its current animated value): the pure sampler starts at `to`, which is the exact rest-state
+/// kick for `dip` (`from = None, to = 0`). Delay holds `from` (when `SetInitialValueBeforeDelay`) and
+/// shifts the spring clock by `delay_ms`.
+pub fn sample_spring(track: SpringTrack, elapsed_ms: f32) -> f32 {
+    let start_value = track.from ?? track.to
+    if track.delay_ms > 0.0 && elapsed_ms < track.delay_ms {
+        if track.set_initial_value_before_delay {
+            return track.from ?? start_value
+        }
+        return start_value
+    }
+    let active_ms = std.f32.max(0.0, elapsed_ms - track.delay_ms)
+    let v0 = track.initial_velocity ?? 0.0
+    let model = tidebar.motion.Spring { omega: track.omega_or_period, zeta: track.zeta }
+    model.sample(start_value, v0, track.to, active_ms / 1000.0).0
+}
+
+/// Sample any instruction (`Set`, `Spring` or `Keyframes`) at `elapsed_ms`.
+pub fn sample_track(track: TrackOp, elapsed_ms: f32) -> f32 {
+    match track {
+        .Set(v) => v
+        .Spring(s) => sample_spring(s, elapsed_ms)
+        .Keyframes(k) => sample_keyframes(k, elapsed_ms)
+    }
+}
+
+/// Upstream `put`: an immediate static value, with no spring or delay.
+pub fn put(target: str, to: f32) -> Track {
+    Track { target: target.clone(), op: .Set(to) }
+}
+
+/// Upstream `go_at` (with `speed` initial velocity when `Some`).
+/// If `spring` is `None` or `from == Some(to)`, calls `put` immediately (no spring, no delay).
+pub fn go_at(name: str, from: Option<f32>, to: f32, on: Option<SpringParams>, after_ms: f32, speed: Option<f32>) -> Track {
+    if on is .Some(s) && !(from == .Some(to)) {
+        let has_delay = after_ms != 0.0
+        return Track {
+            target: name.clone(),
+            op: .Spring(SpringTrack {
+                from: from,
+                to: to,
+                omega_or_period: s.omega,
+                zeta: s.zeta,
+                initial_velocity: speed,
+                delay_ms: after_ms,
+                set_initial_value_before_delay: has_delay,
+            }),
+        }
+    }
+    put(name, to)
+}
+
+/// Upstream `go`: `go_at` without a custom speed.
+pub fn go(name: str, from: Option<f32>, to: f32, on: Option<SpringParams>, after_ms: f32) -> Track {
+    go_at(name, from, to, on, after_ms, .None)
+}
+
+/// Upstream `scale`: `go` on `Scale.X` and `Scale.Y` in that order.
+pub fn scale(from: Option<f32>, to: f32, on: Option<SpringParams>, after_ms: f32) -> Vec<Track> {
+    [go("Scale.X", from, to, on, after_ms), go("Scale.Y", from, to, on, after_ms)]
+}
+
+fn fade_by(e: Ease, from: Option<f32>, to: f32, time_ms: f32, delay_ms: f32) -> Track {
+    if time_ms <= 0.0 {
+        // Upstream `time.is_zero()` sets Opacity directly via `put`, ignoring from and delay.
+        return put("Opacity", to)
+    }
+    let keys: Vec<KeyFrame> = []
+    if from is .Some(f) {
+        keys.push(KeyFrame { at: 0.0, value: f, ease: .None })
+    }
+    keys.push(KeyFrame { at: 1.0, value: to, ease: .Some(e) })
+    Track {
+        target: "Opacity",
+        op: .Keyframes(KeyframeTrack {
+            keys: keys,
+            duration_ms: time_ms,
+            delay_ms: delay_ms,
+            set_initial_value_before_delay: delay_ms != 0.0,
+        }),
+    }
+}
+
+/// Upstream `fade`: `fade_by` with `ease()` (`(0.16, 1.0)-(0.3, 1.0)`).
+pub fn fade(from: Option<f32>, to: f32, time_ms: f32, delay_ms: f32) -> Track {
+    fade_by(ease(), from, to, time_ms, delay_ms)
+}
+
+/// Upstream `fade_late`: `fade_by` with `(0.4, 0.0)-(0.85, 1.0)` and NO starting keyframe (`from = None`).
+pub fn fade_late(to: f32, time_ms: f32, delay_ms: f32) -> Track {
+    fade_by(Ease { x1: 0.4, y1: 0.0, x2: 0.85, y2: 1.0 }, .None, to, time_ms, delay_ms)
+}
+
+/// Upstream `zoom`: keyframes on `Scale.X` and `Scale.Y` with duration `max(time, 1ms)` and `ease()`.
+pub fn zoom(from: Option<f32>, to: f32, time_ms: f32) -> Vec<Track> {
+    let dur = std.f32.max(time_ms, 1.0)
+    let keys: Vec<KeyFrame> = []
+    if from is .Some(f) {
+        keys.push(KeyFrame { at: 0.0, value: f, ease: .None })
+    }
+    keys.push(KeyFrame { at: 1.0, value: to, ease: .Some(ease()) })
+    [
+        Track { target: "Scale.X", op: .Keyframes(KeyframeTrack { keys: keys.clone(), duration_ms: dur }) },
+        Track { target: "Scale.Y", op: .Keyframes(KeyframeTrack { keys: keys, duration_ms: dur }) },
+    ]
+}
+
+fn apply_track(mut list: Vec<Track>, item: Track) {
+    for i in 0u64..list.len() {
+        if list[i].target == item.target {
+            list[i] = item.clone()
+            return
+        }
+    }
+    list.push(item.clone())
+}
+
+/// Pure state of `play.rs::Carrier`: `gone_ms` replaces `Cell<Option<Instant>>` and
+/// `visual` is the current per-property instruction snapshot. `enter`/`leave` emit the five
+/// properties in upstream start order; `stow` replaces or appends `Opacity` in place.
+pub struct Carrier {
+    pub gone_ms: Option<i64> = .None
+    pub visual: Vec<Track> = []
+}
+
+/// Out of sight, at once: `gone_ms = now_ms` and immediate `Opacity = 0` (no delay).
+pub fn Carrier.stow(mut c: Carrier, now_ms: i64) {
+    c.gone_ms = .Some(now_ms)
+    apply_track(mut c.visual, fade(.None, 0.0, 0.0, 0.0))
+}
+
+/// Come from `from` to rest. `hidden = gone_ms.take().is_some_and(|t| now_ms >= t)`
+/// (`gone_ms` is always consumed). When `hidden`, values start at `from` and animations are
+/// delayed by `after_ms` with `SetInitialValueBeforeDelay`; otherwise `from` is `None` and delay `0`.
+pub fn Carrier.enter(mut c: Carrier, from: Away, spring: Option<SpringParams>, after_ms: f32, time_ms: f32, now_ms: i64) {
+    let taken = c.gone_ms.take()
+    let hidden = if taken is .Some(t) { now_ms >= t } else { false }
+    let start_offset_x: Option<f32> = if hidden { .Some(from.x) } else { .None }
+    let start_offset_y: Option<f32> = if hidden { .Some(from.y) } else { .None }
+    let start_scale: Option<f32> = if hidden { .Some(from.scale) } else { .None }
+    let start_opacity: Option<f32> = if hidden { .Some(0.0) } else { .None }
+    let delay = if hidden { after_ms } else { 0.0 }
+    c.visual = [
+        go("Offset.X", start_offset_x, 0.0, spring, delay),
+        go("Offset.Y", start_offset_y, 0.0, spring, delay),
+        go("Scale.X", start_scale, 1.0, spring, delay),
+        go("Scale.Y", start_scale, 1.0, spring, delay),
+        fade(start_opacity, 1.0, time_ms, delay),
+    ]
+}
+
+/// Go there and disappear. `gone_ms = now_ms + after_ms + time_ms` (durations truncated to whole ms).
+/// `run_up = Some(r)` sets `Offset` initial velocity `-to * r`; otherwise speed is `.None`.
+pub fn Carrier.leave(mut c: Carrier, to: Away, spring: Option<SpringParams>, after_ms: f32, time_ms: f32, run_up: Option<f32>, now_ms: i64) {
+    c.gone_ms = .Some(now_ms + (after_ms + time_ms).to_i64())
+    let back_x: Option<f32> = if run_up is .Some(r) { .Some(-to.x * r) } else { .None }
+    let back_y: Option<f32> = if run_up is .Some(r) { .Some(-to.y * r) } else { .None }
+    c.visual = [
+        go_at("Offset.X", .None, to.x, spring, after_ms, back_x),
+        go_at("Offset.Y", .None, to.y, spring, after_ms, back_y),
+        go("Scale.X", .None, to.scale, spring, after_ms),
+        go("Scale.Y", .None, to.scale, spring, after_ms),
+        fade_late(0.0, time_ms, after_ms),
+    ]
+}
+
+fn key(at: f32, value: f32, ease: Ease) -> KeyFrame {
+    KeyFrame { at: at, value: value, ease: .Some(ease) }
+}
+
+/// Upstream `hop`. Returns 3 `KeyframeTrack`s in `[way, wide, high]` order, or `[]` when `time_ms <= 0`.
+/// Horizontal hop (`to_x != 0`): way=`Offset.X`, wide=`Scale.Y`, high=`Scale.X`;
+/// vertical hop: way=`Offset.Y`, wide=`Scale.X`, high=`Scale.Y`.
+pub fn hop(to_x: f32, to_y: f32, time_ms: f32) -> Vec<Track> {
+    if time_ms <= 0.0 { return [] }
+    let rise = Ease { x1: 0.2, y1: 0.75, x2: 0.45, y2: 1.0 }
+    let fall = Ease { x1: 0.55, y1: 0.0, x2: 0.8, y2: 0.25 }
+    let way: str = if to_x != 0.0 { "Offset.X" } else { "Offset.Y" }
+    let to = if to_x != 0.0 { to_x } else { to_y }
+    let wide: str = if to_x != 0.0 { "Scale.Y" } else { "Scale.X" }
+    let high: str = if to_x != 0.0 { "Scale.X" } else { "Scale.Y" }
+    [
+        Track {
+            target: way,
+            op: .Keyframes(KeyframeTrack {
+                keys: [key(0.08, 0.0, fall), key(0.36, to, rise), key(0.64, 0.0, fall), key(0.80, to * 0.16, rise), key(1.0, 0.0, fall)],
+                duration_ms: time_ms,
+            }),
+        },
+        Track {
+            target: wide,
+            op: .Keyframes(KeyframeTrack {
+                keys: [key(0.08, 1.08, fall), key(0.24, 0.95, rise), key(0.60, 0.98, fall), key(0.70, 1.10, rise), key(1.0, 1.0, rise)],
+                duration_ms: time_ms,
+            }),
+        },
+        Track {
+            target: high,
+            op: .Keyframes(KeyframeTrack {
+                keys: [key(0.08, 0.88, fall), key(0.24, 1.07, rise), key(0.60, 1.02, fall), key(0.70, 0.88, rise), key(1.0, 1.0, rise)],
+                duration_ms: time_ms,
+            }),
+        },
+    ]
+}
+
+/// Upstream `dip`: sink with initial velocity `down * omega * 1.7` toward final `0`, plus scale to `1.0`.
+/// Returns `[]` when `spring` is `None`.
+pub fn dip(to_x: f32, to_y: f32, spring: Option<SpringParams>) -> Vec<Track> {
+    let .Some(s) = spring else { return [] }
+    let way = if to_x != 0.0 { "Offset.X" } else { "Offset.Y" }
+    let down = if to_x != 0.0 { to_x } else { to_y }
+    let out: Vec<Track> = [
+        Track {
+            target: way,
+            op: .Spring(SpringTrack {
+                from: .None,
+                to: 0.0,
+                omega_or_period: s.omega,
+                zeta: s.zeta,
+                initial_velocity: .Some(down * s.omega * 1.7),
+                delay_ms: 0.0,
+            }),
+        },
+    ]
+    for tr in scale(.None, 1.0, spring, 0.0) {
+        out.push(tr.clone())
+    }
+    out
+}
+
+/// Simple rectangle (physical pixels) with upstream `cx()` / `cy()` helpers.
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Rect.cx(r: Rect) -> f32 { r.x + r.w / 2.0 }
+
+pub fn Rect.cy(r: Rect) -> f32 { r.y + r.h / 2.0 }
+
+/// Corner radius drawn into the flying bitmap (`radius * from.w / max(to.w, 1)`). Pure geometry
+/// helper for the renderer; not a visual animation property.
+pub fn fly_corner_radius(radius: f32, from: Rect, to: Rect) -> f32 {
+    radius * from.w / std.f32.max(to.w, 1.0)
+}
+
+fn fly_track(target: str, start: f32, there: f32, end: f32, on: Ease, pop: Ease, fresh: bool, time_ms: f32) -> Track {
+    let keys: Vec<KeyFrame> = []
+    if fresh {
+        keys.push(KeyFrame { at: 0.0, value: start, ease: .None })
+        keys.push(key(0.24, there, pop))
+    } else {
+        // Upstream non-fresh branch calls `InsertKeyFrame(0.0, there)` with NO easing.
+        keys.push(KeyFrame { at: 0.0, value: there, ease: .None })
+    }
+    keys.push(key(1.0, end, on))
+    Track { target: target.clone(), op: .Keyframes(KeyframeTrack { keys: keys, duration_ms: time_ms }) }
+}
+
+/// Upstream `fly`: `Offset.X/Y` and `Scale.X/Y` tracks (plus `Opacity` when `fresh`) on a simple `Rect`.
+pub fn fly(radius: f32, from: Rect, to: Rect, fresh: bool, time_ms: f32) -> Vec<Track> {
+    // Corner radius `q` applies to the bitmap rounded corners (`fly_corner_radius`), not a visual track.
+    let pop = Ease { x1: 0.2, y1: 0.9, x2: 0.3, y2: 1.0 }
+    let side = Ease { x1: 0.5, y1: 0.0, x2: 0.3, y2: 1.0 }
+    let down = Ease { x1: 0.6, y1: -0.12, x2: 0.45, y2: 1.0 }
+    let small = to.w / std.f32.max(from.w, 1.0)
+    let x = from.cx() - from.w * 0.35
+    let y = from.cy() - from.h * 0.35
+    let out: Vec<Track> = [
+        fly_track("Offset.X", x, from.x, to.x, side, pop, fresh, time_ms),
+        fly_track("Offset.Y", y, from.y, to.y, down, pop, fresh, time_ms),
+        fly_track("Scale.X", 0.7, 1.0, small, side, pop, fresh, time_ms),
+        fly_track("Scale.Y", 0.7, 1.0, small, side, pop, fresh, time_ms),
+    ]
+    if fresh {
+        out.push(Track {
+            target: "Opacity",
+            op: .Keyframes(KeyframeTrack {
+                // Upstream `InsertKeyFrame` without easing on all three stops.
+                keys: [
+                    KeyFrame { at: 0.0, value: 0.0, ease: .None },
+                    KeyFrame { at: 0.12, value: 1.0, ease: .None },
+                    KeyFrame { at: 1.0, value: 1.0, ease: .None },
+                ],
+                duration_ms: time_ms,
+            }),
+        })
+    }
+    out
+}
+
+/// Geometry and tracks produced by `bloom`: clip radius `q`, light size/offset/center and animations.
+@derive(Eq)
+pub struct Bloom {
+    pub corner_radius: f32 = 0.0
+    pub size_w: f32 = 0.0
+    pub size_h: f32 = 0.0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub center_x: f32 = 0.0
+    pub center_y: f32 = 0.0
+    pub tracks: Vec<Track> = []
+}
+
+fn shine_track(keys_raw: Vec<(f32, f32)>, time_ms: f32) -> Track {
+    let keys: Vec<KeyFrame> = []
+    for (at, value) in keys_raw {
+        keys.push(KeyFrame { at: at, value: value, ease: .None })
+    }
+    Track { target: "Opacity", op: .Keyframes(KeyframeTrack { keys: keys, duration_ms: time_ms }) }
+}
+
+/// Upstream `bloom`: rounded clip `q = min(radius, r.w/2, r.h/2)`, reach to the furthest corner * 1.35,
+/// `zoom` from `0.12` to `1.0` (`max(time, 1ms)`) and `shine` Opacity keyframes.
+pub fn bloom(r: Rect, radius: f32, at_x: f32, at_y: f32, time_ms: f32) -> Bloom {
+    let q = std.f32.min(std.f32.min(radius, r.w / 2.0), r.h / 2.0)
+    let x = at_x - r.x
+    let y = at_y - r.y
+    let reach = std.f32.hypot(std.f32.max(x, r.w - x), std.f32.max(y, r.h - y)) * 1.35
+    let out: Vec<Track> = []
+    for tr in zoom(.Some(0.12), 1.0, time_ms) {
+        out.push(tr.clone())
+    }
+    out.push(shine_track([(0.0, 0.7), (0.15, 1.0), (0.4, 0.75), (1.0, 0.0)], time_ms))
+    Bloom {
+        corner_radius: q,
+        size_w: reach * 2.0,
+        size_h: reach * 2.0,
+        offset_x: x - reach,
+        offset_y: y - reach,
+        center_x: reach,
+        center_y: reach,
+        tracks: out,
+    }
+}
+
+/// Upstream `Touch` visual size (`width`, `height`). `at` sets the visual offset immediately
+/// (represented as `Offset.X` / `Offset.Y` `Set` tracks), then `shine` and `zoom(from = 0.35)`.
+@derive(Copy, Eq)
+pub struct Touch {
+    pub size_w: f32 = 0.0
+    pub size_h: f32 = 0.0
+}
+
+/// Upstream `Touch.at`: no action (`[]`) when `time_ms <= 0`.
+pub fn Touch.at(t: Touch, x: f32, y: f32, time_ms: f32) -> Vec<Track> {
+    if time_ms <= 0.0 { return [] }
+    let out: Vec<Track> = [
+        put("Offset.X", x - t.size_w / 2.0),
+        put("Offset.Y", y - t.size_h / 2.0),
+        shine_track([(0.0, 0.0), (0.16, 1.0), (1.0, 0.0)], time_ms),
+    ]
+    for tr in zoom(.Some(0.35), 1.0, time_ms) {
+        out.push(tr.clone())
+    }
+    out
+}

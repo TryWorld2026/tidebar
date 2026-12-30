@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Manual Claude Code / Codex quota ask wiring for Tidebar (namespace tidebar.main).
+// Original behavior reference: Smooth crates/shell/src/ask.rs and platform/src/wins.rs at
+// commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786. Smooth by fursonek and contributors;
+// licensed GPL-3.0-only, and this port is licensed GPL-3.0-only.
+// Queries run ONLY after an explicit button click (never polled). UI handlers are pure memory/channel ops.
+namespace tidebar.main
+
+pub struct AskJobSpec {
+    pub who: u64 = 0u64
+    pub seq: u64 = 0u64
+    pub dir: str = ""
+    pub now_sec: i64 = 0i64
+    pub allow_run: bool = false
+    pub preview_only: bool = false
+    pub client_version: str = "0.3.0"
+}
+
+/// Explicit user click. `seen` is `.None` so manual asks respect only their own 10-minute cooldown
+/// (`Audience.Panel`, `AGAIN_SECS = 600`) and `Spent` lock, not the bar icon's passive sighting time.
+pub fn ask_begin_click(mut st: State, actions: std.sync.Channel<ActionJob>, is_claude: bool) -> bool {
+    if st.panel != .Usage || st.ask_inflight != 0u64 { return false }
+    let who: u64 = if is_claude { 1u64 } else { 2u64 }
+    let prev = if is_claude { st.ask_claude.clone() } else { st.ask_codex.clone() }
+    let m = prev.clone()
+    if !m.begin(st.wall, .None, tidebar.ask_proto.Audience.Panel) {
+        if m.outcome == tidebar.ask_proto.Outcome.Spent {
+            st.error = "此前询问被当作对话计入了额度，本会话已锁定不再询问"
+        } else {
+            st.error = "10 分钟内已询问过，请稍后再试"
+        }
+        return false
+    }
+    let prev_seq = st.ask_seq
+    if is_claude { st.ask_claude = m } else { st.ask_codex = m }
+    st.ask_seq += 1u64
+    st.ask_inflight = who
+    let spec = AskJobSpec {
+        who: who
+        seq: st.ask_seq
+        dir: st.folder.clone()
+        now_sec: st.wall
+        allow_run: !st.trial && !st.notice_test
+        preview_only: st.notice_test
+        client_version: tidebar.release.Version.text(tidebar.release.Version.own())
+    }
+    if actions.try_send(ActionJob.AskQuota(spec)) is .Ok(_) {
+        if is_claude { st.ask_notice_claude = "" } else { st.ask_notice_codex = "" }
+        st.error = ""
+        return true
+    }
+    // Delivery failed: restore the exact prior AskMemory (no cooldown started) and clear in-flight state.
+    if is_claude { st.ask_claude = prev } else { st.ask_codex = prev }
+    st.ask_seq = prev_seq
+    st.ask_inflight = 0u64
+    st.error = "无法投递额度询问任务，请稍后重试"
+    false
+}
+
+pub fn ask_apply_reply(mut st: State, seq: u64, who: u64, answer: tidebar.ask_proto.AskAnswer, note: str) {
+    if st.ask_inflight == 0u64 || seq != st.ask_seq || who != st.ask_inflight { return }
+    st.ask_inflight = 0u64
+    let is_claude = who == 1u64
+    let m = if is_claude { st.ask_claude.clone() } else { st.ask_codex.clone() }
+    if !note.is_empty() {
+        // Refused before running (e.g. trial mode): do not start the 10-minute cooldown.
+        m.at = .None
+        if is_claude { st.ask_claude = m } else { st.ask_codex = m }
+        let label = if note == "试用模式不启动外部 CLI" {
+            "试用不执行".clone()
+        } else if note == "预览模式不启动外部 CLI" {
+            "预览不执行".clone()
+        } else {
+            "未执行询问".clone()
+        }
+        if is_claude { st.ask_notice_claude = label } else { st.ask_notice_codex = label }
+        if st.panel == .Usage { st.error = note.clone() }
+        return
+    }
+    m.heard(answer)
+    let outcome = m.outcome
+    // Upstream `AskMemory.heard` keeps the plan with its original `seen`; never bump it here.
+    if is_claude { st.ask_notice_claude = "" } else { st.ask_notice_codex = "" }
+    if is_claude { st.ask_claude = m } else { st.ask_codex = m }
+    if outcome == tidebar.ask_proto.Outcome.Limits {
+        let base = st.quotas.clone()
+        st.quotas = quotas_with_asks(st, base)
+    }
+    if st.panel != .Usage { return }
+    match outcome {
+        .Limits => st.error = "",
+        .Spent => st.error = "询问被当作对话计入了额度，本会话已永久停止询问",
+        .Missing => st.error = if is_claude { "未找到符合版本要求的 Claude Code CLI" } else { "未找到 Codex CLI" },
+        .Old => st.error = "已安装的 Claude Code 版本过旧，不支持安全额度查询",
+        .Silent => st.error = "询问超时未得到回答",
+        .Nothing => st.error = "询问未返回额度数据",
+        .Idle => {}
+    }
+    let count = usage_count(st)
+    if count == 0u64 { st.scroll = 0u64 }
+    else if st.scroll >= count { st.scroll = count - 1u64 }
+}
+
+/// Short (<=7 characters) right-hand label for `option_row`.
+pub fn ask_detail(st: State, is_claude: bool) -> str {
+    let who: u64 = if is_claude { 1u64 } else { 2u64 }
+    if st.ask_inflight == who { return "询问中…" }
+    if st.notice_test { return "预览不执行" }
+    let m = if is_claude { st.ask_claude } else { st.ask_codex }
+    if m.outcome == tidebar.ask_proto.Outcome.Spent { return "已锁定" }
+    let notice = if is_claude { st.ask_notice_claude } else { st.ask_notice_codex }
+    if !notice.is_empty() { return notice.clone() }
+    let outcome = m.outcome
+    match outcome {
+        .Idle => "手动询问",
+        .Limits => "已获取",
+        .Nothing => "无数据",
+        .Missing => "未找到CLI",
+        .Old => "版本过旧",
+        .Silent => "超时未答",
+        .Spent => "已锁定"
+    }
+}
+
+/// Merges local scan plans with `ask::known`-style remembered plans (`AskMemory.plan`), followed by
+/// `in_order(merge(all))` like upstream `jobs.rs` `read_limits`. On the main path this matches upstream
+/// ordering of Claude/Codex local source plans before their `ask::known` plans: `base_plans` comes first,
+/// then Claude's and Codex's remembered plans. Known boundary: `base_plans` arrives pre-merged without
+/// source-origin tags (`Plan` has no primary-vs-T3 marker, and T3 `instanceId=="claudeAgent"` also yields
+/// `id="claude"`), so T3 plans carrying `id=="claude"`/`"codex"` also sit BEFORE remembered asks here,
+/// whereas upstream pushes T3 after `ask::known`. Thus only when a T3 plan shares `id` and ties `seen`
+/// to the second with a remembered ask does local keep T3 while upstream keeps the remembered ask
+/// (strictly newer `seen` always wins regardless of list order). When `base_plans` is already merged
+/// `st.quotas` (`ask_apply_reply`), prior merges are preserved and only the incoming plans are compared.
+/// `usage.merge` replaces an existing entry only on strict `p.seen > o.seen` (ties keep the first
+/// entry in list order) and backfills `reset == 0` windows via `reset_from` from the non-winning
+/// reading when its reset is still in the future. One merged entry per id, never overwritten in place.
+pub fn quotas_with_asks(st: State, base_plans: Vec<tidebar.usage.Plan>) -> Vec<tidebar.usage.Plan> {
+    let all = base_plans.clone()
+    for item in [st.ask_claude.plan.clone(), st.ask_codex.plan.clone()] {
+        if item is .Some(p) { all.push(p.clone()) }
+    }
+    tidebar.usage.in_order(tidebar.usage.merge(all))
+}
+
+/// Non-blocking hand-off from `action_worker` to the dedicated ask worker. Has no process/filesystem
+/// capability: forwarding can never run `ask_run_job` on the shared worker loop.
+pub fn ask_enqueue_spec(jobs: std.sync.Channel<AskJobSpec>, move spec: AskJobSpec) -> bool {
+    jobs.try_send(move spec) is .Ok(_)
+}
+
+/// Worker-side executor. Trial/notice-test (`!spec.allow_run`) refuses before touching discovery
+/// or spawning anything. Claude candidates are filtered to version-resource `ProductName == "Claude Code"`
+/// to exclude the desktop GUI executable, and `newest` enforces the minimum supported version.
+pub fn ask_run_job(spec: AskJobSpec, worker_env: Vec<(str, str)>) -> (tidebar.ask_proto.AskAnswer, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let out = ask_run_job_with_stop(spec, worker_env, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    out
+}
+
+/// Cancellable executor used by `ask_quota_worker`: refuses trial vs preview refusals with their
+/// own notes, checks `stop` before discovery and before spawning, and delegates the external CLI
+/// wait to the cancellable `*_talk_with_stop` functions.
+pub fn ask_run_job_with_stop(spec: AskJobSpec, worker_env: Vec<(str, str)>, stop: std.sync.Atomic<bool>) -> (tidebar.ask_proto.AskAnswer, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    if stop.load(.Relaxed) {
+        return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "")
+    }
+    if !spec.allow_run {
+        if spec.preview_only {
+            return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "预览模式不启动外部 CLI")
+        }
+        return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "试用模式不启动外部 CLI")
+    }
+    let path_var = tidebar.start_layout_io.env_lookup(worker_env[..], "PATH")
+    let userprofile = tidebar.start_layout_io.env_lookup(worker_env[..], "USERPROFILE")
+    let appdata = tidebar.start_layout_io.env_lookup(worker_env[..], "APPDATA")
+    let localappdata = tidebar.start_layout_io.env_lookup(worker_env[..], "LOCALAPPDATA")
+    let timeout_ms = tidebar.ask_proto.PATIENCE_SECS.to_u64() * 1000u64
+    if spec.who == 1u64 {
+        let files = tidebar.ask_discover.claude_candidate_files(path_var, userprofile, appdata, localappdata)
+        let pairs: Vec<(str, (u32, u32, u32))> = []
+        for p in files {
+            if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
+            let .Some(pname) = tidebar.ver_info.file_info_text(p, "ProductName") else { continue }
+            if pname != "Claude Code" { continue }
+            let pver = tidebar.ver_info.file_info_text(p, "ProductVersion") ?? ""
+            if tidebar.ask_proto.version(pver) is .Some(v) {
+                pairs.push((p.clone(), v))
+            }
+        }
+        match tidebar.ask_proto.newest(pairs) {
+            .Ok(exe) => {
+                if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
+                return (tidebar.ask_host.claude_talk_with_stop(exe, spec.dir.clone(), timeout_ms, spec.now_sec, stop), "")
+            }
+            .Err(o) => return (tidebar.ask_proto.ask_err(o), "")
+        }
+    }
+    if spec.who == 2u64 {
+        if tidebar.ask_discover.find_codex_in_roots(path_var, userprofile, appdata) is .Some(exe) {
+            if stop.load(.Relaxed) { return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "") }
+            return (tidebar.ask_host.codex_talk_with_stop(exe, spec.dir.clone(), timeout_ms, spec.now_sec, spec.client_version.clone(), stop), "")
+        }
+        return (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
+    }
+    (tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
+}

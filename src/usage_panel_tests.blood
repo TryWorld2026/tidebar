@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Synthetic-only tests for PR7 usage/session panel integration, strict local links,
+// incremental source aggregation, failure cleanup, reminders and offscreen rendering.
+namespace tidebar.main
+
+priv fn up_agent(by: tidebar.agents.Maker, id: str, phase: tidebar.agents.Phase) -> tidebar.agents.Agent {
+    tidebar.agents.Agent { id: id.clone(), title: id.clone(), project: "proj", phase: phase, by: by }
+}
+
+priv fn up_claude_plan(pct: f64) -> tidebar.usage.Plan {
+    let raw = "${pct}"
+    let json = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":${raw},\"resets_at\":1900000000}}}"
+    tidebar.usage.claude(json, 1700000000) ?? tidebar.usage.Plan {}
+}
+
+priv fn up_has_agent(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str) -> bool {
+    for a in items { if a.by == by && a.id == id { return true } }
+    false
+}
+
+priv fn up_find_agent(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str) -> Option<tidebar.agents.Agent> {
+    for a in items { if a.by == by && a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+test "usage panel: strict local URI whitelist and open targets reject forged links" {
+    let t3u = tidebar.agent_platform.t3_thread_link(" env pr7 ", "th/9")
+    assert t3u == "t3code://threads/env%20pr7/th%2F9"
+    assert tidebar.agent_platform.strict_agent_uri(t3u)
+    let ocu = tidebar.agent_platform.opencode_link("OpenCode", "ses_a b/会话")
+    assert tidebar.agent_platform.strict_agent_uri(ocu)
+    assert tidebar.agent_platform.strict_agent_uri("openchamber://session/ses_1?host=local")
+    assert tidebar.agent_platform.strict_agent_uri("openchamber://session/ses_1")
+
+    let bad: Vec<str> = [
+        "", "https://example.com/x", "javascript:alert(1)", "ms-settings:",
+        "file:///C:/Windows/notepad.exe", "t3code://threads/onlyone", "t3code://threads/a/b/c",
+        "t3code://threads//b", "t3code://threads/./b", "t3code://threads/../b",
+        "t3code://threads/a/%", "t3code://threads/a/%2", "t3code://threads/a/%GG",
+        "opencode://session/", "opencode://session/a/b", "opencode://session/a?x=1",
+        "opencode://session/a b", "opencode://session/..", "opencode://session/会话",
+        "openchamber://session/x?host=evil", "openchamber://session/x?host=local&y=1",
+        " opencode://session/a", "opencode://session/a\n"
+    ]
+    for u in bad { assert !tidebar.agent_platform.strict_agent_uri(u) }
+    let long_id = "a"
+    for i in 0..600 { long_id.push("a") }
+    assert !tidebar.agent_platform.strict_agent_uri("opencode://session/${long_id}")
+
+    let oc_forged = tidebar.agents.Agent { id: "ses 1", by: .OpenCode, link: "https://evil.invalid/x" }
+    let .Some(oc_target) = tidebar.agent_platform.agent_open_uri(oc_forged) else { assert false; return }
+    assert oc_target == "opencode://session/ses%201" && tidebar.agent_platform.strict_agent_uri(oc_target)
+
+    let t3_evil = tidebar.agents.Agent { id: "t1", by: .T3, link: "https://evil.invalid" }
+    assert tidebar.agent_platform.agent_open_uri(t3_evil).is_none()
+    let t3_good = tidebar.agents.Agent { id: "th9", by: .T3, link: "t3code://threads/env%20pr7/th9" }
+    assert tidebar.agent_platform.agent_open_uri(t3_good) == .Some("t3code://threads/env%20pr7/th9")
+    let claude_a = tidebar.agents.Agent { id: "c1", by: .Claude }
+    assert tidebar.agent_platform.agent_open_uri(claude_a).is_none()
+}
+
+test "usage panel: UsageTracker dedups, isolates source failures and removals" {
+    let tracker = UsageTracker {}
+    let pA_plan = up_claude_plan(30.0)
+    let sc1 = SourceScan { plans: [pA_plan.clone()], agents: [up_agent(.Claude, "a-only", .Working)], note: "a", readable: true }
+    tracker.set("A", sc1, "s1")
+    let agg1 = tracker.aggregate("")
+    assert agg1.agents.len() == 1 && agg1.plans.len() == 1 && agg1.readable
+
+    // Re-scanning the same source replaces its slot (no duplicates), then another source merges.
+    tracker.set("A", SourceScan { plans: [pA_plan], agents: [up_agent(.Claude, "a-only", .Done)], note: "a2", readable: true }, "s2")
+    let agg1b = tracker.aggregate("")
+    assert agg1b.agents.len() == 1 && agg1b.agents[0].phase == .Done
+
+    let b_plan = tidebar.usage.Plan { id: "codex", name: "Codex", maker: "Codex", windows: [tidebar.usage.Window { used: 0.2, length: 18000 }] }
+    tracker.set("B", SourceScan { plans: [b_plan], agents: [up_agent(.Codex, "b-only", .Approval)], note: "b", readable: true }, "s3")
+    let agg2 = tracker.aggregate("")
+    assert agg2.agents.len() == 2 && agg2.plans.len() == 2
+
+    // Source A fails: A's old sessions/plans disappear from aggregate while B remains.
+    tracker.set("A", SourceScan { readable: false, note: "所选路径不存在或无法访问" }, "missing")
+    let agg3 = tracker.aggregate("")
+    assert !up_has_agent(agg3.agents, .Claude, "a-only")
+    assert up_has_agent(agg3.agents, .Codex, "b-only")
+    assert agg3.plans.len() == 1 && agg3.plans[0].id == "codex"
+    assert agg3.readable && agg3.note.contains("1 个来源失败已清除其旧状态")
+
+    // Removing B and retaining nothing empties the aggregate immediately.
+    tracker.retain([])
+    let agg4 = tracker.aggregate("")
+    assert agg4.agents.is_empty() && agg4.plans.is_empty() && tracker.paths().is_empty()
+}
+
+test "usage panel: SourceScan replies require matching non-zero seq and handle alerts" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.sources.agent_seq = 10
+    st.reading_usage = true
+    let sc_ok = SourceScan { plans: [up_claude_plan(42.0)], agents: [up_agent(.Claude, "s1", .Working)], note: "ok", readable: true }
+
+    action_result(mut st, .SourceScan(sc_ok.clone(), 9, false))
+    assert st.reading_usage && st.sources.agent_sessions.is_empty()
+
+    st.sources.agent_alerts = true
+    action_result(mut st, .SourceScan(sc_ok, 10, false))
+    assert !st.reading_usage && st.sources.agent_sessions.len() == 1
+    assert st.quotas.len() == 1 && st.sources.agent_last_scan != 0 && st.error.is_empty()
+    assert st.alerts.is_empty()
+
+    // Unsolicited seq 0 is always ignored, whether idle or reading.
+    st.reading_usage = true
+    let sc_q1 = SourceScan { agents: [up_agent(.Claude, "s1", .Question)], note: "q1", readable: true }
+    action_result(mut st, .SourceScan(sc_q1.clone(), 0, true))
+    assert st.reading_usage && st.sources.agent_sessions[0].phase == .Working
+    st.reading_usage = false
+    action_result(mut st, .SourceScan(sc_q1.clone(), 0, true))
+    assert st.sources.agent_sessions[0].phase == .Working && st.alerts.is_empty()
+
+    action_result(mut st, .SourceScan(sc_q1.clone(), 10, true))
+    assert st.sources.agent_sessions[0].phase == .Question && st.alerts.len() == 1
+    action_result(mut st, .SourceScan(sc_q1.clone(), 10, true))
+    assert st.alerts.len() == 1
+
+    st.sources.agent_alerts = false
+    let sc_fail_a = SourceScan { agents: [up_agent(.Claude, "s1", .Failed), up_agent(.Codex, "s2", .Approval)], note: "q2", readable: true }
+    action_result(mut st, .SourceScan(sc_fail_a, 10, true))
+    assert st.alerts.len() == 1
+
+    let sc_bad = SourceScan { readable: false, note: "SQLite 数据库无法只读打开，或不是支持的 T3 / OpenCode 结构" }
+    st.quotas = [up_claude_plan(50.0)]
+    st.sources.agent_paths = ["C:/synthetic/gone.sqlite"]
+    action_result(mut st, .SourceScan(sc_bad, 10, true))
+    assert st.sources.agent_sessions.is_empty() && st.quotas.is_empty()
+    assert !st.error.is_empty() && st.sources.agent_note.contains("SQLite") && !st.reading_usage
+}
+
+test "usage panel: formal usage Acts drive refresh, removal, clear and strict open" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.panel = .Usage
+        st.folder = "usage-acts"
+        st.wall = 1700000100
+        st.sources.agent_paths = ["C:/synthetic/a.jsonl", "C:/synthetic/b.jsonl"]
+        st.sources.agent_sessions = [tidebar.agents.Agent { id: "ses/1", by: .OpenCode }]
+        let ch = std.sync.Channel.new<ActionJob>(0)
+        defer { std.sync.Channel.release(move ch) }
+
+        let uri = usage_handle_act(mut st, ch, .UsageOpen(0))
+        assert uri == "opencode://session/ses%2F1"
+        assert usage_handle_act(mut st, ch, .UsageOpen(99)) == ""
+        st.panel = .Home
+        assert usage_handle_act(mut st, ch, .UsageRefresh) == ""
+        assert ch.try_recv().is_err()
+        st.panel = .Usage
+
+        assert !st.sources.agent_manage
+        assert usage_handle_act(mut st, ch, .UsageManage) == ""
+        assert st.sources.agent_manage && st.sources.agent_paths.len() == 2
+        assert usage_count(st) == usage_rows(st).len()
+        assert usage_handle_act(mut st, ch, .UsageManage) == ""
+        assert !st.sources.agent_manage
+
+        assert usage_handle_act(mut st, ch, .UsageAlerts) == ""
+        assert st.sources.agent_alerts
+        assert load_sources("usage-acts/sources.json").agent_alerts
+        assert usage_handle_act(mut st, ch, .UsageAlerts) == ""
+        assert !st.sources.agent_alerts
+
+        let seq0 = st.sources.agent_seq
+        assert usage_handle_act(mut st, ch, .UsageRefresh) == ""
+        assert st.reading_usage && st.sources.agent_seq == seq0 + 1
+        assert usage_handle_act(mut st, ch, .UsageRefresh) == ""
+        match ch.try_recv() {
+            .Ok(job) => { assert job is .UsageRefresh(_, _, _) }
+            .Err(_) => { assert false }
+        }
+        assert ch.try_recv().is_err()
+
+        st.reading_usage = false
+        let seq1 = st.sources.agent_seq
+        assert usage_handle_act(mut st, ch, .UsageRemove(0)) == ""
+        assert st.sources.agent_paths == ["C:/synthetic/b.jsonl"] && st.reading_usage
+        assert st.sources.agent_seq == seq1 + 1
+        match ch.try_recv() {
+            .Ok(job) => {
+                let .UsageRefresh(ps, _, jseq) = job else { assert false; return }
+                assert ps == ["C:/synthetic/b.jsonl"] && jseq == st.sources.agent_seq
+            }
+            .Err(_) => { assert false }
+        }
+        assert load_sources("usage-acts/sources.json").agent_paths == ["C:/synthetic/b.jsonl"]
+
+        st.reading_usage = false
+        st.quotas = [up_claude_plan(20.0)]
+        let seq2 = st.sources.agent_seq
+        assert usage_handle_act(mut st, ch, .UsageClear) == ""
+        assert st.sources.agent_paths.is_empty() && st.sources.agent_sessions.is_empty() && st.quotas.is_empty()
+        assert !st.reading_usage && st.sources.agent_note.contains("已清除")
+        assert st.sources.agent_seq == seq2 + 1
+        assert load_sources("usage-acts/sources.json").agent_paths.is_empty()
+        match ch.try_recv() {
+            .Ok(job) => {
+                let .UsageRefresh(ps, _, jseq) = job else { assert false; return }
+                assert ps.is_empty() && jseq == seq2 + 1
+            }
+            .Err(_) => { assert false }
+        }
+
+        // A stale scan reply from before Clear is rejected even if it arrives later.
+        action_result(mut st, .SourceScan(SourceScan { agents: [up_agent(.Claude, "stale", .Working)], note: "stale", readable: true }, seq1, true))
+        assert st.sources.agent_sessions.is_empty() && st.sources.agent_note.contains("已清除")
+        // Matching clear reply keeps the clear note and empty aggregate.
+        action_result(mut st, .SourceScan(SourceScan { readable: true, note: "当前来源没有可显示的新数据" }, seq2 + 1, false))
+        assert st.sources.agent_note.contains("已清除") && st.quotas.is_empty()
+    }
+}
+
+test "usage panel: real explicit sources flow through tracker and clear failed slots end-to-end" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, IoFixtureDb, tidebar.picker.Picker } {
+            std.sys.Fs.make_dir_all("build")?
+            let base = std.sys.Fs.resolve("build")?
+            let tmp = std.r#test.TempDir.new_in(base, "pr7e2e")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+
+            // Source 1: T3 root with local environment-id and statev2.sqlite.
+            let t3root = "${root}/t3data"
+            std.sys.Fs.make_dir_all("${t3root}/userdata")?
+            std.sys.write_text("${t3root}/userdata/environment-id", "env-local-7")?
+            let dbp = "${t3root}/userdata/statev2.sqlite"
+            assert io_fixture_exec(dbp, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, project_id TEXT, payload_json TEXT, active_provider_thread_id TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT); CREATE TABLE projection_projects (project_id TEXT, title TEXT); CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, ordinal INTEGER); CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, kind TEXT, created_at TEXT); CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT); INSERT INTO projection_projects VALUES ('p1','Prj'); INSERT INTO orchestration_v2_projection_threads VALUES ('th-e2e','E2E Thread','p1','{}',NULL,'2999-01-01T00:00:00Z',NULL,NULL); INSERT INTO orchestration_v2_projection_runs VALUES ('run-e2e','th-e2e','running',1);")
+
+            // Source 2: OpenCode row JSON whose `link` field is hostile and must be ignored.
+            let ocfile = "${root}/opencode-sessions.json"
+            std.sys.write_text(ocfile, "{\"threads\":[{\"id\":\"oc-1\",\"title\":\"OC Task\",\"status\":\"running\",\"by\":\"opencode\",\"link\":\"https://evil.invalid/run\"}]}")?
+
+            let tracker = UsageTracker {}
+            let cache: Map<str, CopilotKept> = Map.new()
+            let sc_t3 = scan_source_path(t3root, 1800000000, source_default_maker(t3root), mut cache)
+            assert sc_t3.readable && up_has_agent(sc_t3.agents, .T3, "th-e2e")
+            tracker.set(t3root, sc_t3, source_stamp(t3root))
+
+            let sc_oc = scan_source_path(ocfile, 1800000000, source_default_maker(ocfile), mut cache)
+            assert sc_oc.readable && up_has_agent(sc_oc.agents, .OpenCode, "oc-1")
+            tracker.set(ocfile, sc_oc, source_stamp(ocfile))
+
+            let agg = tracker.aggregate("")
+            assert agg.agents.len() == 2
+
+            let st = render_state(false)
+            st.panel = .Usage
+            st.sources.agent_seq = 1
+            action_result(mut st, .SourceScan(agg, 1, false))
+            assert st.sources.agent_sessions.len() == 2
+            assert up_has_agent(st.sources.agent_sessions, .T3, "th-e2e")
+
+            // Find indices via pure open target over rows (never uses forged JSON link).
+            let found_oc_local = false
+            for i in 0..st.sources.agent_sessions.len() {
+                if st.sources.agent_sessions[i].by == .OpenCode {
+                    let .Some(u) = usage_open_target(st, i) else { assert false; return }
+                    assert u == "opencode://session/oc-1" && tidebar.agent_platform.strict_agent_uri(u)
+                    found_oc_local = true
+                }
+                if st.sources.agent_sessions[i].by == .T3 {
+                    let .Some(tu) = usage_open_target(st, i) else { assert false; return }
+                    assert tu.starts_with("t3code://threads/env-local-7/") && tidebar.agent_platform.strict_agent_uri(tu)
+                }
+            }
+            assert found_oc_local
+
+            // Corrupt T3 sqlite on disk -> rescan fails -> T3 slot cleared while OpenCode stays.
+            std.sys.write_text(dbp, "corrupted sqlite header not a database")?
+            let sc_t3_bad = scan_source_path(t3root, 1800000000, source_default_maker(t3root), mut cache)
+            // T3 root may still parse empty caches, so also test explicit DB path failure:
+            let sc_db_bad = scan_source_path(dbp, 1800000000, source_default_maker(dbp), mut cache)
+            assert !sc_db_bad.readable && sc_db_bad.note.len() > 0
+            tracker.set(dbp, SourceScan { agents: [up_agent(.T3, "db-old", .Working)], note: "old" }, "s0")
+            tracker.set(dbp, sc_db_bad, source_stamp(dbp))
+            tracker.retain([t3root.clone(), ocfile.clone()]) // t3root and ocfile tracked; drop explicit dbp slot
+            tracker.set(t3root, sc_t3_bad, source_stamp(t3root))
+            tracker.retain([ocfile]) // Remove broken T3 source: its sessions vanish from aggregate
+            let agg_clean = tracker.aggregate("")
+            assert !up_has_agent(agg_clean.agents, .T3, "th-e2e")
+            assert up_has_agent(agg_clean.agents, .OpenCode, "oc-1")
+
+            // Incremental Claude JSONL growth transitions Working -> Failed and alerts once.
+            let claude_file = "${root}/claude-live.jsonl"
+            std.sys.write_text(claude_file, "{\"type\":\"user\",\"sessionId\":\"cs1\",\"uuid\":\"u1\",\"cwd\":\"D:/proj\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n")?
+            let mut_tr = UsageTracker {}
+            let st1 = source_stamp(claude_file)
+            let sc_c1 = scan_source_path(claude_file, 1800000000, source_default_maker(claude_file), mut cache)
+            mut_tr.set(claude_file, sc_c1, st1)
+            assert up_has_agent(mut_tr.aggregate("").agents, .Claude, "cs1")
+            let line2 = "{\"type\":\"assistant\",\"sessionId\":\"cs1\",\"isApiErrorMessage\":true,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"api error\"}]}}\n"
+            let prev_text = std.sys.Fs.read_text(claude_file)?
+            let joined = prev_text.clone()
+            joined.push(line2)
+            std.sys.write_text(claude_file, joined)?
+            let st2 = source_stamp(claude_file)
+            assert st2 != st1
+            let sc_c2 = scan_source_path(claude_file, 1800000000, source_default_maker(claude_file), mut cache)
+            mut_tr.set(claude_file, sc_c2, st2)
+            let agg_c2 = mut_tr.aggregate("")
+            let st_ui = render_state(false)
+            st_ui.panel = .Usage
+            st_ui.sources.agent_alerts = true
+            st_ui.sources.agent_seq = 5
+            action_result(mut st_ui, .SourceScan(sc_c1, 5, false))
+            assert st_ui.sources.agent_last_scan != 0
+            action_result(mut st_ui, .SourceScan(agg_c2, 5, true))
+            assert st_ui.alerts.len() == 1 && up_find_agent(st_ui.sources.agent_sessions, .Claude, "cs1") is .Some(fa) && fa.phase == .Failed
+            action_result(mut st_ui, .SourceScan(mut_tr.aggregate(""), 5, true))
+            assert st_ui.alerts.len() == 1
+        }
+    }
+}
+
+test "usage panel: offscreen render with marks, quotas and all five makers" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let st = render_state(false)
+            render_page(mut st, "usage")
+            st.prefs.dark = false
+            st.quotas = [
+                tidebar.usage.Plan { name: "Claude", maker: "Claude", id: "claude", windows: [tidebar.usage.Window { label: "5h", used: 0.36, reset: st.wall + 9000, length: 18000 }] },
+                tidebar.usage.Plan { name: "OpenAI API", maker: "OpenAI", id: "codex", windows: [tidebar.usage.Window { label: "Week", used: 0.91, reset: st.wall + 200000, length: 604800 }] },
+                tidebar.usage.Plan { name: "DeepSeek", maker: "DeepSeek", id: "ds", balance: .Some(tidebar.usage.Money { amount: 18.5, unit: "CNY" }) },
+                tidebar.usage.Plan { name: "OpenRouter", maker: "OpenRouter", id: "or", windows: [tidebar.usage.Window { used: 0.12, reset: st.wall + 30000, length: 18000 }] }
+            ]
+            st.sources.agent_paths = ["C:/synthetic/claude-live.jsonl", "C:/synthetic/opencode.sqlite"]
+            st.sources.agent_alerts = true
+            st.sources.agent_note = "5 个会话 · 1 个待处理 · 1 个进行中 · 3 个来源"
+            st.sources.agent_sessions = [
+                up_agent(.Claude, "claude-1", .Question),
+                tidebar.agents.Agent { id: "codex-1", title: "Fix parser edge cases", project: "Tidebar", by: .Codex, phase: .Working },
+                tidebar.agents.Agent { id: "th1", title: "T3 thread", by: .T3, phase: .Done, link: "t3code://threads/env/t1" },
+                up_agent(.OpenCode, "oc-1", .Failed),
+                up_agent(.Copilot, "cp-1", .Idle)
+            ]
+            st.sources.agent_sessions[0].title = "等待你确认后台同步"
+            st.sources.agent_sessions[0].project = "Tidebar PR7"
+            let (w, h) = panel_size(st, 1080.0)
+            let s = new_scope()?
+            defer { s.close() }
+            let writer = s.take(Win.writer(0, guid(s.m, IID_IDWriteFactory), s.m+32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(s.m, IID_WicClass), 0, 1, guid(s.m+16, IID_IWICImagingFactory), s.m+32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+            let sheet = offscreen(mut s, g, 1.0, w, h, palette)?
+            sheet.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
+            let ui = Ui { p: sheet.p }
+            usage_view(mut ui, st)
+            std.sys.Fs.make_dir_all("build")?
+            export_png(sheet, "build/pr7-usage-sessions.png")?
+            st.sources.agent_manage = true
+            st.scroll = 3
+            let sheet2 = offscreen(mut s, g, 1.0, w, h, palette)?
+            sheet2.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
+            let ui2 = Ui { p: sheet2.p }
+            usage_view(mut ui2, st)
+            export_png(sheet2, "build/pr7-usage-manage.png")?
+            assert usage_count(st) > 0
+        }
+    }
+}
+
+priv fn up_same_spots(a: [Spot], b: [Spot]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].act != b[i].act || a[i].r != b[i].r { return false }
+    }
+    true
+}
+
+test "usage sources: choose_usage_source validates limits and rolls back save or queue failures" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.folder = "choose-ok"
+        let ch = std.sync.Channel.new<ActionJob>(0)
+        defer { std.sync.Channel.release(move ch) }
+
+        assert choose_usage_source(mut st, "C:/src/a.json", ch)
+        assert st.reading_usage && st.panel == .Usage
+        assert st.sources.agent_paths == ["C:/src/a.json"]
+        assert load_sources("choose-ok/sources.json").agent_paths == ["C:/src/a.json"]
+        let seq1 = st.sources.agent_seq
+        match ch.try_recv() {
+            .Ok(job) => {
+                let .UsageSource(p, _, s) = job else { assert false; return }
+                assert p == "C:/src/a.json" && s == seq1
+            }
+            .Err(_) => { assert false }
+        }
+
+        st.reading_usage = false
+        assert choose_usage_source(mut st, "C:/src/a.json", ch)
+        assert st.sources.agent_paths.len() == 1
+        let _ = ch.try_recv()
+
+        for i in 1..32 {
+            st.reading_usage = false
+            assert choose_usage_source(mut st, "C:/src/p${i}.json", ch)
+            let _ = ch.try_recv()
+        }
+        assert st.sources.agent_paths.len() == 32
+        st.reading_usage = false
+        let seq32 = st.sources.agent_seq
+        assert !choose_usage_source(mut st, "C:/src/overflow.json", ch)
+        assert st.sources.agent_paths.len() == 32
+        assert st.sources.agent_seq == seq32 && !st.reading_usage
+        assert !st.error.is_empty() && ch.try_recv().is_err()
+        assert load_sources("choose-ok/sources.json").agent_paths.len() == 32
+
+        assert choose_usage_source(mut st, "C:/src/a.json", ch)
+        assert st.sources.agent_paths.len() == 32
+        let _ = ch.try_recv()
+
+        st.reading_usage = true
+        assert !choose_usage_source(mut st, "C:/src/other.json", ch)
+        st.reading_usage = false
+        assert !choose_usage_source(mut st, "", ch)
+        assert ch.try_recv().is_err()
+
+        std.sys.write_text("blocked-file", "x")?
+        let bst = render_state(false)
+        bst.folder = "blocked-file/sub"
+        bst.sources.agent_paths = ["C:/keep.json"]
+        bst.sources.agent_note = "keep note"
+        bst.sources.agent_seq = 41
+        assert !save_sources(bst.sources, bst.folder)
+        assert !choose_usage_source(mut bst, "C:/new.json", ch)
+        assert bst.sources.agent_paths == ["C:/keep.json"]
+        assert bst.sources.agent_seq == 41 && bst.sources.agent_note == "keep note" && !bst.reading_usage
+        assert ch.try_recv().is_err()
+
+        let qst = render_state(false)
+        qst.folder = "queue-rollback"
+        qst.sources.agent_paths = ["C:/keep.json"]
+        qst.sources.agent_seq = 7
+        assert save_sources(qst.sources, qst.folder)
+        let full_ch = std.sync.Channel.new<ActionJob>(1)
+        defer { std.sync.Channel.release(move full_ch) }
+        assert full_ch.try_send(ActionJob.Clear) is .Ok(_)
+        assert !choose_usage_source(mut qst, "C:/added.json", full_ch)
+        assert qst.sources.agent_paths == ["C:/keep.json"] && qst.sources.agent_seq == 7 && !qst.reading_usage
+        assert load_sources("queue-rollback/sources.json").agent_paths == ["C:/keep.json"]
+    }
+}
+
+test "usage sources: clear remove and alerts persist atomically and roll back on failure" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.panel = .Usage
+        st.folder = "usage-rollback"
+        st.sources.agent_paths = ["C:/src/a.json", "C:/src/b.json", "C:/src/c.json"]
+        st.sources.agent_sessions = [up_agent(.Claude, "s1", .Working)]
+        st.quotas = [up_claude_plan(30.0)]
+        st.sources.agent_seq = 20
+        st.sources.agent_note = "before"
+        st.reading_usage = false
+        st.scroll = 2
+        assert save_sources(st.sources, st.folder)
+
+        let full_ch = std.sync.Channel.new<ActionJob>(1)
+        defer { std.sync.Channel.release(move full_ch) }
+        assert full_ch.try_send(ActionJob.Clear) is .Ok(_)
+
+        assert usage_handle_act(mut st, full_ch, .UsageClear) == ""
+        assert st.sources.agent_paths == ["C:/src/a.json", "C:/src/b.json", "C:/src/c.json"]
+        assert st.sources.agent_sessions.len() == 1 && st.quotas.len() == 1
+        assert st.sources.agent_seq == 20 && st.sources.agent_note == "before" && st.scroll == 2
+        assert !st.reading_usage && !st.error.is_empty()
+        assert load_sources("usage-rollback/sources.json").agent_paths == st.sources.agent_paths
+
+        st.error = ""
+        assert usage_handle_act(mut st, full_ch, .UsageRemove(1)) == ""
+        assert st.sources.agent_paths == ["C:/src/a.json", "C:/src/b.json", "C:/src/c.json"]
+        assert st.sources.agent_seq == 20 && st.scroll == 2 && st.sources.agent_note == "before"
+        assert load_sources("usage-rollback/sources.json").agent_paths == st.sources.agent_paths
+
+        assert usage_handle_act(mut st, full_ch, .UsageRemove(99)) == ""
+        assert st.sources.agent_paths.len() == 3
+
+        // Save failure on alerts/clear/remove leaves all state untouched.
+        std.sys.write_text("usage-blocker", "x")?
+        let bad = render_state(false)
+        bad.panel = .Usage
+        bad.sources = st.sources.clone()
+        bad.folder = "usage-blocker/sub"
+        let before = bad.sources.clone()
+        assert usage_handle_act(mut bad, full_ch, .UsageAlerts) == ""
+        assert bad.sources.agent_alerts == before.agent_alerts && bad.sources.agent_seq == before.agent_seq && bad.sources.agent_note == before.agent_note
+        assert usage_handle_act(mut bad, full_ch, .UsageClear) == ""
+        assert bad.sources.agent_paths == before.agent_paths && bad.sources.agent_seq == before.agent_seq
+        assert usage_handle_act(mut bad, full_ch, .UsageRemove(0)) == ""
+        assert bad.sources.agent_paths == before.agent_paths && bad.sources.agent_seq == before.agent_seq
+
+        // Successful Remove targets only the requested index and persists.
+        let ok_ch = std.sync.Channel.new<ActionJob>(0)
+        defer { std.sync.Channel.release(move ok_ch) }
+        st.error = ""
+        assert usage_handle_act(mut st, ok_ch, .UsageRemove(1)) == ""
+        assert st.sources.agent_paths == ["C:/src/a.json", "C:/src/c.json"] && st.reading_usage
+        assert load_sources("usage-rollback/sources.json").agent_paths == ["C:/src/a.json", "C:/src/c.json"]
+    }
+}
+
+test "usage sources: clean paths and tracker retain plus set never duplicate on restart" {
+    let raw: Vec<str> = ["A", "", "A", "B"]
+    let too_long = "a"
+    for i in 0..1100 { too_long.push("a") }
+    raw.push(too_long)
+    for i in 0..40 { raw.push("src-${i}") }
+    let clean = usage_clean_paths(raw)
+    assert clean.len() == 32
+    assert clean[0] == "A" && clean[1] == "B" && clean[2] == "src-0" && clean[31] == "src-29"
+    for i in 0..clean.len() {
+        assert !clean[i].is_empty() && clean[i].len() <= 1024
+        for j in 0..i { assert clean[i] != clean[j] }
+    }
+
+    // Fresh tracker (startup) and repeated refresh on an existing tracker both converge
+    // to the exact clean order with 32 readable slots (no pre-push double insert or 16+ loss).
+    let tracker = UsageTracker {}
+    for round in 0..3 {
+        tracker.retain(clean.clone())
+        for i in 0..clean.len() {
+            let p = clean.get_cloned(i) ?? ""
+            let sc = SourceScan { agents: [up_agent(.Claude, "agent-${p}", .Working)], note: p.clone(), readable: true }
+            tracker.set(p, sc, "s${round}")
+        }
+        assert tracker.order == clean && tracker.paths().len() == 32
+        let agg = tracker.aggregate("")
+        assert agg.agents.len() == 32
+        tracker.retain([])
+        assert tracker.order.is_empty() && tracker.aggregate("").agents.is_empty()
+        tracker.retain(clean.clone())
+        for i in 0..clean.len() {
+            let p = clean.get_cloned(i) ?? ""
+            tracker.set(p, SourceScan { agents: [up_agent(.Claude, "agent-${p}", .Working)], note: p.clone(), readable: true }, "restart-${i}")
+        }
+        assert tracker.order == clean && tracker.aggregate("").agents.len() == 32
+        tracker.retain([])
+        assert tracker.order.is_empty()
+    }
+}
+
+test "usage sources: startup restore emits clean refresh and drops stale in-flight replies" {
+    let st = render_state(false)
+    st.panel = .Closed
+    for i in 0..24 { st.sources.agent_paths.push("C:/src/s${i}.json") }
+    st.sources.agent_paths.push("C:/src/s0.json")
+    st.sources.agent_seq = 12
+    let ch = std.sync.Channel.new<ActionJob>(0)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert restore_usage_sources(mut st, ch)
+    assert st.sources.agent_seq == 13 && st.reading_usage
+    match ch.try_recv() {
+        .Ok(job) => {
+            let .UsageRefresh(ps, _, seq) = job else { assert false; return }
+            assert seq == 13 && ps.len() == 24 && ps[0] == "C:/src/s0.json" && ps[23] == "C:/src/s23.json"
+        }
+        .Err(_) => { assert false }
+    }
+    assert !restore_usage_sources(mut st, ch)
+
+    let stale_sc = SourceScan { agents: [up_agent(.Claude, "stale", .Working)], note: "old", readable: true }
+    action_result(mut st, .SourceScan(stale_sc.clone(), 12, false))
+    action_result(mut st, .SourceScan(stale_sc, 0, true))
+    assert st.reading_usage && st.sources.agent_sessions.is_empty()
+
+    let ok_sc = SourceScan { agents: [up_agent(.Claude, "new", .Working)], note: "new", readable: true }
+    action_result(mut st, .SourceScan(ok_sc, 13, false))
+    assert !st.reading_usage && st.sources.agent_sessions.len() == 1
+
+    let full_ch = std.sync.Channel.new<ActionJob>(1)
+    defer { std.sync.Channel.release(move full_ch) }
+    assert full_ch.try_send(ActionJob.Clear) is .Ok(_)
+    let prev_note = st.sources.agent_note.clone()
+    assert !restore_usage_sources(mut st, full_ch)
+    assert st.sources.agent_seq == 13 && st.sources.agent_note == prev_note && !st.reading_usage
+}
+
+test "usage sources: formal usage Acts have semantic UIA names and formal view spots" {
+    let lang_auto = act_a11y_name(.UiLanguage(-1))
+    let lang_fr = act_a11y_name(.UiLanguage(4))
+    assert !lang_auto.is_empty() && !lang_fr.is_empty() && lang_auto != lang_fr
+    let names = [
+        act_a11y_name(.UsageRefresh), act_a11y_name(.UsageAlerts), act_a11y_name(.UsageManage),
+        act_a11y_name(.UsageClear), act_a11y_name(.UsageRemove(0)), act_a11y_name(.UsageOpen(0)),
+        act_a11y_name(.PickFile(5)), act_a11y_name(.PickFile(7)), act_a11y_name(.PickFile(8)),
+        act_a11y_name(.Settings(0)), act_a11y_name(.Settings(12)), act_a11y_name(.Settings(13))
+    ]
+    for i in 0..names.len() {
+        assert !names[i].is_empty() && !names[i].contains("1000000") && !names[i].contains("USAGE")
+        for j in 0..i { assert names[i] != names[j] }
+    }
+
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let st = render_state(false)
+            render_page(mut st, "usage")
+            st.sources.agent_manage = true
+            st.sources.agent_paths = ["C:/a.json", "C:/b.json"]
+            st.sources.agent_sessions = [tidebar.agents.Agent { id: "ses_1", by: .OpenCode, title: "User Owned Title" }]
+            st.tr_cache.ensure(13u8)
+            let (w, h) = panel_size(st, 1080.0)
+            let s = new_scope()?
+            defer { s.close() }
+            let writer = s.take(Win.writer(0, guid(s.m, IID_IDWriteFactory), s.m+32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(s.m, IID_WicClass), 0, 1, guid(s.m+16, IID_IWICImagingFactory), s.m+32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+            let sheet = offscreen(mut s, g, 1.0, w, h, palette)?
+            let seen: Vec<Act> = []
+            for pos in 0..(usage_count(st) + 1) {
+                st.scroll = pos
+                sheet.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
+                let ui = Ui { p: sheet.p }
+                usage_view(mut ui, st)
+                for spot in ui.spots {
+                    assert !(spot.act is .Plan(_))
+                    seen.push(spot.act)
+                }
+            }
+            assert seen.contains(.UsageRefresh) && seen.contains(.UsageAlerts) && seen.contains(.UsageManage)
+            assert seen.contains(.UsageClear) && seen.contains(.UsageRemove(0)) && seen.contains(.UsageOpen(0))
+            assert seen.contains(.PickFile(5)) && seen.contains(.PickFile(7)) && seen.contains(.PickFile(8))
+        }
+    }
+}
+
+test "ui language: apply_ui_language auto follow cache reuse and persistence" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.config_path = "ui-lang/settings.json"
+        st.system_locale = "de-DE"
+        assert st.prefs.ui_language == 13 && ui_lang_index(st) == 13u8
+
+        assert apply_ui_language(mut st, -1)
+        assert st.prefs.ui_language == -1 && ui_lang_index(st) == 2u8
+        assert st.tr_cache.idx == 2 && st.ui_lang_dirty
+        let l2 = st.tr_cache.loads
+        st.tr_cache.ensure(ui_lang_index(st))
+        assert st.tr_cache.loads == l2
+        assert st.prefs.save(st.config_path)
+        assert tidebar.prefs.Prefs.load(st.config_path).ui_language == -1
+        assert std.sys.Fs.read_text(st.config_path)?.contains("\"ui_language\": \"auto\"")
+
+        assert apply_ui_language(mut st, 4)
+        assert st.prefs.ui_language == 4 && ui_lang_index(st) == 4u8 && st.tr_cache.idx == 4
+        st.ui_lang_dirty = false
+        let l4 = st.tr_cache.loads
+        assert l4 == l2 + 1
+        assert !apply_ui_language(mut st, 4)
+        assert !st.ui_lang_dirty && st.tr_cache.loads == l4
+        assert st.prefs.save(st.config_path)
+        assert tidebar.prefs.Prefs.load(st.config_path).ui_language == 4
+        assert std.sys.Fs.read_text(st.config_path)?.contains("\"ui_language\": \"fr\"")
+
+        assert !apply_ui_language(mut st, -2) && !apply_ui_language(mut st, 16)
+        assert st.prefs.ui_language == 4
+
+        // Auto mode follows locale changes; explicit mode ignores them.
+        st.system_locale = "fr-FR"
+        assert apply_ui_language(mut st, -1)
+        assert ui_lang_index(st) == 4u8
+        st.system_locale = "ja-JP"
+        assert ui_lang_index(st) == 12u8
+        st.tr_cache.ensure(ui_lang_index(st))
+        assert st.tr_cache.idx == 12
+        assert apply_ui_language(mut st, 0)
+        st.system_locale = "zh-CN"
+        assert ui_lang_index(st) == 0u8
+
+        std.sys.write_text("ui-lang/legacy.json", "{\"version\":1}")?
+        assert tidebar.prefs.Prefs.load("ui-lang/legacy.json").ui_language == 13
+    }
+}
+
+test "ui language: panel_localized reuses warmed cache and shares geometry and hits" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let st = render_state(false)
+            st.prefs.ui_language = 2
+            st.system_locale = "de-DE"
+            st.tr_cache.ensure(2u8)
+            let loads_before = st.tr_cache.loads
+            let s = new_scope()?
+            defer { s.close() }
+            let writer = s.take(Win.writer(0, guid(s.m, IID_IDWriteFactory), s.m+32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(s.m, IID_WicClass), 0, 1, guid(s.m+16, IID_IWICImagingFactory), s.m+32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+
+            let names = ["menu", "tools", "settings-about", "switcher", "home", "quick", "start", "clips", "usage"]
+            for name in names {
+                assert render_page(mut st, name)
+                st.prefs.ui_language = 2
+                assert ui_lang_index(st) == 2u8
+                st.tr_cache.ensure(2u8)
+                let (w, h) = panel_size(st, 1080.0)
+                let sheet_a = offscreen(mut s, g, 1.0, w, h, palette)?
+                let sheet_b = offscreen(mut s, g, 1.0, w, h, palette)?
+                let sheet_c = offscreen(mut s, g, 1.0, w, h, palette)?
+                let ui_a = Ui { p: sheet_a.p }
+                let ui_b = Ui { p: sheet_b.p }
+                let ui_c = Ui { p: sheet_c.p }
+                panel_localized(mut ui_a, st, 2u8)
+                panel_localized(mut ui_b, st, 2u8)
+                ui_c.p.lang_idx = 2u8
+                panel(mut ui_c, st)
+                assert ui_a.p.lang_idx == 2u8
+                assert up_same_spots(ui_a.spots, ui_b.spots)
+                assert up_same_spots(ui_a.spots, ui_c.spots)
+                if name == "settings-about" {
+                    let sheet_d = offscreen(mut s, g, 1.0, w, h, palette)?
+                    let ui_d = Ui { p: sheet_d.p }
+                    panel_localized(mut ui_d, st, 4u8)
+                    assert up_same_spots(ui_a.spots, ui_d.spots)
+                    let lang_spots = ui_a.spots
+                    let has_auto = lang_spots.filter { sp => sp.act == .UiLanguage(-1) }.len() == 1
+                    assert has_auto
+                    for idx in 0..16 {
+                        let want: Act = .UiLanguage(idx.to_i32())
+                        assert lang_spots.filter { sp => sp.act == want }.len() == 1
+                    }
+                }
+                assert st.tr_cache.loads == loads_before
+                if name == "menu" {
+                    export_png(sheet_a, "build/pr7-menu-de-live.png")?
+                }
+            }
+
+            // Switching language once decompresses once, and Menu/Tools use the new translator.
+            assert apply_ui_language(mut st, 4)
+            assert st.tr_cache.idx == 4 && st.tr_cache.loads == loads_before + 1
+            assert st.tr_cache.tr.idx == 4u8
+        }
+    }
+}
+
+test "usage status subtitle only shows distinct status and SQLite/timer hints fit without ellipsis" {
+    let st = render_state(false)
+    st.sources.agent_sessions = [up_agent(.Claude, "s1", .Working), up_agent(.OpenCode, "s2", .Working), up_agent(.T3, "s3", .Done)]
+    let sum = tidebar.agents.summary_line(tidebar.agents.summarize(st.sources.agent_sessions))
+    st.sources.agent_note = sum.clone()
+    let (l1a, l2a) = usage_status_lines(st)
+    assert l1a == sum && l2a.is_empty()
+
+    st.sources.agent_note = "${sum}；2 组额度"
+    let (l1b, l2b) = usage_status_lines(st)
+    assert l1b == sum && l2b == "2 组额度"
+
+    st.sources.agent_note = "SQLite 数据库无法只读打开，或不是支持的 T3 / OpenCode 结构"
+    let (_, l2c) = usage_status_lines(st)
+    assert l2c == st.sources.agent_note
+
+    st.sources.agent_note = ""
+    st.quotas = [up_claude_plan(20.0)]
+    let (_, l2d) = usage_status_lines(st)
+    assert !l2d.is_empty() && l2d != l1a
+
+    st.reading_usage = true
+    st.sources.agent_note = sum.clone()
+    let (l1e, l2e) = usage_status_lines(st)
+    assert l1e != sum && l2e.is_empty()
+
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let s = new_scope()?
+            defer { s.close() }
+            let writer = s.take(Win.writer(0, guid(s.m, IID_IDWriteFactory), s.m+32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(s.m, IID_WicClass), 0, 1, guid(s.m+16, IID_IWICImagingFactory), s.m+32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+
+            // option_row right detail slot: x = w-136, width = 104, size 12, RIGHT.
+            let db_new_narrow = offscreen(mut s, g, 1.0, 456.0, 60.0, palette)?
+            db_new_narrow.p.lang_idx = 13u8
+            db_new_narrow.p.fill(0.0, 0.0, 456.0, 60.0, 0.0, palette.solid)
+            db_new_narrow.p.text("T3 / OpenCode", 456.0-136.0, 0.0, 104.0, 48.0, 12.0, 400, RIGHT, palette.dim)
+            export_png(db_new_narrow, "build/pr7-db-new-narrow.png")?
+            let db_new_wide = offscreen(mut s, g, 1.0, 456.0, 60.0, palette)?
+            db_new_wide.p.lang_idx = 13u8
+            db_new_wide.p.fill(0.0, 0.0, 456.0, 60.0, 0.0, palette.solid)
+            db_new_wide.p.text("T3 / OpenCode", 456.0-432.0, 0.0, 400.0, 48.0, 12.0, 400, RIGHT, palette.dim)
+            export_png(db_new_wide, "build/pr7-db-new-wide.png")?
+            assert std.sys.Fs.read("build/pr7-db-new-narrow.png")? == std.sys.Fs.read("build/pr7-db-new-wide.png")?
+
+            // Negative control: the old "只读 T3 / OpenCode" string ellipsizes at 104 DIP.
+            let db_old_narrow = offscreen(mut s, g, 1.0, 456.0, 60.0, palette)?
+            db_old_narrow.p.lang_idx = 13u8
+            db_old_narrow.p.fill(0.0, 0.0, 456.0, 60.0, 0.0, palette.solid)
+            db_old_narrow.p.text("只读 T3 / OpenCode", 456.0-136.0, 0.0, 104.0, 48.0, 12.0, 400, RIGHT, palette.dim)
+            export_png(db_old_narrow, "build/pr7-db-old-narrow.png")?
+            let db_old_wide = offscreen(mut s, g, 1.0, 456.0, 60.0, palette)?
+            db_old_wide.p.lang_idx = 13u8
+            db_old_wide.p.fill(0.0, 0.0, 456.0, 60.0, 0.0, palette.solid)
+            db_old_wide.p.text("只读 T3 / OpenCode", 456.0-432.0, 0.0, 400.0, 48.0, 12.0, 400, RIGHT, palette.dim)
+            export_png(db_old_wide, "build/pr7-db-old-wide.png")?
+            assert std.sys.Fs.read("build/pr7-db-old-narrow.png")? != std.sys.Fs.read("build/pr7-db-old-wide.png")?
+
+            // English timer hint at 13px left-aligned: fits well inside the ~124px slot.
+            let hint_narrow = offscreen(mut s, g, 1.0, 360.0, 60.0, palette)?
+            hint_narrow.p.lang_idx = 0u8
+            hint_narrow.p.fill(0.0, 0.0, 360.0, 60.0, 0.0, palette.solid)
+            hint_narrow.p.text("Timer: 1h 30m", 0.0, 0.0, 104.0, 52.0, 13.0, 400, LEFT, palette.faint)
+            export_png(hint_narrow, "build/pr7-hint-narrow.png")?
+            let hint_wide = offscreen(mut s, g, 1.0, 360.0, 60.0, palette)?
+            hint_wide.p.lang_idx = 0u8
+            hint_wide.p.fill(0.0, 0.0, 360.0, 60.0, 0.0, palette.solid)
+            hint_wide.p.text("Timer: 1h 30m", 0.0, 0.0, 300.0, 52.0, 13.0, 400, LEFT, palette.faint)
+            export_png(hint_wide, "build/pr7-hint-wide.png")?
+            assert std.sys.Fs.read("build/pr7-hint-narrow.png")? == std.sys.Fs.read("build/pr7-hint-wide.png")?
+
+            let en_st = render_state(false)
+            assert render_page(mut en_st, "home")
+            en_st.prefs.ui_language = 0
+            en_st.tr_cache.ensure(0u8)
+            let (hw, hh) = panel_size(en_st, 1080.0)
+            let hs = offscreen(mut s, g, 1.0, hw, hh, palette)?
+            hs.p.lang_idx = 0u8
+            hs.p.fill(0.0, 0.0, hw, hh, 28.0, palette.solid)
+            let hui = Ui { p: hs.p }
+            home(mut hui, en_st)
+            export_png(hs, "build/pr7-home-en-timer.png")?
+
+            let uz = render_state(false)
+            assert render_page(mut uz, "usage")
+            uz.sources.agent_manage = true
+            uz.sources.agent_sessions = [up_agent(.T3, "t1", .Working), up_agent(.T3, "t2", .Working), up_agent(.OpenCode, "o1", .Done)]
+            uz.sources.agent_note = tidebar.agents.summary_line(tidebar.agents.summarize(uz.sources.agent_sessions))
+            uz.tr_cache.ensure(13u8)
+            let (uw, uh) = panel_size(uz, 1080.0)
+            let us = offscreen(mut s, g, 1.0, uw, uh, palette)?
+            us.p.lang_idx = 13u8
+            us.p.fill(0.0, 0.0, uw, uh, 28.0, palette.solid)
+            let uui = Ui { p: us.p }
+            usage_view(mut uui, uz)
+            export_png(us, "build/pr7-usage-zh-fixed.png")?
+        }
+    }
+}

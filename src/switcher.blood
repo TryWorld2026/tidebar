@@ -262,7 +262,53 @@ priv fn switch_card_spots(cards: [SwitchCard]) -> Vec<Spot> {
 }
 
 /// 切换面板内容：搜索筛选框（有 draft 时）、空态、窗口卡片与 `.Window(hwnd)` 热区。
-priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+/// Fallback label for Smooth `letter` when an app icon is unavailable: use the
+/// owning app's name/id (so `Notes` windows draw `N`, matching `IconRef::App(id)`).
+priv fn switch_icon_label(st: State, hwnd: u64) -> str {
+    for app in st.apps {
+        let owns = if app.handles.is_empty() { app.hwnd == hwnd } else { app.handles.contains(hwnd) }
+        if !owns { continue }
+        for i in 0..st.catalog.len() {
+            let entry = st.catalog[i]
+            if (!app.key.is_empty() && (entry.app_id == app.key || entry.path == app.key)) { return entry.name.clone() }
+        }
+        if !app.key.is_empty() && !app.key.contains(" ") && app.key.len() <= 32 { return app.key.clone() }
+        return app.title.clone()
+    }
+    switch_meta(st, hwnd).0
+}
+
+/// Smooth `demo()` marks synthetic windows with `minimized: w % 4 == 3`; live
+/// `State` has no per-window minimized flag, so callers pass only the fixture's
+/// minimized handles (or an empty slice for live) for `shot.center(48, 48)` icons.
+priv fn switch_fixture_minimized(st: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for app in st.apps {
+        for h in app.handles {
+            if h % 4 == 3 { out.push(h) }
+        }
+        if app.handles.is_empty() && app.hwnd % 4 == 3 { out.push(app.hwnd) }
+    }
+    out
+}
+
+/// Production Switcher drawing shared by live UI, framed `--render` and layer
+/// export. Mirrors Smooth `switcher.rs::draw`: no card fill, title strip icon and
+/// number/close affordance, `c.card` shot plate, minimized app icon on the plate,
+/// and Close drawn last on top.
+/// `draw_ring` strokes the selected ring on live/static canvases; layer PNGs omit
+/// it while still reporting `ring` from `switcher_ring`.
+priv fn switch_panel_draw(mut ui: Ui, st: State, draw_ring: bool, minimized: Vec<u64>) needs { Win, std.Unsafe } {
+    if st.tr_cache.idx == ui.p.lang_idx.to_i32() {
+        switch_panel_draw_t(mut ui, st, draw_ring, minimized, st.tr_cache.tr)
+    } else {
+        let cache = tidebar.i18n.TranslatorCache.new()
+        cache.ensure(ui.p.lang_idx)
+        switch_panel_draw_t(mut ui, st, draw_ring, minimized, cache.tr)
+    }
+}
+
+priv fn switch_panel_draw_t(mut ui: Ui, st: State, draw_ring: bool, minimized: Vec<u64>, t: tidebar.i18n.Translator) needs { Win, std.Unsafe } {
     let p = ui.p
     let c = p.c
     let cards = switch_cards(st, p.w, p.h)
@@ -270,46 +316,70 @@ priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
     if !st.draft.is_empty() {
         let f = a.cut_top(34.0)
         let _ = a.cut_top(6.0)
-        field(mut ui, st, .Filter, "输入窗口标题筛选", f.x, f.y, f.w, f.h)
+        // Upstream `switcher.rs::draw`: icon in `f.cut_left(28)`, then `ui.edit` in the rest.
+        let ib = f.cut_left(28.0)
+        p.glyph("\u{e721}", ib.cx(), ib.cy(), 14.0, c.dim)
+        input_text(p, st, .Filter, "", f.x, f.y, f.w, f.h, 14.0)
+        // Zero-area IME anchor: found by `editor()` for native input placement,
+        // omitted from exported interactive layer spots.
+        ui.spot(f.x, f.y, 0.0, f.h, .Field(.Filter))
     } else {
         // Anchor the IME candidate window before the first character.
         ui.spot(a.x, a.y, 0.0, 34.0, .Field(.Filter))
     }
     if cards.is_empty() {
-        p.text(if st.draft.is_empty() { "没有可切换的窗口" } else { "没有匹配的窗口" }, a.x, a.y + a.h * 0.5 - 16.0, a.w, 32.0, 14.0, 400, CENTER, c.dim)
+        // Upstream `Ui::empty` with `g::WINDOW` (E8A7): glyph, title, optional sub.
+        let ea = a.center(a.w - 40.0, 78.0)
+        p.glyph("\u{e8a7}", ea.cx(), ea.y + 13.0, 22.0, c.faint)
+        p.text_exact(t.tr("No windows"), ea.x, ea.y + 32.0, ea.w, 20.0, 13.0, 600, CENTER, c.dim)
+        if !st.draft.is_empty() {
+            p.text_exact(t.tr("Nothing matches"), ea.x, ea.y + 52.0, ea.w, 18.0, 12.0, 400, CENTER, c.faint)
+        }
         return
     }
-    // Layer order: card fills -> hover glow from ui.button -> labels, shot plates and
-    // close glyphs -> selection outer ring. DWM thumbnails sit inside `shot` only.
-    for card in cards {
-        p.fill(card.r.x, card.r.y, card.r.w, card.r.h, 16.0, if card.on { c.accent.alpha(0.22) } else { c.card })
-    }
+    // Live hit testing uses insertion order (`scene.target` first match), so close
+    // spots precede their `.Window` spot via `switch_card_spots`. Layer JSON reorders
+    // Window spots ahead of CloseWindow to match upstream `out.spots`.
     for s in switch_card_spots(cards) {
-        let radius = if s.act is .CloseWindow(_) { 12.0f32 } else { 16.0f32 }
-        ui.button(s.r.x, s.r.y, s.r.w, s.r.h, radius, s.act)
+        ui.spot(s.r.x, s.r.y, s.r.w, s.r.h, s.act)
     }
+    let close_r = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+    let close_on = false
     for i in 0..cards.len() {
         let card = cards[i]
         let r = card.r
         let (title, icon) = switch_meta(st, card.hwnd)
-        let t = tidebar.shapes.rect(r.x + 10.0, r.y + 5.0, std.f32.max(0.0, r.w - 14.0), 22.0)
-        let has_icon = p.icon(icon, t.x + 9.0, t.y + 11.0, 16.0)
-        let tx = if has_icon { t.x + 28.0 } else { t.x + 4.0 }
-        let badge = if card.close { 30.0f32 } else if st.panel != .Peek && i < 9 { 20.0f32 } else { 0.0f32 }
-        if st.panel != .Peek && !card.close && i < 9 { p.text("${i + 1}", t.right() - 18.0, t.y, 18.0, 22.0, 11.0, 600, RIGHT, c.faint) }
-        p.text(title, tx, t.y, std.f32.max(0.0, t.right() - badge - tx), t.h, 12.0, if card.on { 600 } else { 400 }, LEFT, if card.on { c.text } else { c.dim })
-        let shot = tidebar.shapes.rect(r.x + SHOT_X, r.y + SHOT_Y, std.f32.max(0.0, r.w - SHOT_DX), std.f32.max(0.0, r.h - SHOT_DY))
-        p.fill(shot.x, shot.y, shot.w, shot.h, 11.0, c.well)
-        // DWM 实时画面盖在缩略图矩形上；无画面时由应用图标兜底（上游最小化窗口同理）。
-        let _ = p.icon(icon, shot.cx(), shot.cy(), std.f32.min(48.0, std.f32.min(shot.w, shot.h)))
+        let tr = tidebar.shapes.rect(r.x + 10.0, r.y + 5.0, std.f32.max(0.0, r.w - 14.0), 22.0)
+        let ib = tr.cut_left(18.0).center(17.0, 17.0)
+        icon_draw(p, icon, switch_icon_label(st, card.hwnd), ib)
+        let _ = tr.cut_left(7.0)
         if card.close {
-            let cr = switch_close_rect(r)
-            p.glyph("\u{e711}", cr.cx(), cr.cy(), 14.0, c.dim)
+            let cr = tr.cut_right(24.0).center(24.0, 24.0)
+            close_r = cr
+            close_on = true
+        } else if i < 9 {
+            let num = tr.cut_right(18.0)
+            p.text_exact("${i + 1}", num.x, num.y, num.w, num.h, 11.0, 600, CENTER, c.faint)
+        }
+        p.text_exact(title, tr.x, tr.y, tr.w, tr.h, 12.0, if card.on { 600 } else { 400 }, LEFT, if card.on { c.text } else { c.dim })
+        let shot = tidebar.shapes.rect(r.x + SHOT_X, r.y + SHOT_Y, std.f32.max(0.0, r.w - SHOT_DX), std.f32.max(0.0, r.h - SHOT_DY))
+        p.fill(shot.x, shot.y, shot.w, shot.h, 11.0, c.card)
+        if minimized.contains(card.hwnd) {
+            icon_draw(p, icon, switch_icon_label(st, card.hwnd), shot.center(48.0, 48.0))
         }
     }
-    if switcher_ring(st, ui.spots) is .Some(sr) {
-        p.stroke_round(sr, 16.0, 2.0, c.accent)
+    if close_on {
+        p.glyph("\u{e711}", close_r.cx(), close_r.cy(), 15.0, c.dim)
     }
+    if draw_ring {
+        if switcher_ring(st, ui.spots) is .Some(sr) {
+            p.stroke_round(sr, 16.0, 2.0, c.accent)
+        }
+    }
+}
+
+priv fn switch_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    switch_panel_draw(mut ui, st, true, [])
 }
 
 /// 由 `.Window(hwnd)` 热区推导目标窗口内的物理像素缩略图区域（纯函数，便于测试与核对）。

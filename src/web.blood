@@ -29,6 +29,7 @@ pub shareable extern service Web {
 }
 
 priv const WINHTTP_FLAG_SECURE: u32 = 0x00800000
+priv const WINHTTP_DISABLE_REDIRECTS: u32 = 0x00200000
 priv const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4
 priv const WINHTTP_QUERY_STATUS_CODE: u32 = 19
 priv const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000
@@ -203,9 +204,16 @@ pub fn https_target(url: str) -> Option<(str, u16, str)> {
     .Some((host, port, request_path(after_host)))
 }
 
-/// Bounded HTTPS GET returning raw bytes. Non-HTTPS URLs, network errors, non-200 status,
-/// and responses exceeding `limit` return `.None`. Every WinHTTP handle is closed on exit.
-pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
+/// Raw bounded HTTPS GET result with the HTTP status code preserved.
+pub struct HttpReply {
+    pub status: u32 = 0
+    pub body: Vec<u8> = []
+    pub truncated: bool = false
+}
+
+/// Shared WinHTTP GET. When `any_status` is true, non-200 statuses return immediately
+/// with their status code and a bounded body (GitHub JSON messages are parsed by caller).
+priv fn fetch_reply(url: str, limit: u64, any_status: bool, agent: str) -> Option<HttpReply> needs { Web } {
     if limit == 0 {
         return .None
     }
@@ -213,7 +221,7 @@ pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
     let host_w = to_wide(host)
     let path_w = to_wide(path)
     let verb_w = to_wide("GET")
-    let agent_w = to_wide("Smooth/0.2.0")
+    let agent_w = to_wide(agent)
     defer keep_wide(host_w)
     defer keep_wide(path_w)
     defer keep_wide(verb_w)
@@ -232,7 +240,8 @@ pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
         return .None
     }
     defer close_web(conn)
-    let req = Web.open_request(conn, verb_w, path_w, 0u64, 0u64, 0u64, WINHTTP_FLAG_SECURE)
+    let req_flags = WINHTTP_FLAG_SECURE | (if any_status { WINHTTP_DISABLE_REDIRECTS } else { 0u32 })
+    let req = Web.open_request(conn, verb_w, path_w, 0u64, 0u64, 0u64, req_flags)
     if req == 0 {
         return .None
     }
@@ -249,11 +258,13 @@ pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
         return .None
     }
     if code != 200 {
-        return .None
+        if !any_status { return .None }
     }
 
     let out = Vec.with_capacity<u8>(if limit < 65536 { limit } else { 65536 })
     let chunk: Vec<u8> = Vec.filled<u8>(16384, 0u8)
+    let cap = if code != 200 { std.num.min(limit, 65536u64) } else { limit }
+    let cut = false
     while true {
         let read: u32 = 0
         if Web.read_data(req, mut chunk[..], 16384u32, mut read) == 0 {
@@ -263,14 +274,31 @@ pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
         if n == 0 {
             break
         }
-        if n > limit - out.len() {
-            return .None
+        if n > cap - out.len() {
+            if !any_status { return .None }
+            cut = true
+            break
         }
         for i in 0..n {
             out.push(chunk[i])
         }
     }
-    .Some(out)
+    .Some(HttpReply { status: code, body: out, truncated: cut })
+}
+
+/// Bounded HTTPS GET returning raw bytes. Non-HTTPS URLs, network errors, non-200 status,
+/// and responses exceeding `limit` return `.None`. Every WinHTTP handle is closed on exit.
+pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
+    let r = fetch_reply(url, limit, false, "Smooth/0.2.0") ?? return .None
+    .Some(r.body)
+}
+
+/// Status-preserving HTTPS GET for explicit user-initiated checks (e.g. GitHub Releases).
+/// Non-200 responses carry their HTTP status (404 distinguishes "no release").
+/// `.None` means network/timeout/TLS failure. Oversized bodies set `truncated` instead
+/// of returning a partial document as complete.
+pub fn fetch_http(url: str, limit: u64) -> Option<HttpReply> needs { Web } {
+    fetch_reply(url, limit, true, "Tidebar/0.3.0")
 }
 
 priv fn keep_wide(v: Vec<u16>) {}

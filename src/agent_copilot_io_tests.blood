@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for explicit-source Copilot / quota / session scanning and background SQLite reading.
+// Ported in part from Smooth crates/platform/src/copilot.rs tests (commit 1f8b2cc...),
+// Smooth by fursonek and contributors; GPL-3.0-only. All data is synthetic in TempDir.
+namespace tidebar.main
+
+pub shareable extern service IoFixtureDb {
+    priv fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    priv fn close(db: u64) -> i32 = "sqlite3_close";
+    priv fn exec(db: u64, @ptr sql: [u8], cb: u64, arg: u64, mut err: u64) -> i32 = "sqlite3_exec";
+    priv fn free_err(p: u64) = "sqlite3_free";
+}
+
+priv fn io_fixture_exec(db_path: str, sql: str) -> bool needs { IoFixtureDb, std.Unsafe } {
+    let pb = std.bytes.of_str(db_path)
+    pb.push(0u8)
+    let db: u64 = 0
+    if IoFixtureDb.open_v2(pb.view_of(), mut db, 6, 0) != 0 {
+        if db != 0 { let _ = IoFixtureDb.close(db) }
+        return false
+    }
+    defer { let _ = IoFixtureDb.close(db) }
+    let sb = std.bytes.of_str(sql)
+    sb.push(0u8)
+    let err: u64 = 0
+    let ok = IoFixtureDb.exec(db, sb.view_of(), 0, 0, mut err) == 0
+    if err != 0 { IoFixtureDb.free_err(err) }
+    ok
+}
+
+priv fn t_find_agent(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str) -> Option<tidebar.agents.Agent> {
+    for a in items { if a.by == by && a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn t_phase_of(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str, phase: tidebar.agents.Phase) -> bool {
+    if t_find_agent(items, by, id) is .Some(a) { return a.phase == phase }
+    false
+}
+
+priv fn t_has_plan(plans: Vec<tidebar.usage.Plan>, id: str) -> bool {
+    for p in plans { if p.id == id { return true } }
+    false
+}
+
+priv const CP_START: str = "{\"type\":\"assistant.turn_start\",\"data\":{},\"id\":\"s\"}\n"
+priv const CP_END: str = "{\"type\":\"assistant.turn_end\",\"data\":{},\"id\":\"e\"}\n"
+
+test "agent_copilot_io: follows a copilot session like upstream" {
+    provide { std.Unsafe } {
+provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+        let dedicated = "build/tidebar-cp-follow-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "cp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let dir = std.path.join(root, "one")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "workspace.yaml"), "name: Dark theme\nrepository: me/notes\n")?
+        let list = std.path.join(dir, "events.jsonl")
+        std.sys.write_text(list, CP_START)?
+        let st1 = std.sys.Fs.lstat(list)?
+        let now_unix = st1.modified.ns / 1000000000
+        let cache: Map<str, CopilotKept> = Map.new()
+
+        let r1 = scan_source_path(root, now_unix, .Copilot, mut cache)
+        assert r1.readable && r1.agents.len() == 1
+        assert r1.agents[0].phase == .Idle
+
+        std.sys.write_text(std.path.join(dir, "inuse.4294967292.lock"), "")?
+        let r2 = scan_source_path(root, now_unix, .Copilot, mut cache)
+        assert r2.agents.len() == 1 && r2.agents[0].phase == .Idle
+
+        let me = tidebar.agent_platform.current_pid()
+        std.sys.write_text(std.path.join(dir, "inuse.${me}.lock"), "")?
+        let r3 = scan_source_path(root, now_unix, .Copilot, mut cache)
+        assert r3.agents.len() == 1
+        assert r3.agents[0].title == "Dark theme" && r3.agents[0].project == "notes"
+        assert r3.agents[0].phase == .Working && r3.agents[0].within.len() == 1 && r3.agents[0].within[0] == me
+        assert r3.note.contains("会话")
+
+        let all1 = CP_START.clone()
+        all1.push(CP_END[0..20])
+        std.sys.write_text(list, all1)?
+        let r4 = scan_source_path(root, now_unix, .Copilot, mut cache)
+        assert r4.agents.len() == 1 && r4.agents[0].phase == .Working
+
+        let all2 = CP_START.clone()
+        all2.push(CP_END)
+        std.sys.write_text(list, all2)?
+        let r5 = scan_source_path(root, now_unix, .Copilot, mut cache)
+        assert r5.agents.len() == 1 && r5.agents[0].phase == .Done
+
+        // Two-tier tail reread when the first 256 KiB look is not sure.
+        let long_line = "{\"type\":\"tool.execution_complete\",\"data\":{\"result\":\""
+        let filler = ""
+        for _i in 0..262200 { filler.push("x") }
+        let long_text = long_line.clone()
+        long_text.push(filler)
+        long_text.push("\"}}\n")
+        let big_doc = CP_START.clone()
+        big_doc.push(CP_END)
+        big_doc.push(CP_START)
+        big_doc.push(long_text)
+        std.sys.write_text(list, big_doc)?
+        let st2 = std.sys.Fs.lstat(list)?
+        let k = copilot_follow(list, st2.len, .None)
+        if k is .Some(kk) { assert kk.session.sure() && kk.session.phase(true) == .Working } else { assert false }
+
+        // Invalid UTF-8 lines are skipped; mtime freshness window is honoured.
+        let raw = std.bytes.of_str(CP_START)
+        raw.push(0xFFu8)
+        raw.push(0xFEu8)
+        raw.push(10u8)
+        for b in std.bytes.of_str(CP_START) { raw.push(b) }
+        std.sys.Fs.write(list, raw)?
+        let st3 = std.sys.Fs.lstat(list)?
+        let fresh = read_copilot_root(root, st3.modified.ns / 1000000000, mut cache)
+        assert fresh.len() == 1
+        let stale = read_copilot_root(root, st3.modified.ns / 1000000000 + 200000, mut cache)
+        assert stale.is_empty()
+
+        // Explicit single Copilot session folder and single events.jsonl file entry points.
+        let one_file = scan_source_path(list, st3.modified.ns / 1000000000, .Copilot, mut cache)
+        assert one_file.agents.len() == 1 && one_file.agents[0].by == .Copilot
+        let one_dir = scan_source_path(dir, st3.modified.ns / 1000000000, .Copilot, mut cache)
+        assert one_dir.agents.len() == 1
+    }
+}
+
+}
+
+test "agent_copilot_io: explicit sqlite read-only and in background fork" {
+    provide { std.Unsafe } {
+provide { std.tasks.PoolTasks, std.sys.Host, std.Unsafe, IoFixtureDb, tidebar.picker.Picker } {
+        let dedicated = "build/tidebar-cpio-sqlite-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "db")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let rootp = tmp.path()
+        let ud = "${rootp}/userdata"
+        std.sys.Fs.make_dir_all(ud)?
+        std.sys.write_text(std.path.join(ud, "environment-id"), " env pr7 ")?
+        let dbp = "${ud}/statev2.sqlite"
+        assert io_fixture_exec(dbp, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, project_id TEXT, payload_json TEXT, active_provider_thread_id TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT); CREATE TABLE projection_projects (project_id TEXT, title TEXT); CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, ordinal INTEGER); CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, kind TEXT, created_at TEXT); CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT); INSERT INTO projection_projects VALUES ('p1','Prj'); INSERT INTO orchestration_v2_projection_threads VALUES ('th9','Thread Nine','p1','{}',NULL,'2999-01-01T00:00:00Z',NULL,NULL); INSERT INTO orchestration_v2_projection_runs VALUES ('run9','th9','running',1);")
+        let cache: Map<str, CopilotKept> = Map.new()
+        let r = scan_source_path(dbp, 1800000000, .T3, mut cache)
+        assert r.db_only && r.readable && r.agents.len() == 1
+        assert r.agents[0].by == .T3 && r.agents[0].title == "Thread Nine"
+        assert r.agents[0].link == "t3code://threads/env%20pr7/th9"
+
+        // Also works when executed in a fork with only capabilities explicitly provided.
+        let in_fork = scope {
+            fork {
+                let c2: Map<str, CopilotKept> = Map.new()
+                provide { tidebar.picker.Picker } {
+                    provide { tidebar.picker.Picker, std.Unsafe } {
+                        scan_source_path(dbp, 1800000000, .T3, mut c2)
+                    }
+                }
+            }.join_ok()
+        }
+        assert in_fork.db_only && in_fork.agents.len() == 1 && in_fork.agents[0].id == "th9"
+
+        // A fake .sqlite file is refused without being modified.
+        let fake = "${rootp}/fake.sqlite"
+        std.sys.write_text(fake, "this is not a sqlite database at all")?
+        let rf = scan_source_path(fake, 1800000000, .T3, mut cache)
+        assert rf.db_only && !rf.readable && rf.note.len() > 0
+        assert tidebar.ics.read_file(fake, 1024) == .Some("this is not a sqlite database at all")
+    }
+}
+
+}
+
+test "agent_copilot_io: explicit files formats, accounts, spent and size caps" {
+    provide { std.Unsafe } {
+provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+        let dedicated = "build/tidebar-cpio-files-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "f")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache: Map<str, CopilotKept> = Map.new()
+        let now = 1800000000i64
+
+        let f1 = "${root}/claude-usage.jsonl"
+        std.sys.write_text(f1, "{\"usage_report\":{\"rate_limits\":{\"limits\":[{\"group\":\"session\",\"percent\":32,\"resets_at\":1800003600}]}}}\n")?
+        let r1 = scan_source_path(f1, now, .Claude, mut cache)
+        assert r1.plans.len() == 1 && r1.plans[0].id == "claude" && !r1.spent
+
+        let f2 = "${root}/codex-rpc.json"
+        std.sys.write_text(f2, r#"{"jsonrpc":"2.0","id":7,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":37,"windowDurationMins":300,"resetsAt":1800003600}}}}"#)?
+        let r2 = scan_source_path(f2, now, .Codex, mut cache)
+        assert r2.plans.len() == 1 && r2.plans[0].id == "codex" && r2.plans[0].windows[0].used > 0.36
+
+        let f3 = "${root}/orca.json"
+        std.sys.write_text(f3, r#"{"version":1,"series":{"local|codex|default|weekly":{"windowMinutes":10080,"points":[[200,25,1800000900]]}}}"#)?
+        let r3 = scan_source_path(f3, now, .T3, mut cache)
+        assert r3.plans.len() == 1 && r3.plans[0].id == "codex"
+
+        let wdir = "${root}/.claude-work"
+        std.sys.Fs.make_dir_all(wdir)?
+        let f4 = "${wdir}/status.jsonl"
+        std.sys.write_text(f4, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":10,\"resets_at\":1800003600}}}\n{\"rate_limits\":{\"five_hour\":{\"used_percentage\":66,\"resets_at\":1800003600}}}\n")?
+        let r4 = scan_source_path(f4, now, .Claude, mut cache)
+        assert t_has_plan(r4.plans, "claude:work") && !t_has_plan(r4.plans, "claude")
+        assert r4.plans[0].windows[0].used > 0.65
+
+        // Normal Claude transcript with output_tokens must NOT be treated as a spent /usage reply.
+        let f5 = "${root}/claude-session.jsonl"
+        std.sys.write_text(f5, "{\"type\":\"summary\",\"summary\":\"Refactor parser\",\"sessionId\":\"cs9\"}\n{\"type\":\"assistant\",\"sessionId\":\"cs9\",\"message\":{\"stop_reason\":\"end_turn\",\"usage\":{\"output_tokens\":15},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n")?
+        let r5 = scan_source_path(f5, now, .Claude, mut cache)
+        assert !r5.spent && r5.plans.is_empty()
+        assert t_phase_of(r5.agents, .Claude, "cs9", .Done)
+
+
+        let f6 = "${root}/rollout.jsonl"
+        std.sys.write_text(f6, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx9\",\"cwd\":\"C:\\\\repo\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n{\"timestamp\":1800000000,\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":22,\"window_minutes\":300,\"resets_at\":1800003600}}}}\n")?
+        let r6 = scan_source_path(f6, now, .Codex, mut cache)
+        assert r6.plans.len() == 1 && r6.plans[0].id == "codex"
+        assert t_phase_of(r6.agents, .Codex, "cx9", .Working)
+
+        let f7 = "${root}/t3-rows.json"
+        std.sys.write_text(f7, r#"[{"thread_id":"tr1","title":"  Hello T3  ","status":"running","by":"t3"}]"#)?
+        let r7 = scan_source_path(f7, now, .T3, mut cache)
+        assert r7.agents.len() == 1 && r7.agents[0].by == .T3 && r7.agents[0].title == "Hello T3"
+
+        // Oversized .jsonl (>8 MB) made of short valid lines plus a final summary line.
+        let short_line = "{\"type\":\"user\",\"sessionId\":\"csPad\",\"uuid\":\"u1\",\"pad\":\""
+        let chunk = ""
+        for _i in 0..760 { chunk.push("a") }
+        let line = short_line.clone()
+        line.push(chunk)
+        line.push("\"}\n")
+        let big_text = ""
+        for _j in 0..11000 { big_text.push(line) }
+        big_text.push("{\"type\":\"summary\",\"summary\":\"Big tail title\",\"sessionId\":\"csBig\"}\n")
+        assert big_text.len() > 8388608
+        let f8 = "${root}/huge.jsonl"
+        std.sys.write_text(f8, big_text)?
+        let r8 = scan_source_path(f8, now, .Claude, mut cache)
+        assert r8.too_large && r8.readable
+        if t_find_agent(r8.agents, .Claude, "csBig") is .Some(cb) { assert cb.title == "Big tail title" } else { assert false }
+
+        let f9 = "${root}/huge.json"
+        std.sys.write_text(f9, big_text)?
+        let r9 = scan_source_path(f9, now, .Claude, mut cache)
+        assert r9.too_large && r9.readable && r9.plans.is_empty() && r9.agents.is_empty()
+
+        let cred = "${root}/.credentials.json"
+        std.sys.write_text(cred, r#"{"rate_limits":{"five_hour":{"used_percentage":99,"resets_at":1800003600}}}"#)?
+        let rc = scan_source_path(cred, now, .Claude, mut cache)
+        assert !rc.readable && rc.plans.is_empty()
+        let rm = scan_source_path("${root}/does-not-exist.json", now, .Claude, mut cache)
+        assert !rm.readable && rm.note.len() > 0
+    }
+}
+
+}
+
+test "agent_copilot_io: directory tree, T3 caches, wslOnly, multi-account and alerts" {
+    provide { std.Unsafe } {
+provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+        let dedicated = "build/tidebar-cpio-dir-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "d")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let cache: Map<str, CopilotKept> = Map.new()
+
+        // Copilot session-state root chosen explicitly.
+        let cp_root = std.path.join(root, "session-state")
+        let c1 = std.path.join(cp_root, "cs-a")
+        std.sys.Fs.make_dir_all(c1)?
+        std.sys.write_text(std.path.join(c1, "workspace.yaml"), "name: Ask user\nrepository: me/alpha\n")?
+        std.sys.write_text(std.path.join(c1, "events.jsonl"), "{\"type\":\"tool.execution_start\",\"data\":{\"toolCallId\":\"q1\",\"toolName\":\"ask_user\"},\"id\":\"a1\"}\n")?
+
+        // Generic tree with two Claude named accounts, one Codex session and a secret bait file.
+        let now = std.sys.Fs.lstat(std.path.join(c1, "events.jsonl"))?.modified.ns / 1000000000
+        let tree = std.path.join(root, "exports")
+        std.sys.Fs.make_dir_all(std.path.join(tree, ".claude-work"))?
+        std.sys.Fs.make_dir_all(std.path.join(tree, ".claude-home"))?
+        std.sys.Fs.make_dir_all(std.path.join(tree, "sub"))?
+        std.sys.write_text(std.path.join(std.path.join(tree, ".claude-work"), "s.jsonl"), "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":15,\"resets_at\":1800003600}}}\n")?
+        std.sys.write_text(std.path.join(std.path.join(tree, ".claude-home"), "s.jsonl"), "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":25,\"resets_at\":1800003600}}}\n")?
+        std.sys.write_text(std.path.join(std.path.join(tree, "sub"), "codex.jsonl"), "{\"type\":\"session_meta\",\"payload\":{\"id\":\"tree-cx\",\"cwd\":\"C:\\\\p\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t9\"}}\n")?
+        std.sys.write_text(std.path.join(tree, "auth.json"), "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":99,\"resets_at\":1800003600}}}\n")?
+
+        let tree_res = scan_source_path(tree, now, .Claude, mut cache)
+        assert t_has_plan(tree_res.plans, "claude:work") && t_has_plan(tree_res.plans, "claude:home")
+        assert tree_res.plans.len() == 2
+        assert t_phase_of(tree_res.agents, .Codex, "tree-cx", .Done)
+        assert tree_res.agents.len() == 1
+
+        // T3 root directory: caches honoured when not wslOnly, skipped when wslOnly; db links resolved.
+        let t3root = std.path.join(root, "t3home")
+        std.sys.Fs.make_dir_all(std.path.join(t3root, "userdata"))?
+        std.sys.Fs.make_dir_all(std.path.join(t3root, "caches"))?
+        std.sys.write_text(std.path.join(std.path.join(t3root, "userdata"), "desktop-settings.json"), r#"{"wslBackendEnabled":true,"wslOnly":true,"wslDistro":"Ubuntu"}"#)?
+        std.sys.write_text(std.path.join(std.path.join(t3root, "caches"), "p.json"), r#"{"driver":"codex","instanceId":"t3-cache-codex","usageLimits":{"windows":[{"label":"Session","usedPercent":48,"resetsAt":1800003600}]}}"#)?
+        std.sys.write_text(std.path.join(std.path.join(t3root, "userdata"), "environment-id"), "env-x")?
+        let t3only = scan_source_path(t3root, now, .T3, mut cache)
+        assert !t_has_plan(t3only.plans, "t3-cache-codex")
+
+        std.sys.write_text(std.path.join(std.path.join(t3root, "userdata"), "desktop-settings.json"), r#"{"wslBackendEnabled":false}"#)?
+        let t3local = scan_source_path(t3root, now, .T3, mut cache)
+        assert t_has_plan(t3local.plans, "t3-cache-codex")
+
+        // Copilot root directory read via session-state child, plus alert helpers on its Agent list.
+        let cp_home = std.path.join(root, "copilot-home")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(cp_home, "session-state"), "s2"))?
+        std.sys.write_text(std.path.join(std.path.join(std.path.join(cp_home, "session-state"), "s2"), "workspace.yaml"), "name: Task\n")?
+        std.sys.write_text(std.path.join(std.path.join(std.path.join(cp_home, "session-state"), "s2"), "events.jsonl"), "{\"type\":\"permission.requested\",\"data\":{\"requestId\":\"p1\"},\"id\":\"p1\"}\n")?
+        std.sys.write_text(std.path.join(std.path.join(std.path.join(cp_home, "session-state"), "s2"), "inuse.${tidebar.agent_platform.current_pid()}.lock"), "")?
+        let cp_res = scan_source_path(cp_home, now, .Copilot, mut cache)
+        assert cp_res.agents.len() == 1 && cp_res.agents[0].phase == .Approval
+        let prev: Vec<tidebar.agents.Agent> = []
+        if tidebar.agents.pick_alert(prev, cp_res.agents, .Needed) is .Some(alert) {
+            assert alert.phase == .Approval
+        } else {
+            assert false
+        }
+        let sum = tidebar.agents.summarize(cp_res.agents)
+        assert sum.waiting == 1 && tidebar.agents.summary_line(sum).contains("1 个待处理")
+    }
+}
+
+}
+
+test "agent_copilot_io: explicit OpenCode sqlite v2 and legacy schemas on disk" {
+    provide { std.Unsafe } {
+provide { std.sys.Host, std.Unsafe, IoFixtureDb, tidebar.picker.Picker } {
+        let dedicated = "build/tidebar-cpio-ocdb-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "oc")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let rootp = tmp.path()
+        let now_ms = 1800000000000i64
+        let now_s = 1800000000i64
+        let cache: Map<str, CopilotKept> = Map.new()
+
+        let v2 = "${rootp}/v2.sqlite"
+        assert io_fixture_exec(v2, "CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, parent_id TEXT, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_updated INTEGER, time_archived INTEGER); CREATE TABLE session_part (session_id TEXT, type TEXT, data TEXT);")
+        let t_up = "${now_ms - 60000}"
+        let t_bz = "${now_ms - 120000}"
+        let sql_v2 = "INSERT INTO session_v2 VALUES ('s_busy','Busy one','C:/w/alpha',NULL,${t_bz},NULL,'succeeded',${t_up},NULL), ('s_ask','Ask one','C:/w/beta',NULL,${t_bz},NULL,'succeeded',${t_up},NULL); INSERT INTO session_part VALUES ('s_ask','tool','{\"name\":\"question\",\"state\":{\"status\":\"running\"}}');"
+        assert io_fixture_exec(v2, sql_v2)
+        let rv = scan_source_path(v2, now_s, .OpenCode, mut cache)
+        assert rv.db_only && rv.readable && rv.agents.len() == 2
+        assert t_phase_of(rv.agents, .OpenCode, "s_busy", .Working)
+        assert t_phase_of(rv.agents, .OpenCode, "s_ask", .Question)
+        if t_find_agent(rv.agents, .OpenCode, "s_ask") is .Some(aq) { assert aq.link == "opencode://session/s_ask" }
+
+        let old = "${rootp}/old.sqlite"
+        assert io_fixture_exec(old, "CREATE TABLE session (id TEXT, title TEXT, directory TEXT, parent_id TEXT, time_updated INTEGER, time_archived INTEGER); CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part (message_id TEXT, time_updated INTEGER, data TEXT);")
+        let mdata = r#"{"role":"assistant","time":{"completed":1},"finish":"stop"}"#
+        let pdata = r#"{"type":"tool","tool":"question","state":{"status":"running"}}"#
+        let sql_old = "INSERT INTO session VALUES ('o1','Legacy','C:/work',NULL,${t_up},NULL); INSERT INTO message VALUES ('m1','o1',1,'${mdata}'); INSERT INTO part VALUES ('m1',${t_up},'${pdata}');"
+        assert io_fixture_exec(old, sql_old)
+        let ro = scan_source_path(old, now_s, .OpenCode, mut cache)
+        assert ro.db_only && ro.readable
+        assert t_phase_of(ro.agents, .OpenCode, "o1", .Question)
+    }
+}
+
+}
+
+// --- Look / ask scheduling from Smooth core/src/looks.rs ---
+
+priv fn t_looks_turns(mut l: SourceLooks, mark: Option<str>, n: u64) -> u64 {
+    let hits = 0u64
+    for _i in 0..n {
+        if l.due(mark.clone()) { hits += 1u64 }
+    }
+    hits
+}
+
+test "agent source scheduling: SourceLooks matches upstream Looks" {
+    let l = SourceLooks {}
+    assert l.due(.Some("m1"))
+    assert !l.quiet()
+    assert t_looks_turns(mut l, .Some("m1"), 40u64) == 2u64
+    assert l.quiet()
+    assert l.due(.Some("m2"))
+
+    let l2 = SourceLooks {}
+    let _ = t_looks_turns(mut l2, .Some("m1"), 3u64)
+    assert t_looks_turns(mut l2, .Some("m1"), 40u64) == 0u64
+    assert l2.due(.Some("m1"))
+    assert t_looks_turns(mut l2, .Some("m1"), 40u64) == 0u64
+    assert t_looks_turns(mut l2, .None, 5u64) == 5u64
+
+    let l3 = SourceLooks {}
+    let _ = t_looks_turns(mut l3, .Some("m1"), 10u64)
+    for _i in 0..5u64 {
+        l3.again()
+        assert l3.due(.Some("m1"))
+    }
+    assert !l3.due(.Some("m1"))
+}
+
+test "agent source scheduling: SourceAsks matches upstream Asks timing" {
+    let a = SourceAsks {}
+    assert a.due(.Some("1"), 0u64)
+    a.asked(1_000u64, true)
+    assert !a.due(.Some("2"), 2_000u64) && !a.due(.Some("3"), 4_000u64)
+    assert a.knows(.Some("3")) && !a.knows(.Some("4")) && !a.knows(.None)
+    let quiet = true
+    let s = 6_000u64
+    while s < 4_000_000u64 {
+        if a.due(.Some("3"), s) { quiet = false }
+        s += 1_000u64
+    }
+    assert quiet
+    assert a.due(.Some("4"), 4_000_000u64)
+    a.asked(4_000_000u64, true)
+    assert !a.due(.Some("5"), 4_002_000u64)
+    assert !a.due(.Some("6"), 4_030_000u64) && a.due(.Some("6"), 4_060_000u64)
+    a.asked(4_060_000u64, false)
+    assert !a.due(.Some("6"), 4_062_000u64) && a.due(.Some("6"), 4_120_000u64)
+    a.asked(4_120_000u64, true)
+    assert !a.due(.None, 4_200_000u64) && a.due(.None, 4_720_000u64)
+}
+
+test "agent source scheduling: two sources pace independently and share round clock" {
+    let tracker = UsageTracker {}
+    let bad = SourceScan { readable: false, note: "unreadable" }
+    tracker.set_at("A", bad, "missing", 0u64)
+    tracker.set_at("B", bad, "missing", 30_000u64)
+
+    // 32 paths checked at the same monotonic now_ms: clock never multiplies per-path calls.
+    let now45 = 45_000u64
+    let b_hits = 0u64
+    for _i in 0..32u64 {
+        if tracker.due("B", "missing", now45) { b_hits += 1u64 }
+    }
+    assert b_hits == 0u64
+    assert !tracker.due("A", "missing", now45)
+    assert tracker.clock_ms == now45
+
+    // At 60s A (asked at 0) is due, B (asked at 30s) is not.
+    assert tracker.due("A", "missing", 60_000u64)
+    assert !tracker.due("B", "missing", 60_000u64)
+    tracker.set_at("A", bad, "missing", 60_000u64)
+    // Checking A repeatedly within one round never disturbs B's retry schedule.
+    for _i in 0..32u64 {
+        let _ = tracker.due("A", "missing", 75_000u64)
+        let _ = tracker.due("B", "missing", 75_000u64)
+    }
+    assert tracker.clock_ms == 75_000u64
+    assert !tracker.due("B", "missing", 89_000u64)
+    assert tracker.due("B", "missing", 90_000u64)
+    // Unanswered failure with unchanged mark retries after 60s, not sooner; external mark change is immediate.
+    tracker.set_at("B", bad, "missing", 90_000u64)
+    assert !tracker.due("B", "missing", 149_999u64)
+    assert tracker.due("B", "missing", 150_000u64)
+    assert tracker.due("B", "d:1:4:x", 91_000u64)
+    assert !tracker.due("A", "missing", 91_000u64)
+
+    // Recovery: B becomes readable and follows Looks (no Asks retry storm when unchanged).
+    let good = SourceScan { agents: [tidebar.agents.Agent { id: "b-ok", by: .Claude }], readable: true }
+    tracker.set_at("B", good, "d:clean", 150_000u64)
+    assert tracker.due("B", "d:clean", 165_000u64)
+    assert tracker.due("B", "d:clean", 180_000u64)
+    for k in 0..39u64 {
+        assert !tracker.due("B", "d:clean", 195_000u64 + k * 15_000u64)
+    }
+}
+
+priv fn t_has_agent_id(items: Vec<tidebar.agents.Agent>, id: str) -> bool {
+    for a in items { if a.id == id { return true } }
+    false
+}
+
+test "agent_copilot_io: unchanged directory stamp skips full re-read and failures clear old state" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-stamp-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "st")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let cache: Map<str, CopilotKept> = Map.new()
+            let sub = std.path.join(root, "sub")
+            std.sys.Fs.make_dir_all(sub)?
+            let f1 = std.path.join(sub, "claude.jsonl")
+            std.sys.write_text(f1, "{\"type\":\"summary\",\"summary\":\"First\",\"sessionId\":\"stamp-s1\"}\n")?
+            let now = std.sys.Fs.lstat(f1)?.modified.ns / 1000000000
+
+            let dmark1 = source_stamp(root)
+            assert !dmark1.is_empty() && dmark1 != "dir" && dmark1 != "missing"
+            assert source_stamp(root) == dmark1
+
+            let tracker = UsageTracker {}
+            let sc1 = scan_source_path(root, now, .Claude, mut cache)
+            tracker.set(root, sc1, source_stamp(root))
+            assert t_has_agent_id(tracker.aggregate("").agents, "stamp-s1")
+
+            // Exact background tick decision from action_worker (monotonic ms shared per round).
+            let scans = 0u64
+            let turn = 0u64
+            while turn < 50u64 {
+                let st_now = source_stamp(root)
+                let now_ms = turn * 15_000u64
+                if tracker.due(root, st_now, now_ms) {
+                    scans += 1u64
+                    let sc = scan_source_path(root, now, .Claude, mut cache)
+                    tracker.set_at(root, sc, st_now, now_ms)
+                }
+                turn += 1u64
+            }
+            assert scans == 3u64
+
+            let old_f1 = std.sys.Fs.read_text(f1)?
+            let grown = old_f1.clone()
+            grown.push("{\"type\":\"summary\",\"summary\":\"Second\",\"sessionId\":\"stamp-s2\"}\n")
+            std.sys.write_text(f1, grown)?
+            let st2 = source_stamp(root)
+            assert st2 != dmark1
+            assert tracker.due(root, st2, 800_000u64)
+            tracker.set_at(root, scan_source_path(root, now, .Claude, mut cache), st2, 800_000u64)
+            assert t_has_agent_id(tracker.aggregate("").agents, "stamp-s2")
+
+            let cred = std.path.join(sub, "auth.json")
+            std.sys.write_text(cred, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":99}}}\n")?
+            let st_before_cred = source_stamp(root)
+            std.sys.write_text(cred, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":1}}}\n")?
+            assert source_stamp(root) == st_before_cred
+
+            tracker.set_at(root, SourceScan {
+                plans: [tidebar.usage.Plan { id: "stale", name: "stale" }],
+                agents: [tidebar.agents.Agent { id: "stamp-s1", by: .Claude }],
+                readable: false, note: "read failed"
+            }, st2, 1_000_000u64)
+            let failed_agg = tracker.aggregate("")
+            assert failed_agg.plans.is_empty() && failed_agg.agents.is_empty()
+            assert failed_agg.note.contains("失败")
+
+            let retries = 0u64
+            let rt = 0u64
+            while rt < 12u64 {
+                let now_ms = 1_000_000u64 + (rt + 1u64) * 15_000u64
+                if tracker.due(root, st2, now_ms) {
+                    retries += 1u64
+                    let sc_fail = tracker.results.get_cloned(root) ?? SourceScan { readable: false }
+                    tracker.set_at(root, sc_fail, st2, now_ms)
+                }
+                rt += 1u64
+            }
+            assert retries == 3u64
+        }
+    }
+}
+
+test "agent_copilot_io: byte budget uses actual bytes read and UTF-8 tail boundaries hold" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-budget-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "bud")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let now = 1800000000i64
+            let cache: Map<str, CopilotKept> = Map.new()
+
+            // 10 files each just over 8 MiB: tails read ~4 MiB each (~40 MiB total, under 64 MiB budget).
+            let unit_prefix = "{\"type\":\"summary\",\"summary\":\"pad\",\"pad\":\""
+            let pad_buf = std.bytes.Bytes.new()
+            pad_buf.push_str(unit_prefix)
+            let pad_need = 1024u64 - unit_prefix.len() - 3u64
+            for _i in 0..pad_need { pad_buf.push_byte(120u8) }
+            pad_buf.push_str("\"}\n")
+            let unit = pad_buf.to_str() ?? ""
+            assert unit.len() == 1024u64
+
+            let reps = IO_MAX_JSON / 1024u64 + 2u64
+            for n in 0..10u64 {
+                let b = std.bytes.Bytes.with_capacity(reps * 1024u64 + 128u64)
+                for _j in 0..reps { b.push_str(unit) }
+                b.push_str("{\"type\":\"summary\",\"summary\":\"BudgetTail\",\"sessionId\":\"csBud${n}\"}\n")
+                std.sys.write_text(std.path.join(root, "big${n}.jsonl"), b.to_str() ?? "")?
+            }
+            let rb = scan_source_path(root, now, .Claude, mut cache)
+            assert rb.readable && rb.too_large
+            for n in 0..10u64 {
+                assert t_has_agent_id(rb.agents, "csBud${n}")
+            }
+
+            // UTF-8 tail slice starts on the 2nd byte of a 3-byte Chinese char.
+            let udir = std.path.join(root, "utf8case")
+            std.sys.Fs.make_dir_all(udir)?
+            let l2 = "{\"type\":\"summary\",\"summary\":\"UTF8-Tail\",\"sessionId\":\"csUtf8\"}\n"
+            let l1_len = IO_MAX_JSON + 256u64
+            let total_len = l1_len + l2.len()
+            let cut_at = total_len - IO_TAIL_JSONL
+            assert cut_at > 10u64 && cut_at < l1_len - 10u64
+            let char_pos = cut_at - 1u64
+            let buf = std.bytes.Bytes.with_capacity(total_len + 16u64)
+            buf.push_byte(123u8)
+            while buf.len() < char_pos { buf.push_byte(120u8) }
+            buf.push_str("\u{4e2d}")
+            while buf.len() < l1_len - 2u64 { buf.push_byte(120u8) }
+            buf.push_str("}\n")
+            assert buf.len() == l1_len
+            buf.push_str(l2)
+            assert buf.len() == total_len
+            let uf = std.path.join(udir, "utf8.jsonl")
+            std.sys.write_text(uf, buf.to_str() ?? "")?
+            if io_tail_text(uf, total_len) is .Some(t) {
+                assert t.tail_only && t.bytes == IO_TAIL_JSONL
+                assert t.text == l2
+            } else { assert false }
+            let ru = scan_source_path(uf, now, .Claude, mut cache)
+            assert ru.readable && ru.too_large
+            if t_find_agent(ru.agents, .Claude, "csUtf8") is .Some(au) {
+                assert au.title == "UTF8-Tail"
+            } else { assert false }
+
+            // Multi-byte tail in Copilot events.jsonl also survives the 256 KiB / 4 MiB tier cut.
+            let cdir = std.path.join(root, "cpevt")
+            std.sys.Fs.make_dir_all(cdir)?
+            let cev = std.path.join(cdir, "events.jsonl")
+            let cp_doc = ""
+            cp_doc.push(CP_START)
+            cp_doc.push(CP_END)
+            cp_doc.push(CP_START)
+            cp_doc.push("{\"type\":\"tool.execution_complete\",\"data\":{\"result\":\"")
+            for _k in 0..90000u64 { cp_doc.push("\u{6c49}") }
+            cp_doc.push("\"}}\n")
+            std.sys.write_text(cev, cp_doc)?
+            let stc = std.sys.Fs.lstat(cev)?
+            if copilot_follow(cev, stc.len, .None) is .Some(kc) {
+                assert kc.session.sure() && kc.session.phase(true) == .Working
+            } else { assert false }
+        }
+    }
+}
+
+pub shareable extern service IoLinkFixture {
+    priv fn make_link(@ptr link_path: [u16], @ptr target_path: [u16], flags: u32) -> i32 = "CreateSymbolicLinkW";
+}
+
+priv fn t_wide_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn t_make_symlink(link_path: str, target_path: str, flags: u32) -> bool needs { IoLinkFixture, std.Unsafe } {
+    let lp = t_wide_units(link_path)
+    let tp = t_wide_units(target_path)
+    if IoLinkFixture.make_link(lp.view_of(), tp.view_of(), flags) != 0 { return true }
+    IoLinkFixture.make_link(lp.view_of(), tp.view_of(), flags | 0x2) != 0
+}
+
+test "agent_copilot_io: selected scope refuses links and environment-id links" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, IoLinkFixture, IoFixtureDb, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-scope-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "sc")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let selected = std.path.join(root, "selected")
+            let outside = std.path.join(root, "outside")
+            std.sys.Fs.make_dir_all(selected)?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.write_text(std.path.join(selected, "mine.jsonl"), "{\"type\":\"summary\",\"summary\":\"Mine\",\"sessionId\":\"in-scope\"}\n")?
+            std.sys.write_text(std.path.join(outside, "bait.jsonl"), "{\"type\":\"summary\",\"summary\":\"Bait\",\"sessionId\":\"outside-leak\"}\n")?
+            let now = 1800000000i64
+            let cache: Map<str, CopilotKept> = Map.new()
+
+            let dir_link = std.path.join(selected, "linked_dir")
+            let file_link = std.path.join(selected, "linked.jsonl")
+            let made_dir = t_make_symlink(dir_link, outside, 1u32)
+            let made_file = t_make_symlink(file_link, std.path.join(outside, "bait.jsonl"), 0u32)
+            if made_dir || made_file {
+                let r = scan_source_path(selected, now, .Claude, mut cache)
+                assert r.readable && !t_has_agent_id(r.agents, "outside-leak")
+                assert t_has_agent_id(r.agents, "in-scope")
+            }
+            if made_file {
+                let rf = scan_source_path(file_link, now, .Claude, mut cache)
+                assert !rf.readable && rf.plans.is_empty() && rf.agents.is_empty()
+                let before_mark = source_stamp(selected)
+                std.sys.write_text(std.path.join(outside, "bait.jsonl"), "{\"type\":\"summary\",\"summary\":\"Bait2\",\"sessionId\":\"outside-leak-2\"}\n")?
+                assert source_stamp(selected) == before_mark
+            }
+
+            let real_db = std.path.join(outside, "real.sqlite")
+            assert io_fixture_exec(real_db, "CREATE TABLE probe(x)")
+            let db_link = std.path.join(selected, "linked.sqlite")
+            if t_make_symlink(db_link, real_db, 0u32) {
+                let rdb = scan_source_path(db_link, now, .T3, mut cache)
+                assert !rdb.readable
+            }
+
+            let ext_env = std.path.join(outside, "external-env-id")
+            std.sys.write_text(ext_env, "stolen-env")?
+            let t3root = std.path.join(outside, "t3linkcase")
+            let t3ud = std.path.join(t3root, "userdata")
+            std.sys.Fs.make_dir_all(t3ud)?
+            if t_make_symlink(std.path.join(t3ud, "environment-id"), ext_env, 0u32) {
+                assert tidebar.agent_platform.t3_link(t3root, "t1") == .None
+            }
+        }
+    }
+}

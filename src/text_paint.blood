@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth compose/src/painter.rs (`Painter::text`, `Painter::measure`,
+// `Shared::format`, `Shared::layout`, `Shared::baseline` typography) ported to
+// Blood/Tidebar. Smooth by fursonek and contributors (GPL-3.0-only,
+// commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// https://github.com/fursonek/smooth). This Blood port is part of Tidebar.
+namespace tidebar.main
+
+// Vtable slots verified against Windows SDK 10.0.26100.0 dwrite.h and d2d1.h.
+priv const WRITER_CREATE_TYPOGRAPHY: u64 = 16
+priv const TYPO_ADD_FONT_FEATURE: u64 = 3
+priv const LAYOUT_SET_TYPOGRAPHY: u64 = 40
+priv const LAYOUT_GET_METRICS: u64 = 60
+priv const RT_DRAW_TEXT_LAYOUT: u64 = 28
+priv const RT_SET_TEXT_ANTIALIAS_MODE: u64 = 34
+priv const D2D1_TEXT_ANTIALIAS_GRAYSCALE: u64 = 2
+priv const DRAW_OPTIONS_COLOR_AND_CLIP: u64 = 6
+
+/// Smooth `Shared.tabular`: `IDWriteTypography` with `tnum` (tabular figures).
+/// Returns an owned COM reference (0 on failure); caller releases it.
+priv fn text_typography(m: u64, writer: u64) -> u64 needs { Win, std.Unsafe } {
+    let out = m + 32
+    if Win.call1(slot(writer, WRITER_CREATE_TYPOGRAPHY), writer, out) < 0 { return 0u64 }
+    let typo = load(out)
+    if typo == 0 { return 0u64 }
+    // DWRITE_FONT_FEATURE { nameTag: 'tnum' (0x6d756e74), parameter: 1 }, 8 bytes by value.
+    let feature: u64 = (1 << 32) | 0x6d756e74
+    let _ = Win.call1(slot(typo, TYPO_ADD_FONT_FEATURE), typo, feature)
+    typo
+}
+
+/// Smooth `Painter.measure`: `widthIncludingTrailingWhitespace` without the
+/// `ceil + 1` adjustment, with the same `tnum` layout typography as `text`.
+priv fn measure_exact(p: Canvas, label: str, size: f32, weight: u32) -> f32 needs { Win, std.Unsafe } {
+    let f = font_locale(p.m, p.writer, size, weight, LEFT, tidebar.i18n.font_tag(p.lang_idx))
+    if f == 0 { return 0.0 }
+    defer { release(f) }
+    let n = wide(p.m + 512, 3840, label)
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, 100000.0, 100000.0, p.m + 32) < 0 { return 0.0 }
+    let layout = load(p.m + 32)
+    defer { release(layout) }
+    let typo = text_typography(p.m, p.writer)
+    defer { if typo != 0 { release(typo) } }
+    if typo != 0 {
+        // DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX } packed little-endian.
+        let range: u64 = 0xffffffff00000000
+        let _ = Win.call2(slot(layout, LAYOUT_SET_TYPOGRAPHY), layout, typo, range)
+    }
+    if Win.call1(slot(layout, LAYOUT_GET_METRICS), layout, p.m + 64) < 0 { return 0.0 }
+    // DWRITE_TEXT_METRICS.widthIncludingTrailingWhitespace is the 4th FLOAT (offset 12).
+    std.ffi.Ptr.from_raw<f32>(p.m + 76).read()
+}
+
+/// Smooth `Painter.text`: `CreateTextLayout` at the exact box `(x, y, w, h)`,
+/// `tnum` typography, grayscale text antialiasing and `DrawTextLayout` with
+/// `ENABLE_COLOR_FONT | CLIP` (6), matching Smooth's non-wrapping text path.
+pub fn Canvas.text_exact(p: Canvas, label: str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: u32, align: u64, c: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if label.is_empty() || w <= 0.0 || h <= 0.0 { return }
+    let f = font_locale(p.m, p.writer, size, weight, align, tidebar.i18n.font_tag(p.lang_idx))
+    if f == 0 { return }
+    defer { release(f) }
+    let n = wide(p.m + 512, 3840, label)
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, w, h, p.m + 32) < 0 { return }
+    let layout = load(p.m + 32)
+    defer { release(layout) }
+    let typo = text_typography(p.m, p.writer)
+    defer { if typo != 0 { release(typo) } }
+    if typo != 0 {
+        let range = n.to_u64() << 32
+        let _ = Win.call2(slot(layout, LAYOUT_SET_TYPOGRAPHY), layout, typo, range)
+    }
+    color(p, c)
+    let origin = pair(p.m + 64, x, y)
+    let _ = Win.call4(slot(p.dc, RT_DRAW_TEXT_LAYOUT), p.dc, origin, layout, p.ink, DRAW_OPTIONS_COLOR_AND_CLIP)
+}

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.indicator_plan
+
+priv fn w(hwnd: u64) -> WinSnap {
+    WinSnap { hwnd: hwnd, island_class: true, band: .Some(LAYER), visible: true, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 255u8 }
+}
+
+priv fn other_size(hwnd: u64) -> WinSnap {
+    let out = w(hwnd)
+    out.w_dip = 300.0
+    out.h_dip = 100.0
+    out
+}
+
+priv fn get_w(ws: [WinSnap], hwnd: u64) -> WinSnap {
+    for item in ws {
+        if item.hwnd == hwnd { return item }
+    }
+    assert false
+    WinSnap {}
+}
+
+priv fn unchanged(got: [WinSnap], before: [WinSnap]) -> bool {
+    if got.len() != before.len() { return false }
+    for i in 0u64..got.len() {
+        let a = got[i]
+        let b = before[i]
+        if a.hwnd != b.hwnd || a.island_class != b.island_class || a.band != b.band || a.visible != b.visible || a.w_dip != b.w_dip || a.h_dip != b.h_dip || a.layered != b.layered || a.alpha != b.alpha {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hooked(on: bool) -> IndState {
+    IndState { on: on, hook_active: true, hook_pid: 42u32 }
+}
+
+test "indicator_plan: ours requires island class and layer 18" {
+    assert ours(w(1u64))
+    let bad_class = WinSnap { hwnd: 2u64, island_class: false, band: .Some(LAYER) }
+    let band17 = WinSnap { hwnd: 3u64, island_class: true, band: .Some(17u32) }
+    let no_band = WinSnap { hwnd: 4u64, island_class: true, band: .None }
+    assert !ours(bad_class) && !ours(band17) && !ours(no_band)
+}
+
+test "indicator_plan: alpha rules distinguish 255 from restore" {
+    let plain = w(1u64)
+    assert alpha(plain, 255u8) == plain
+    let dark = alpha(plain, 0u8)
+    assert dark.layered && dark.alpha == 0u8
+    let light = alpha(dark, 255u8)
+    assert light.layered && light.alpha == 255u8
+}
+
+test "indicator_plan: non ours windows are never touched by any transition" {
+    let n1 = WinSnap { hwnd: 10u64, island_class: false, band: .Some(18u32), visible: true, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 200u8 }
+    let n2 = WinSnap { hwnd: 11u64, island_class: true, band: .Some(17u32), visible: true, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 33u8 }
+    let n3 = WinSnap { hwnd: 12u64, island_class: true, band: .None, visible: false, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 177u8 }
+    let before: Vec<WinSnap> = [n1, n2, n3]
+    let on = IndState { on: true, level: 0u8 }
+    let off = hooked(false)
+    for st in [on, off] {
+        assert unchanged(hook_event(st, before, EVENT_OBJECT_SHOW, 10u64, OBJID_WINDOW, 0i32, 1000i64).windows, before)
+        assert unchanged(hook_event(st, before, EVENT_OBJECT_SHOW, 11u64, OBJID_WINDOW, 0i32, 1000i64).windows, before)
+        assert unchanged(hook_event(st, before, EVENT_OBJECT_SHOW, 12u64, OBJID_WINDOW, 0i32, 1000i64).windows, before)
+        assert unchanged(hook_event(st, before, EVENT_OBJECT_SHOW, 999u64, OBJID_WINDOW, 0i32, 1000i64).windows, before)
+        assert unchanged(look(st, before, 1000i64, 42u32).windows, before)
+        assert unchanged(timer_tick(st, before, 1000i64).windows, before)
+    }
+}
+
+test "indicator_plan: hook guards reject obj child veil and foreign window" {
+    let ws: Vec<WinSnap> = [w(1u64), n_non_ours()]
+    let on = hooked(true)
+    for args in [(0x8002u32, 1u64, 1i32, 0i32), (0x8002u32, 1u64, OBJID_WINDOW, 2i32), (0x8002u32, 2u64, OBJID_WINDOW, 0i32)] {
+        let step = hook_event(on, ws, args.0, args.1, args.2, args.3, 1000i64)
+        assert unchanged(step.windows, ws) && step.fx.is_empty()
+    }
+    let veil_off = IndState {}
+    let step = hook_event(veil_off, ws, EVENT_OBJECT_SHOW, 1u64, OBJID_WINDOW, 0i32, 1000i64)
+    assert unchanged(step.windows, ws) && step.fx.is_empty()
+}
+
+priv fn n_non_ours() -> WinSnap {
+    WinSnap { hwnd: 2u64, island_class: false, band: .Some(LAYER), visible: true, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 123u8 }
+}
+
+test "indicator_plan: hook SHOW doubt timer HIDE and matching take order" {
+    let on = hooked(true)
+    let plain = other_size(1u64)
+    let show = hook_event(on, [plain], EVENT_OBJECT_SHOW, 1u64, OBJID_WINDOW, 0i32, 1000i64)
+    let dark = get_w(show.windows, 1u64)
+    assert dark.layered && dark.alpha == 0u8 && dark.visible
+    assert show.state.timer_on && show.fx == [.SetTimer(DOUBT)]
+
+    let hide = hook_event(on, [plain], EVENT_OBJECT_HIDE, 1u64, OBJID_WINDOW, 0i32, 1010i64)
+    let hd = get_w(hide.windows, 1u64)
+    assert hd.layered && hd.alpha == 0u8 && hd.visible
+    assert !hide.state.timer_on && hide.fx.is_empty() && hide.state.taken_ms is .None
+
+    let recent = IndState { on: true, level: 62u8, told_ms: .Some(995i64) }
+    let taken = hook_event(recent, [w(1u64)], EVENT_OBJECT_SHOW, 1u64, OBJID_WINDOW, 0i32, 1000i64)
+    let tw = get_w(taken.windows, 1u64)
+    assert tw.layered && tw.alpha == 0u8 && !tw.visible
+    assert taken.fx == [.PostPill(62u8)] && taken.state.taken_ms == .Some(1000i64) && !taken.state.timer_on
+}
+
+test "indicator_plan: volume_ends gates brightness slider end rule without wake" {
+    let s0 = IndState { on: false, level: 0u8 }
+    let ws: Vec<WinSnap> = [w(1u64)]
+    assert about(s0, ws[0], 1000i64)
+    let ve = volume_ends(s0, ws, true)
+    assert ve.state.volume_ends && ve.fx.is_empty()
+    assert !about(ve.state, ws[0], 1000i64)
+    let level50 = IndState { on: false, level: 50u8, volume_ends: true }
+    assert !about(level50, ws[0], 1000i64)
+}
+
+test "indicator_plan: told truncates level and only wakes when changed" {
+    let s = IndState { told_ms: .Some(10i64) }
+    let quiet = told(s, [], 200u8, false, 999i64)
+    assert quiet.state.level == 100u8 && quiet.state.told_ms == .Some(10i64) && quiet.fx.is_empty()
+    let changed = told(quiet.state, [], 0u8, true, 1000i64)
+    assert changed.state.level == 0u8 && changed.state.told_ms == .Some(1000i64) && changed.fx == [.ThreadWake]
+}
+
+test "indicator_plan: replace is idempotent and stop always stores off and wakes" {
+    let s = IndState {}
+    let first = replace(s, [], true)
+    assert first.state.on && first.fx == [.ThreadWake]
+    let again = replace(first.state, [], true)
+    assert again.state.on && again.fx.is_empty()
+    let stopped = stop(again.state, [])
+    assert !stopped.state.on && stopped.fx == [.ThreadWake]
+    let stopped_again = stop(stopped.state, [])
+    assert !stopped_again.state.on && stopped_again.fx == [.ThreadWake]
+}
+
+test "indicator_plan: look off restores only layered ours and listen transitions" {
+    let ours_dark = WinSnap { hwnd: 1u64, island_class: true, band: .Some(LAYER), visible: false, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 0u8 }
+    let ours_plain = WinSnap { hwnd: 2u64, island_class: true, band: .Some(LAYER), visible: true, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 255u8 }
+    let foreign_layered = WinSnap { hwnd: 3u64, island_class: false, band: .Some(18u32), visible: true, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 44u8 }
+    let st = IndState { on: false, hook_active: true, hook_pid: 42u32 }
+    let step = look(st, [ours_dark, ours_plain, foreign_layered], 1000i64, 0u32)
+    let a = get_w(step.windows, 1u64)
+    assert !a.layered && a.alpha == 255u8 && !a.visible
+    let b = get_w(step.windows, 2u64)
+    assert !b.layered && b.alpha == 255u8
+    let c = get_w(step.windows, 3u64)
+    assert c.layered && c.alpha == 44u8
+    assert !step.state.hook_active && step.state.hook_pid == 0u32 && step.fx == [.UnhookEvent]
+}
+
+test "indicator_plan: listen preserves map_or zero and exact pid transitions" {
+    let idle = IndState {}
+    let (s0, f0) = listen(idle, true, 0u32)
+    assert !s0.hook_active && f0.is_empty()
+    let (s1, f1) = listen(idle, true, 42u32)
+    assert s1.hook_active && s1.hook_pid == 42u32 && f1 == [.HookEvent(42u32)]
+    let (same, fsame) = listen(s1, true, 42u32)
+    assert same.hook_pid == 42u32 && fsame.is_empty()
+    let (moved, fmoved) = listen(s1, true, 77u32)
+    assert moved.hook_active && moved.hook_pid == 77u32 && fmoved == [.UnhookEvent, .HookEvent(77u32)]
+    let (off, foff) = listen(moved, false, 77u32)
+    assert !off.hook_active && off.hook_pid == 0u32 && foff == [.UnhookEvent]
+}
+
+test "indicator_plan: look takes first matching open window and returns immediately" {
+    let first_non = other_size(10u64)
+    let first_match = w(11u64)
+    let second_match = w(12u64)
+    let hidden_before = WinSnap { hwnd: 13u64, island_class: true, band: .Some(LAYER), visible: false, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 77u8 }
+    let st = IndState { on: true, level: 0u8, hook_active: true, hook_pid: 42u32 }
+    let step = look(st, [first_non, first_match, second_match, hidden_before], 1000i64, 42u32)
+    assert get_w(step.windows, 10u64).alpha == 255u8 && get_w(step.windows, 10u64).visible
+    assert !get_w(step.windows, 11u64).visible && get_w(step.windows, 11u64).alpha == 0u8
+    assert get_w(step.windows, 12u64).visible && get_w(step.windows, 12u64).alpha == 255u8
+    assert get_w(step.windows, 13u64).alpha == 77u8
+    assert step.fx == [.PostPill(0u8)]
+}
+
+test "indicator_plan: look darkens hidden ours when no open window matches" {
+    let open_other = other_size(1u64)
+    let hidden_ours = WinSnap { hwnd: 2u64, island_class: true, band: .Some(LAYER), visible: false, w_dip: 190.0, h_dip: 61.0, layered: false, alpha: 255u8 }
+    let step = look(hooked(true), [open_other, hidden_ours], 1000i64, 42u32)
+    assert get_w(step.windows, 1u64).alpha == 255u8
+    let h = get_w(step.windows, 2u64)
+    assert h.layered && h.alpha == 0u8 && !h.visible
+    assert step.fx.is_empty()
+}
+
+test "indicator_plan: held brightness key take None obeys told and GOES_ON bounds" {
+    let hidden = WinSnap { hwnd: 1u64, island_class: true, band: .Some(LAYER), visible: false, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 0u8 }
+    let base = IndState { on: true, level: 75u8, told_ms: .Some(1100i64), taken_ms: .Some(1000i64), hook_active: true, hook_pid: 42u32 }
+    let hit = look(base, [hidden], 1200i64, 42u32)
+    assert unchanged(hit.windows, [hidden])
+    assert hit.fx == [.PostPill(75u8)] && hit.state.taken_ms == .Some(1200i64)
+    // TOLD (1100) is now <= TAKEN (1200), so another LOOK does not repeat the pill.
+    let repeat = look(hit.state, [hidden], 1210i64, 42u32)
+    assert repeat.fx.is_empty() && repeat.state.taken_ms == .Some(1200i64)
+    let exact_edge = look(base, [hidden], 2500i64, 42u32)
+    assert exact_edge.fx.is_empty()
+    let too_late = look(base, [hidden], 2501i64, 42u32)
+    assert too_late.fx.is_empty()
+}
+
+test "indicator_plan: timer_tick kills once takes all matches without break and preserves layered" {
+    let m1 = w(1u64)
+    let non = WinSnap { hwnd: 2u64, island_class: true, band: .Some(LAYER), visible: true, w_dip: 300.0, h_dip: 100.0, layered: true, alpha: 20u8 }
+    let m2 = w(3u64)
+    let hidden = WinSnap { hwnd: 4u64, island_class: true, band: .Some(LAYER), visible: false, w_dip: 190.0, h_dip: 61.0, layered: true, alpha: 10u8 }
+    let st = IndState { on: true, level: 0u8, timer_on: true }
+    let step = timer_tick(st, [m1, non, m2, hidden], 1000i64)
+    assert !step.state.timer_on
+    assert !get_w(step.windows, 1u64).visible && !get_w(step.windows, 3u64).visible
+    let mid = get_w(step.windows, 2u64)
+    assert mid.layered && mid.alpha == 255u8 && mid.visible
+    assert get_w(step.windows, 4u64).alpha == 10u8
+    assert step.fx == [.KillTimer, .PostPill(0u8), .PostPill(0u8)]
+}

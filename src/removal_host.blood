@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows uninstall entry enumeration, matching and confirmed ShellExecuteW launch.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), GPL-3.0-only.
+// Sources:
+// - crates/platform/src/apps.rs: `LISTS` (HKLM 64-bit, HKLM WOW6432Node, HKCU), `entries`
+//   (DisplayName/SystemComponent/NoRemove/ParentKeyName filters, `msi` UninstallString and
+//   WindowsInstaller=1 `MsiExec.exe /X<key>` fallback, `"0"/"1"/"2"` key prefixes), `listed`,
+//   `uninstall` (Remove.Entry via `removal::split`, Remove.Steam, Remove.List, ERROR_CANCELLED).
+// - crates/platform/src/util.rs: `run` (ShellExecuteW "open" with our foreground HWND owner)
+//   and `system` (GetSystemDirectoryW absolute path).
+// - crates/shell/src/views/menu.rs: `question` (`Uninstall {}?` with `removal::title`).
+//
+// Registry rows, Steam ids, Remove matching and confirmation flow are pure and unit-tested
+// offline. Registry enumeration only reads uninstall metadata and never writes or deletes keys.
+namespace tidebar.removal_host
+
+pub shareable extern service RemovalHost {
+    fn reg_open(root: u64, @ptr subkey: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW";
+    fn reg_enum(key: u64, index: u32, @ptr mut name: [u16], mut name_len: u32, reserved: u64, cls: u64, cls_len: u64, ft: u64) -> i32 = "RegEnumKeyExW";
+    fn reg_get(hkey: u64, sub: u64, @ptr value: [u16], flags: u32, kind: u64, @ptr mut data: [u8], mut size: u32) -> u32 = "RegGetValueW";
+    fn reg_close(key: u64) -> i32 = "RegCloseKey";
+    fn shell_exec(hwnd: u64, @ptr op: [u16], @ptr file: [u16], @ptr params: [u16], @ptr dir: [u16], show: i32) -> i64 = "ShellExecuteW";
+    fn system_dir(@ptr mut out: [u16], size: u32) -> u32 = "GetSystemDirectoryW";
+    fn foreground() -> u64 = "GetForegroundWindow";
+    fn win_pid(hwnd: u64, @ptr mut pid: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn self_pid() -> u32 = "GetCurrentProcessId";
+    fn last_error() -> u32 = "GetLastError";
+    fn file_attrs(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+}
+
+priv const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+priv const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002u64
+priv const KEY_READ: u32 = 0x20019u32
+priv const RRF_RT_REG_SZ: u32 = 0x2u32
+priv const RRF_RT_REG_EXPAND_SZ: u32 = 0x4u32
+priv const RRF_RT_DWORD: u32 = 0x00010000u32
+priv const SW_SHOWNORMAL: i32 = 1i32
+priv const ERROR_CANCELLED: u32 = 1223u32
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const MAX_SUBKEYS: u64 = 4096u64
+priv const SUBKEY_NAME_UNITS: u64 = 256u64
+
+pub const BASE_HKLM: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+pub const BASE_WOW64: str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+pub const BASE_HKCU: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+
+priv fn base_for(hive: u64) -> str {
+    match hive {
+        0 => BASE_HKLM
+        1 => BASE_WOW64
+        _ => BASE_HKCU
+    }
+}
+
+priv fn root_for(hive: u64) -> u64 {
+    if hive == 2 { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE }
+}
+
+/// One uninstall registry subkey's raw values (`0` = absent DWORD).
+@derive(Eq)
+pub struct RawUninstallRow {
+    pub subkey: str = ""
+    pub display_name: str = ""
+    pub uninstall_string: str = ""
+    pub install_location: str = ""
+    pub display_icon: str = ""
+    pub parent_key_name: str = ""
+    pub system_component: u32 = 0u32
+    pub no_remove: u32 = 0u32
+    pub windows_installer: u32 = 0u32
+}
+
+/// Pure filter + command normalization for one row in `hive` (0, 1, 2). Upstream `entries()`:
+/// skips blank DisplayName, SystemComponent==1, NoRemove==1, non-empty ParentKeyName and empty command.
+pub fn entry_from_row(hive: u64, row: RawUninstallRow) -> Option<tidebar.uninstall.Entry> {
+    if hive > 2 || row.subkey.is_empty() { return .None }
+    if row.display_name.trim().is_empty() { return .None }
+    if row.system_component == 1u32 || row.no_remove == 1u32 { return .None }
+    if !row.parent_key_name.is_empty() { return .None }
+    let command = tidebar.uninstall.msi(row.uninstall_string)
+    if command.is_empty() && row.windows_installer == 1u32 {
+        command = "MsiExec.exe /X${row.subkey}"
+    }
+    if command.is_empty() { return .None }
+    .Some(tidebar.uninstall.Entry {
+        key: "${hive}${row.subkey}",
+        name: row.display_name.clone(),
+        place: row.install_location.clone(),
+        icon: row.display_icon.clone(),
+        command
+    })
+}
+
+/// Pure three-hive assembly: outer array index 0/1/2 supplies the key prefix.
+pub fn entries_from_hives(hives: [[RawUninstallRow]]) -> Vec<tidebar.uninstall.Entry> {
+    let out: Vec<tidebar.uninstall.Entry> = []
+    let count = std.num.min(3u64, hives.len())
+    for h in 0u64..count {
+        for row in hives[h] {
+            if out.len() >= 4096 { return out }
+            if entry_from_row(h, row) is .Some(e) { out.push(e) }
+        }
+    }
+    out
+}
+
+/// Parses a `0`/`1`/`2`-prefixed key into `(hive_index, subkey)`. Anything else is rejected.
+pub fn listed_key_parts(key: str) -> Option<(u64, str)> {
+    if key.len() < 2 || key.len() > 600 { return .None }
+    let b = key.byte(0)
+    if b != 48u8 && b != 49u8 && b != 50u8 { return .None }
+    let sub = key[1..].clone()
+    if sub.is_empty() || sub.starts_with("\\") || sub.contains("\0") { return .None }
+    .Some(((b - 48u8).to_u64(), sub))
+}
+
+/// Steam AppIDs are positive decimal integers; digits-only also excludes `\ / : space " &` injection.
+pub fn steam_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 20u64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+pub fn steam_uninstall_uri(id: str) -> Option<str> {
+    if !steam_id_ok(id) { return .None }
+    .Some("steam://uninstall/${id}")
+}
+
+@derive(Eq)
+pub enum RemoveMode { Unsupported, Entry, Steam, List }
+
+@derive(Eq)
+pub struct RemovePlan {
+    pub mode: RemoveMode = .Unsupported
+    pub entry: tidebar.uninstall.Entry = tidebar.uninstall.Entry {}
+    pub steam_id: str = ""
+    pub title: str = ""
+}
+
+pub fn steam_from_app(target: str, path: str) -> Option<str> {
+    for raw in [target.clone(), path.clone()] {
+        let low = raw.lower()
+        let prefix = "steam://rungameid/"
+        if low.starts_with(prefix) {
+            let id = raw[prefix.len()..].clone()
+            if steam_id_ok(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+pub fn own_target(target: str, system_root: str) -> bool {
+    if target.len() < 4u64 || target.byte(1) != 58u8 || target.byte(2) != 92u8 { return false }
+    if system_root.is_empty() { return true }
+    let root = if system_root.ends_with("\\") { system_root[..system_root.len() - 1u64].clone() } else { system_root.clone() }
+    let low = target.lower()
+    !low.starts_with("${root.lower()}\\")
+}
+
+/// Match priority: Steam -> MSIX (`.List` fallback) -> `Entries.find` -> own non-Windows `List` -> none.
+/// MSIX packages use `.List` (Settings > Apps) rather than a partially implemented Package removal.
+pub fn match_app(name: str, target: str, path: str, app_id: str, entries: [tidebar.uninstall.Entry], system_root: str) -> RemovePlan {
+    if steam_from_app(target, path) is .Some(id) {
+        return RemovePlan { mode: .Steam, steam_id: id, title: name.clone() }
+    }
+    let file_target = if !target.is_empty() { target.clone() } else if path.contains(":\\") { path.clone() } else { "".clone() }
+    let own = own_target(file_target, system_root)
+    let is_msix = !app_id.is_empty() || path.lower().starts_with("shell:appsfolder\\")
+    if is_msix { return RemovePlan { mode: .List, title: name.clone() } }
+    let index = tidebar.uninstall.Entries.new(entries)
+    if index.find(name, if own { file_target } else { "" }) is .Some(e) {
+        let shown = tidebar.uninstall.title(name, e)
+        return RemovePlan { mode: .Entry, entry: e, title: shown }
+    }
+    if own { return RemovePlan { mode: .List, title: name.clone() } }
+    RemovePlan {}
+}
+
+/// Localized `Uninstall {}?` question using the real uninstall item title for `Remove.Entry`.
+pub fn question_text(plan: RemovePlan, app_name: str, t: tidebar.i18n.Translator) -> str {
+    let name = if plan.mode == .Entry { tidebar.uninstall.title(app_name, plan.entry) } else { plan.title.clone() }
+    let real = if name.trim().is_empty() { app_name.clone() } else { name }
+    let fmt = t.tr("Uninstall {}?")
+    let template = if fmt == "Uninstall {}?" && t.idx != tidebar.i18n.SOURCE { "要卸载 {} 吗？".clone() } else { fmt }
+    template.replace("{}", real)
+}
+
+// ---- Pure confirmation state machine ----
+
+@derive(Eq)
+pub enum RemovalStage { Idle, Matching, Confirm, Running }
+
+@derive(Eq)
+pub struct RemovalFlow {
+    pub stage: RemovalStage = .Idle
+    pub seq: u64 = 0u64
+    pub slot: u64 = 0u64
+    pub app_name: str = ""
+    pub plan: RemovePlan = RemovePlan {}
+}
+
+pub enum RemovalJob {
+    Match(u64, u64, str, str, str, str)
+    Run(u64, RemovePlan)
+}
+
+pub struct RemovalStep {
+    pub flow: RemovalFlow = RemovalFlow {}
+    pub job: Option<RemovalJob> = .None
+}
+
+priv fn bump_seq(seq: u64) -> u64 {
+    let next = seq + 1u64
+    if next == 0u64 { 1u64 } else { next }
+}
+
+/// First click on "卸载": only enters `.Matching` and queues a read-only lookup; never runs an uninstaller.
+pub fn start_match(flow: RemovalFlow, slot: u64, app_name: str, target: str, path: str, app_id: str) -> RemovalStep {
+    let seq = bump_seq(flow.seq)
+    RemovalStep {
+        flow: RemovalFlow { stage: .Matching, seq, slot, app_name: app_name.clone() },
+        job: .Some(RemovalJob.Match(seq, slot, app_name.clone(), target.clone(), path.clone(), app_id.clone()))
+    }
+}
+
+/// Worker match result -> confirmation candidate (or Idle when unsupported/menu closed/stale).
+pub fn apply_match(flow: RemovalFlow, seq: u64, plan: RemovePlan, menu_open: bool) -> RemovalFlow {
+    if seq == 0u64 || seq != flow.seq || flow.stage != .Matching { return flow.clone() }
+    if plan.mode == .Unsupported || !menu_open {
+        return RemovalFlow { stage: .Idle, seq: flow.seq, slot: flow.slot, app_name: flow.app_name.clone() }
+    }
+    RemovalFlow { stage: .Confirm, seq: flow.seq, slot: flow.slot, app_name: flow.app_name.clone(), plan: plan.clone() }
+}
+
+/// Esc or Cancel in confirmation state: exits confirmation and invalidates pending seq.
+pub fn cancel(flow: RemovalFlow) -> RemovalFlow {
+    if flow.stage == .Confirm || flow.stage == .Matching {
+        return RemovalFlow { stage: .Idle, seq: bump_seq(flow.seq), slot: flow.slot, app_name: flow.app_name.clone() }
+    }
+    flow.clone()
+}
+
+/// Second click ("确认卸载"): transitions to `.Running` and emits the Run job exactly once.
+/// Repeated confirms, Enter repeats and stale confirms in `.Running`/`.Idle` emit no job.
+pub fn confirm(flow: RemovalFlow) -> RemovalStep {
+    if flow.stage != .Confirm { return RemovalStep { flow: flow.clone() } }
+    let next = RemovalFlow {
+        stage: .Running,
+        seq: flow.seq,
+        slot: flow.slot,
+        app_name: flow.app_name.clone(),
+        plan: flow.plan.clone()
+    }
+    RemovalStep { flow: next, job: .Some(RemovalJob.Run(flow.seq, flow.plan.clone())) }
+}
+
+/// Pure decision for a confirmed `Remove` job, separated so tests never execute ShellExecuteW.
+@derive(Eq)
+pub enum ExecKind { Blocked, Shell, OpenList }
+
+pub struct ExecPlan {
+    pub kind: ExecKind = .Blocked
+    pub program: str = ""
+    pub args: str = ""
+    pub target_url: str = ""
+    pub status: RunStatus = .Failed
+}
+
+@derive(Eq)
+pub enum RunStatus { Started, Cancelled, Missing, Invalid, Failed }
+
+pub fn exec_plan(plan: RemovePlan, listed_ok: bool, exists: str -> bool) -> ExecPlan {
+    match plan.mode {
+        .List => ExecPlan { kind: .OpenList, status: .Started }
+        .Steam => {
+            if steam_uninstall_uri(plan.steam_id) is .Some(uri) {
+                return ExecPlan { kind: .Shell, target_url: uri, status: .Started }
+            }
+            ExecPlan { status: .Invalid }
+        }
+        .Entry => entry_exec(plan.entry, listed_ok, exists)
+        .Unsupported => ExecPlan {}
+    }
+}
+
+priv fn entry_exec(entry: tidebar.uninstall.Entry, listed_ok: bool, exists: str -> bool) -> ExecPlan {
+    if !listed_ok { return ExecPlan { status: .Missing } }
+    let parts = tidebar.uninstall.split(entry.command, exists)
+    let prog = parts.0.trim()
+    if prog.is_empty() || prog.contains("\"") || prog.contains("\0") {
+        return ExecPlan { status: .Invalid }
+    }
+    ExecPlan { kind: .Shell, program: prog, args: parts.1, status: .Started }
+}
+
+// ---- Win32 read-only registry and controlled ShellExecuteW IO (worker only) ----
+
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c == 0u32 { break }
+        if c < 0x10000u32 { out.push(c.to_u16()) }
+        else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn utf16_units(units: [u16], count: u64) -> str {
+    let out = ""
+    let n = std.num.min(units.len(), count)
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = units[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { out.push_scalar(0xFFFDu32) } else { out.push_scalar(u) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_utf16_bytes(data: [u8], size: u64) -> str {
+    let n = std.num.min(data.len(), size) / 2u64
+    let units: Vec<u16> = []
+    for i in 0u64..n {
+        let u = data[i * 2u64].to_u32() | (data[i * 2u64 + 1u64].to_u32() << 8u32)
+        units.push(u.to_u16())
+    }
+    utf16_units(units, n)
+}
+
+priv fn reg_str_at(hkey: u64, value: str) -> Option<str> needs { RemovalHost } {
+    if hkey == 0u64 { return .None }
+    let val_w = to_wide(value)
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let size = 8192u32
+    let rc = RemovalHost.reg_get(hkey, 0u64, val_w.view_of(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, 0u64, mut buf[..], mut size)
+    if rc != 0u32 { return .None }
+    .Some(decode_utf16_bytes(buf.view_of(), size.to_u64()))
+}
+
+priv fn reg_u32_at(hkey: u64, value: str) -> u32 needs { RemovalHost } {
+    if hkey == 0u64 { return 0u32 }
+    let val_w = to_wide(value)
+    let buf: Vec<u8> = Vec.filled(8u64, 0u8)
+    let size = 4u32
+    let rc = RemovalHost.reg_get(hkey, 0u64, val_w.view_of(), RRF_RT_DWORD, 0u64, mut buf[..], mut size)
+    if rc != 0u32 || size < 4u32 { return 0u32 }
+    buf[0].to_u32() | (buf[1].to_u32() << 8u32) | (buf[2].to_u32() << 16u32) | (buf[3].to_u32() << 24u32)
+}
+
+priv fn read_subkey_row(hive_key: u64, sub_name: str) -> RawUninstallRow needs { RemovalHost } {
+    let row = RawUninstallRow { subkey: sub_name.clone() }
+    let sub_w = to_wide(sub_name)
+    let key: u64 = 0u64
+    if RemovalHost.reg_open(hive_key, sub_w.view_of(), 0u32, KEY_READ, mut key) != 0i32 || key == 0u64 {
+        return row
+    }
+    defer { let _ = RemovalHost.reg_close(key) }
+    row.display_name = reg_str_at(key, "DisplayName") ?? ""
+    row.uninstall_string = reg_str_at(key, "UninstallString") ?? ""
+    row.install_location = reg_str_at(key, "InstallLocation") ?? ""
+    row.display_icon = reg_str_at(key, "DisplayIcon") ?? ""
+    row.parent_key_name = reg_str_at(key, "ParentKeyName") ?? ""
+    row.system_component = reg_u32_at(key, "SystemComponent")
+    row.no_remove = reg_u32_at(key, "NoRemove")
+    row.windows_installer = reg_u32_at(key, "WindowsInstaller")
+    row
+}
+
+priv fn hive_rows(hive: u64) -> Vec<RawUninstallRow> needs { RemovalHost } {
+    let out: Vec<RawUninstallRow> = []
+    let base_w = to_wide(base_for(hive))
+    let key: u64 = 0u64
+    if RemovalHost.reg_open(root_for(hive), base_w.view_of(), 0u32, KEY_READ, mut key) != 0i32 || key == 0u64 {
+        return out
+    }
+    defer { let _ = RemovalHost.reg_close(key) }
+    let index: u64 = 0u64
+    while index < MAX_SUBKEYS {
+        let name_buf: Vec<u16> = Vec.filled(SUBKEY_NAME_UNITS, 0u16)
+        let name_len = 255u32
+        let rc = RemovalHost.reg_enum(key, index.to_u32(), mut name_buf[..], mut name_len, 0u64, 0u64, 0u64, 0u64)
+        if rc != 0i32 { break }
+        index += 1u64
+        if name_len == 0u32 || name_len > 255u32 { continue }
+        let sub_name = utf16_units(name_buf.view_of(), name_len.to_u64())
+        if !sub_name.is_empty() { out.push(read_subkey_row(key, sub_name)) }
+    }
+    out
+}
+
+/// Read-only enumeration of the three uninstall hives. Call from a background worker only.
+pub fn entries() -> Vec<tidebar.uninstall.Entry> needs { RemovalHost } {
+    let h0 = hive_rows(0u64)
+    let h1 = hive_rows(1u64)
+    let h2 = hive_rows(2u64)
+    entries_from_hives([h0, h1, h2])
+}
+
+/// Whether `e`'s uninstall key and DisplayName value still exist. Read-only, background worker only.
+pub fn listed(e: tidebar.uninstall.Entry) -> bool needs { RemovalHost } {
+    let .Some((hive, sub_name)) = listed_key_parts(e.key) else { return false }
+    let base_w = to_wide(base_for(hive))
+    let base_key: u64 = 0u64
+    if RemovalHost.reg_open(root_for(hive), base_w.view_of(), 0u32, KEY_READ, mut base_key) != 0i32 || base_key == 0u64 {
+        return false
+    }
+    defer { let _ = RemovalHost.reg_close(base_key) }
+    let sub_w = to_wide(sub_name)
+    let item_key: u64 = 0u64
+    if RemovalHost.reg_open(base_key, sub_w.view_of(), 0u32, KEY_READ, mut item_key) != 0i32 || item_key == 0u64 {
+        return false
+    }
+    defer { let _ = RemovalHost.reg_close(item_key) }
+    reg_str_at(item_key, "DisplayName") is .Some(_)
+}
+
+pub fn system_dir_path(name: str) -> str needs { RemovalHost } {
+    let buf: Vec<u16> = Vec.filled(32768u64, 0u16)
+    let n = RemovalHost.system_dir(mut buf[..], 32768u32)
+    if n == 0u32 || n >= 32768u32 { return name.clone() }
+    "${utf16_units(buf.view_of(), n.to_u64())}\\${name}"
+}
+
+priv fn is_regular_file(path: str) -> bool needs { RemovalHost } {
+    if path.is_empty() { return false }
+    let w = to_wide(path)
+    let attrs = RemovalHost.file_attrs(w.view_of())
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+priv fn owner_fg_if_ours() -> u64 needs { RemovalHost } {
+    let fg = RemovalHost.foreground()
+    if fg == 0u64 { return 0u64 }
+    let pids: Vec<u32> = [0u32]
+    let buf: Vec<u32> = pids
+    let _ = RemovalHost.win_pid(fg, mut buf[..])
+    if buf[0] != 0u32 && buf[0] == RemovalHost.self_pid() { fg } else { 0u64 }
+}
+
+priv fn shell_open(target: str, args: str, dir: str) -> RunOutcome needs { RemovalHost } {
+    if target.is_empty() || target.contains("\0") || args.contains("\0") {
+        return RunOutcome { status: .Invalid, message: "卸载目标无效，未执行" }
+    }
+    let op = to_wide("open")
+    let file_w = to_wide(target)
+    let params_w = to_wide(args)
+    let dir_w = if dir.is_empty() { to_wide("") } else { to_wide(dir) }
+    let owner = owner_fg_if_ours()
+    let r = RemovalHost.shell_exec(owner, op.view_of(), file_w.view_of(), params_w.view_of(), dir_w.view_of(), SW_SHOWNORMAL)
+    if r > 32i64 { return RunOutcome { status: .Started } }
+    if RemovalHost.last_error() == ERROR_CANCELLED {
+        return RunOutcome { status: .Cancelled }
+    }
+    RunOutcome { status: .Failed, message: "卸载程序未能启动（返回码 ${r}）" }
+}
+
+pub struct RunOutcome {
+    pub status: RunStatus = .Failed
+    pub message: str = ""
+}
+
+/// Executes a confirmed plan on the background worker. `Remove.Entry` re-checks `listed` first,
+/// splits with `removal.split` against real regular files and never goes through `cmd.exe`.
+/// `Remove.Steam` strictly validates the id. `Remove.List` opens Windows Settings > Apps via `open_tool`.
+pub fn execute(plan: RemovePlan) -> RunOutcome needs { RemovalHost, tidebar.launcher.Launcher } {
+    if plan.mode == .List {
+        if tidebar.launcher.open_tool("ms-settings:appsfeatures") {
+            return RunOutcome { status: .Started, message: "已打开系统“应用和功能”页面，请选择对应应用卸载" }
+        }
+        return RunOutcome { status: .Failed, message: "未能打开系统应用列表" }
+    }
+    if plan.mode == .Steam {
+        let .Some(uri) = steam_uninstall_uri(plan.steam_id) else {
+            return RunOutcome { status: .Invalid, message: "Steam 游戏编号无效，未执行卸载" }
+        }
+        return shell_open(uri, "", "")
+    }
+    if plan.mode != .Entry { return RunOutcome { status: .Invalid } }
+    if !listed(plan.entry) {
+        return RunOutcome { status: .Missing, message: "该卸载项已不在已安装列表中，未运行卸载程序" }
+    }
+    // Precompute candidate program prefixes and test file existence outside the pure closure,
+    // so `removal.split` receives a pure non-effectful closure over the existing set.
+    let line = plan.entry.command
+    let candidates: Vec<str> = [line.clone()]
+    for i in 0u64..line.len() {
+        if line.byte(i) == 32u8 && i > 0u64 { candidates.push(line[..i].clone()) }
+    }
+    let existing: Vec<str> = []
+    for c in candidates {
+        if is_regular_file(c) { existing.push(c.clone()) }
+    }
+    let ep = entry_exec(plan.entry, true, { p => existing.contains(p) })
+    if ep.kind != .Shell {
+        return RunOutcome { status: ep.status, message: if ep.status == .Invalid { "卸载命令无效，未执行" } else { "卸载命令为空，未执行" } }
+    }
+    let prog = ep.program
+    if !prog.contains("\\") && std.text.eq_fold(prog, "msiexec.exe") {
+        prog = system_dir_path("MsiExec.exe")
+    }
+    if prog.contains("\\") && !is_regular_file(prog) {
+        return RunOutcome { status: .Missing, message: "卸载程序文件已不存在，未运行" }
+    }
+    let dir = ""
+    if prog.contains("\\") {
+        let parent = std.path.parent(prog) catch { std.NotFound { .. } => "".clone() }
+        if !parent.is_empty() {
+            let pw = to_wide(parent)
+            let attrs = RemovalHost.file_attrs(pw.view_of())
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 { dir = parent }
+        }
+    }
+    let out = shell_open(prog, ep.args, dir)
+    if out.status == .Started { out.message = "已请求卸载，请在弹出的卸载程序窗口中继续" }
+    out
+}

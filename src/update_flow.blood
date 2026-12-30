@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Port of the download integrity, progress throttle, file swap and hand-over parts of
+// Smooth `crates/shell/src/update.rs` (commit 1f8b2cc). `update.blood` remains the manual
+// release-page check and does not contain these functions.
+//
+// PORT.md note: `update_flow` provides testable `replace`/`hand_over`/SHA-256 verification
+// logic and explicit-path executors. Product UI still only performs user-initiated checks
+// and opens the confirmed GitHub Release page in the browser. It never automatically
+// downloads, executes or replaces Tidebar's own binary (notably while the repository is
+// private). Nothing here calls `current_exe` / `Process.self_path`; every real file or
+// process function receives an explicit target path. No caller should pass a running
+// installation path except an explicit, future, user-enabled integration.
+namespace tidebar.update_flow
+
+pub const VERSION_TIMEOUT_MS: i64 = 20000i64
+pub const MAKE_ROOM_TIMEOUT_MS: i64 = 30000i64
+pub const HAND_OVER_TIMEOUT_MS: i64 = 20000i64
+
+pub fn with_extension(path: str, ext: str) -> str {
+    let slash: u64 = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { slash = i + 1u64 }
+    }
+    let dot: Option<u64> = .None
+    for i in slash..path.len() {
+        if path.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    let base = path.clone()
+    if dot is .Some(d) && d > slash {
+        base = path[0u64..d].clone()
+    }
+    if ext.is_empty() { return base }
+    "${base}.${ext}"
+}
+
+pub fn new_path(exe: str) -> str {
+    with_extension(exe, "new.exe")
+}
+
+pub fn old_path(exe: str) -> str {
+    with_extension(exe, "old.exe")
+}
+
+pub fn target_from_old(me: str) -> str {
+    with_extension(with_extension(me, ""), "exe")
+}
+
+pub fn expected_version_text(version: tidebar.release.Version) -> str {
+    "Tidebar ${version.text()}"
+}
+
+pub struct ProgressStep {
+    pub told: u64 = 0
+    pub emit: bool = false
+    pub fraction: f32 = 0.0
+}
+
+/// Exact `min(done * 100 / max(total, 1), 100)` without u64 multiplication overflow.
+priv fn percent_of(done: u64, total: u64) -> u64 {
+    let denom = if total == 0u64 { 1u64 } else { total }
+    if done >= denom { return 100u64 }
+    let q = denom / 100u64
+    let rem = denom % 100u64
+    let best: u64 = 0u64
+    for k in 1u64..101u64 {
+        // ceil(denom * k / 100), with every intermediate bounded below u64::MAX.
+        let threshold = q * k + (rem * k + 99u64) / 100u64
+        if done < threshold { break }
+        best = k
+    }
+    best
+}
+
+pub fn progress_step(done_bytes: u64, total_size: u64, told_percent: u64) -> ProgressStep {
+    let p = percent_of(done_bytes, total_size)
+    if p >= told_percent && (p - told_percent) >= 2u64 {
+        return ProgressStep { told: p, emit: true, fraction: p.to_f32() / 100.0 }
+    }
+    ProgressStep { told: told_percent, emit: false, fraction: 0.0 }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn verify_download(bytes: [u8], expected_size: u64, expected_sum: str) -> bool {
+    bytes.len() == expected_size && sha256_hex(bytes) == expected_sum
+}
+
+@derive(Eq)
+pub struct SayResult {
+    pub spawned: bool = false
+    pub timed_out: bool = false
+    pub code: i32 = -1
+    pub stdout: str = ""
+}
+
+/// Pure interpretation of `--version`: only stdout, trimmed, with zero exit and no timeout.
+pub fn says_from_result(r: SayResult) -> Option<str> {
+    if !r.spawned || r.timed_out || r.code != 0i32 { return .None }
+    .Some(r.stdout.trim())
+}
+
+pub fn says_with_runner(program: str, timeout_ms: i64, runner: (str, i64) -> SayResult) -> Option<str> {
+    says_from_result(runner(program, timeout_ms))
+}
+
+priv fn exit_code(e: std.sys.Exit) -> i32 {
+    match e {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32()) - 1i32
+        .Unknown => -1i32
+    }
+}
+
+/// Runs an explicit program with stdin/stderr Null and stdout Capture. `wait_within` bounds
+/// execution; on timeout `IoChild.abort` kills and reaps the child before returning.
+pub fn run_probe(program: str, args: [str], timeout_ms: i64) -> SayResult needs { std.sys.Process } {
+    if timeout_ms <= 0i64 || timeout_ms > 9223372036i64 {
+        return SayResult { spawned: false }
+    }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let timeout_ns = (timeout_ms * 1000000i64).to_u64()
+    std.sys.timeout(mut cmd, timeout_ns)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return SayResult { spawned: false }
+    }
+    let waited = try {
+        child.wait_within(timeout_ns)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return SayResult { spawned: true, timed_out: true }
+        }
+    }
+    if waited is .None {
+        std.sys.IoChild.abort(move child)
+        return SayResult { spawned: true, timed_out: true }
+    }
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { .. } => return SayResult { spawned: true, code: -1i32 }
+    }
+    SayResult { spawned: true, timed_out: out.timed_out, code: exit_code(out.status), stdout: out.stdout.clone() }
+}
+
+pub fn says_with_timeout(exe_path: str, timeout_ms: i64) -> Option<str> needs { std.sys.Process } {
+    says_from_result(run_probe(exe_path, ["--version"], timeout_ms))
+}
+
+pub fn says(exe_path: str) -> Option<str> needs { std.sys.Process } {
+    says_with_timeout(exe_path, VERSION_TIMEOUT_MS)
+}
+
+/// Pure ordered plan for `replace`, taking external outcomes of each attempted step.
+/// Rollback steps are emitted only in the branches where upstream executes them.
+@derive(Copy, Eq)
+pub struct SwapOutcomes {
+    pub write_ok: bool = true
+    pub version_matches: bool = true
+    pub rename_exe_old_ok: bool = true
+    pub rename_new_exe_ok: bool = true
+    pub handover_spawn_ok: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum SwapAction {
+    WriteNew
+    CheckVersion
+    MakeRoomOld
+    RemoveNew
+    RenameExeOld
+    RenameNewExe
+    RenameOldExe
+    SpawnHandover
+    RenameExeNew
+}
+
+pub fn swap_actions(o: SwapOutcomes) -> Vec<SwapAction> {
+    let out: Vec<SwapAction> = [.WriteNew]
+    if !o.write_ok { return out }
+    out.push(.CheckVersion)
+    if !o.version_matches {
+        out.push(.RemoveNew)
+        return out
+    }
+    out.push(.MakeRoomOld)
+    out.push(.RenameExeOld)
+    if !o.rename_exe_old_ok { return out }
+    out.push(.RenameNewExe)
+    if !o.rename_new_exe_ok {
+        out.push(.RenameOldExe)
+        return out
+    }
+    out.push(.SpawnHandover)
+    if !o.handover_spawn_ok {
+        out.push(.RenameExeNew)
+        out.push(.RenameOldExe)
+    }
+    out
+}
+
+pub fn handover_args(version: tidebar.release.Version, pid: u32, trial: bool) -> Vec<str> {
+    let out: Vec<str> = ["--handover", "${pid}", version.text()]
+    if trial { out.push("--try") }
+    out
+}
+
+fn write_new_synced(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch {
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Fs.sync(fd, .Stable) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+/// Upstream `make_room`: try removing `old`, and only while removal failed, `old` still
+/// exists and elapsed < timeout, sleep 200 ms and retry. Does not fail the caller itself;
+/// a still-locked `old` causes the following `rename(exe, old)` to fail cleanly.
+pub fn make_room(old: str, timeout_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let limit = if timeout_ms <= 0i64 { 0u64 } else { timeout_ms.to_u64() }
+    while true {
+        let removed = try {
+            std.sys.Fs.remove(old)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if removed { return }
+        let exists = std.sys.Fs.exists(old) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists || timer.elapsed_ms() >= limit { return }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+fn spawn_detached(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    // CREATE_NEW_PROCESS_GROUP (`own_group`) | DETACHED_PROCESS (`detached`), no window stdio.
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: orphan, .. }) => {
+            std.sys.IoChild.abort(move orphan)
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FlowError {
+    EmptyTarget
+    WriteNew
+    VersionMismatch
+    SwapFailed
+    HandoverSpawnFailed
+}
+
+/// Pure result propagation paired with `swap_actions`, so callers/tests can verify both
+/// side-effect order and the public `FlowError` returned on each failure branch.
+pub fn swap_result(o: SwapOutcomes) -> Result<(), FlowError> {
+    if !o.write_ok { return .Err(.WriteNew) }
+    if !o.version_matches { return .Err(.VersionMismatch) }
+    if !o.rename_exe_old_ok || !o.rename_new_exe_ok { return .Err(.SwapFailed) }
+    if !o.handover_spawn_ok { return .Err(.HandoverSpawnFailed) }
+    .Ok(())
+}
+
+/// Real file replacement on an explicit caller-supplied `exe_path`. Never discovers an exe
+/// path itself. Executes write+sync, `--version` stdout probe, make_room, rename swap,
+/// rollback on failed second rename, and detached launch of the old copy as handover guard.
+pub fn replace_at(exe_path: str, bytes: [u8], r: tidebar.release.Release, trial: bool) -> Result<(), FlowError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if exe_path.is_empty() { return .Err(.EmptyTarget) }
+    let new_file = new_path(exe_path)
+    let old_file = old_path(exe_path)
+    if !write_new_synced(new_file, bytes) { return .Err(.WriteNew) }
+    let answered = says(new_file)
+    if answered is .None || (answered ?? "") != expected_version_text(r.version) {
+        let _ = try { std.sys.Fs.remove(new_file)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err(.VersionMismatch)
+    }
+    make_room(old_file, MAKE_ROOM_TIMEOUT_MS)
+    std.sys.Fs.rename(exe_path, old_file) catch {
+        std.sys.IoError { .. } => return .Err(.SwapFailed)
+    }
+    let moved_new = try {
+        std.sys.Fs.rename(new_file, exe_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !moved_new {
+        let _ = try { std.sys.Fs.rename(old_file, exe_path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err(.SwapFailed)
+    }
+    if !spawn_detached(old_file, handover_args(r.version, std.sys.Process.pid(), trial)) {
+        let _ = try { std.sys.Fs.rename(exe_path, new_file)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.rename(old_file, exe_path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err(.HandoverSpawnFailed)
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub enum WaitOutcome {
+    Exited(bool)
+    TimedOutWindowThere
+    TimedOutNoWindow
+}
+
+pub struct HandOverObs {
+    pub pid: u32 = 0u32
+    pub version: str = ""
+    pub args: Vec<str> = []
+    pub me_path: str = ""
+    pub memory_file: str = ""
+    pub old_ended_within_20s: bool = true
+    pub first_start_spawned: bool = true
+    pub first_wait: WaitOutcome = .Exited(true)
+    pub rename_target_to_new_ok: bool = true
+    pub rename_me_to_target_ok: bool = true
+    pub last_start_spawned: bool = true
+}
+
+@derive(Eq)
+pub enum HoAction {
+    EndOld(u32)
+    Start(str, Vec<str>)
+    Wait(str, i64)
+    Kill(str)
+    Remove(str)
+    Rename(str, str)
+    WriteFailed(str, str)
+}
+
+pub struct HandOverPlan {
+    pub ok: bool = false
+    pub early: bool = false
+    pub target: str = ""
+    pub wrote_failed: bool = false
+    pub last_start_spawned: bool = true
+    pub actions: Vec<HoAction> = []
+}
+
+/// Pure ordered decision plan for upstream `hand_over(pid, version, args)`.
+/// `actions` are the external operations a host executes in order. `WriteFailed` is
+/// emitted only when both rollback renames were attempted and succeeded. The final
+/// `Start` is emitted after any failed first attempt regardless of rollback success.
+pub fn hand_over_plan(o: HandOverObs) -> HandOverPlan {
+    let actions: Vec<HoAction> = []
+    if !o.old_ended_within_20s { actions.push(.EndOld(o.pid)) }
+    let target = target_from_old(o.me_path)
+    if target == o.me_path {
+        return HandOverPlan { ok: true, early: true, target: target, actions: actions }
+    }
+    actions.push(.Start(target.clone(), o.args.clone()))
+    let mut_ok = false
+    if o.first_start_spawned {
+        actions.push(.Wait(target.clone(), HAND_OVER_TIMEOUT_MS))
+        mut_ok = match o.first_wait {
+            .Exited(code_ok) => code_ok
+            .TimedOutWindowThere => true
+            .TimedOutNoWindow => {
+                actions.push(.Kill(target.clone()))
+                false
+            }
+        }
+    }
+    if mut_ok {
+        return HandOverPlan { ok: true, target: target, actions: actions }
+    }
+    let failed_new = new_path(target)
+    actions.push(.Remove(failed_new.clone()))
+    let wrote = false
+    if o.rename_target_to_new_ok {
+        actions.push(.Rename(target.clone(), failed_new))
+        if o.rename_me_to_target_ok {
+            actions.push(.Rename(o.me_path.clone(), target.clone()))
+            wrote = true
+            actions.push(.WriteFailed(o.memory_file.clone(), o.version.clone()))
+        }
+    }
+    actions.push(.Start(target.clone(), o.args.clone()))
+    HandOverPlan { ok: false, target: target, wrote_failed: wrote, last_start_spawned: o.last_start_spawned, actions: actions }
+}
+
+pub fn encode_memory(m: tidebar.release.Memory) -> str {
+    let b = std.json.object()
+    b.push("ran", std.json.Value.Str { value: m.ran.clone() })
+    b.push("told", std.json.Value.Str { value: m.told.clone() })
+    b.push("failed", std.json.Value.Str { value: m.failed.clone() })
+    std.json.Value.encode(b.finish())
+}
+
+priv fn memory_str(v: std.json.Value, key: str) -> str {
+    let f = v.get(key) catch {
+        std.NotFound { .. } => return ""
+    }
+    f.as_str() ?? ""
+}
+
+pub fn decode_memory(text: str) -> tidebar.release.Memory {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return tidebar.release.Memory {}
+    }
+    if !v.is_object() { return tidebar.release.Memory {} }
+    tidebar.release.Memory { ran: memory_str(v, "ran"), told: memory_str(v, "told"), failed: memory_str(v, "failed") }
+}
+
+/// Loads caller-specified `update.json` (missing/malformed -> empty Memory), sets
+/// `failed = version`, and stores the compatible `ran`/`told`/`failed` JSON.
+pub fn record_failed_version(memory_file: str, version: str) -> bool needs { std.sys.Fs } {
+    let m = if std.sys.Fs.exists(memory_file) catch { std.sys.IoError { .. } => false } {
+        decode_memory(std.sys.Fs.read_text(memory_file) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" })
+    } else {
+        tidebar.release.Memory {}
+    }
+    m.failed = version.clone()
+    let raw = encode_memory(m)
+    std.sys.Fs.write(memory_file, std.bytes.of_str(raw)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}

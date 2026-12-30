@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Original source: crates/core/src/copilot.rs
+
+namespace tidebar.copilot
+
+priv const MAX_LINE: u64 = 2097152
+priv const MAX_ASKS: u64 = 4096
+
+pub struct Session {
+    priv current: tidebar.agents.Phase = .Idle
+    priv run: str = ""
+    priv tools: bool = false
+    priv asks: Vec<(str, tidebar.agents.Phase)> = []
+    priv confident: bool = true
+}
+
+pub fn Session.new(middle: bool) -> Session {
+    Session {
+        current: if middle { .Working } else { .Idle },
+        run: "",
+        tools: false,
+        asks: [],
+        confident: !middle,
+    }
+}
+
+pub fn Session.sure(s: Session) -> bool { s.confident }
+
+pub fn Session.run_id(s: Session) -> str { s.run.clone() }
+
+pub fn Session.phase(s: Session, alive: bool) -> tidebar.agents.Phase {
+    if !alive {
+        if s.current == .Done || s.current == .Failed { return s.current }
+        return .Idle
+    }
+    if !s.asks.is_empty() { return s.asks[s.asks.len() - 1].1 }
+    s.current
+}
+
+priv fn cp_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try { .Some(v.get(key)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn cp_str_ok(d: std.json.Value, key: str) -> bool {
+    if cp_field(d, key) is .Some(x) { return x.is_null() || x.is_str() }
+    true
+}
+
+priv fn data_valid(d: std.json.Value) -> bool {
+    if !cp_str_ok(d, "requestId") || !cp_str_ok(d, "toolCallId") || !cp_str_ok(d, "toolName") { return false }
+    if cp_field(d, "toolRequests") is .Some(t) {
+        if !t.is_null() && !t.is_array() { return false }
+    }
+    if cp_field(d, "alreadyInUse") is .Some(b) {
+        if !b.is_null() && b.as_bool().is_none() { return false }
+    }
+    true
+}
+
+priv fn add_ask(mut s: Session, id: str, phase: tidebar.agents.Phase) {
+    for i in 0..s.asks.len() {
+        if s.asks[i].0 == id && s.asks[i].1 == phase { return }
+    }
+    if s.asks.len() >= MAX_ASKS { let _ = s.asks.try_remove(0) }
+    s.asks.push((id.clone(), phase))
+}
+
+priv fn remove_ask(mut s: Session, id: Option<str>) {
+    let .Some(want) = id else { return }
+    let i = s.asks.len()
+    while i > 0 {
+        i -= 1
+        if s.asks[i].0 == want { let _ = s.asks.try_remove(i) }
+    }
+}
+
+priv fn stop(mut s: Session, p: tidebar.agents.Phase) {
+    s.current = p
+    s.confident = true
+}
+
+/// The next JSONL event line. Conversation text is never stored.
+pub fn Session.read(mut s: Session, line: str) {
+    if line.is_empty() || line.len() > MAX_LINE { return }
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return }
+    if !v.is_object() { return }
+    let .Some(typev) = cp_field(v, "type") else { return }
+    let .Some(kind) = typev.as_str() else { return }
+    let id = ""
+    if cp_field(v, "id") is .Some(iv) {
+        let .Some(sid) = iv.as_str() else { return }
+        id = sid.clone()
+    }
+    let data: Option<std.json.Value> = .None
+    if cp_field(v, "data") is .Some(dv) {
+        if !dv.is_null() {
+            if !dv.is_object() || !data_valid(dv) { return }
+            data = .Some(dv)
+        }
+    }
+    let request_id: Option<str> = .None
+    let call_id: Option<str> = .None
+    let tool_name = ""
+    let has_tools = false
+    let already_in_use = false
+    if data is .Some(d) {
+        if cp_field(d, "requestId") is .Some(rv) { request_id = rv.as_str() }
+        if cp_field(d, "toolCallId") is .Some(cv) { call_id = cv.as_str() }
+        if cp_field(d, "toolName") is .Some(nv) { tool_name = nv.as_str() ?? "" }
+        if cp_field(d, "toolRequests") is .Some(tv) { if tv.is_array() { has_tools = tv.len() > 0 } }
+        if cp_field(d, "alreadyInUse") is .Some(bv) { already_in_use = bv.as_bool() ?? false }
+    }
+    let helper = false
+    if cp_field(v, "agentId") is .Some(av) && !av.is_null() { helper = true }
+    if cp_field(v, "agent_id") is .Some(av2) && !av2.is_null() { helper = true }
+
+    if kind == "permission.requested" {
+        if request_id is .Some(rid) { add_ask(mut s, rid, .Approval) }
+        return
+    }
+    if kind == "permission.completed" {
+        remove_ask(mut s, request_id)
+        return
+    }
+    if helper { return }
+    if kind == "user.message" || kind == "assistant.turn_start" {
+        s.tools = false
+        stop(mut s, .Working)
+    } else if kind == "assistant.message" {
+        if has_tools { s.tools = true }
+    } else if kind == "tool.execution_start" && (tool_name == "ask_user" || tool_name == "exit_plan_mode") {
+        if call_id is .Some(cid) { add_ask(mut s, cid, .Question) }
+    } else if kind == "tool.execution_complete" {
+        remove_ask(mut s, call_id)
+    } else if kind == "assistant.turn_end" && s.current == .Working && !s.tools {
+        s.current = .Done
+        s.run = id.clone()
+    } else if kind == "session.task_complete" {
+        s.run = id.clone()
+        stop(mut s, .Done)
+    } else if kind == "session.error" {
+        s.run = id.clone()
+        stop(mut s, .Failed)
+    } else if kind == "abort" {
+        s.asks.clear()
+        stop(mut s, .Idle)
+    } else if (kind == "session.shutdown" || kind == "session.resume") && !already_in_use {
+        s.asks.clear()
+        if s.current == .Working { stop(mut s, .Idle) }
+    }
+}
+
+priv fn yaml_get(yaml: str, key: str) -> Option<str> {
+    let lines = yaml.lines()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.len() > key.len() && l.starts_with(key) && l.byte(key.len()) == 58 {
+            let v: str = l[key.len() + 1..l.len()].trim().clone()
+            if v.is_empty() { return .None }
+            let b = v.byte(0)
+            let out: str = ""
+            if b == 124 || b == 62 {
+                if i + 1 >= lines.len() { return .None }
+                let next = lines[i + 1]
+                if next.is_empty() || next.byte(0) != 32 { return .None }
+                out = next.trim().clone()
+            } else if b == 34 {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(v)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(pv) = parsed else { return .None }
+                let .Some(s) = pv.as_str() else { return .None }
+                out = s.clone()
+            } else if b == 39 {
+                if v.len() < 2 || v.byte(v.len() - 1) != 39 { return .None }
+                let inner: str = v[1..v.len() - 1].clone()
+                out = inner.replace("''", "'")
+            } else {
+                out = v.clone()
+            }
+            return if out.is_empty() { .None } else { .Some(out) }
+        }
+    }
+    .None
+}
+
+/// `(title, project)` from `workspace.yaml`, like Smooth `copilot::about`.
+pub fn about(yaml: str) -> (str, str) {
+    let raw = yaml_get(yaml, "repository") ?? (yaml_get(yaml, "cwd") ?? "")
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == 47 || raw.byte(end - 1) == 92) {
+        end -= 1
+    }
+    let trimmed = raw[0..end]
+    let start = 0u64
+    for j in 0..trimmed.len() {
+        if trimmed.byte(j) == 47 || trimmed.byte(j) == 92 { start = j + 1 }
+    }
+    let place = trimmed[start..trimmed.len()].clone()
+    if yaml_get(yaml, "name") is .Some(name) { return (name, place) }
+    if place.is_empty() { return ("GitHub Copilot", "") }
+    (place.clone(), "")
+}

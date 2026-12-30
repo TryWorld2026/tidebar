@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth crates/platform/src/sqlite.rs and opencode.rs (commit 1f8b2cc...),
+// plus T3 THREADS synthetic database fixtures and link encoding cases.
+// Smooth by fursonek and contributors; GPL-3.0-only.
+namespace tidebar.agent_platform
+
+// Test-only write helper for synthetic fixtures in TempDir. Production code never references it.
+pub shareable extern service FixtureDb {
+    priv fn exec(db: u64, @ptr sql: [u8], cb: u64, arg: u64, mut err: u64) -> i32 = "sqlite3_exec";
+    priv fn free_err(p: u64) = "sqlite3_free";
+}
+
+priv fn fixture_exec(db_path: str, sql: str) -> bool needs { tidebar.picker.Picker, FixtureDb } {
+    if db_path.is_empty() || db_path.contains("\u{0}") || sql.contains("\u{0}") { return false }
+    let path_b = std.bytes.of_str(db_path)
+    path_b.push(0u8)
+    let db: u64 = 0
+    if tidebar.picker.Picker.sqlite_open_v2(path_b.view_of(), mut db, 6, 0) != 0 {
+        if db != 0 { let _ = tidebar.picker.Picker.sqlite_close(db) }
+        return false
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_close(db) }
+    let sql_b = std.bytes.of_str(sql)
+    sql_b.push(0u8)
+    let err: u64 = 0
+    let ok = FixtureDb.exec(db, sql_b.view_of(), 0, 0, mut err) == 0
+    if err != 0 { FixtureDb.free_err(err) }
+    ok
+}
+
+priv const NOW: i64 = 1800000000000
+priv const MINUTE: i64 = 60000
+
+priv fn op_phases(tables: str) -> Vec<(str, str, tidebar.agents.Phase)> needs { tidebar.picker.Picker, std.Unsafe } {
+    let rows = opencode_query_with(":memory:", tables, NOW) ?? []
+    let out: Vec<(str, str, tidebar.agents.Phase)> = []
+    for a in tidebar.agents.agents(rows, .OpenCode) {
+        out.push((a.id.clone(), a.project.clone(), a.phase))
+    }
+    out
+}
+
+test "agent_platform: sqlite values come as text and bad databases fail" {
+    provide { std.Unsafe } {
+        provide { tidebar.picker.Picker } {
+            let rows = query_sql(":memory:", "SELECT 'za偶贸斤秤', ?1 + 1, NULL UNION ALL SELECT x'41', 2.5, ''", 41) ?? []
+            assert rows.len() == 2
+            assert rows[0].len() == 3 && rows[0][0] == "za偶贸斤秤" && rows[0][1] == "42" && rows[0][2] == ""
+            assert rows[1][0] == "A" && rows[1][1] == "2.5" && rows[1][2] == ""
+            assert query_sql(":memory:", "SELECT x FROM nothing", 0) is .None
+            assert query_sql("build/no-such-pr7-dir/no-such.sqlite", "SELECT 1", 0) is .None
+            assert query_sql(":memory:", "SELECT 'a\u{0}b'", 0) is .None
+        }
+    }
+}
+
+test "agent_platform: opencode a session says how it goes" {
+    provide { std.Unsafe } {
+        provide { tidebar.picker.Picker } {
+            let specs: [(str, str, i64, i64, str, i64)] = [
+                ("done", "NULL", 9, 5, "succeeded", 5),
+                ("works", "NULL", 5, 9, "succeeded", 5),
+                ("asks", "NULL", 5, 0, "", 5),
+                ("crashed", "NULL", 5, 0, "", 800 * MINUTE),
+                ("stopped", "NULL", 9, 5, "interrupted", 5),
+                ("helper", "'works'", 5, 0, "", 5),
+                ("old", "NULL", 5, 0, "", 3000 * MINUTE),
+            ]
+            let vals: Vec<str> = []
+            for sp in specs {
+                let idle = if sp.3 == 0 { "NULL" } else { "${NOW - sp.3}" }
+                vals.push("('${sp.0}', 'T', 'C:/work/${sp.0}/', ${sp.1}, ${"${NOW - sp.2}"}, ${idle}, '${sp.4}', ${"${NOW - sp.5}"}, NULL)")
+            }
+            let tables = "session_v2(id, title, directory, parent_id, time_busy, time_idle, idle_outcome, time_updated, time_archived) AS (VALUES "
+            tables.push(std.text.join(vals, ","))
+            tables.push("), session_part(session_id, type, data) AS (VALUES ('asks', 'tool', '{\"name\":\"question\",\"state\":{\"status\":\"running\"}}'), ('works', 'tool', '{\"name\":\"question\",\"state\":{\"status\":\"completed\"}}')),")
+            let got = op_phases(tables)
+            assert got.len() == 5
+            assert got[0].0 == "done" && got[0].2 == .Done
+            assert got[1].0 == "works" && got[1].2 == .Working
+            assert got[2].0 == "asks" && got[2].2 == .Question
+            assert got[3].0 == "crashed" && got[3].2 == .Idle
+            assert got[4].0 == "stopped" && got[4].2 == .Idle
+            let raw = opencode_query_with(":memory:", tables, NOW) ?? []
+            assert raw[0].project == "done" && raw[0].link == "opencode://session/done"
+        }
+    }
+}
+
+test "agent_platform: opencode older sessions and bad databases" {
+    provide { std.Unsafe } {
+        provide { tidebar.picker.Picker } {
+            let question = r#"{"type":"tool","tool":"question","state":{"status":"running"}}"#
+            let cases: [(str, str, i64, tidebar.agents.Phase)] = [
+                (r#"{"role":"user"}"#, "{}", 1, .Working),
+                (r#"{"role":"assistant","time":{}}"#, "{}", 1, .Working),
+                (r#"{"role":"assistant","time":{}}"#, "{}", 31, .Idle),
+                (r#"{"role":"assistant","time":{}}"#, question.clone(), 31, .Question),
+                (r#"{"role":"assistant","time":{}}"#, question.clone(), 800, .Idle),
+                (r#"{"role":"assistant","time":{"completed":5},"finish":"tool-calls"}"#, "{}", 1, .Working),
+                (r#"{"role":"assistant","time":{"completed":5},"finish":"stop"}"#, "{}", 31, .Done),
+                (r#"{"role":"assistant","time":{"completed":5},"error":{"name":"MessageAbortedError"}}"#, "{}", 1, .Idle),
+                (r#"{"role":"assistant","time":{"completed":5},"error":{"name":"APIError"}}"#, "{}", 1, .Failed),
+            ]
+            for c in cases {
+                let at = "${NOW - c.2 * MINUTE}"
+                let tables = "session(id, title, directory, parent_id, time_updated, time_archived) AS (VALUES ('a', '', 'C:\\work', NULL, ${at}, NULL)), message(id, session_id, time_created, data) AS (VALUES ('m1', 'a', 1, '{\"time\":{\"completed\":1}}'), ('m2', 'a', 2, '${c.0}')), part(message_id, time_updated, data) AS (VALUES ('m2', ${at}, '${c.1}')),"
+                let got = op_phases(tables)
+                assert got.len() == 1 && got[0].2 == c.3
+            }
+            assert opencode_query_with(":memory:", "", NOW) is .None
+            assert opencode_link("OpenCode", "ses_a b") == "opencode://session/ses_a%20b"
+            assert opencode_link("OpenChamber", "ses_a") == "openchamber://session/ses_a?host=local"
+        }
+    }
+}
+
+test "agent_platform: T3 threads from explicit sqlite file and links" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { tidebar.picker.Picker, FixtureDb } {
+                let dedicated = "build/tidebar-t3-sqlite-test"
+                std.sys.Fs.make_dir_all(dedicated)?
+                let base = std.sys.Fs.resolve(dedicated)?
+                let tmp = std.r#test.TempDir.new_in(base, "t3")?
+                defer std.r#test.TempDir.close(move tmp)?
+                let rootp = tmp.path()
+                let dbp = "${rootp}/statev2.sqlite"
+                assert fixture_exec(dbp, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, project_id TEXT, payload_json TEXT, active_provider_thread_id TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT); CREATE TABLE projection_projects (project_id TEXT, title TEXT); CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, ordinal INTEGER); CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, kind TEXT, created_at TEXT); CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT);")
+                assert fixture_exec(dbp, "INSERT INTO projection_projects VALUES ('p1','DemoProj'); INSERT INTO orchestration_v2_projection_threads VALUES ('t1','My thread','p1','{\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"t0\"}}', 'pt1', '2999-01-01T00:00:00Z', NULL, NULL), ('t0','Root thread','p1','{}', 'pt0', '2999-01-01T00:00:00Z', NULL, NULL); INSERT INTO orchestration_v2_projection_runs VALUES ('r1','t0','completed',1), ('r2','t1','running',1); INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('t0','pending','user_input','2026-01-01');")
+                let rows = t3_query(dbp, 2)
+                assert rows is .Some(_)
+                let .Some(rr) = rows else { return }
+                assert rr.len() == 2
+                let mut_root = 0u64
+                for i in 0..rr.len() { if rr[i].id == "t0" { mut_root = i } }
+                assert rr[mut_root].title == "Root thread" && rr[mut_root].project == "DemoProj"
+                assert rr[mut_root].request == "user_input" && rr[mut_root].run == "r1"
+                assert rr[1 - mut_root].parent == "t0"
+                let ags = tidebar.agents.agents(rr, .T3)
+                assert ags.len() == 1 && ags[0].phase == .Question
+                assert db_stamp(dbp) is .Some(_)
+                assert query_sql(dbp, "SELECT 1", 0) is .Some(_)
+                let ud = "${rootp}/userdata"
+                std.sys.Fs.make_dir_all(ud)?
+                std.sys.Fs.write(std.path.join(ud, "environment-id"), std.bytes.of_str(" env 1 "))?
+                assert t3_link(rootp, "th/a") == .Some("t3code://threads/env%201/th%2Fa")
+            }
+        }
+    }
+}
+
+
+test "agent_platform: query_sql refuses writes and caps rows and cells" {
+    provide { std.Unsafe } {
+        provide { tidebar.picker.Picker } {
+            assert query_sql(":memory:", "CREATE TABLE x(a)", 0) is .None
+            assert query_sql(":memory:", "ATTACH DATABASE ':memory:' AS aux", 0) is .None
+            assert query_sql(":memory:", "SELECT quote(zeroblob(2200000))", 0) is .None
+            assert query_sql(":memory:", "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 20005) SELECT x FROM c", 0) is .None
+        }
+    }
+}
+
+test "agent_platform: read_explicit_sqlite works in fork on explicit T3 db" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Host } {
+            provide { std.Unsafe } {
+                provide { tidebar.picker.Picker, FixtureDb } {
+                    let dedicated = "build/tidebar-rw-test"
+                    std.sys.Fs.make_dir_all(dedicated)?
+                    let base = std.sys.Fs.resolve(dedicated)?
+                    let tmp = std.r#test.TempDir.new_in(base, "rw")?
+                    defer std.r#test.TempDir.close(move tmp)?
+                    let rootp = tmp.path()
+                    let dbp = "${rootp}/t3.sqlite"
+                    assert fixture_exec(dbp, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, project_id TEXT, payload_json TEXT, active_provider_thread_id TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT); CREATE TABLE projection_projects (project_id TEXT, title TEXT); CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, ordinal INTEGER); CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, kind TEXT, created_at TEXT); CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('th1','BgTitle',NULL,'{}',NULL,'2999-01-01T00:00:00Z',NULL,NULL);")
+                    assert query_sql(dbp, "DELETE FROM orchestration_v2_projection_threads", 0) is .None
+                    assert query_sql(dbp, "ATTACH DATABASE ':memory:' AS aux", 0) is .None
+                    let after = query_sql(dbp, "SELECT count(*) FROM orchestration_v2_projection_threads", 0) ?? []
+                    assert after.len() == 1 && after[0][0] == "1"
+                    let scoped = scope {
+                        fork {
+                            provide { tidebar.picker.Picker } {
+                                provide { std.Unsafe } {
+                                    read_explicit_sqlite(dbp, 1800000000000, 2)
+                                }
+                            }
+                        }.join_ok()
+                    }
+                    assert scoped is .Some(rows) && rows.len() == 1 && rows[0].title == "BgTitle"
+                }
+            }
+        }
+    }
+}
+
+test "agent_platform: urlencode unicode and safe ascii" {
+    assert urlencode("abcXYZ019-_.~") == "abcXYZ019-_.~"
+    assert urlencode("a b/\u{4e2d}") == "a%20b%2F%E4%B8%AD"
+    assert t3_thread_link(" env ", "t 1") == "t3code://threads/env/t%201"
+}

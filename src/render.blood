@@ -82,6 +82,7 @@ priv fn render_page(mut st: State, name: str) -> bool {
         bluetooth_fixture(mut st)
     }
     if st.panel == .Home {
+        home_fixture_state(mut st)
         st.tab = if name == "todos" { 1 } else { 0 }
         st.whole = name == "month"
         st.track = .Some(tidebar.media.Track { title: "Northern Lights", artist: "The Quiet Hours", elapsed: 83, duration: 214, playing: true })
@@ -107,6 +108,14 @@ priv fn render_page(mut st: State, name: str) -> bool {
         ]
         st.recent_icons = [0, 0]
         search(mut st)
+        if name == "start" {
+            // Smooth `demo()` Start lists `st.apps` in catalog order, with no focused field.
+            st.field = .None
+            st.matches.clear()
+            for i in 0..st.catalog.len() { st.matches.push(i) }
+            st.chosen = .None
+            st.scroll = 0
+        }
         st.show_letters = name == "letters"
     } else if st.panel == .Clips {
         // Smooth `render.rs` `pick("clips")`: `demo()` shelf followed by `copy(st)`'s
@@ -192,21 +201,148 @@ priv fn clip_fixture_dib(seed: u64, shot: bool) -> Vec<u8> {
     b
 }
 
-priv fn bar_sheet(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette) -> Sheet needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+priv fn clip_dib_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8u32) & 255u32).to_u8())
+    b.push(((v >> 16u32) & 255u32).to_u8())
+    b.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+// Decode one standard Windows wallpaper JPEG through WIC into a top-down BGRA
+// CF_DIB payload (`tw`x`th`, exact 16:10 ratio like 3840x2400). Returns an empty
+// Vec on any failure so callers keep their deterministic synthetic fallback.
+priv fn clip_fixture_wallpaper_dib(factory: u64, path: str, tw: u64, th: u64, pixbuf: u64, scratch: u64) -> Vec<u8> needs { Win, Offscreen, std.Unsafe } {
+    let empty: Vec<u8> = Vec.new()
+    if factory == 0 || pixbuf == 0 { return empty }
+    let bytes = tw * th * 4
+    let byte_len = bytes.to_u32()
+    let _ = wide(scratch + 1024, 1024, path)
+    put(scratch + 128, 0u64)
+    // IWICImagingFactory::CreateDecoderFromFilename (slot 3): GENERIC_READ (0x80000000), metadata cache on demand (0).
+    let hr = Offscreen.call5(slot(factory, 3), factory, scratch + 1024, 0, 0x80000000u64, 0, scratch + 128)
+    let decoder = load(scratch + 128)
+    if hr < 0 || decoder == 0 {
+        release(decoder)
+        return empty
+    }
+    defer { release(decoder) }
+
+    // IWICBitmapDecoder::GetFrame (slot 13, index 0).
+    put(scratch + 128, 0u64)
+    if Win.call2(slot(decoder, 13), decoder, 0, scratch + 128) < 0 { return empty }
+    let frame = load(scratch + 128)
+    if frame == 0 { return empty }
+    defer { release(frame) }
+
+    set32(scratch + 40, 0)
+    set32(scratch + 44, 0)
+    if Win.call2(slot(frame, 3), frame, scratch + 40, scratch + 44) < 0 { return empty }
+    if word(scratch + 40) == 0 || word(scratch + 44) == 0 { return empty }
+
+    // CreateFormatConverter (slot 10) -> 32bpp BGRA.
+    put(scratch + 128, 0u64)
+    if Win.call1(slot(factory, 10), factory, scratch + 128) < 0 { return empty }
+    let converter = load(scratch + 128)
+    if converter == 0 { return empty }
+    defer { release(converter) }
+    let pbgra = guid(scratch + 64, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+    if Win.convert(slot(converter, 8), converter, frame, pbgra, 0, 0, 0.0, 0) < 0 { return empty }
+
+    // CreateBitmapScaler (slot 11) -> WICBitmapInterpolationModeFant (3).
+    put(scratch + 128, 0u64)
+    if Win.call1(slot(factory, 11), factory, scratch + 128) < 0 { return empty }
+    let scaler = load(scratch + 128)
+    if scaler == 0 { return empty }
+    defer { release(scaler) }
+    if Win.call4(slot(scaler, 8), scaler, converter, tw, th, 3) < 0 { return empty }
+
+    // CopyPixels (slot 7) into top-down BGRA buffer, then pack as bottom-up CF_DIB.
+    if Win.call4(slot(scaler, 7), scaler, 0, tw * 4, bytes, pixbuf) < 0 { return empty }
+    let dib: Vec<u8> = Vec.with_capacity(bytes + 40)
+    clip_dib_push_u32(mut dib, 40u32)
+    clip_dib_push_u32(mut dib, tw.to_u32())
+    clip_dib_push_u32(mut dib, th.to_u32())
+    dib.push(1u8)
+    dib.push(0u8)
+    dib.push(32u8)
+    dib.push(0u8)
+    clip_dib_push_u32(mut dib, 0u32)
+    clip_dib_push_u32(mut dib, byte_len)
+    for z in 0..16 { dib.push(0u8) }
+    let src = std.ffi.Ptr.from_raw<u8>(pixbuf)
+    for row in 0..th {
+        let y = th - 1 - row
+        let base = y * tw * 4
+        for x in 0..tw {
+            let at = base + x * 4
+            dib.push(src.read_at(at))
+            dib.push(src.read_at(at + 1))
+            dib.push(src.read_at(at + 2))
+            dib.push(255u8)
+        }
+    }
+    dib
+}
+
+// Mirror Smooth `copy(st)` (`C:\Windows\Web` stock pictures) for offscreen Clips
+// only, after `render_page` built its deterministic item list. Item order,
+// count and timestamps never depend on disk contents; missing/unreadable files
+// keep the synthetic DIB fallback. All WIC objects and buffers are released.
+priv fn clip_fixture_attach_wallpapers(mut st: State, factory: u64) needs { Win, Offscreen, std.Unsafe } {
+    if st.panel != .Clips || factory == 0 { return }
+    let tw: u64 = 240
+    let th: u64 = 150
+    let pixbuf = Win.alloc(tw * th * 4)
+    if pixbuf == 0 { return }
+    defer { Win.free(pixbuf) }
+    let scratch = Win.alloc(8192)
+    if scratch == 0 { return }
+    defer { Win.free(scratch) }
+    let at_secs = [259200u64, 86400u64, 28800u64, 9600u64, 3200u64, 1066u64, 355u64, 118u64]
+    let names = [
+        "Screen/img105",
+        "Wallpaper/ThemeB/img25",
+        "Wallpaper/ThemeC/img30",
+        "Screen/img104",
+        "Wallpaper/ThemeD/img33",
+        "Wallpaper/ThemeA/img21",
+        "Wallpaper/Windows/img19",
+        "Screen/img101"
+    ]
+    for k in 0..st.shelf.items.len() {
+        if st.shelf.items[k].kind != .Image { continue }
+        let ago_ms = st.now - st.shelf.items[k].when
+        for s in 0..8 {
+            if ago_ms != (at_secs[s] * 1000u64).to_i64() { continue }
+            let path = "C:/Windows/Web/${names[s]}.jpg"
+            let dib = clip_fixture_wallpaper_dib(factory, path, tw, th, pixbuf, scratch)
+            if !dib.is_empty() {
+                st.shelf.items[k].image = dib
+                st.shelf.items[k].image_format = tidebar.stash.CF_DIB
+            }
+        }
+    }
+}
+
+priv fn bar_sheet(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, lang: u8) -> Sheet needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
     let q = metrics(s.m, g.writer, st)
     let places = arrange(mut st, q, st.screen_width, 0.0)
     let sheet = offscreen(mut s, g, scale, st.screen_width, 62.0, palette)?
+    sheet.p.lang_idx = lang
     for place in places {
         let h = if place.kind == PILL { 46.0f32 } else { 40.0f32 }
         let _ = pair(s.m+80, scale, 0.0)
         let _ = pair(s.m+88, 0.0, scale)
         let _ = pair(s.m+96, place.x*scale, (31.0-h/2.0)*scale)
         Win.clear(slot(sheet.p.dc, 30), sheet.p.dc, s.m+80)
-        let p = Canvas { m: s.m, dc: sheet.p.dc, ink: sheet.p.ink, images: g.images, writer: g.writer, c: palette, w: place.w, h }
+        let p = Canvas { m: s.m, dc: sheet.p.dc, ink: sheet.p.ink, images: g.images, writer: g.writer, c: palette, w: place.w, h, lang_idx: lang }
         p.fill(0.0, 0.0, place.w, h, h/2.0, palette.solid)
         let ui = Ui { p }
         bar(mut ui, place.kind, st, q)
-        if place.kind == APPS { start_mark(ui.p, 26.0, 20.0, 26.0) }
+        if place.kind == APPS {
+            start_mark(ui.p, 26.0, 20.0, 26.0)
+            bar_app_icons(ui.p, st)
+        }
     }
     sheet
 }
@@ -216,10 +352,10 @@ priv fn bar_sheet(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tide
 // windows, handles or icons.
 priv fn switcher_fixture(mut st: State) {
     st.apps = [
-        tidebar.apps.App { hwnd: 1, title: "Pictures", icon: 0, active: false, count: 1, key: "fixture-explorer", handles: [1], titles: ["Pictures"] },
-        tidebar.apps.App { hwnd: 21, title: "Calculator", icon: 0, active: true, count: 1, key: "fixture-calculator", handles: [21], titles: ["Calculator"] },
-        tidebar.apps.App { hwnd: 41, title: "cargo build", icon: 0, active: false, count: 2, key: "fixture-terminal", handles: [41, 42], titles: ["cargo build", "~/projects"] },
-        tidebar.apps.App { hwnd: 61, title: "Packing list", icon: 0, active: false, count: 3, key: "fixture-notes", handles: [61, 62, 63], titles: ["Packing list", "Recipes", "Ideas for the garden"] }
+        tidebar.apps.App { hwnd: 1, title: "Pictures", icon: 0, active: false, count: 1, key: "Microsoft.Windows.Explorer", handles: [1], titles: ["Pictures"] },
+        tidebar.apps.App { hwnd: 21, title: "Calculator", icon: 0, active: true, count: 1, key: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", handles: [21], titles: ["Calculator"] },
+        tidebar.apps.App { hwnd: 41, title: "cargo build", icon: 0, active: false, count: 2, key: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", handles: [41, 42], titles: ["cargo build", "~/projects"] },
+        tidebar.apps.App { hwnd: 61, title: "Packing list", icon: 0, active: false, count: 3, key: "Notes", handles: [61, 62, 63], titles: ["Packing list", "Recipes", "Ideas for the garden"] }
     ]
     st.chosen = .Some(1)
 }
@@ -232,8 +368,14 @@ priv fn bar_fixture(mut st: State) {
     st.prefs.top = false
     st.prefs.show_desktop = true
     st.prefs.order = [CPU, MEMORY, STATUS, PILL, APPS, DISK]
-    st.reminder = "复制: 482913"
+    st.reminder = "482913"
     st.remind_until = st.now + 60000
+    let loads: Vec<f32> = []
+    for i in 0..60u64 {
+        let (sn, _) = std.f32.sin_cos(i.to_f32() * 0.35)
+        loads.push(0.25 + 0.2 * sn.abs() + if i % 13 == 0 { 0.25 } else { 0.0 })
+    }
+    st.loads = loads
     st.weather = .Some(tidebar.feeds.Weather { temp: 17.0, feels: 15.4, wind: 14.0, humidity: 62.0, sky: .Partly, day: true })
     st.dock = [
         DockItem { action: .App(1), key: "fixture-explorer", title: "Explorer", icon: 0, count: 1, active: false },
@@ -241,10 +383,18 @@ priv fn bar_fixture(mut st: State) {
         DockItem { action: .App(21), key: "fixture-calculator", title: "Calculator", icon: 0, count: 1, active: true },
         DockItem { action: .Pinned(2), key: "fixture-paint", title: "Paint", icon: 0, count: 0, active: false },
         DockItem { action: .App(41), key: "fixture-terminal", title: "Terminal", icon: 0, count: 2, active: false },
-        DockItem { action: .Pinned(5), key: "fixture-edge", title: "Microsoft Edge", icon: 0, count: 0, active: false },
+        DockItem { action: .App(5), key: "fixture-edge", title: "Microsoft Edge", icon: 0, count: 0, active: false },
         DockItem { action: .App(61), key: "fixture-notes", title: "Notes", icon: 0, count: 3, active: false },
-        DockItem { action: .Pinned(8), key: "fixture-settings", title: "Settings", icon: 0, count: 0, active: false }
+        DockItem { action: .App(8), key: "fixture-settings", title: "Settings", icon: 0, count: 0, active: false }
     ]
+    for n in 0..3u32 {
+        st.notes.push(tidebar.notify.Note {
+            id: 900u32 + n, title: "Note", body: "", app: "Notepad", aumid: "", at: st.wall - 60
+        })
+    }
+    st.notes.push(tidebar.notify.Note {
+        id: 910u32, title: "Reminder", body: "", app: "Notes", aumid: "", at: st.wall - 90, asks: true
+    })
 }
 
 // Offline composite sample matching Smooth quick.rs --render quick. Never used
@@ -274,7 +424,7 @@ priv fn quick_fixture(mut st: State) {
     st.stats.network = 2
     st.stats.volume = 62
     st.stats.muted = false
-    st.brightness = 72
+    st.brightness = 70
     st.night = .Some(true)
     st.mode = 1
     st.radios.wifi = .Some(true)
@@ -285,12 +435,110 @@ priv fn quick_fixture(mut st: State) {
     st.sound.devices = [tidebar.mixer.Device { id: "fixture-headphones", name: "Headphones", headphones: true }]
 }
 
-priv fn render_image(args: Vec<str>) needs { Win, Offscreen, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
+priv fn render_lang_from_args(args: Vec<str>) -> u8 {
+    for a in args {
+        if a.starts_with("lang=") {
+            let idx = tidebar.i18n.find_index(a[5..])
+            if idx >= 0 { return idx.to_u8() }
+        }
+        let idx = tidebar.i18n.find_index(a)
+        if idx >= 0 { return idx.to_u8() }
+    }
+    13u8
+}
+
+/// Load real shell icons for an offscreen fixture into `st` and return the newly
+/// created owned HICON handles so the caller releases them after rendering.
+/// Catalog keys mirror Smooth `demo()` `st.apps`; `Notes` is intentionally not
+/// substituted with another picture when Windows has no such app id.
+priv fn offscreen_icons(mut st: State, px: u32) -> Vec<u64> needs { tidebar.launcher.Launcher } {
+    let owned: Vec<u64> = []
+    let keys = [
+        "Microsoft.Windows.Explorer",
+        "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        "Microsoft.Paint_8wekyb3d8bbwe!App",
+        "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        "MSEdge",
+        "Notes",
+        "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+    ]
+    for i in 0..st.catalog.len() {
+        if i >= keys.len() { break }
+        // Upstream `layers()` seeds `icons` with `"Notes": None` (or static
+        // `st.wanted` misses on this machine); keep `Notes` deterministic as a
+        // letter tile and never substitute another picture for it.
+        if keys[i] == "Notes" { continue }
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.catalog[i].name.clone(), path: keys[i].clone() }, px)
+        if h != 0 {
+            if st.icons.len() <= i { st.icons.reserve(i + 1 - st.icons.len()) }
+            while st.icons.len() <= i { st.icons.push(0) }
+            st.icons[i] = h
+            owned.push(h)
+            for j in 0..st.dock.len() {
+                if st.dock[j].title == st.catalog[i].name { st.dock[j].icon = h }
+            }
+        }
+    }
+    if st.recent_icons.len() < st.recent.len() { st.recent_icons.reserve(st.recent.len() - st.recent_icons.len()) }
+    for i in 0..st.recent.len() {
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.recent[i].name.clone(), path: st.recent[i].path.clone() }, px)
+        if h != 0 {
+            while st.recent_icons.len() <= i { st.recent_icons.push(0) }
+            st.recent_icons[i] = h
+            owned.push(h)
+        }
+    }
+    for i in 0..st.apps.len() {
+        let key = st.apps[i].key.clone()
+        if key.is_empty() || key == "Notes" { continue }
+        let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.apps[i].title.clone(), path: key.clone() }, px)
+        if h != 0 {
+            st.apps[i].icon = h
+            owned.push(h)
+        }
+    }
+    // Stash file tiles resolve their icon by matching catalog path (`clip_tile`).
+    // Only Home and Clips draw stash rows here; Start stays untouched.
+    if st.panel == .Home || st.panel == .Clips {
+        for si in 0..st.shelf.items.len() {
+            if st.shelf.items[si].kind != .Files { continue }
+            if st.shelf.items[si].files.is_empty() { continue }
+            let path = st.shelf.items[si].files[0].clone()
+            if path.is_empty() { continue }
+            let want = path.lower()
+            let hit: i64 = -1i64
+            for k in 0..st.catalog.len() {
+                if st.catalog[k].path.lower() == want { hit = k.to_i64(); break }
+            }
+            if hit >= 0i64 {
+                let k = hit.to_u64()
+                while st.icons.len() <= k { st.icons.push(0) }
+                if st.icons[k] == 0 {
+                    let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: st.catalog[k].name.clone(), path }, px)
+                    if h != 0 { st.icons[k] = h; owned.push(h) }
+                }
+                continue
+            }
+            let h = tidebar.launcher.icon(tidebar.launcher.Entry { name: path.clone(), path: path.clone() }, px)
+            if h != 0 {
+                st.catalog.push(tidebar.launcher.Entry { name: path.clone(), path })
+                st.icons.push(h)
+                owned.push(h)
+            }
+        }
+    }
+    owned
+}
+
+priv fn render_image(args: Vec<str>) needs { Win, Offscreen, tidebar.launcher.Launcher, tidebar.media.Media, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
     let name = args.get_cloned(1) ?? "bar"
     let path = args.get_cloned(2) ?? "out.png"
     let framed = render_wants_framed(args)
+    let lang = render_lang_from_args(args)
     let st = render_state(!args.contains("light"))
     st.prefs.twelve = args.contains("12h")
+    st.prefs.ui_language = lang.to_i32()
     let scale = 1.0f32
     let accent = tidebar.shapes.rgb(st.prefs.accent)
     for arg in args {
@@ -330,27 +578,39 @@ priv fn render_image(args: Vec<str>) needs { Win, Offscreen, std.Unsafe, std.sys
     let palette = tidebar.shapes.Palette.new(st.dark, accent, st.prefs.opacity)
     if name == "layers" {
         let dir = args.get_cloned(2) ?? "."
-        export_layers(mut s, g, dir, layer_names_from_args(args), scale, st.dark, st.prefs.twelve, palette)?
+        export_layers(mut s, g, dir, layer_names_from_args(args), scale, st.dark, st.prefs.twelve, palette, lang)?
         return
     }
+    // Upstream static `--render` loads icons at SIZE = 64 and draws over a
+    // thumbnail-free canvas (gradient thumbs painted by `paint_view_framed`).
+    let owned_icons = offscreen_icons(mut st, 64)
+    defer { free_icons(owned_icons) }
+    if st.panel == .Clips { clip_fixture_attach_wallpapers(mut st, g.images) }
+    let home_cover: u64 = 0u64
+    if st.panel == .Home {
+        home_fixture(mut st)
+        home_cover = st.cover
+    }
+    defer { home_fixture_release(home_cover) }
     if st.panel == .Closed {
         if framed {
-            paint_bar_framed(mut st, mut s, g, scale, palette, path)?
+            paint_bar_framed(mut st, mut s, g, scale, palette, path, lang)?
         } else {
-            let sheet = bar_sheet(mut st, mut s, g, scale, palette)?
+            let sheet = bar_sheet(mut st, mut s, g, scale, palette, lang)?
             export_png(sheet, path)?
         }
         return
     }
     if framed {
-        paint_view_framed(mut st, mut s, g, scale, palette, path)?
+        paint_view_framed(mut st, mut s, g, scale, palette, path, lang)?
         return
     }
     let (w,h) = panel_size(st, 1080.0)
     let sheet = offscreen(mut s, g, scale, w, h, palette)?
+    sheet.p.lang_idx = lang
     sheet.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
     let ui = Ui { p: sheet.p }
-    panel(mut ui, st)
+    panel_localized(mut ui, st, lang)
     export_png(sheet, path)?
 }
 
@@ -392,30 +652,28 @@ priv fn framed_wallpaper(p: Canvas, mut s: Scope, w: f32, h: f32) needs { Win, O
 }
 
 priv fn inner_canvas(sheet: Sheet, g: Gfx, palette: tidebar.shapes.Palette, w: f32, h: f32) -> Canvas {
-    Canvas { m: sheet.p.m, dc: sheet.p.dc, ink: sheet.p.ink, images: g.images, writer: g.writer, c: palette, w, h }
+    Canvas { m: sheet.p.m, dc: sheet.p.dc, ink: sheet.p.ink, images: g.images, writer: g.writer, c: palette, w, h, lang_idx: sheet.p.lang_idx }
 }
 
 /// Smooth `paint` for a single panel: (w+80, h+80) DIP canvas, panel glass at
 /// (40, 40), production `panel` draw in that inner frame, then `view` overlays.
-priv fn paint_view_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, path: str) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+priv fn paint_view_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, path: str, lang: u8) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
     if st.panel == .Closed { fail NativeError { call: "framed panel", code: -1 } }
     let (vw, vh) = render_panel_size(st, 1080.0)
     let w = vw + 80.0
     let h = vh + 80.0
     let (pw, ph) = framed_pixels(w, h, scale)
     let sheet = offscreen_px(mut s, g, scale, pw, ph, w, h, palette)?
+    sheet.p.lang_idx = lang
     framed_wallpaper(sheet.p, mut s, w, h)?
     let r = tidebar.shapes.rect(40.0, 40.0, w - 80.0, h - 80.0)
     glass_panel(sheet.p, mut s, palette, r, 28.0)?
     set_canvas_transform(sheet.p, scale, r.x, r.y)
     let p = inner_canvas(sheet, g, palette, r.w, r.h)
     let ui = Ui { p }
-    panel(mut ui, st)
+    panel_localized(mut ui, st, lang)
     set_canvas_transform(sheet.p, scale, 0.0, 0.0)
     if st.panel == .Switcher || st.panel == .Peek {
-        if switcher_ring(st, ui.spots) is .Some(sr) {
-            sheet.p.stroke_round(sr.offset(r.x, r.y), 16.0, 2.0, palette.accent)
-        }
         for spot in ui.spots {
             match spot.act {
                 .Window(_) => {
@@ -431,11 +689,12 @@ priv fn paint_view_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palet
 
 /// Smooth `paint` for the bottom bar edge: 1920×130 DIP crop of the 1920×1080
 /// desktop with islands at their screen `at` positions (centre y = 1049).
-priv fn paint_bar_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, path: str) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+priv fn paint_bar_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, path: str, lang: u8) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
     let w = 1920.0f32
     let h = 130.0f32
     let (pw, ph) = framed_pixels(w, h, scale)
     let sheet = offscreen_px(mut s, g, scale, pw, ph, w, h, palette)?
+    sheet.p.lang_idx = lang
     framed_wallpaper(sheet.p, mut s, w, h)?
     let q = metrics(s.m, g.writer, st)
     let places = arrange(mut st, q, st.screen_width, 0.0)
@@ -449,7 +708,10 @@ priv fn paint_bar_framed(mut st: State, mut s: Scope, g: Gfx, scale: f32, palett
         let p = inner_canvas(sheet, g, palette, place.w, ih)
         let ui = Ui { p }
         bar(mut ui, place.kind, st, q)
-        if place.kind == APPS { start_mark(p, 26.0, 20.0, 26.0) }
+        if place.kind == APPS {
+            start_mark(p, 26.0, 20.0, 26.0)
+            bar_app_icons(p, st)
+        }
         set_canvas_transform(sheet.p, scale, 0.0, 0.0)
     }
     export_png(sheet, path)?

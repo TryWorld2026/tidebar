@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure Blood port of Smooth crates/core/src/stats.rs at
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// `entries` only parses a caller-supplied byte buffer; no NtQuerySystemInformation or kill calls.
+// Strings use Blood simple lowercase (`.lower()`); upstream exe paths in scope are ASCII.
+namespace tidebar.stats_model
+
+@derive(Copy, Eq)
+pub struct Instance {
+    pub pid: u32 = 0
+    pub started: u64 = 0
+}
+
+@derive(Eq)
+pub struct Process {
+    pub exe: str = ""
+    pub cpu: f32 = 0.0
+    pub memory: u64 = 0
+    pub gpu: f32 = 0.0
+    pub all: Vec<Instance> = []
+    pub window: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum By {
+    Memory
+    Cpu
+    Gpu
+}
+
+@derive(Eq)
+pub struct Sample {
+    pub id: Instance = Instance {}
+    pub parent: u32 = 0
+    pub exe: str = ""
+    pub cpu: f32 = 0.0
+    pub memory: u64 = 0
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub id: Instance = Instance {}
+    pub parent: u32 = 0
+    pub name: str = ""
+    pub memory: u64 = 0
+    pub used: u64 = 0
+}
+
+priv fn read_u64_le(b: [u8], at: u64) -> Option<u64> {
+    if at > b.len() || b.len() - at < 8u64 { return .None }
+    let v: u64 = 0
+    for i in 0u64..8u64 { v |= b[at + i].to_u64() << (8u64 * i) }
+    .Some(v)
+}
+
+priv fn utf16_lossy_le(b: [u8], start: u64, byte_len: u64) -> str {
+    let out = ""
+    let end = start + byte_len
+    let i = start
+    while i + 2u64 <= end {
+        let u = b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        if u >= 0xD800u32 && u < 0xDC00u32 {
+            if i + 2u64 <= end {
+                let low = b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+                if low >= 0xDC00u32 && low < 0xE000u32 {
+                    i += 2u64
+                    out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+                    continue
+                }
+            }
+            out.push_scalar(0xFFFDu32)
+        } else if u >= 0xDC00u32 && u < 0xE000u32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+/// Parse the 64-bit `NtQuerySystemInformation` process record layout from `b` relative to `base`.
+pub fn entries(b: [u8], base: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at <= b.len() {
+        if b.len() - at < 96u64 { break }
+        let n8 = read_u64_le(b, at + 8u64)
+        let n0 = read_u64_le(b, at)
+        let n32 = read_u64_le(b, at + 32u64)
+        let n40 = read_u64_le(b, at + 40u64)
+        let n48 = read_u64_le(b, at + 48u64)
+        let n56 = read_u64_le(b, at + 56u64)
+        let n64 = read_u64_le(b, at + 64u64)
+        let n80 = read_u64_le(b, at + 80u64)
+        let n88 = read_u64_le(b, at + 88u64)
+        if n0 is .None || n8 is .None || n32 is .None || n40 is .None || n48 is .None || n56 is .None || n64 is .None || n80 is .None || n88 is .None {
+            break
+        }
+        let ptr = n64 ?? 0
+        let name = ""
+        if ptr >= base {
+            let name_at = ptr - base
+            let byte_len = (n56 ?? 0) & 0xFFFFu64
+            if name_at <= b.len() && byte_len <= b.len() - name_at {
+                name = utf16_lossy_le(b, name_at, byte_len)
+            }
+        }
+        let pid = (n80 ?? 0).to_u32()
+        let next = (n0 ?? 0).to_u32().to_u64()
+        out.push(Entry {
+            id: Instance { pid: pid, started: n32 ?? 0 },
+            parent: (n88 ?? 0).to_u32(),
+            name: name,
+            memory: n8 ?? 0,
+            used: (n40 ?? 0) + (n48 ?? 0)
+        })
+        if next == 0 { break }
+        at += next
+    }
+    out
+}
+
+priv fn base_name(exe: str) -> str {
+    let cut: u64 = 0
+    for i in 0u64..exe.len() {
+        let b = exe.byte(i)
+        if b == 92 || b == 47 { cut = i + 1u64 }
+    }
+    exe[cut..exe.len()].clone()
+}
+
+priv fn launcher(exe: str) -> bool {
+    let all = ["explorer.exe", "services.exe", "svchost.exe", "wininit.exe", "winlogon.exe", "userinit.exe", "smss.exe", "csrss.exe", "sihost.exe", "runtimebroker.exe", "dllhost.exe", "taskhostw.exe", "system", "smooth.exe"]
+    let n = base_name(exe)
+    for item in all {
+        if std.text.eq_ignore_ascii_case(n, item) { return true }
+    }
+    false
+}
+
+priv fn parent_index(by_pid: Map<u32, u64>, pid: u32) -> Option<u64> {
+    by_pid.get_cloned(pid)
+}
+
+// Returns index into `samples` matching Rust `owner(&'a Sample) -> &'a Sample` reference identity.
+priv fn owner_index(s_index: u64, samples: [Sample], by_pid: Map<u32, u64>, windows: Set<u32>) -> u64 {
+    let now = s_index
+    for _ in 0u64..by_pid.len() {
+        if windows.contains(samples[now].id.pid) || launcher(samples[now].exe) { return now }
+        let p_idx = parent_index(by_pid, samples[now].parent)
+        if p_idx is .Some(pi) {
+            let p = samples[pi]
+            let older = samples[now].id.started != 0u64 && p.id.started != 0u64 && p.id.started <= samples[now].id.started && !launcher(p.exe)
+            if older {
+                now = pi
+                continue
+            }
+        }
+        return now
+    }
+    s_index
+}
+
+priv fn str_cmp(a: str, b: str) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return if x < y { std.Ordering.Less } else { std.Ordering.Greater } }
+    }
+    a.len().cmp(b.len())
+}
+
+// Rust `f32::total_cmp`: order negative NaNs < -inf < ... < -0.0 < +0.0 < ... < +inf < positive NaNs.
+priv fn f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let au = std.f32.to_bits(a)
+    let bu = std.f32.to_bits(b)
+    let ak: u32 = if au >= 0x80000000u32 { au ^ 0x7fffffffu32 } else { au }
+    let bk: u32 = if bu >= 0x80000000u32 { bu ^ 0x7fffffffu32 } else { bu }
+    std.u32.cast_signed(ak).cmp(std.u32.cast_signed(bk))
+}
+
+priv fn process_cmp_by(by: By, a: Process, b: Process) -> std.Ordering {
+    let first = std.Ordering.Equal
+    if by == .Cpu { first = f32_total_cmp(b.cpu, a.cpu) }
+    else if by == .Gpu { first = f32_total_cmp(b.gpu, a.gpu) }
+    first.then(b.memory.cmp(a.memory)).then(str_cmp(a.exe, b.exe))
+}
+
+/// The `n` programs that take the most. `gpu` receives the process instance list of each app.
+pub fn top(samples: [Sample], windows: Set<u32>, n: u64, by: By, gpu: ([Instance]) -> f32) -> Vec<Process> {
+    let by_pid: Map<u32, u64> = Map.new()
+    for i in 0u64..samples.len() { by_pid.insert(samples[i].id.pid, i) }
+    let apps: Map<str, Process> = Map.new()
+    for s_index in 0u64..samples.len() {
+        let s = samples[s_index]
+        let own = samples[owner_index(s_index, samples, by_pid, windows)]
+        let key = own.exe.lower()
+        let app = apps.get_cloned(key) ?? Process { exe: own.exe.clone() }
+        app.cpu = app.cpu + s.cpu
+        app.memory = app.memory + s.memory
+        app.window = app.window || windows.contains(s.id.pid)
+        if own.id == s.id {
+            let _ = (try app.all.insert(0, s.id)).ok()
+        } else {
+            app.all.push(s.id)
+        }
+        apps.insert(key, app)
+    }
+    let out: Vec<Process> = []
+    for p in apps.values() { out.push(p.clone()) }
+    if by == .Gpu {
+        let kept: Vec<Process> = []
+        for p in out {
+            let item = p.clone()
+            item.gpu = gpu(item.all.view_of())
+            if item.gpu > 0.0 { kept.push(item) }
+        }
+        out = kept
+    }
+    out.sort_by({ a, b => process_cmp_by(by, a, b) })
+    out.truncate(n)
+    out
+}
+
+/// Whether one of these lists may offer to end it.
+pub fn may_end(p: Process, windows: str, own: str) -> bool {
+    let exe = p.exe.lower()
+    let win = windows.lower()
+    let n = base_name(exe)
+    let desktop = n == "explorer.exe" || n == "applicationframehost.exe" || n == "shellexperiencehost.exe" || n == "startmenuexperiencehost.exe"
+    exe.contains("\\") && !desktop && !std.text.eq_ignore_ascii_case(n, base_name(own)) && (p.window || !exe.starts_with(win))
+}

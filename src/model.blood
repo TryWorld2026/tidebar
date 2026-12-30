@@ -14,6 +14,7 @@ priv const DESKTOP: i32 = 8
 priv const BAR_AI: i32 = 9
 priv const BAR_GITHUB: i32 = 10
 priv const BAR_WALLPAPER: i32 = 11
+priv const NOTE_CARD: i32 = 12
 
 priv fn bar_edge(prefs: tidebar.prefs.Prefs) -> tidebar.layout.Edge {
     if prefs.side == 1 { return .Left }
@@ -131,6 +132,10 @@ priv enum Act {
     PinFolderMenu(u32)
     PinMenuClose
     PinScroll(i32)
+    PinUninstall(u64)
+    PinUninstallConfirm
+    PinUninstallCancel
+    StartLayoutImport
     Answer
     Check(u64)
     DeleteTodo(u64)
@@ -177,11 +182,17 @@ priv enum Act {
     Keys
     Paste
     Media
+    Lyrics
+    SkipSecrets
     Seek
     Stash
     Notifications
     ClearAlerts
     RemoveNote(u32)
+    NoteOpen(u64)
+    NoteDismiss(u64)
+    NoteExtra(u64)
+    NoteFolder(u64)
     Ocr(u64)
     Run
     SelectClip(u64)
@@ -194,11 +205,44 @@ priv enum Act {
     ClipOpenLink(u64)
     ClipPeek
     Settings(i32)
+    UiLanguage(i32)
+    UsageRefresh
+    UsageAlerts
+    UsageManage
+    UsageClear
+    UsageRemove(u64)
+    UsageOpen(u64)
+    AskClaudeQuota
+    AskCodexQuota
+    ReleaseCheck
+    ReleaseOpen
+    ReleaseNotes
     Quit
 }
 
 @derive(Copy)
 priv struct Spot { r: tidebar.shapes.Rect, act: Act }
+
+// Where clicking a Tidebar card/pill leads (Smooth `shell/src/views/note.rs` `To`).
+priv enum NoticeTarget {
+    Sender
+    Timer(bool)
+    Event(Option<str>)
+    File(str)
+    Folder
+    Shot(i64)
+    Local
+}
+
+// One visible toast card/pill snapshot. `key` is a monotonic per-run sequence so a stale
+// pointer/button target can never activate a newer toast that replaced this one.
+priv struct NoticeToast {
+    note: tidebar.notify.Note
+    key: u64
+    until: i64
+    to: NoticeTarget
+    shot_item: Option<tidebar.stash.Item> = .None
+}
 
 @derive(Copy, Eq)
 priv struct PinMenu {
@@ -253,6 +297,12 @@ priv struct State {
     language: str = ""
     quotas: Vec<tidebar.usage.Plan> = []
     reading_usage: bool = false
+    ask_claude: tidebar.ask_proto.AskMemory = tidebar.ask_proto.AskMemory {}
+    ask_codex: tidebar.ask_proto.AskMemory = tidebar.ask_proto.AskMemory {}
+    ask_inflight: u64 = 0u64
+    ask_seq: u64 = 0u64
+    ask_notice_claude: str = ""
+    ask_notice_codex: str = ""
     in_use: tidebar.privacy.InUse = tidebar.privacy.InUse {}
     typing_target: u64 = 0
     layouts: Vec<tidebar.desks.Layout> = []
@@ -268,12 +318,30 @@ priv struct State {
     captions: Vec<tidebar.lyrics.Line> = []
     caption_artist: str = ""
     caption_track: str = ""
+    lyrics_flow: tidebar.lyrics_online.LyricsState = tidebar.lyrics_online.LyricsState {}
+    lyrics_local_key: str = ""
+    lyrics_online_key: str = ""
     sound: tidebar.mixer.Sound = tidebar.mixer.Sound {}
     plans: Vec<tidebar.energy.Plan> = []
     mode: i32 = -1
     tray: Vec<tidebar.tray.Icon> = []
+    menu_track: TrayMenuTrack = TrayMenuTrack {}
+    theirs: Theirs = Theirs {}
+    tray_icon_handles: Vec<u64> = []
+    tray_icon_names: Vec<str> = []
+    tray_icon_catalog_len: u64 = 0
     notes_pending: u64 = 0
     notes_denied: bool = false
+    notice_test: bool = false
+    toast: Option<NoticeToast> = .None
+    toast_seq: u64 = 0
+    toast_last_text: str = ""
+    toast_last_at: i64 = -100000
+    notes_seen: Vec<u32> = []
+    notes_seeded: bool = false
+    notes_gone: Vec<u32> = []
+    shot_offers: ShotOffersState = ShotOffersState {}
+    shot_keys_at: i64 = 0
     ocr_pending: bool = false
     clip_epoch: u64 = 0
     qr_text: str = ""
@@ -302,6 +370,9 @@ priv struct State {
     brightness: i32 = -1
     prefs: tidebar.prefs.Prefs
     config_path: str
+    system_locale: str = ""
+    tr_cache: tidebar.i18n.TranslatorCache = tidebar.i18n.TranslatorCache.new()
+    ui_lang_dirty: bool = false
     folder: str = ""
     sources: Sources = Sources {}
     refresh_data: bool = true
@@ -346,6 +417,9 @@ priv struct State {
     pin_menu_sel: u64 = 0
     pin_menu_x: f32 = 60.0
     pin_menu_y: f32 = 120.0
+    removal_flow: tidebar.removal_host.RemovalFlow = tidebar.removal_host.RemovalFlow {}
+    layout_importing: bool = false
+    layout_seq: u64 = 0u64
     pin_drag_x: f32 = 0.0
     pin_drag_y: f32 = 0.0
     recent: Vec<tidebar.filehits.Hit> = []
@@ -366,6 +440,7 @@ priv struct State {
     sequence: u32 = 0
     cover: u64 = 0
     track: Option<tidebar.media.Track> = .None
+    update: tidebar.update.Update = tidebar.update.Update {}
 }
 
 priv fn utc(m: u64) -> i64 needs { Desktop, std.Unsafe } {
@@ -404,6 +479,19 @@ priv fn bytes(n: u64) -> str {
 
 priv fn percent(v: f32) -> str {
     if v < 0.0 { "–" } else { "${std.f32.round(std.f32.min(1.0, v) * 100.0).to_u32()}%" }
+}
+
+priv fn ui_lang_index(st: State) -> u8 {
+    tidebar.i18n.resolve_pref(st.prefs.ui_language, st.system_locale)
+}
+
+priv fn apply_ui_language(mut st: State, pref: i32) -> bool {
+    if pref < -1 || pref > 15 { return false }
+    let changed = st.prefs.ui_language != pref
+    st.prefs.ui_language = pref
+    st.tr_cache.ensure(ui_lang_index(st))
+    if changed { st.ui_lang_dirty = true }
+    changed
 }
 
 priv fn load_color(c: tidebar.shapes.Palette, v: f32) -> tidebar.shapes.Color {

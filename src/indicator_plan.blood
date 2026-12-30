@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Zero-side-effect pure decision model of Smooth `crates/platform/src/indicator.rs`
+// (commit 1f8b2cc). This file never calls Win32, installs WinEvent hooks, reads window
+// bands, or changes Explorer / system OSD window alpha or visibility. Those belong to
+// an explicit user-enabled system takeover host; none of them are wired by default.
+// `windows` and timestamps are caller-owned snapshots (`now_ms` is monotonic ms).
+namespace tidebar.indicator_plan
+
+pub const LAYER: u32 = 18u32
+pub const DOUBT: i64 = 150i64
+pub const OBJID_WINDOW: i32 = 0i32
+pub const EVENT_OBJECT_SHOW: u32 = 0x8002u32
+pub const EVENT_OBJECT_HIDE: u32 = 0x8003u32
+pub const GOES_ON: i64 = tidebar.bubble_model.GOES_ON
+
+@derive(Copy, Eq)
+pub struct WinSnap {
+    pub hwnd: u64 = 0
+    pub island_class: bool = false
+    pub band: Option<u32> = .None
+    pub visible: bool = false
+    pub w_dip: f32 = 0.0
+    pub h_dip: f32 = 0.0
+    pub layered: bool = false
+    pub alpha: u8 = 255
+}
+
+pub fn ours(w: WinSnap) -> bool {
+    if !w.island_class { return false }
+    match w.band {
+        .Some(b) => b == LAYER
+        .None => false
+    }
+}
+
+/// Exact upstream `alpha`: non-layered + alpha 255 is a no-op; setting alpha adds
+/// WS_EX_LAYERED; setting alpha 255 never removes WS_EX_LAYERED.
+pub fn alpha(w: WinSnap, a: u8) -> WinSnap {
+    let mut_w = w
+    if !mut_w.layered {
+        if a == 255u8 { return mut_w }
+        mut_w.layered = true
+    }
+    mut_w.alpha = a
+    mut_w
+}
+
+@derive(Copy)
+pub struct IndState {
+    pub on: bool = false
+    pub level: u8 = 50u8
+    pub volume_ends: bool = false
+    pub told_ms: Option<i64> = .None
+    pub taken_ms: Option<i64> = .None
+    pub timer_on: bool = false
+    pub hook_pid: u32 = 0u32
+    pub hook_active: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum IndFx {
+    PostPill(u8)
+    SetTimer(i64)
+    KillTimer
+    HookEvent(u32)
+    UnhookEvent
+    ThreadWake
+}
+
+pub struct IndStep {
+    pub state: IndState = IndState {}
+    pub windows: Vec<WinSnap> = []
+    pub fx: Vec<IndFx> = []
+}
+
+priv fn find_index(windows: [WinSnap], hwnd: u64) -> Option<u64> {
+    for i in 0u64..windows.len() {
+        if windows[i].hwnd == hwnd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn at_or(windows: [WinSnap], i: u64) -> WinSnap {
+    windows[i]
+}
+
+priv fn replace_at(windows: Vec<WinSnap>, i: u64, w: WinSnap) -> Vec<WinSnap> {
+    let out: Vec<WinSnap> = []
+    for k in 0u64..windows.len() {
+        if k == i { out.push(w) } else { out.push(windows[k]) }
+    }
+    out
+}
+
+priv fn set_alpha_hwnd(windows: Vec<WinSnap>, hwnd: u64, a: u8) -> Vec<WinSnap> {
+    if find_index(windows, hwnd) is .Some(i) {
+        return replace_at(windows, i, alpha(at_or(windows, i), a))
+    }
+    windows.clone()
+}
+
+priv fn hide_hwnd(windows: Vec<WinSnap>, hwnd: u64) -> Vec<WinSnap> {
+    if find_index(windows, hwnd) is .Some(i) {
+        // Upstream order: alpha(h, 0), then ShowWindowAsync(SW_HIDE).
+        let dark = alpha(at_or(windows, i), 0u8)
+        let hidden = dark
+        hidden.visible = false
+        return replace_at(windows, i, hidden)
+    }
+    windows.clone()
+}
+
+fn restore_all(windows: Vec<WinSnap>) -> Vec<WinSnap> {
+    let out: Vec<WinSnap> = []
+    for item in windows {
+        let w = item
+        if ours(w) && w.layered {
+            w = alpha(w, 255u8)
+            w.layered = false
+        }
+        out.push(w)
+    }
+    out
+}
+
+fn ago_ms(now_ms: i64, at: i64) -> i64 {
+    if now_ms <= at { return 0i64 }
+    now_ms - at
+}
+
+pub fn about(s: IndState, w: WinSnap, now_ms: i64) -> bool {
+    let told_ago: Option<i64> = match s.told_ms {
+        .Some(t) => .Some(ago_ms(now_ms, t))
+        .None => .None
+    }
+    let taken_ago: Option<i64> = match s.taken_ms {
+        .Some(t) => .Some(ago_ms(now_ms, t))
+        .None => .None
+    }
+    let ends = (s.level == 0u8 || s.level == 100u8) && !s.volume_ends
+    tidebar.bubble_model.brightness(told_ago, taken_ago, ends, (w.w_dip, w.h_dip))
+}
+
+fn do_take(s: IndState, windows: Vec<WinSnap>, hwnd: Option<u64>, now_ms: i64, fx: Vec<IndFx>) -> IndStep {
+    let next_s = s
+    let out_fx = fx.clone()
+    let final_w = match hwnd {
+        .Some(h) => hide_hwnd(windows, h)
+        .None => windows.clone()
+    }
+    next_s.taken_ms = .Some(now_ms)
+    out_fx.push(.PostPill(next_s.level))
+    IndStep { state: next_s, windows: final_w, fx: out_fx }
+}
+
+/// Upstream `told` always updates LEVEL; only `changed` updates TOLD and posts LOOK.
+/// `ThreadWake` tells the host to call `look` for that LOOK message.
+pub fn told(s: IndState, windows: Vec<WinSnap>, level: u8, changed: bool, now_ms: i64) -> IndStep {
+    let next_s = s
+    next_s.level = std.num.min(level, 100u8)
+    let fx: Vec<IndFx> = []
+    if changed {
+        next_s.told_ms = .Some(now_ms)
+        fx.push(.ThreadWake)
+    }
+    IndStep { state: next_s, windows: windows.clone(), fx: fx }
+}
+
+pub fn volume_ends(s: IndState, windows: Vec<WinSnap>, yes: bool) -> IndStep {
+    let next_s = s
+    next_s.volume_ends = yes
+    IndStep { state: next_s, windows: windows.clone(), fx: [] }
+}
+
+/// Upstream `VEIL.swap(on)`: equal old/new value is a complete no-op.
+pub fn replace(s: IndState, windows: Vec<WinSnap>, on: bool) -> IndStep {
+    if s.on == on { return IndStep { state: s, windows: windows.clone(), fx: [] } }
+    let next_s = s
+    next_s.on = on
+    IndStep { state: next_s, windows: windows.clone(), fx: [.ThreadWake] }
+}
+
+pub fn stop(s: IndState, windows: Vec<WinSnap>) -> IndStep {
+    let next_s = s
+    next_s.on = false
+    IndStep { state: next_s, windows: windows.clone(), fx: [.ThreadWake] }
+}
+
+/// Pure hook state transition, preserving `HOOK.get().map_or(0, |h| h.1) == pid`:
+/// an inactive hook has effective pid 0 and therefore does nothing when `pid == 0`.
+pub fn listen(s: IndState, on: bool, explorer_pid: u32) -> (IndState, Vec<IndFx>) {
+    let next_s = s
+    let pid = if on { explorer_pid } else { 0u32 }
+    let current_pid = if next_s.hook_active { next_s.hook_pid } else { 0u32 }
+    let fx: Vec<IndFx> = []
+    if current_pid == pid { return (next_s, fx) }
+    if next_s.hook_active {
+        fx.push(.UnhookEvent)
+        next_s.hook_active = false
+        next_s.hook_pid = 0u32
+    }
+    if pid != 0u32 {
+        next_s.hook_active = true
+        next_s.hook_pid = pid
+        fx.push(.HookEvent(pid))
+    }
+    (next_s, fx)
+}
+
+pub fn hook_event(s: IndState, windows: Vec<WinSnap>, ev: u32, hwnd: u64, obj: i32, child: i32, now_ms: i64) -> IndStep {
+    let idx = find_index(windows, hwnd)
+    if obj != OBJID_WINDOW || child != 0 || !s.on || idx is .None {
+        return IndStep { state: s, windows: windows.clone(), fx: [] }
+    }
+    let w = at_or(windows, idx ?? 0u64)
+    if !ours(w) { return IndStep { state: s, windows: windows.clone(), fx: [] } }
+    // Also when it closes, for the next time: every accepted event sets alpha 0 first.
+    let dark = set_alpha_hwnd(windows, hwnd, 0u8)
+    let fx: Vec<IndFx> = []
+    if ev != EVENT_OBJECT_SHOW {
+        return IndStep { state: s, windows: dark, fx: fx }
+    }
+    if about(s, w, now_ms) {
+        return do_take(s, dark, .Some(hwnd), now_ms, fx)
+    }
+    let next_s = s
+    next_s.timer_on = true
+    fx.push(.SetTimer(DOUBT))
+    IndStep { state: next_s, windows: dark, fx: fx }
+}
+
+fn told_after_taken(s: IndState) -> bool {
+    match s.told_ms {
+        .Some(a) => match s.taken_ms {
+            .Some(b) => a > b
+            .None => true
+        }
+        .None => false
+    }
+}
+
+pub fn look(s: IndState, windows: Vec<WinSnap>, now_ms: i64, explorer_pid: u32) -> IndStep {
+    let (after_listen, listen_fx) = listen(s, s.on, explorer_pid)
+    let cur = after_listen
+    let ws = windows.clone()
+    let fx: Vec<IndFx> = []
+    for item in listen_fx { fx.push(item) }
+    if !cur.on {
+        return IndStep { state: cur, windows: restore_all(ws), fx: fx }
+    }
+    let open_hwnds: Vec<u64> = []
+    for w in ws {
+        if ours(w) && w.visible { open_hwnds.push(w.hwnd) }
+    }
+    for hwnd in open_hwnds {
+        if find_index(ws, hwnd) is .Some(i) {
+            let w = at_or(ws, i)
+            if about(cur, w, now_ms) {
+                return do_take(cur, ws, .Some(hwnd), now_ms, fx)
+            }
+        }
+    }
+    // `all()` minus `open()`: hidden `ours` windows get alpha 0 (and WS_EX_LAYERED).
+    let out_w: Vec<WinSnap> = []
+    for w in ws {
+        if ours(w) && !w.visible {
+            out_w.push(alpha(w, 0u8))
+        } else {
+            out_w.push(w)
+        }
+    }
+    ws = out_w
+    let since_taken = match cur.taken_ms {
+        .Some(t) => ago_ms(now_ms, t) < GOES_ON
+        .None => false
+    }
+    if open_hwnds.is_empty() && told_after_taken(cur) && since_taken {
+        return do_take(cur, ws, .None, now_ms, fx)
+    }
+    IndStep { state: cur, windows: ws.clone(), fx: fx.clone() }
+}
+
+/// Handles `WM_TIMER` with invalid hwnd. `open()` is collected once before the loop;
+/// upstream does not break after a matching window is taken, and non-matches use
+/// `alpha(h, 255)` (which leaves WS_EX_LAYERED in place).
+pub fn timer_tick(s: IndState, windows: Vec<WinSnap>, now_ms: i64) -> IndStep {
+    let cur = s
+    cur.timer_on = false
+    let fx: Vec<IndFx> = [.KillTimer]
+    let ws = windows.clone()
+    let open_hwnds: Vec<u64> = []
+    for w in ws {
+        if ours(w) && w.visible { open_hwnds.push(w.hwnd) }
+    }
+    for hwnd in open_hwnds {
+        let idx = find_index(ws, hwnd)
+        if idx is .None { continue }
+        let w = at_or(ws, idx ?? 0u64)
+        if cur.on && about(cur, w, now_ms) {
+            let step = do_take(cur, ws, .Some(hwnd), now_ms, fx)
+            cur = step.state
+            ws = step.windows
+            fx = step.fx
+        } else {
+            ws = set_alpha_hwnd(ws, hwnd, 255u8)
+        }
+    }
+    IndStep { state: cur, windows: ws.clone(), fx: fx.clone() }
+}

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth crates/core/src/agents.rs at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors; GPL-3.0-only.
+namespace tidebar.agents
+
+priv fn t_row(id: str, status: str) -> Row {
+    Row { id: id.clone(), title: "$id ", run: "1", status: status.clone() }
+}
+
+priv fn t_v(s: str, run: str) -> Vec<Agent> { agents([Row { run: run.clone(), ..t_row("a", s) }], .T3) }
+
+priv fn t_one(r: Row) -> Phase {
+    let v = agents([r.clone()], .T3)
+    v[0].phase
+}
+
+test "agents: each state has its meaning" {
+    for pair in [("running", Phase.Working), ("waiting", .Working), ("completed", .Done), ("failed", .Failed), ("interrupted", .Idle), ("", .Idle)] {
+        assert t_one(t_row("a", pair.0)) == pair.1
+    }
+    assert t_one(Row { request: "user_input", ..t_row("a", "running") }) == .Question
+    assert t_one(Row { request: "command", ..t_row("a", "running") }) == .Approval
+    assert t_one(Row { request: "auth_refresh", ..t_row("a", "running") }) == .Working
+}
+
+test "agents: it is not done while something goes on" {
+    assert t_one(Row { queued: true, ..t_row("a", "completed") }) == .Working
+    assert t_one(Row { background: r#"[{"taskId":"x","kind":"subagent"}]"#, ..t_row("a", "completed") }) == .Working
+    assert t_one(Row { background: r#"[{"taskId":"x","kind":"command","awaited":true}]"#, ..t_row("a", "completed") }) == .Working
+    assert t_one(Row { background: r#"[{"taskId":"x","kind":"command","needsUserAction":true}]"#, ..t_row("a", "completed") }) == .Question
+    for quiet in [r#"[{"taskId":"x","kind":"command"}]"#, "[]", "null", "", "{", r#"{"kind":"subagent"}"#] {
+        assert t_one(Row { background: quiet.clone(), ..t_row("a", "completed") }) == .Done
+    }
+}
+
+test "agents: a helper speaks through its thread and cycles do not loop" {
+    let asks = Row { parent: "b", request: "command", ..t_row("c", "running") }
+    let v = agents([t_row("a", "running"), Row { parent: "a", ..t_row("b", "running") }, asks.clone()], .T3)
+    assert v.len() == 1 && v[0].phase == .Approval && v[0].title == "a"
+    assert agents([Row { parent: "c", ..t_row("b", "running") }, asks], .T3).is_empty()
+    // Deep chain bounded and duplicate root ids ignored.
+    let chain: Vec<Row> = [t_row("r", "running"), Row { id: "h1", parent: "r", request: "user_input", status: "running" }, Row { id: "r", title: "dup", status: "failed" }]
+    let d = agents(chain, .OpenCode)
+    assert d.len() == 1 && d[0].phase == .Question
+}
+
+test "agents: it can work in a distribution" {
+    assert wsl(r#"{"wslBackendEnabled":true,"wslDistro":"Ubuntu","wslOnly":true}"#) == .Some(Wsl { distro: .Some("Ubuntu"), only: true })
+    assert wsl(r#"{"wslBackendEnabled":true,"wslDistro":null}"#) == .Some(Wsl { distro: .None, only: false })
+    for off in [r#"{"wslBackendEnabled":false,"wslDistro":"Ubuntu","wslOnly":true}"#, r#"{"wslOnly":true}"#, "{}", "[]", "", r#"{"wslBackendEnabled":"true"}"#] {
+        assert wsl(off) is .None
+    }
+}
+
+test "agents: only changes are news and wanted modes match" {
+        assert news(t_v("running", "1"), t_v("completed", "1")).len() == 1
+    assert news(t_v("completed", "1"), t_v("completed", "2")).len() == 1
+    assert news(t_v("completed", "1"), t_v("completed", "1")).is_empty()
+    assert news([], t_v("completed", "1")).is_empty()
+    assert news(t_v("running", "1"), t_v("interrupted", "1")).is_empty()
+    let asks = agents([Row { request: "user_input", ..t_row("a", "running") }], .T3)
+    assert news(t_v("running", "1"), asks).len() == 1
+    assert news([], asks).len() == 1
+    assert news(asks, asks).is_empty()
+    assert !Phase.Done.wanted(.Needed) && Phase.Done.wanted(.All) && !Phase.Question.wanted(.Off)
+}
+
+test "agents: maker identity, alert priority and session summaries" {
+    assert maker_from_str("OpenChamber") == .Some(.OpenCode)
+    assert maker_from_str("GitHub Copilot") == .Some(.Copilot)
+    assert maker_from_str("claudeAgent") == .Some(.Claude)
+    assert maker_from_str("Codex") == .Some(.Codex)
+    assert maker_from_str("unknown") is .None
+    let was = agents([t_row("a", "running"), t_row("b", "running")], .Copilot)
+    let now_rows: Vec<Row> = [Row { id: "a", status: "completed", run: "1" }, Row { id: "b", status: "running", request: "user_input", run: "2" }, Row { id: "c", status: "failed", run: "3" }]
+    let now = agents(now_rows, .Copilot)
+    assert pick_alert(was, now, .Off) is .None
+    let needed = pick_alert(was, now, .Needed)
+    assert needed is .Some(n) && n.id == "b"
+    let s = summarize(now)
+    assert s.total == 3 && s.waiting == 1 && s.working == 0 && s.failed == 1 && s.done == 1
+    assert summary_line(s).contains("1 个待处理")
+    let shown = display_agents(now)
+    assert shown[0].phase.waits()
+}

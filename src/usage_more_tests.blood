@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth crates/core/src/usage/asked.rs, usage/orca.rs and usage.rs tests,
+// at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus local edge/multi-account cases.
+// Smooth by fursonek and contributors; GPL-3.0-only.
+namespace tidebar.usage
+
+priv fn tum_wrap(a: str, b: str, c: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s.push(c)
+    s
+}
+priv fn tum_spend(l: str) -> Report {
+    let s = tum_wrap("{\"rateLimits\":{\"primary\":null,\"individualLimit\":", l, "}}")
+    codex_report_text(s, 0)
+}
+priv fn tum_full(limits: str, model: str) -> str {
+    let s = "{\"rateLimits\":"
+    s.push(model)
+    s.push(",\"rateLimitsByLimitId\":{\"codex\":")
+    s.push(limits)
+    s.push(",\"codex_other\":")
+    s.push(model)
+    s.push("}}")
+    s
+}
+
+priv fn tum_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0002 }
+
+priv fn tum_win(w: Window, used: f32, reset: i64, length: i64) {
+    assert tum_close(w.used, used)
+    assert w.reset == reset && w.length == length
+}
+
+priv fn tum_told() -> str {
+    let lines = [
+        r#"{"type":"system","subtype":"init"}"#,
+        r#"{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}},"usage_report":{"rate_limits":{"limits":[{"kind":"session","group":"session","percent":32,"resets_at":"1970-01-02T04:30:00+00:00","scope":null},{"kind":"weekly_all","group":"weekly","percent":41.5,"resets_at":"1970-01-05T07:00:00+00:00","scope":null},{"kind":"weekly_scoped","group":"weekly","percent":7,"resets_at":null,"scope":{"model":{"id":null,"display_name":"Opus"},"surface":null}},{"kind":"weekly_scoped","group":"weekly","percent":99,"resets_at":null,"scope":{"model":null}},{"kind":"new","percent":null}],"extra_usage":{"is_enabled":true,"utilization":50}}}}"#,
+        r#"{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 32% used"}"#,
+    ]
+    let out = lines[0].clone()
+    out.push("\n")
+    out.push(lines[1])
+    out.push("\n")
+    out.push(lines[2])
+    out
+}
+
+test "usage_more: reads what Claude Code reports" {
+    let r = claude_report(tum_told(), 9)
+    assert r is .Limits(_)
+    let .Some(p) = report_plan(r) else { return }
+    assert p.id == "claude" && p.maker == "Claude" && p.seen == 9
+    assert p.windows.len() == 3
+    tum_win(p.windows[0], 0.32, tidebar.date.DAY + 16200, 5 * 3600)
+    tum_win(p.windows[1], 0.415, 4 * tidebar.date.DAY + 25200, 7 * tidebar.date.DAY)
+    assert p.windows[2].label == "Opus"
+    tum_win(p.windows[2], 0.07, 0, 7 * tidebar.date.DAY)
+    let line = claude(r#"{"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":1}}}"#, 8)
+    assert line is .Some(_)
+    if line is .Some(lp) {
+        let m = merge([lp, p])
+        assert m.len() == 1 && m[0].seen == 9 && m[0].windows.len() == 3
+    }
+}
+
+test "usage_more: report without limits is nothing and spent wins" {
+    for t in ["", "error: unknown option", r#"{"type":"result","num_turns":0,"total_cost_usd":0}"#, r#"{"usage_report":{"rate_limits":null}}"#, r#"{"usage_report":{"rate_limits":{"limits":[]}}}"#] {
+        assert claude_report(t, 0) is .Nothing
+    }
+    assert claude_report("{\"num_turns\":\"1\"}\n{\"rate_limits\":{}}", 0) is .Nothing
+    for pair in [("\"num_turns\":0", "\"num_turns\":1"), ("0,\"result\"", "0.02,\"result\""), ("\"output_tokens\":0", "\"output_tokens\":3")] {
+        assert tum_told().contains(pair.0)
+        assert claude_report(tum_told().replace(pair.0, pair.1), 0) is .Spent
+    }
+    assert claude_report("{\"type\":\"assistant\",\"message\":{\"usage\":{\"output_tokens\":3}}}\n{\"type\":\"res", 0) is .Spent
+    // A spent earlier line still wins even with an earlier rate_limits report.
+        assert claude_report(tum_wrap("{\"usage_report\":{\"rate_limits\":{\"limits\":[{\"percent\":10}]}}}", "\n", "{\"num_turns\":2}"), 0) is .Spent
+}
+
+test "usage_more: enterprise seat has monthly money allowance" {
+    let on = r#"{"is_enabled":true,"monthly_limit":100000,"used_credits":25000,"utilization":25.0,"currency":"USD"}"#
+    let r = claude_report(tum_wrap("{\"usage_report\":{\"rate_limits\":{\"limits\":[],\"extra_usage\":", on, "}}}"), 0)
+    assert r is .Limits(_)
+    if r is .Limits(p) {
+        assert p.windows.len() == 1
+        tum_win(p.windows[0], 0.25, 0, 30 * tidebar.date.DAY)
+        assert p.windows[0].worth is .Some(w) && w.amount == 1000.0 && w.unit == "USD"
+    }
+    let util_only = claude_report(r#"{"usage_report":{"rate_limits":{"limits":[],"extra_usage":{"is_enabled":true,"utilization":104.2}}}}"#, 0)
+    if util_only is .Limits(p) { tum_win(p.windows[0], 1.0, 0, 30 * tidebar.date.DAY) } else { assert false }
+    for none in [on.replace("true", "false"), r#"{"is_enabled":true,"monthly_limit":null,"utilization":null}"#, "null"] {
+        assert claude_report(tum_wrap("{\"usage_report\":{\"rate_limits\":{\"limits\":[],\"extra_usage\":", none, "}}}"), 0) is .Nothing
+    }
+}
+
+test "usage_more: reads what Codex answers including RPC and spending" {
+    let limits = r#"{"limitId":"codex","primary":{"usedPercent":19,"windowDurationMins":300,"resetsAt":700},"secondary":{"usedPercent":3,"windowDurationMins":null,"resetsAt":null},"credits":null}"#
+    let model = r#"{"limitId":"codex_other","primary":{"usedPercent":99}}"#
+    let full = tum_full(limits, model)
+    let r = codex_report_text(full, 9)
+    assert r is .Limits(_)
+    if r is .Limits(p) {
+        assert p.id == "codex" && p.seen == 9 && p.windows.len() == 2
+        tum_win(p.windows[0], 0.19, 700, 18000)
+        tum_win(p.windows[1], 0.03, 0, 7 * tidebar.date.DAY)
+        assert codex_report_text(tum_wrap("{\"rateLimits\":", limits, "}"), 9) is .Limits(_)
+        let rpc = codex_report_text(tum_wrap("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":", full, "}"), 11)
+        assert rpc is .Limits(rp) && rp.seen == 11
+    }
+    for none in ["null", "{}", r#"{"rateLimits":{"primary":null,"secondary":null}}"#, tum_wrap("{\"rateLimits\":", model, "}")] {
+        assert codex_report_text(none, 0) is .Nothing
+    }
+    let sp = tum_spend(r#"{"unit":"usd","used":"12.50","limit":"50","remainingPercent":75,"resetsAt":900}"#)
+    if sp is .Limits(p) {
+        tum_win(p.windows[0], 0.25, 900, 30 * tidebar.date.DAY)
+        assert p.windows[0].worth is .Some(w) && w.amount == 50.0 && w.unit == "USD"
+    } else { assert false }
+    assert tum_spend(r#"{"unit":"usd","used":"12.50","limit":"unlimited","remainingPercent":100}"#) is .Nothing
+    let zero = tum_spend(r#"{"used":"1","limit":"0"}"#)
+    if zero is .Limits(p) { assert tum_close(p.windows[0].used, 1.0) } else { assert false }
+}
+
+test "usage_more: Orca multi-account, suffixes and merge identity" {
+    let p = orca(r#"{"version":1,"series":{
+            "local|claude|old|weekly":{"windowMinutes":10080,"points":[[5,90,900]]},
+            "local|claude|me|fableWeekly":{"windowMinutes":10080,"points":[[10,1,900]]},
+            "local|claude|me|weekly":{"points":[[1,10,900],[20,41,900]]},
+            "local|claude|me|session":{"points":[[20,7,800]]},
+            "local|codex|default|weekly":{"windowMinutes":10080,"points":[]},
+            "local|antigravity|default|gemini-weekly":{"windowMinutes":10080,"points":[[100,12,8000]]},
+            "local|antigravity|default|gemini-5h":{"windowMinutes":300,"points":[[120,34.5,2000]]},
+            "local|antigravity|default|3p-5h":{"windowMinutes":300,"points":[[50,0,null]]}
+        }}"#)
+    assert p.len() == 3
+    assert p[0].id == "claude" && p[0].name == "Claude" && p[0].maker == "Claude" && p[0].seen == 20
+    assert p[1].id == "antigravity:gemini" && p[1].name == "Gemini" && p[1].maker == "Antigravity" && p[1].seen == 120
+    assert p[2].id == "antigravity:3p" && p[2].name == "Claude & GPT" && p[2].maker == "Antigravity" && p[2].seen == 120
+    assert p[0].windows.len() == 3
+    assert p[0].windows[0].label == "" && p[0].windows[2].label == "Fable"
+    tum_win(p[0].windows[0], 0.07, 800, 5 * 3600)
+    tum_win(p[0].windows[1], 0.41, 900, 7 * tidebar.date.DAY)
+    tum_win(p[0].windows[2], 0.01, 900, 7 * tidebar.date.DAY)
+    tum_win(p[1].windows[0], 0.345, 2000, 5 * 3600)
+    tum_win(p[1].windows[1], 0.12, 8000, 7 * tidebar.date.DAY)
+    for bad in ["", "{}", r#"{"series":[]}"#, r#"{"series":{"too|few|parts":{"points":[[1,2,3]]}}}"#, r#"{"series":{"local|claude|a|weekly":{"points":[[1,"NaN",900],[]]}}}"#, r#"{"series":{"local|claude|a|weekly":{"points":[["1",20,900]]}}}"#] {
+        assert orca(bad).is_empty()
+    }
+    // Out-of-order points and corrupt newest point: scan backwards to first valid point.
+    let fallback = orca(r#"{"series":{"local|opencode|acct|primary":{"points":[[10,40,null],[20,40,60],[30,"bad",50]]}}}"#)
+    assert fallback.len() == 1 && fallback[0].maker == "OpenCode" && fallback[0].id == "opencode"
+    tum_win(fallback[0].windows[0], 0.4, 60, 5 * 3600)
+    let here = orca(r#"{"series":{"local|codex|default|weekly":{"windowMinutes":10080,"points":[[200,25,9000]]}}}"#)
+    let session = codex(r#"{"timestamp":100,"payload":{"type":"token_count","rate_limits":{"secondary":{"used_percent":10,"window_minutes":10080,"resets_at":9000}}}}"#, 100)
+    if session is .Some(sp) {
+        let merged = merge([sp, here[0].clone()])
+        assert merged.len() == 1 && merged[0].id == "codex" && merged[0].seen == 200 && tum_close(merged[0].windows[0].used, 0.25)
+    } else { assert false }
+}
+
+test "usage_more: claude_account, claude_note LRU and newest_codex" {
+    assert claude_account("C:\\Users\\a\\.claude-work") == "work"
+    assert claude_account("work/.claude") == "work"
+    assert claude_account("/home/a/.claude") == "a"
+    assert claude_account(".claude") == ""
+    assert claude_account("") == ""
+    let seed = r#"{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":10,"resets_at":100}}}"#
+    assert claude_note("not json", seed) is .Some(_)
+    let first = claude_note("", seed) ?? ""
+    assert claude_note(first, r#"{"session_id":"s1","rate_limits":{"five_hour":{"resets_at":100,"used_percentage":10}}}"#) is .None
+    let many = ""
+    for i in 0..40 {
+        let line = "{\"session_id\":\"sess${i}\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":${i},\"resets_at\":100}}}"
+        if claude_note(many, line) is .Some(nxt) { many = nxt }
+    }
+    assert many.len() > 0
+        let mv = std.json.Value.parse(many) ?? .Null
+    let sess = mv.get("sessions")?
+    assert sess.is_object() && sess.len() == 32
+    let no_sid = claude_note(many, r#"{"rate_limits":{"five_hour":{"used_percentage":77,"resets_at":100}}}"#) ?? ""
+    assert no_sid.contains("77")
+    assert claude_note(many, "not json") is .None
+
+    let f1 = r#"{"timestamp":100,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10}}}}"#
+    let f2 = r#"{"timestamp":200,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20}}}}"#
+    let files: Vec<(i64, str)> = [(100, f1), (200, f2)]
+    let b1 = newest_codex_blobs(files, .None)
+    assert b1 is .Some(x) && x.seen == 200
+    assert newest_codex_blobs(files, .Some(200)) is .None
+    let no_ts = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10}}}}"#
+    assert newest_codex_blobs([(300, no_ts.clone())], .None) is .Some(y) && y.seen == 300
+    assert newest_codex_blobs([(300, no_ts.clone())], .Some(10)) is .None
+}
+
+test "usage_more: parse_all, parse fallback, multi-account and hostile inputs" {
+    assert claude_report_of("work", r#"{"usage_report":{"rate_limits":{"limits":[{"group":"session","percent":12.5}]}}}"#, 7) is .Limits(wp) && wp.id == "claude:work" && wp.name == "Claude work"
+    let doc = r#"{"series":{"local|claude|a|weekly":{"points":[[10,30,900]]}}}"#
+    let fallback = parse(doc, 50)
+    assert fallback.len() == 1 && fallback[0].id == "claude"
+    assert parse_all(doc, "exp", 50).len() == 1
+
+    let big = ""
+    for i in 0..262145 { big.push("xxxxxx") } // ~1.57 MB
+    assert claude_report(big, 0) is .Nothing
+
+    let seeds = [tum_told(), r#"{"series":{"a|b|c|weekly":{"points":[[1,2,3]]}}}"#, r#"{"rateLimits":{"primary":{"usedPercent":10}}}"#, r#"{"rate_limits":{"five_hour":{"used_percentage":3,"resets_at":5}}}"#]
+    let d: u64 = 1234567
+    let n = 0u64
+    while n < 240 {
+        let s0 = seeds[n % seeds.len()]
+        let cut = (d * 1103515245 + 12345) % (s0.len() + 1)
+        let byte_at = cut
+        let damaged = s0[0..byte_at].clone()
+        damaged.push(s0[byte_at..s0.len()])
+        d = (d * 1103515245 + 12345) % 2147483647
+        for p in parse_all(damaged, "fuzz", 1000) {
+            assert !p.windows.is_empty()
+            for w in p.windows {
+                assert std.f32.is_finite(w.used) && w.used >= 0.0 && w.used <= 1.0
+                if w.worth is .Some(m) { assert std.f64.is_finite(m.amount) && m.amount.abs() < 1e10 }
+            }
+        }
+        let _ = claude_note(damaged, s0)
+        let _ = claude_account(damaged)
+        n += 1
+    }
+}

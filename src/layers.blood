@@ -61,6 +61,10 @@ priv fn layer_names_from_args(args: Vec<str>) -> Vec<str> {
 
 // Fresh production fixture per part, mirroring `demo()` plus the `name:value` handling in Rust `layers`.
 priv fn layer_plan(full: str, dark: bool, twelve: bool) -> Option<LayerPlan> {
+    layer_plan_lang(full, dark, twelve, 13u8)
+}
+
+priv fn layer_plan_base(full: str, dark: bool, twelve: bool) -> Option<LayerPlan> {
     let colon = std.text.find(full, ":") catch { std.NotFound { .. } => full.len() }
     let name = full[0..colon].clone()
     let value = if colon < full.len() { full[colon + 1..].clone() } else { "" }
@@ -108,13 +112,26 @@ priv fn layer_plan(full: str, dark: bool, twelve: bool) -> Option<LayerPlan> {
     .Some(LayerPlan { st, target: .View })
 }
 
+priv fn layer_plan_lang(full: str, dark: bool, twelve: bool, lang: u8) -> Option<LayerPlan> {
+    let .Some(plan) = layer_plan_base(full, dark, twelve) else { return .None }
+    let st = plan.st
+    st.prefs.ui_language = lang.to_i32()
+    .Some(LayerPlan { st, target: plan.target })
+}
+
 priv fn layer_spot_name(st: State, act: Act) -> str {
     match act {
         .Window(hwnd) => {
             let (title, _) = switch_meta(st, hwnd)
             if title.is_empty() { "window" } else { title }
         }
-        .CloseWindow(_) => "close"
+        .CloseWindow(hwnd) => {
+            let (title, _) = switch_meta(st, hwnd)
+            let raw_idx = st.prefs.ui_language
+            let idx = if raw_idx < 0 || raw_idx > 15 { 13u8 } else { raw_idx.to_u8() }
+            let close_label = tidebar.i18n.Translator.load(idx).tr("Close")
+            if title.is_empty() { close_label } else { "${close_label} ${title}" }
+        }
         .Open(_) => "open"
         .App(_) => "app"
         .Launch(_) => "launch"
@@ -212,6 +229,33 @@ priv fn layer_spots_json(st: State, island: i32, spots: [Spot]) -> str {
     out
 }
 
+/// Start layer outer spots carry upstream's labels (`ui.field` placeholder,
+/// `Account settings`, then Power, Lock and Windows settings from right to left).
+priv fn layer_start_spots_json(spots: [Spot], t: tidebar.i18n.Translator) -> str {
+    let labels = [
+        t.tr("Search apps, files and the web"),
+        t.tr("Account settings"),
+        t.tr("Power"),
+        t.tr("Lock"),
+        t.tr("Windows settings")
+    ]
+    let out = "["
+    let count = 0u64
+    for i in 0..spots.len() {
+        let spot = spots[i]
+        if spot.r.w <= 0.0 || spot.r.h <= 0.0 || i >= labels.len() { continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push("{\"name\":")
+        out.push(std.json.encode(labels[i]))
+        out.push(",\"at\":")
+        out.push(layer_rect_json(spot.r.x, spot.r.y, spot.r.w, spot.r.h))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
 priv fn layer_ring_json(st: State, spots: [Spot]) -> str {
     let .Some(r) = switcher_ring(st, spots) else { return "null" }
     let out = "["
@@ -288,28 +332,75 @@ priv fn write_layers_manifest(dir: str, text: str) needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn export_layer_part(mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, island: i32, st: State, q: Metrics, w: f32, h: f32, at_x: f32, at_y: f32, radius: f32, file: str, dir: str) -> str needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+priv fn export_layer_part(mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, island: i32, st: State, q: Metrics, w: f32, h: f32, at_x: f32, at_y: f32, radius: f32, file: str, dir: str, lang: u8) -> str needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
     if w <= 0.0 || h <= 0.0 { fail NativeError { call: "layers size", code: -1 } }
     let path = std.path.join(dir, file)
     if path.len() >= 3800 { fail NativeError { call: "render path", code: -1 } }
     let mark = s.refs.len()
     defer { s.rewind(mark) }
     let sheet = offscreen(mut s, g, scale, w, h, palette)?
+    sheet.p.lang_idx = lang
     let ui = Ui { p: sheet.p }
+    let spots_override = ""
     if island > 0 {
         bar(mut ui, island, st, q)
-        if island == APPS { start_mark(ui.p, 26.0, 20.0, 26.0) }
+        if island == APPS {
+            start_mark(ui.p, 26.0, 20.0, 26.0)
+            bar_app_icons(ui.p, st)
+        }
+    } else if st.panel == .Start {
+        // Upstream `layers()` draws `views::draw` into `out`, then `views::body`
+        // with a separate `Ui` whose spots are discarded (only header/footer
+        // spots and body pixels appear on the layer).
+        let t = tidebar.i18n.Translator.load(lang)
+        start_outer_draw(mut ui, st, t)
+        spots_override = layer_start_spots_json(ui.spots, t)
+        let body_ui = Ui { p: sheet.p }
+        start_body_draw(mut body_ui, st, t)
+    } else if st.panel == .Switcher || st.panel == .Peek {
+        switch_panel_draw(mut ui, st, false, switch_fixture_minimized(st))
+    } else if st.panel == .Clips {
+        // Smooth `layers()` keeps `body` selection ring in `out.ring` (and
+        // `clips` ring is null here); do not paint it into layer PNG pixels.
+        ui.p.lang_idx = tidebar.i18n.valid_index(lang)
+        clips_panel_mode(mut ui, st, false)
     } else {
-        panel(mut ui, st)
+        panel_localized(mut ui, st, lang)
     }
     let ring_json = layer_ring_json(st, ui.spots)
-    let spots_json = layer_spots_json(st, island, ui.spots)
+    let ordered_spots: Vec<Spot> = []
+    if island == 0 && (st.panel == .Switcher || st.panel == .Peek) {
+        // Live keeps close-before-window for first-match hit testing; upstream
+        // `out.spots` appends all window spots first and CloseWindow last.
+        for spot in ui.spots { if !(spot.act is .CloseWindow(_)) { ordered_spots.push(spot) } }
+        for spot in ui.spots { if spot.act is .CloseWindow(_) { ordered_spots.push(spot) } }
+    } else if island == 0 && st.panel == .Home {
+        // Upstream layers take spots from `views::draw` only; list rows drawn by
+        // `views::body` (stash/own-event actions) are not in outer `out.spots`.
+        for spot in ui.spots {
+            match spot.act {
+                .PinClip(_) | .DeleteClip(_) | .CopyClip(_) | .DeleteEvent(_) | .DeleteTodo(_) | .Check(_) => {}
+                _ => ordered_spots.push(spot)
+            }
+        }
+    } else if island == 0 && st.panel == .Quick && ui.spots.len() >= 8 {
+        // Quick live spots pair (more, body) for first-match hit testing;
+        // upstream registers (body, more) in `views/quick.rs`.
+        for pair in 0..4 {
+            ordered_spots.push(ui.spots[pair * 2 + 1])
+            ordered_spots.push(ui.spots[pair * 2])
+        }
+        for j in 8..ui.spots.len() { ordered_spots.push(ui.spots[j]) }
+    } else {
+        for spot in ui.spots { ordered_spots.push(spot) }
+    }
+    let spots_json = if !spots_override.is_empty() { spots_override } else { layer_spots_json(st, island, ordered_spots) }
     let windows_json = layer_windows_json(ui.spots)
     export_png(sheet, path)?
     layer_view_json(file, at_x, at_y, w, h, radius, ring_json, spots_json, windows_json)
 }
 
-priv fn export_layers(mut s: Scope, g: Gfx, dir: str, names: Vec<str>, scale: f32, dark: bool, twelve: bool, palette: tidebar.shapes.Palette) needs { Win, Offscreen, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
+priv fn export_layers(mut s: Scope, g: Gfx, dir: str, names: Vec<str>, scale: f32, dark: bool, twelve: bool, palette: tidebar.shapes.Palette, lang: u8) needs { Win, Offscreen, tidebar.launcher.Launcher, tidebar.media.Media, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
     if dir.is_empty() || dir.len() >= 3600 { fail NativeError { call: "render path", code: -1 } }
     std.sys.Fs.make_dir_all(dir) catch {
         std.sys.IoError { .. } => fail NativeError { call: "layers mkdir", code: -1 }
@@ -317,13 +408,15 @@ priv fn export_layers(mut s: Scope, g: Gfx, dir: str, names: Vec<str>, scale: f3
     let all = Map.new<str, str>()
     for n in 0..names.len() {
         let full = names[n].clone()
-        let .Some(plan) = layer_plan(full, dark, twelve) else {
+        let .Some(plan) = layer_plan_lang(full, dark, twelve, lang) else {
             std.sys.Stdio.eprintln("unknown view: $full")
             continue
         }
         let st = plan.st
         let q = metrics(s.m, g.writer, st)
         if plan.target == .Bar {
+            let owned_icons = offscreen_icons(mut st, 256)
+            defer { free_icons(owned_icons) }
             let places = arrange(mut st, q, st.screen_width, 0.0)
             let key_root = if full.starts_with("bar:") { "bar" } else { full }
             for place in places {
@@ -331,19 +424,30 @@ priv fn export_layers(mut s: Scope, g: Gfx, dir: str, names: Vec<str>, scale: f3
                 if slug == "island" { continue }
                 let h = if place.kind == PILL { 46.0f32 } else { 40.0f32 }
                 let file = "${n}${slug}.png"
-                let view = export_layer_part(mut s, g, scale, palette, place.kind, st, q, place.w, h, place.x, 1049.0 - h / 2.0, h / 2.0, file, dir)?
+                let view = export_layer_part(mut s, g, scale, palette, place.kind, st, q, place.w, h, place.x, 1049.0 - h / 2.0, h / 2.0, file, dir, lang)?
                 all.insert("${key_root}/${slug}", view)
             }
         } else if plan.target == .Pill {
             let h = 46.0f32
             let file = "${n}.png"
-            let view = export_layer_part(mut s, g, scale, palette, PILL, st, q, q.pill, h, 0.0, 0.0, h / 2.0, file, dir)?
+            let view = export_layer_part(mut s, g, scale, palette, PILL, st, q, q.pill, h, 0.0, 0.0, h / 2.0, file, dir, lang)?
             all.insert(full, view)
         } else {
             if st.panel == .Closed { fail NativeError { call: "layers panel", code: -1 } }
+            // Upstream `layers()` sets `icons::SIZE = 256` and loads real icons per item.
+            st.tr_cache.ensure(lang)
+            let owned_icons = offscreen_icons(mut st, 256)
+            defer { free_icons(owned_icons) }
+            if st.panel == .Clips { clip_fixture_attach_wallpapers(mut st, g.images) }
+            let home_cover: u64 = 0u64
+            if st.panel == .Home {
+                home_fixture(mut st)
+                home_cover = st.cover
+            }
+            defer { home_fixture_release(home_cover) }
             let (w, h) = render_panel_size(st, 1080.0)
             let file = "${n}.png"
-            let view = export_layer_part(mut s, g, scale, palette, 0, st, q, w, h, 0.0, 0.0, 28.0, file, dir)?
+            let view = export_layer_part(mut s, g, scale, palette, 0, st, q, w, h, 0.0, 0.0, 28.0, file, dir, lang)?
             all.insert(full, view)
         }
     }
@@ -381,7 +485,7 @@ test "layers: named values, arg filtering and switcher fixture use real producti
     if timerplan.st.timers.timer is .Some(t) { assert t.total == 600 && t.ends == timerplan.st.now + 30000 } else { assert false }
 
     let .Some(usageplan) = layer_plan("usage", true, false) else { assert false; return }
-    assert usageplan.target == .View && usageplan.st.panel == .Usage && usage_count(usageplan.st) == 3
+    assert usageplan.target == .View && usageplan.st.panel == .Usage && usage_count(usageplan.st) == 5
     assert layer_plan("definitely-not-a-view", true, false).is_none()
 
     let .Some(barplan) = layer_plan("bar", false, false) else { assert false; return }
