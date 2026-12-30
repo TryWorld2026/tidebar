@@ -2,7 +2,7 @@
 // Ported and adapted from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
 // Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
 // Original sources: crates/platform/src/copilot.rs, crates/platform/src/agents.rs,
-// crates/platform/src/opencode.rs and crates/core/src/usage.rs.
+// crates/platform/src/opencode.rs, crates/core/src/usage.rs and crates/core/src/looks.rs.
 //
 // Explicit-source local readers for Tidebar. Every entry point takes a path the user
 // explicitly chose; nothing here probes $HOME / USERPROFILE / production folders,
@@ -24,6 +24,13 @@ priv const IO_MAX_AGENTS: u64 = 512
 priv const IO_MAX_PLANS: u64 = 256
 priv const IO_MAX_WINDOWS: u64 = 2048
 priv const IO_CACHE_CAP: u64 = 1024
+priv const IO_STAMP_ENTRIES: u64 = 2048
+priv const IO_STAMP_DEPTH: u64 = 5
+priv const LOOKS_AFTER: u32 = 2
+priv const LOOKS_ANYWAY: u32 = 40
+priv const ASKS_APART_MS: u64 = 60_000
+priv const ASKS_BLIND_MS: u64 = 600_000
+priv const ASKS_SETTLES_MS: u64 = 5_000
 
 pub struct CopilotKept {
     pub session: tidebar.copilot.Session
@@ -35,6 +42,10 @@ pub struct SourceScan {
     pub agents: Vec<tidebar.agents.Agent> = []
     pub spent: bool = false
     pub too_large: bool = false
+    /// A `.jsonl` tail ended mid-line (writer may still append); a follow-up look is warranted.
+    pub partial: bool = false
+    /// Unix seconds when this scan ran (0 for hand-built results in tests).
+    pub at: i64 = 0
     pub db_only: bool = false
     pub readable: bool = true
     pub note: str = ""
@@ -45,6 +56,13 @@ priv struct IoAcc {
     agents: Vec<tidebar.agents.Agent> = []
     spent: bool = false
     too_large: bool = false
+    partial: bool = false
+}
+
+priv struct IoTail {
+    text: str
+    bytes: u64
+    tail_only: bool
 }
 
 priv fn io_leaf(s: str) -> str {
@@ -224,22 +242,28 @@ pub fn read_copilot_root(root: str, now_unix: i64, mut cache: Map<str, CopilotKe
     out
 }
 
-priv fn io_tail_text(path: str, len: u64, mut too_large: bool) -> Option<str> needs { std.sys.Fs } {
+priv fn io_tail_text(path: str, len: u64) -> Option<IoTail> needs { std.sys.Fs } {
     if len <= IO_MAX_JSON {
-        return io_read_text(path, IO_MAX_JSON)
+        let b = std.sys.Fs.read_regular_bounded_nofollow(path, IO_MAX_JSON) catch { std.sys.IoError { .. } => return .None }
+        let n = b.len()
+        return .Some(IoTail { text: std.text.from_utf8_lossy(b.view_of()), bytes: n, tail_only: false })
     }
-    too_large = true
     if !path.lower().ends_with(".jsonl") { return .None }
     let from = len - IO_TAIL_JSONL
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.sys.Fs.read_exact_at(fd, from, len - from) catch { std.sys.IoError { .. } => return .None }
-    // Drop the first, possibly partial line of the tail slice.
+    let read_n = bytes.len()
+    // Drop the first, possibly partial line of the tail slice. ASCII LF is never part of a multi-byte UTF-8 char.
     let start = 0u64
     for i in 0..bytes.len() {
         if bytes[i] == 10u8 { start = i + 1; break }
     }
-    .Some(std.text.from_utf8_lossy(bytes.slice(start, bytes.len()).view_of()))
+    .Some(IoTail { text: std.text.from_utf8_lossy(bytes.slice(start, bytes.len()).view_of()), bytes: read_n, tail_only: true })
+}
+
+priv fn io_jsonl_open_ended(text: str, is_jsonl: bool) -> bool {
+    is_jsonl && !text.is_empty() && text.byte(text.len() - 1u64) != 10u8
 }
 
 priv fn io_push_plans(mut acc: IoAcc, more: Vec<tidebar.usage.Plan>) {
@@ -392,7 +416,7 @@ priv fn io_dedup_agents(items: Vec<tidebar.agents.Agent>) -> Vec<tidebar.agents.
     tidebar.agents.display_agents(out)
 }
 
-priv fn io_finish(acc: IoAcc) -> SourceScan {
+priv fn io_finish(acc: IoAcc, now_unix: i64) -> SourceScan {
     let agents = io_dedup_agents(acc.agents)
     let ordered = tidebar.usage.in_order(tidebar.usage.merge(acc.plans))
     let plans: Vec<tidebar.usage.Plan> = []
@@ -405,6 +429,7 @@ priv fn io_finish(acc: IoAcc) -> SourceScan {
     let spent = acc.spent && plans.is_empty() && agents.is_empty()
     let out = SourceScan {
         plans: plans, agents: agents, spent: spent, too_large: acc.too_large,
+        partial: acc.partial, at: now_unix,
         db_only: false, readable: true, note: "",
     }
     if out.agents.len() > 0 {
@@ -441,6 +466,8 @@ priv fn io_bfs_dir(root: str, now_unix: i64, default_by: tidebar.agents.Maker, m
             if io_skip_dir_name(e.name) { continue }
             let full = std.path.join(dir, e.name)
             if e.kind == .Dir {
+                let dst = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => continue }
+                if dst.kind != .Dir { continue }
                 // Copilot session directories are read once as a session, not walked as generic JSONL.
                 let ev = std.path.join(full, "events.jsonl")
                 let has_ev = io_is_file(ev)
@@ -463,12 +490,74 @@ priv fn io_bfs_dir(root: str, now_unix: i64, default_by: tidebar.agents.Maker, m
             if st.len > IO_MAX_JSON && !low.ends_with(".jsonl") { acc.too_large = true; continue }
             let want = if st.len <= IO_MAX_JSON { st.len } else { IO_TAIL_JSONL }
             if bytes_read + want > IO_BFS_BYTES { acc.too_large = true; continue }
-            if io_tail_text(full, st.len, mut acc.too_large) is .Some(text) {
-                bytes_read += st.len
-                io_scan_text(text, full, default_by, now_unix, mut acc)
+            if io_tail_text(full, st.len) is .Some(tail) {
+                bytes_read += tail.bytes
+                if tail.tail_only { acc.too_large = true }
+                if io_jsonl_open_ended(tail.text, low.ends_with(".jsonl")) { acc.partial = true }
+                io_scan_text(tail.text, full, default_by, now_unix, mut acc)
             }
         }
     }
+}
+
+/// Bounded metadata-only fingerprint of a selected directory tree (never opens file contents,
+/// never follows links or credential names, skips `.git`/`node_modules` recursion). Changes when
+/// names, file sizes/mtimes/ctimes or nested directories change, so background ticks can skip
+/// full text re-reads while the directory is unchanged (Smooth `Looks` mark).
+priv fn io_stamp_walk(dir: str, depth: u64, mut out: str, mut count: u64, mut root_ok: bool) needs { std.sys.Fs } {
+    if count >= IO_STAMP_ENTRIES || depth > IO_STAMP_DEPTH { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => {
+            if depth == 0 { root_ok = false }
+            out.push("!list\n")
+            return
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if io_is_credential_name(e.name) { continue }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if count >= IO_STAMP_ENTRIES {
+            out.push("|trunc\n")
+            return
+        }
+        count += 1
+        let full = std.path.join(dir, name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => {
+                out.push("gone:")
+                out.push(name)
+                out.push("\n")
+                continue
+            }
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            out.push("l:")
+            out.push(name)
+            out.push("\n")
+            continue
+        }
+        if st.kind == .Dir {
+            out.push("d:${name}\n")
+            if name != ".git" && name != "node_modules" {
+                io_stamp_walk(full, depth + 1u64, mut out, mut count, mut root_ok)
+            }
+        } else {
+            out.push("f:${name}:${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode}\n")
+        }
+    }
+}
+
+priv fn io_dir_stamp(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } {
+    let body = ""
+    let count = 0u64
+    let root_ok = true
+    io_stamp_walk(path, 0u64, mut body, mut count, mut root_ok)
+    if !root_ok { return "d:err:${st.changed.ns}:${st.inode}" }
+    "d:${count}:${body.len()}:${body}"
 }
 
 /// Scan a user-explicitly selected local file or folder for usage quotas and agent sessions.
@@ -506,7 +595,7 @@ pub fn scan_source_path(path: str, now_unix: i64, default_by: tidebar.agents.Mak
         if io_is_db_name(leaf) {
             out.db_only = true
             if io_sqlite_agents(path, now_unix, mut acc) {
-                let res = io_finish(acc)
+                let res = io_finish(acc, now_unix)
                 res.db_only = true
                 if res.agents.is_empty() { res.note = "数据库中近两天没有可显示的 T3 / OpenCode 会话" }
                 return res
@@ -528,23 +617,37 @@ pub fn scan_source_path(path: str, now_unix: i64, default_by: tidebar.agents.Mak
                     io_push_plans(mut acc, tidebar.usage.parse_all_for(text, leaf, "", now_unix, true))
                 }
             }
-            return io_finish(acc)
+            return io_finish(acc, now_unix)
         }
-        let mut_too = false
-        if io_tail_text(path, st.len, mut mut_too) is .Some(text) {
-            acc.too_large = mut_too
-            io_scan_text(text, path, default_by, now_unix, mut acc)
+        let low_leaf = leaf.lower()
+        if st.len > IO_MAX_JSON && !low_leaf.ends_with(".jsonl") {
+            acc.too_large = true
+            return io_finish(acc, now_unix)
+        }
+        if io_tail_text(path, st.len) is .Some(tail) {
+            if tail.tail_only { acc.too_large = true }
+            if io_jsonl_open_ended(tail.text, low_leaf.ends_with(".jsonl")) { acc.partial = true }
+            io_scan_text(tail.text, path, default_by, now_unix, mut acc)
         } else {
-            acc.too_large = mut_too
+            out.readable = false
+            out.note = "所选文件无法只读打开，或读取时已被替换/截断"
+            return out
         }
-        return io_finish(acc)
+        return io_finish(acc, now_unix)
     }
     if st.kind == .Dir {
+        let _root_entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { .. } => {
+                out.readable = false
+                out.note = "所选文件夹无法只读访问，已清除其旧状态"
+                return out
+            }
+        }
         // A single Copilot session directory chosen directly.
         let ev = std.path.join(path, "events.jsonl")
         if io_is_file(ev) {
             if io_copilot_dir_agent(path, io_leaf(path), now_unix, mut cache) is .Some(a) { acc.agents.push(a.clone()) }
-            return io_finish(acc)
+            return io_finish(acc, now_unix)
         }
         for a in read_copilot_root(path, now_unix, mut cache) { acc.agents.push(a.clone()) }
         let ss = std.path.join(path, "session-state")
@@ -553,7 +656,7 @@ pub fn scan_source_path(path: str, now_unix: i64, default_by: tidebar.agents.Mak
         }
         io_t3_dir(path, now_unix, mut acc)
         io_bfs_dir(path, now_unix, default_by, mut acc, mut cache)
-        let result = io_finish(acc)
+        let result = io_finish(acc, now_unix)
         // Keep the incremental cache bounded across many explicit selections.
         while cache.len() > IO_CACHE_CAP {
             let keys: Vec<str> = []
@@ -583,26 +686,100 @@ pub fn source_default_maker(path: str) -> tidebar.agents.Maker {
     .T3
 }
 
-/// Change stamp of a source. Directories always return `"dir"` so periodic ticks
-/// re-check them (Copilot followers use byte cursors from the worker cache).
+/// Deterministic metadata change mark of an explicit source. Directory marks never equal
+/// `"dir"` and only change when entries under the selected scope change (or a previous
+/// unreadable state recovers); `"missing"` is reserved for a path that currently fails `lstat`.
 pub fn source_stamp(path: str) -> str needs { std.sys.Fs } {
     let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "missing" }
-    if st.kind == .Dir { return "dir" }
+    if st.kind == .Dir { return io_dir_stamp(path, st) }
     if st.kind != .File { return "other" }
-    let out = "${st.len}:${st.modified.ns}"
+    let out = "f:${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode}"
     if io_is_db_name(io_leaf(path)) {
         let wal = path.clone()
         wal.push("-wal")
         let wst = std.sys.Fs.lstat(wal) catch { std.sys.IoError { .. } => return out }
-        if wst.kind == .File { out.push("w${wst.len}:${wst.modified.ns}") }
+        if wst.kind == .File { out.push("w${wst.len}:${wst.modified.ns}:${wst.changed.ns}") }
     }
     out
+}
+
+// --- Look/ask scheduling ported from Smooth crates/core/src/looks.rs (commit 1f8b2cc) ---
+// Smooth by fursonek and contributors, licensed GPL-3.0-only. `Instant`/`Duration` seconds
+// are represented as `u64` seconds supplied by the caller.
+
+priv fn io_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) { return b is .Some(y) && x == y }
+    b is .None
+}
+
+pub struct SourceLooks {
+    pub mark: Option<str> = .None
+    pub more: u32 = 0
+    pub skipped: u32 = 0
+}
+
+/// Is it worth a look? Without a mark it always is. After a change, `LOOKS_AFTER` extra looks
+/// follow; after `LOOKS_ANYWAY` quiet turns one verification look runs anyway.
+pub fn SourceLooks.due(mut l: SourceLooks, mark: Option<str>) -> bool {
+    if mark is .None || !io_opt_str_eq(mark, l.mark) {
+        l.mark = mark.clone()
+        l.more = LOOKS_AFTER
+    } else if l.more > 0 {
+        l.more -= 1
+    } else if l.skipped < LOOKS_ANYWAY {
+        l.skipped += 1
+        return false
+    }
+    l.skipped = 0
+    true
+}
+
+pub fn SourceLooks.quiet(l: SourceLooks) -> bool { l.more == 0u32 }
+
+/// The last look was not the whole truth, or something is about to change.
+pub fn SourceLooks.again(mut l: SourceLooks) {
+    if l.more < 1u32 { l.more = 1u32 }
+}
+
+pub struct SourceAsks {
+    pub last_ms: u64 = 0
+    pub has_last: bool = false
+    pub answered: bool = false
+    pub mark: Option<str> = .None
+}
+
+pub fn SourceAsks.knows(a: SourceAsks, mark: Option<str>) -> bool {
+    mark is .Some(_) && io_opt_str_eq(a.mark, mark)
+}
+
+/// Pace expensive source questions that may also shift their own mark: ignore changes during
+/// `ASKS_SETTLES_MS`, then wait `ASKS_APART_MS` (marked) or `ASKS_BLIND_MS` (no mark) unless the
+/// last question went unanswered. `now_ms` is caller monotonic time in milliseconds.
+pub fn SourceAsks.due(mut a: SourceAsks, mark: Option<str>, now_ms: u64) -> bool {
+    if !a.has_last { return true }
+    let since = if now_ms >= a.last_ms { now_ms - a.last_ms } else { 0u64 }
+    if since < ASKS_SETTLES_MS {
+        a.mark = mark.clone()
+        return false
+    }
+    !(a.answered && SourceAsks.knows(a, mark)) && since >= (if mark is .Some(_) { ASKS_APART_MS } else { ASKS_BLIND_MS })
+}
+
+pub fn SourceAsks.asked(mut a: SourceAsks, now_ms: u64, answered: bool) {
+    a.last_ms = now_ms
+    a.has_last = true
+    a.answered = answered
+    a.mark = .None
 }
 
 pub struct UsageTracker {
     pub order: Vec<str> = []
     pub results: Map<str, SourceScan> = Map.new()
     pub stamps: Map<str, str> = Map.new()
+    pub looks: Map<str, SourceLooks> = Map.new()
+    pub asks: Map<str, SourceAsks> = Map.new()
+    /// Last caller-supplied monotonic timestamp in milliseconds (`Desktop.now()`); never self-advanced.
+    pub clock_ms: u64 = 0
 }
 
 pub fn UsageTracker.paths(t: UsageTracker) -> Vec<str> { t.order.clone() }
@@ -610,10 +787,30 @@ pub fn UsageTracker.paths(t: UsageTracker) -> Vec<str> { t.order.clone() }
 /// Record the newest result for one source path. Replaces (never merges) that
 /// path's previous slot so failed or emptied sources drop their stale sessions.
 pub fn UsageTracker.set(mut t: UsageTracker, path: str, sc: SourceScan, stamp: str) {
+    let now_ms = t.clock_ms
+    t.set_at(path, sc, stamp, now_ms)
+}
+
+pub fn UsageTracker.set_at(mut t: UsageTracker, path: str, sc: SourceScan, stamp: str, now_ms: u64) {
     if !t.results.contains(path) {
         if t.order.len() >= 32 { return }
         t.order.push(path.clone())
     }
+    if now_ms > t.clock_ms { t.clock_ms = now_ms }
+    let l = t.looks.get_cloned(path) ?? SourceLooks {}
+    let changed = !io_opt_str_eq(l.mark, .Some(stamp.clone()))
+    if changed {
+        l.mark = .Some(stamp.clone())
+        l.more = LOOKS_AFTER
+        l.skipped = 0
+    }
+    if sc.partial { l.again() }
+    t.looks.insert(path.clone(), l)
+
+    let a = t.asks.get_cloned(path) ?? SourceAsks {}
+    a.asked(t.clock_ms, sc.readable)
+    t.asks.insert(path.clone(), a)
+
     t.results.insert(path.clone(), sc.clone())
     t.stamps.insert(path.clone(), stamp.clone())
 }
@@ -632,12 +829,32 @@ pub fn UsageTracker.retain(mut t: UsageTracker, keep: Vec<str>) {
         if !t.order.contains(k) {
             let _ = t.results.remove(k)
             let _ = t.stamps.remove(k)
+            let _ = t.looks.remove(k)
+            let _ = t.asks.remove(k)
         }
     }
 }
 
-pub fn UsageTracker.stamp(t: UsageTracker, path: str) -> str {
-    t.stamps.get_cloned(path) ?? ""
+/// Decide whether one source needs a fresh scan in this round. `mark` is the pre-scan
+/// `source_stamp(path)` (so writes during the scan still trigger the next look, as in Smooth),
+/// and `now_ms` is caller monotonic time (`Desktop.now()` ms) shared by every path in one round
+/// so checking many paths never multiplies elapsed time. Each source's Looks/Asks state is
+/// independent. Readable sources follow Looks; failed sources retry when their mark changes or
+/// when Asks paces an unchanged retry. Pass `stamp` to `set`/`set_at` after scanning.
+pub fn UsageTracker.due(mut t: UsageTracker, path: str, mark: str, now_ms: u64) -> bool {
+    if now_ms > t.clock_ms { t.clock_ms = now_ms }
+    let l = t.looks.get_cloned(path) ?? SourceLooks {}
+    let looks_turn = l.due(if mark.is_empty() { .None } else { .Some(mark.clone()) })
+    t.looks.insert(path.clone(), l)
+    if !t.results.contains(path) { return true }
+    let prev = t.results.get_cloned(path) ?? SourceScan {}
+    if prev.readable { return looks_turn }
+    let last_mark = t.stamps.get_cloned(path) ?? ""
+    if mark != last_mark { return true }
+    let a = t.asks.get_cloned(path) ?? SourceAsks {}
+    let ask_turn = a.due(if mark.is_empty() { .None } else { .Some(mark.clone()) }, now_ms)
+    t.asks.insert(path.clone(), a)
+    ask_turn
 }
 
 priv fn plan_fingerprint(plans: Vec<tidebar.usage.Plan>) -> str {
@@ -673,17 +890,19 @@ pub fn UsageTracker.aggregate(t: UsageTracker, note_override: str) -> SourceScan
                 if failed_note.is_empty() { failed_note = sc.note.clone() }
             }
             if sc.too_large { too_large = true }
-            for p in sc.plans { if plans_in.len() < 4096 { plans_in.push(p.clone()) } }
-            for a in sc.agents {
-                let hit = false
-                for j in 0..agents_raw.len() {
-                    if agents_raw[j].by == a.by && agents_raw[j].id == a.id {
-                        agents_raw[j] = a.clone()
-                        hit = true
-                        break
+            if sc.readable {
+                for p in sc.plans { if plans_in.len() < 4096 { plans_in.push(p.clone()) } }
+                for a in sc.agents {
+                    let hit = false
+                    for j in 0..agents_raw.len() {
+                        if agents_raw[j].by == a.by && agents_raw[j].id == a.id {
+                            agents_raw[j] = a.clone()
+                            hit = true
+                            break
+                        }
                     }
+                    if !hit && agents_raw.len() < IO_MAX_AGENTS { agents_raw.push(a.clone()) }
                 }
-                if !hit && agents_raw.len() < IO_MAX_AGENTS { agents_raw.push(a.clone()) }
             }
         }
     }

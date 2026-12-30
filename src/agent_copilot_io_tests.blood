@@ -370,3 +370,357 @@ provide { std.sys.Host, std.Unsafe, IoFixtureDb, tidebar.picker.Picker } {
 }
 
 }
+
+// --- Look / ask scheduling from Smooth core/src/looks.rs ---
+
+priv fn t_looks_turns(mut l: SourceLooks, mark: Option<str>, n: u64) -> u64 {
+    let hits = 0u64
+    for _i in 0..n {
+        if l.due(mark.clone()) { hits += 1u64 }
+    }
+    hits
+}
+
+test "agent source scheduling: SourceLooks matches upstream Looks" {
+    let l = SourceLooks {}
+    assert l.due(.Some("m1"))
+    assert !l.quiet()
+    assert t_looks_turns(mut l, .Some("m1"), 40u64) == 2u64
+    assert l.quiet()
+    assert l.due(.Some("m2"))
+
+    let l2 = SourceLooks {}
+    let _ = t_looks_turns(mut l2, .Some("m1"), 3u64)
+    assert t_looks_turns(mut l2, .Some("m1"), 40u64) == 0u64
+    assert l2.due(.Some("m1"))
+    assert t_looks_turns(mut l2, .Some("m1"), 40u64) == 0u64
+    assert t_looks_turns(mut l2, .None, 5u64) == 5u64
+
+    let l3 = SourceLooks {}
+    let _ = t_looks_turns(mut l3, .Some("m1"), 10u64)
+    for _i in 0..5u64 {
+        l3.again()
+        assert l3.due(.Some("m1"))
+    }
+    assert !l3.due(.Some("m1"))
+}
+
+test "agent source scheduling: SourceAsks matches upstream Asks timing" {
+    let a = SourceAsks {}
+    assert a.due(.Some("1"), 0u64)
+    a.asked(1_000u64, true)
+    assert !a.due(.Some("2"), 2_000u64) && !a.due(.Some("3"), 4_000u64)
+    assert a.knows(.Some("3")) && !a.knows(.Some("4")) && !a.knows(.None)
+    let quiet = true
+    let s = 6_000u64
+    while s < 4_000_000u64 {
+        if a.due(.Some("3"), s) { quiet = false }
+        s += 1_000u64
+    }
+    assert quiet
+    assert a.due(.Some("4"), 4_000_000u64)
+    a.asked(4_000_000u64, true)
+    assert !a.due(.Some("5"), 4_002_000u64)
+    assert !a.due(.Some("6"), 4_030_000u64) && a.due(.Some("6"), 4_060_000u64)
+    a.asked(4_060_000u64, false)
+    assert !a.due(.Some("6"), 4_062_000u64) && a.due(.Some("6"), 4_120_000u64)
+    a.asked(4_120_000u64, true)
+    assert !a.due(.None, 4_200_000u64) && a.due(.None, 4_720_000u64)
+}
+
+test "agent source scheduling: two sources pace independently and share round clock" {
+    let tracker = UsageTracker {}
+    let bad = SourceScan { readable: false, note: "unreadable" }
+    tracker.set_at("A", bad, "missing", 0u64)
+    tracker.set_at("B", bad, "missing", 30_000u64)
+
+    // 32 paths checked at the same monotonic now_ms: clock never multiplies per-path calls.
+    let now45 = 45_000u64
+    let b_hits = 0u64
+    for _i in 0..32u64 {
+        if tracker.due("B", "missing", now45) { b_hits += 1u64 }
+    }
+    assert b_hits == 0u64
+    assert !tracker.due("A", "missing", now45)
+    assert tracker.clock_ms == now45
+
+    // At 60s A (asked at 0) is due, B (asked at 30s) is not.
+    assert tracker.due("A", "missing", 60_000u64)
+    assert !tracker.due("B", "missing", 60_000u64)
+    tracker.set_at("A", bad, "missing", 60_000u64)
+    // Checking A repeatedly within one round never disturbs B's retry schedule.
+    for _i in 0..32u64 {
+        let _ = tracker.due("A", "missing", 75_000u64)
+        let _ = tracker.due("B", "missing", 75_000u64)
+    }
+    assert tracker.clock_ms == 75_000u64
+    assert !tracker.due("B", "missing", 89_000u64)
+    assert tracker.due("B", "missing", 90_000u64)
+    // Unanswered failure with unchanged mark retries after 60s, not sooner; external mark change is immediate.
+    tracker.set_at("B", bad, "missing", 90_000u64)
+    assert !tracker.due("B", "missing", 149_999u64)
+    assert tracker.due("B", "missing", 150_000u64)
+    assert tracker.due("B", "d:1:4:x", 91_000u64)
+    assert !tracker.due("A", "missing", 91_000u64)
+
+    // Recovery: B becomes readable and follows Looks (no Asks retry storm when unchanged).
+    let good = SourceScan { agents: [tidebar.agents.Agent { id: "b-ok", by: .Claude }], readable: true }
+    tracker.set_at("B", good, "d:clean", 150_000u64)
+    assert tracker.due("B", "d:clean", 165_000u64)
+    assert tracker.due("B", "d:clean", 180_000u64)
+    for k in 0..39u64 {
+        assert !tracker.due("B", "d:clean", 195_000u64 + k * 15_000u64)
+    }
+}
+
+priv fn t_has_agent_id(items: Vec<tidebar.agents.Agent>, id: str) -> bool {
+    for a in items { if a.id == id { return true } }
+    false
+}
+
+test "agent_copilot_io: unchanged directory stamp skips full re-read and failures clear old state" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-stamp-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "st")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let cache: Map<str, CopilotKept> = Map.new()
+            let sub = std.path.join(root, "sub")
+            std.sys.Fs.make_dir_all(sub)?
+            let f1 = std.path.join(sub, "claude.jsonl")
+            std.sys.write_text(f1, "{\"type\":\"summary\",\"summary\":\"First\",\"sessionId\":\"stamp-s1\"}\n")?
+            let now = std.sys.Fs.lstat(f1)?.modified.ns / 1000000000
+
+            let dmark1 = source_stamp(root)
+            assert !dmark1.is_empty() && dmark1 != "dir" && dmark1 != "missing"
+            assert source_stamp(root) == dmark1
+
+            let tracker = UsageTracker {}
+            let sc1 = scan_source_path(root, now, .Claude, mut cache)
+            tracker.set(root, sc1, source_stamp(root))
+            assert t_has_agent_id(tracker.aggregate("").agents, "stamp-s1")
+
+            // Exact background tick decision from action_worker (monotonic ms shared per round).
+            let scans = 0u64
+            let turn = 0u64
+            while turn < 50u64 {
+                let st_now = source_stamp(root)
+                let now_ms = turn * 15_000u64
+                if tracker.due(root, st_now, now_ms) {
+                    scans += 1u64
+                    let sc = scan_source_path(root, now, .Claude, mut cache)
+                    tracker.set_at(root, sc, st_now, now_ms)
+                }
+                turn += 1u64
+            }
+            assert scans == 3u64
+
+            let old_f1 = std.sys.Fs.read_text(f1)?
+            let grown = old_f1.clone()
+            grown.push("{\"type\":\"summary\",\"summary\":\"Second\",\"sessionId\":\"stamp-s2\"}\n")
+            std.sys.write_text(f1, grown)?
+            let st2 = source_stamp(root)
+            assert st2 != dmark1
+            assert tracker.due(root, st2, 800_000u64)
+            tracker.set_at(root, scan_source_path(root, now, .Claude, mut cache), st2, 800_000u64)
+            assert t_has_agent_id(tracker.aggregate("").agents, "stamp-s2")
+
+            let cred = std.path.join(sub, "auth.json")
+            std.sys.write_text(cred, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":99}}}\n")?
+            let st_before_cred = source_stamp(root)
+            std.sys.write_text(cred, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":1}}}\n")?
+            assert source_stamp(root) == st_before_cred
+
+            tracker.set_at(root, SourceScan {
+                plans: [tidebar.usage.Plan { id: "stale", name: "stale" }],
+                agents: [tidebar.agents.Agent { id: "stamp-s1", by: .Claude }],
+                readable: false, note: "read failed"
+            }, st2, 1_000_000u64)
+            let failed_agg = tracker.aggregate("")
+            assert failed_agg.plans.is_empty() && failed_agg.agents.is_empty()
+            assert failed_agg.note.contains("失败")
+
+            let retries = 0u64
+            let rt = 0u64
+            while rt < 12u64 {
+                let now_ms = 1_000_000u64 + (rt + 1u64) * 15_000u64
+                if tracker.due(root, st2, now_ms) {
+                    retries += 1u64
+                    let sc_fail = tracker.results.get_cloned(root) ?? SourceScan { readable: false }
+                    tracker.set_at(root, sc_fail, st2, now_ms)
+                }
+                rt += 1u64
+            }
+            assert retries == 3u64
+        }
+    }
+}
+
+test "agent_copilot_io: byte budget uses actual bytes read and UTF-8 tail boundaries hold" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-budget-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "bud")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let now = 1800000000i64
+            let cache: Map<str, CopilotKept> = Map.new()
+
+            // 10 files each just over 8 MiB: tails read ~4 MiB each (~40 MiB total, under 64 MiB budget).
+            let unit_prefix = "{\"type\":\"summary\",\"summary\":\"pad\",\"pad\":\""
+            let pad_buf = std.bytes.Bytes.new()
+            pad_buf.push_str(unit_prefix)
+            let pad_need = 1024u64 - unit_prefix.len() - 3u64
+            for _i in 0..pad_need { pad_buf.push_byte(120u8) }
+            pad_buf.push_str("\"}\n")
+            let unit = pad_buf.to_str() ?? ""
+            assert unit.len() == 1024u64
+
+            let reps = IO_MAX_JSON / 1024u64 + 2u64
+            for n in 0..10u64 {
+                let b = std.bytes.Bytes.with_capacity(reps * 1024u64 + 128u64)
+                for _j in 0..reps { b.push_str(unit) }
+                b.push_str("{\"type\":\"summary\",\"summary\":\"BudgetTail\",\"sessionId\":\"csBud${n}\"}\n")
+                std.sys.write_text(std.path.join(root, "big${n}.jsonl"), b.to_str() ?? "")?
+            }
+            let rb = scan_source_path(root, now, .Claude, mut cache)
+            assert rb.readable && rb.too_large
+            for n in 0..10u64 {
+                assert t_has_agent_id(rb.agents, "csBud${n}")
+            }
+
+            // UTF-8 tail slice starts on the 2nd byte of a 3-byte Chinese char.
+            let udir = std.path.join(root, "utf8case")
+            std.sys.Fs.make_dir_all(udir)?
+            let l2 = "{\"type\":\"summary\",\"summary\":\"UTF8-Tail\",\"sessionId\":\"csUtf8\"}\n"
+            let l1_len = IO_MAX_JSON + 256u64
+            let total_len = l1_len + l2.len()
+            let cut_at = total_len - IO_TAIL_JSONL
+            assert cut_at > 10u64 && cut_at < l1_len - 10u64
+            let char_pos = cut_at - 1u64
+            let buf = std.bytes.Bytes.with_capacity(total_len + 16u64)
+            buf.push_byte(123u8)
+            while buf.len() < char_pos { buf.push_byte(120u8) }
+            buf.push_str("\u{4e2d}")
+            while buf.len() < l1_len - 2u64 { buf.push_byte(120u8) }
+            buf.push_str("}\n")
+            assert buf.len() == l1_len
+            buf.push_str(l2)
+            assert buf.len() == total_len
+            let uf = std.path.join(udir, "utf8.jsonl")
+            std.sys.write_text(uf, buf.to_str() ?? "")?
+            if io_tail_text(uf, total_len) is .Some(t) {
+                assert t.tail_only && t.bytes == IO_TAIL_JSONL
+                assert t.text == l2
+            } else { assert false }
+            let ru = scan_source_path(uf, now, .Claude, mut cache)
+            assert ru.readable && ru.too_large
+            if t_find_agent(ru.agents, .Claude, "csUtf8") is .Some(au) {
+                assert au.title == "UTF8-Tail"
+            } else { assert false }
+
+            // Multi-byte tail in Copilot events.jsonl also survives the 256 KiB / 4 MiB tier cut.
+            let cdir = std.path.join(root, "cpevt")
+            std.sys.Fs.make_dir_all(cdir)?
+            let cev = std.path.join(cdir, "events.jsonl")
+            let cp_doc = ""
+            cp_doc.push(CP_START)
+            cp_doc.push(CP_END)
+            cp_doc.push(CP_START)
+            cp_doc.push("{\"type\":\"tool.execution_complete\",\"data\":{\"result\":\"")
+            for _k in 0..90000u64 { cp_doc.push("\u{6c49}") }
+            cp_doc.push("\"}}\n")
+            std.sys.write_text(cev, cp_doc)?
+            let stc = std.sys.Fs.lstat(cev)?
+            if copilot_follow(cev, stc.len, .None) is .Some(kc) {
+                assert kc.session.sure() && kc.session.phase(true) == .Working
+            } else { assert false }
+        }
+    }
+}
+
+pub shareable extern service IoLinkFixture {
+    priv fn make_link(@ptr link_path: [u16], @ptr target_path: [u16], flags: u32) -> i32 = "CreateSymbolicLinkW";
+}
+
+priv fn t_wide_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn t_make_symlink(link_path: str, target_path: str, flags: u32) -> bool needs { IoLinkFixture, std.Unsafe } {
+    let lp = t_wide_units(link_path)
+    let tp = t_wide_units(target_path)
+    if IoLinkFixture.make_link(lp.view_of(), tp.view_of(), flags) != 0 { return true }
+    IoLinkFixture.make_link(lp.view_of(), tp.view_of(), flags | 0x2) != 0
+}
+
+test "agent_copilot_io: selected scope refuses links and environment-id links" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.Unsafe, IoLinkFixture, IoFixtureDb, tidebar.picker.Picker } {
+            let dedicated = "build/tidebar-cpio-scope-test"
+            std.sys.Fs.make_dir_all(dedicated)?
+            let base = std.sys.Fs.resolve(dedicated)?
+            let tmp = std.r#test.TempDir.new_in(base, "sc")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let selected = std.path.join(root, "selected")
+            let outside = std.path.join(root, "outside")
+            std.sys.Fs.make_dir_all(selected)?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.write_text(std.path.join(selected, "mine.jsonl"), "{\"type\":\"summary\",\"summary\":\"Mine\",\"sessionId\":\"in-scope\"}\n")?
+            std.sys.write_text(std.path.join(outside, "bait.jsonl"), "{\"type\":\"summary\",\"summary\":\"Bait\",\"sessionId\":\"outside-leak\"}\n")?
+            let now = 1800000000i64
+            let cache: Map<str, CopilotKept> = Map.new()
+
+            let dir_link = std.path.join(selected, "linked_dir")
+            let file_link = std.path.join(selected, "linked.jsonl")
+            let made_dir = t_make_symlink(dir_link, outside, 1u32)
+            let made_file = t_make_symlink(file_link, std.path.join(outside, "bait.jsonl"), 0u32)
+            if made_dir || made_file {
+                let r = scan_source_path(selected, now, .Claude, mut cache)
+                assert r.readable && !t_has_agent_id(r.agents, "outside-leak")
+                assert t_has_agent_id(r.agents, "in-scope")
+            }
+            if made_file {
+                let rf = scan_source_path(file_link, now, .Claude, mut cache)
+                assert !rf.readable && rf.plans.is_empty() && rf.agents.is_empty()
+                let before_mark = source_stamp(selected)
+                std.sys.write_text(std.path.join(outside, "bait.jsonl"), "{\"type\":\"summary\",\"summary\":\"Bait2\",\"sessionId\":\"outside-leak-2\"}\n")?
+                assert source_stamp(selected) == before_mark
+            }
+
+            let real_db = std.path.join(outside, "real.sqlite")
+            assert io_fixture_exec(real_db, "CREATE TABLE probe(x)")
+            let db_link = std.path.join(selected, "linked.sqlite")
+            if t_make_symlink(db_link, real_db, 0u32) {
+                let rdb = scan_source_path(db_link, now, .T3, mut cache)
+                assert !rdb.readable
+            }
+
+            let ext_env = std.path.join(outside, "external-env-id")
+            std.sys.write_text(ext_env, "stolen-env")?
+            let t3root = std.path.join(outside, "t3linkcase")
+            let t3ud = std.path.join(t3root, "userdata")
+            std.sys.Fs.make_dir_all(t3ud)?
+            if t_make_symlink(std.path.join(t3ud, "environment-id"), ext_env, 0u32) {
+                assert tidebar.agent_platform.t3_link(t3root, "t1") == .None
+            }
+        }
+    }
+}
