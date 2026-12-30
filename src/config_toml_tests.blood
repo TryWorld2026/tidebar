@@ -1,0 +1,682 @@
+namespace tidebar.config_toml
+
+// 1:1 ports of the 35 upstream smooth_core::config tests, plus parser and guard tests.
+// Error-message text differs from Rust's toml crate; failure-vs-fallback behavior is asserted.
+
+priv fn cfg_toml_bom_text(rest: str) -> str {
+    let out: str = ""
+    out.push_scalar(0xFEFF)
+    out.push(rest)
+    out
+}
+
+priv fn cfg_toml_drives_text(drive: str, all: str) -> str {
+    let chars: Vec<str> = []
+    for ch in all.chars() {
+        let one: str = ""
+        one.push_scalar(ch)
+        chars.push(one)
+    }
+    let c = Config.parse("[bar]\ndrive = '${drive}'")
+    std.text.join(c.bar.drives(chars), "")
+}
+
+test "config toml: a_reset_touches_only_what_it_names" {
+    let c = Config.default()
+    c.bar.pins = .Some(["a"])
+    c.bar.tray_pins = ["vpn"]
+    c.bar.hide = Hide.Always
+    c.bar.icon_size = 30.0
+    c.look.tint = 0.9
+    let expected = Config {
+        look: Look { tint: Look.default().tint, ..c.look.clone() },
+        bar: Bar { hide: Bar.default().hide, ..c.bar.clone() },
+        ..c.clone()
+    }
+    assert c.reset(["bar.hide", "look.tint"]) == expected
+    assert c.reset(["bar.pins", "bar.none", "none.at_all"]).bar.pins == .None
+    assert c.bar.zone(Island.Tray) == .None
+    assert c.reset(["bar.order"]).bar.zone(Island.Tray) == .Some(Zone.Middle)
+}
+
+test "config toml: timers_of_ones_own_stay_sensible" {
+    let c = Config.parse("[home]\nbreak_minutes = 999\ntimers = [0, 45]\n")
+    assert c.home.break_minutes == 60
+    assert c.home.timers[0] == 1 && c.home.timers[1] == 45
+    assert c.home.focus_minutes == 25
+}
+
+test "config toml: tiles_from_another_version_do_not_take_the_others_along" {
+    let c = Config.parse("[quick]\ntiles = [\"sound\", \"teleport\", \"night-light\", 7, \"sound\"]")
+    assert c.quick.tiles == [Tile.Sound, Tile.NightLight]
+    assert Config.parse("[quick]\ntiles = []").quick.tiles == []
+    assert Config.parse("[quick]\ntiles = 3").quick == QuickCfg.default()
+    assert Config.parse(c.to_toml()) == c
+}
+
+test "config toml: a_tile_changes_places_only_with_its_like" {
+    let q = QuickCfg { tiles: [Tile.Network, Tile.Quiet, Tile.Sound, Tile.Focus], ..QuickCfg.default() }
+    q.step(Tile.Sound, true)
+    assert q.tiles == [Tile.Sound, Tile.Quiet, Tile.Network, Tile.Focus]
+    q.step(Tile.Quiet, false)
+    assert q.tiles == [Tile.Sound, Tile.Focus, Tile.Network, Tile.Quiet]
+    let cases: [(Tile, bool); 4] = [(Tile.Sound, true), (Tile.Network, false), (Tile.Quiet, false), (Tile.Cast, true)]
+    for i in 0..cases.len() {
+        let pair = cases[i]
+        q.step(pair.0, pair.1)
+        assert q.tiles == [Tile.Sound, Tile.Focus, Tile.Network, Tile.Quiet]
+    }
+    q.toggle(Tile.Focus)
+    q.toggle(Tile.Cast)
+    assert q.tiles == [Tile.Sound, Tile.Network, Tile.Quiet, Tile.Cast]
+}
+
+test "config toml: a_drive_that_is_gone_can_come_back" {
+    assert cfg_toml_drives_text("", "ACD") == "A"
+    assert cfg_toml_drives_text("D", "ACD") == "D"
+    assert cfg_toml_drives_text("all", "ACD") == "ACD"
+    assert cfg_toml_drives_text("X", "ACD") == "A"
+    assert cfg_toml_drives_text("Data", "CD") == "C"
+    assert cfg_toml_drives_text("D", "") == ""
+    assert cfg_toml_drives_text("", "") == ""
+    let b = Bar { drive: "all", ..Bar.default() }
+    assert b.drives(["A", "C", "D"]) == ["A", "C", "D"]
+}
+
+test "config toml: a_program_stands_in_for_one_of_windows" {
+    let all: Vec<Tool> = [Tool.TaskManager, Tool.Files, Tool.Settings]
+    for i in 0..all.len() { assert Config.default().tools.chosen(all[i]).is_none() }
+    let c = Config.parse("[tools]\ntask_manager = ' \"C:\\Tools\\Tasks.exe\" '\nfile_manager = '\"\"'\nsettings = 5")
+    assert c.tools.chosen(Tool.TaskManager) == .Some("C:\\Tools\\Tasks.exe")
+    assert c.tools.chosen(Tool.Files) == .None
+    assert c.tools.chosen(Tool.Settings) == .None
+    assert all.len() == 3
+    c.tools.set_slot(Tool.Settings, "D:\\Set.exe")
+    assert c.tools.chosen(Tool.Settings) == .Some("D:\\Set.exe")
+    assert Config.parse(c.to_toml()) == c
+}
+
+test "config toml: knows_what_a_program_can_stand_in_for" {
+    assert Tool.of("ms-settings:display", false) == .Some((Tool.Settings, "ms-settings:display"))
+    assert Tool.of("C:\\Windows\\System32\\Taskmgr.exe", false) == .Some((Tool.TaskManager, ""))
+    assert Tool.of("C:\\Windows\\explorer.exe", false) == .Some((Tool.Files, ""))
+    assert Tool.of("C:\\My things", true) == .Some((Tool.Files, "\"C:\\My things\""))
+    assert Tool.of("D:\\", true) == .Some((Tool.Files, "\"D:\\\\\""))
+    for other in ["https://example.org/explorer.exe?", "ms-settings-connectabledevices:devicediscovery", "C:\\a.txt", "ms-gamebar:"] {
+        assert Tool.of(other, false) == .None
+    }
+}
+
+test "config toml: one_thing_is_changed_and_the_rest_stays" {
+    let r = Config.default().with("status.date = \"full\"")
+    assert r.is_some()
+    let c = r ?? Config.default()
+    assert c.status == (Status { date: DateShows.Full, ..Status.default() })
+    assert c.bar == Bar.default() && c.general == General.default()
+    assert Config.default().with("nothing.date = 1").is_none() && Config.default().with("full").is_none()
+}
+
+test "config toml: symbols_stay_until_they_are_hidden" {
+    let c = Config.parse("[status]\nseconds = true")
+    for i in 0..Symbol.ALL.len() { assert c.status.shows(Symbol.ALL[i]) }
+    c.status.show(Symbol.Sound, false)
+    c.status.show(Symbol.Clock, false)
+    c.status.show(Symbol.Clock, true)
+    let c2 = Config.parse(c.to_toml())
+    assert c2.status.hidden == [Symbol.Sound] && c2.status.seconds
+    let d = Config.parse("[status]\nhidden = [\"toaster\"]\nseconds = true")
+    assert d.status == (Status { seconds: true, ..Status.default() })
+}
+
+test "config toml: middle_click_keeps_the_old_default_and_remembers_the_choice" {
+    let c = Config.parse("[bar]\nmagnify = false")
+    assert !c.bar.middle_click_closes
+    c.bar.middle_click_closes = true
+    let saved = Config.parse(c.to_toml())
+    assert saved.bar.middle_click_closes && !saved.bar.magnify
+}
+
+test "config toml: a_file_that_is_not_whole_changes_nothing" {
+    for t in ["", " \n", "[bar", "[bar]\nhide = "] {
+        assert Config.changed(t).is_none()
+    }
+    let bom_c = Config.changed(cfg_toml_bom_text("[bar]\nhide = \"always\""))
+    assert bom_c.is_some() && (bom_c ?? Config.default()).bar.hide == Hide.Always
+    let c = Config.default()
+    assert Config.changed(c.to_toml()) == .Some(c)
+}
+
+test "config toml: a_file_of_another_program_holds_no_settings" {
+    for t in ["", "[package]\nname = \"smooth\"", "bar = 3", "[bar"] {
+        assert Config.given(t).is_none()
+    }
+    let g = Config.given("[bar]\nhide = \"always\"")
+    assert g.is_some() && (g ?? Config.default()).bar.hide == Hide.Always
+}
+
+
+test "config toml: round_trip" {
+    let c = Config.default()
+    c.bar.icons.insert("app", "C:\\x.png")
+    c.weather.town = .Some(Town { name: "Łódź", r#region: "PL", lat: 51.7, lon: 19.4 })
+    c.bar.pins = .Some(["a"])
+    c.bar.always_show.push("chat")
+    c.bar.profiles.insert("a", Profile { name: "Work", command: "\"C:\\b.exe\" --profile=2", ..Profile.default() })
+    assert !Config.parse("[bar]\nall_screens = false").bar.floating_panels
+    c.bar.floating_panels = true
+    assert !c.bar.order.contains(Island.ShowDesktop)
+    c.bar.order.push(Island.ShowDesktop)
+    assert Config.parse(c.to_toml()) == c
+    c.bar.pins = .Some([])
+    assert Config.parse(c.to_toml()).bar.profiles.is_empty()
+}
+
+test "config toml: the_pill_greets_unless_told_otherwise" {
+    assert Config.parse("[pill]\nat_rest = \"fireworks\"").pill.at_rest == AtRest.Greeting
+    let c = Config.default()
+    c.pill.at_rest = AtRest.Words
+    c.pill.words = "Back at two"
+    assert Config.parse(c.to_toml()) == c
+}
+
+test "config toml: tray_icons_stay_where_they_are_dropped" {
+    let b = Config.parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]").bar
+    b.drop_tray("a", .Pin(.None))
+    assert b.tray_pins == ["a"] && b.zone(Island.Tray).is_some()
+    b.drop_tray("b", .Pin(.Some("a")))
+    b.drop_tray("c", .Pin(.Some("a")))
+    b.drop_tray("a", .Pin(.Some("b")))
+    assert b.tray_pins == ["a", "b", "c"]
+    let nothings: Vec<TrayDrop> = [.Keep, .Pin(.Some("c")), .Among("a")]
+    for i in 0..nothings.len() {
+        if nothings.get_cloned(i) is .Some(nothing) { b.drop_tray("c", nothing) }
+    }
+    b.drop_tray("x", .Out)
+    assert b.tray_pins == ["a", "b", "c"]
+    b.drop_tray("a", .Out)
+    assert b.tray_pins == ["b", "c"]
+}
+
+test "config toml: a_tray_icon_is_pinned_or_hidden" {
+    let b = Config.default().bar
+    b.toggle_tray_pin("a")
+    b.toggle_tray_pin("b")
+    b.toggle_tray_hidden("a")
+    assert b.tray_pins == ["b"] && b.tray_hidden == ["a"]
+    b.toggle_tray_pin("a")
+    assert b.tray_pins == ["b", "a"] && b.tray_hidden.is_empty()
+}
+
+test "config toml: a_tray_icon_is_known_again_after_a_restart" {
+    assert tray_key("app:chat", 1) == "app:chat:1"
+    assert tray_key("app:chat", 0xFFFF) == "app:chat:65535"
+    assert tray_key("app:synth", 0x000A_04D2) == tray_key("app:synth", 0x0021_0B3C)
+    let src = "[bar]\ntray_pins = [\"app:synth:656594\", \"app:chat:1\", \"guid:00000000000000000000000000656594\", \"app:synth:2165564\"]\ntray_order = [\"app:chat:2\", \"class:Some:Window:7340038\"]\ntray_hidden = [\"app:synth:99999\", \"app:chat:2\", \"app:old:88888\"]"
+    let c = Config.parse(src)
+    assert c.bar.tray_pins == ["app:synth:any", "app:chat:1", "guid:00000000000000000000000000656594"]
+    assert c.bar.tray_order == ["app:chat:2", "class:Some:Window:any"]
+    assert c.bar.tray_hidden == ["app:chat:2", "app:old:any"]
+    assert Config.parse(c.to_toml()) == c
+}
+
+priv fn cfg_toml_has_pair(v: Vec<Island>, a: Island, b: Island) -> bool {
+    if v.len() < 2 { return false }
+    for i in 0..v.len() - 1 { if v[i] == a && v[i + 1] == b { return true } }
+    false
+}
+
+priv fn cfg_toml_rotate_left_one(v: Vec<Island>) -> Vec<Island> {
+    let out: Vec<Island> = []
+    if v.is_empty() { return out }
+    for i in 1..v.len() { out.push(v[i]) }
+    out.push(v[0])
+    out
+}
+
+test "config toml: tray_pins_keep_their_order_and_their_place_on_the_bar" {
+    let c = Config.parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]")
+    assert c.bar.tray_pins.is_empty() && !c.bar.order.contains(Island.Tray)
+    c.bar.toggle_tray_pin("app:chat:1")
+    c.bar.toggle_tray_pin("guid:2222")
+    assert c.bar.tray_pins == ["app:chat:1", "guid:2222"]
+    assert cfg_toml_has_pair(c.bar.order, Island.Tray, Island.Status)
+    assert Config.parse(c.to_toml()) == c
+    c.bar.toggle_tray_pin("app:chat:1")
+    assert c.bar.tray_pins == ["guid:2222"]
+    c.bar.order = cfg_toml_rotate_left_one(c.bar.order)
+    c.bar.toggle_tray_pin("guid:2222")
+    c.bar.toggle_tray_pin("app:chat:1")
+    assert c.bar.order[c.bar.order.len() - 1] == Island.Tray
+    let count_tray: u64 = 0
+    for i in 0..c.bar.order.len() { if c.bar.order[i] == Island.Tray { count_tray += 1 } }
+    assert count_tray == 1
+}
+
+test "config toml: an_island_is_in_one_row_only" {
+    let c = Config.parse("[bar]\nleft = ['disk', 'disk', 'tray']\nright = ['tray', 'status']\norder = ['disk', 'pill', 'status', 'apps', 'cpu']").bar
+    assert c.left == [Island.Disk, Island.Tray]
+    assert c.order == [Island.Pill, Island.Apps, Island.Cpu]
+    assert c.right == [Island.Status]
+    assert c.islands() == [Island.Disk, Island.Tray, Island.Pill, Island.Apps, Island.Cpu, Island.Status]
+    c.put(Island.Github, .Some(Zone.Right))
+    c.put(Island.ShowDesktop, .Some(Zone.Right))
+    c.put(Island.Memory, .Some(Zone.Right))
+    assert c.right == [Island.Memory, Island.Github, Island.Status, Island.ShowDesktop]
+    c.put(Island.Disk, .Some(Zone.Middle))
+    c.put(Island.Disk, .Some(Zone.Middle))
+    c.put(Island.Cpu, .None)
+    assert c.left == [Island.Tray] && c.order == [Island.Pill, Island.Apps, Island.Disk] && c.zone(Island.Cpu) == .None
+    c.move_to(Island.Pill, Zone.Left, .None)
+    c.move_to(Island.Apps, Zone.Left, .Some(Island.Tray))
+    assert c.left == [Island.Pill, Island.Tray, Island.Apps] && c.order == [Island.Disk]
+    c.left = []
+    c.repair()
+    assert c.order == [Island.Pill, Island.Disk, Island.Apps]
+    let all = Config { bar: c, ..Config.default() }
+    assert Config.parse(all.to_toml()) == all
+}
+
+test "config toml: the_button_for_the_desktop_keeps_its_corner" {
+    let old1 = Config.parse("[bar]\norder = ['status', 'pill', 'apps', 'show-desktop']").bar
+    assert old1.order == [Island.Status, Island.Pill, Island.Apps] && old1.right == [Island.ShowDesktop]
+    let old2 = Config.parse("[bar]\norder = ['show-desktop', 'status', 'pill', 'apps']").bar
+    assert old2.order[0] == Island.ShowDesktop && old2.right.len() == 0
+    assert Config.parse("[bar]\nright = []\norder = ['status', 'pill', 'apps', 'show-desktop']").bar.order[3] == Island.ShowDesktop
+}
+
+test "config toml: a_ready_made_layout_moves_what_is_there" {
+    let b = Bar.default()
+    assert b.layout() == .Some(Layout.Middle)
+    b.put(Island.Github, .Some(Zone.Middle))
+    b.toggle_tray_pin("app:chat:1")
+    b.arrange(Layout.Windows)
+    assert b.left == [Island.Apps] && b.order == [Island.Pill] && b.right == [Island.Disk, Island.Memory, Island.Cpu, Island.Ai, Island.Github, Island.Tray, Island.Status, Island.ShowDesktop]
+    b.right.swap(0, 1)
+    b.arrange(Layout.Windows)
+    assert b.layout() == .Some(Layout.Windows) && b.right[0] == Island.Memory
+    b.arrange(Layout.Middle)
+    assert b.left == [] && b.order == [Island.Memory, Island.Disk, Island.Cpu, Island.Github, Island.Tray, Island.Status, Island.Pill, Island.Apps, Island.Ai] && b.right == [Island.ShowDesktop]
+    b.put(Island.Status, .Some(Zone.Right))
+    assert b.layout() == .None
+    b.reset_layout()
+    assert b.left == [] && b.order == [Island.Disk, Island.Memory, Island.Cpu, Island.Tray, Island.Status, Island.Pill, Island.Apps, Island.Ai] && b.right == []
+}
+
+test "config toml: a_bar_on_some_screens" {
+    let all = ["main", "left", "strip"]
+    let b = Config.parse("[bar]\nmagnify = false").bar
+    assert b.bars(all) == [0, 1, 2]
+    b.toggle_screen("strip", all)
+    assert b.bars(all) == [0, 1]
+    assert b.bars(["main", "strip", "new"]) == [0, 2]
+    b.toggle_screen("main", all)
+    b.toggle_screen("left", all)
+    assert b.bars(all) == [1]
+    assert b.bars(["main", "strip"]) == [0]
+    b.toggle_screen("strip", ["main", "strip"])
+    assert b.bars(["main", "strip"]) == [0, 1] && b.screens.len() == 0
+    b.all_screens = false
+    assert b.bars(all) == [0]
+    let none: Vec<str> = []
+    assert b.bars(none).is_empty()
+}
+
+test "config toml: a_screen_differs_only_where_it_was_told_to" {
+    let c = Config.parse("[bar]\nhide = 'covered'")
+    c.bar.on_screen("tv") { s => s.hide = .Some(Hide.Always) }
+    c.bar.on_screen("desk") { s => s.without = [Island.Disk, Island.Pill] }
+    c.repair()
+    let c2 = Config.parse(c.to_toml())
+    c2.bar.hide = Hide.Never
+    assert c2.bar.hide_on("tv") == Hide.Always && c2.bar.hide_on("desk") == Hide.Never && c2.bar.hide_on("new") == Hide.Never
+    assert !c2.bar.is_on(Island.Disk, "desk") && c2.bar.is_on(Island.Pill, "desk") && c2.bar.is_on(Island.Disk, "tv")
+    c2.bar.on_screen("tv") { s => s.hide = .None }
+    assert !c2.bar.screens.contains("tv")
+    c2.bar.reset_layout()
+    c2.repair()
+    assert c2.bar.screens.is_empty()
+    assert Config.parse("[bar]\nedge = 'top'\n[bar.screens.tv]\nhide = 'later'").bar.edge == Edge.Top
+}
+
+test "config toml: a_size_with_a_name_is_understood" {
+    let cases: [(str, f32); 10] = [
+        ("'small'", 88.0), ("'normal'", 100.0), ("'large'", 114.0), ("'larger'", 130.0), ("'huge'", 100.0),
+        ("85", 85.0), ("92.4", 92.0), ("7", 70.0), ("900", 150.0), ("true", 100.0)
+    ]
+    for i in 0..cases.len() {
+        let pair = cases[i]
+        assert Config.parse("[general]\nsize = ${pair.0}").general.size == pair.1
+    }
+    assert General.size_at(0.0) == 70.0
+    assert General.size_at(0.374) == 100.0
+    assert General.size_at(0.38) == 100.0
+    assert General.size_at(1.0) == 150.0
+}
+
+test "config toml: the_distance_stays_sane" {
+    let cases: [(str, f32); 6] = [("20", 20.0), ("-4.0", 0.0), ("90.0", 24.0), ("7.6", 8.0), ("nan", 8.0), ("'lots'", 8.0)]
+    for i in 0..cases.len() {
+        let pair = cases[i]
+        assert Config.parse("[bar]\ndistance = ${pair.0}").bar.distance == pair.1
+    }
+}
+
+test "config toml: the_tray_starts_next_to_the_clock" {
+    let b = Config.parse("[bar]\nright = ['cpu', 'status', 'show-desktop']").bar
+    b.toggle_tray_pin("app:chat:1")
+    assert b.right == [Island.Cpu, Island.Tray, Island.Status, Island.ShowDesktop]
+    b.put(Island.Tray, .Some(Zone.Left))
+    b.toggle_tray_pin("app:mail:1")
+    assert b.zone(Island.Tray) == .Some(Zone.Left)
+}
+
+test "config toml: the_language_of_the_keyboard_is_named_when_there_is_a_choice" {
+    let pl: i64 = 0x0415_0415
+    let en: i64 = 0x0409_0409
+    let zh: i64 = 0x0804_0804
+    let auto = Config.parse("").status
+    assert !auto.names_keyboard([pl]) && auto.names_keyboard([pl, en]) && auto.names_keyboard([zh])
+    assert Config.parse("[status]\nkeyboard = \"always\"").status.names_keyboard([pl])
+    let never = Config.parse("[status]\nkeyboard = \"never\"\nkeyboard_pill = 7").status
+    assert !never.names_keyboard([pl, en]) && never.keyboard_pill
+}
+
+test "config toml: languages_round_trip" {
+    for lang in ["auto", "en", "pl", "ru"] {
+        let c = Config.parse("[general]\nlanguage = \"${lang}\"\n")
+        assert Config.parse(c.to_toml()) == c
+        assert c.general.language == lang
+    }
+    assert Config.parse("[general]\nlanguage = \"unknown\"\n").general.language == "auto"
+}
+
+test "config toml: one_bad_value_costs_one_value" {
+    let c = Config.parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n")
+    assert c.look.glass == Glass.Solid && c.look.tint == 0.62 && c.general.name == "Ola" && c.general.size == 100.0
+    for must in [Island.Pill, Island.Apps, Island.Status] {
+        let cnt: u64 = 0
+        for i in 0..c.bar.order.len() { if c.bar.order[i] == must { cnt += 1 } }
+        assert cnt == 1
+    }
+    assert Config.parse("not toml [") == Config.default()
+}
+
+test "config toml: one_unknown_entry_does_not_cost_the_list" {
+    let c = Config.parse("[bar]\norder = [\"tray\", \"status\", \"from-tomorrow\", \"apps\", \"pill\"]\npins = [\"a\", 7, \"b\"]\n")
+    assert c.bar.order == [Island.Tray, Island.Status, Island.Apps, Island.Pill]
+    assert c.bar.pins == .Some(["a", "b"])
+    let c2 = Config.parse("[ai.accounts]\nclaude = \"hidden\"\ncodex = \"somewhere\"\n")
+    assert c2.ai.accounts.len() == 1 && c2.ai.accounts.get_cloned("claude") == .Some(Showing.Hidden)
+    assert Config.parse("[bar]\norder = [\"x\", 1]\n").bar.order == Bar.default().order
+    assert Config.parse("[weather.town]\nname = \"Rome\"\nregion = \"\"\nlat = \"x\"\nlon = 1.0\n").weather.town == .None
+}
+
+test "config toml: no_program_is_asked_unless_somebody_wants_it" {
+    assert !Config.parse("[ai]\ncodex = false\n").ai.ask_claude
+    assert !Config.parse("").ai.ask_codex
+    assert !Config.parse("").ai.orca
+    assert Config.parse("[ai]\nask_codex = true\n").ai.ask_codex
+}
+
+test "config toml: limits_count_down_unless_told_otherwise" {
+    assert Config.parse("").ai.shown(0.25) == 0.75
+    assert Config.parse("[ai]\ncount = \"used\"\n").ai.shown(0.25) == 0.25
+}
+
+test "config toml: a_broken_file_is_kept" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve("build/config-toml-tests")?
+        std.sys.Fs.make_dir_all(base)?
+        let tmp = std.r#test.TempDir.new_in(base, "broken")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let rootp = tmp.path()
+        let path = "${rootp}/smooth.toml"
+        let copy = "${rootp}/smooth.broken.toml"
+        let good = "${rootp}/good.toml"
+        let bad = "[look\ntint = 0.5"
+        std.sys.Fs.write(path, std.bytes.of_str(bad))?
+        assert Config.load(path) == Config.default()
+        assert std.sys.Fs.read_text(copy)? == bad
+        std.sys.Fs.write(good, std.bytes.of_str("[look]\ntint = 0.5\n"))?
+        assert Config.load(good).look.tint == 0.5
+    }
+}
+
+test "config toml: the_web_is_searched_with_what_was_chosen" {
+    assert SearchCfg.default().web("a b") == ("Google", "https://www.google.com/search?q=a%20b")
+    let own_ok = SearchCfg { engine: Engine.Own, own: "https://www.find.example/s?q=%s&l=en", ..SearchCfg.default() }
+    assert own_ok.web("50%s") == ("find.example", "https://www.find.example/s?q=50%25s&l=en")
+    for wrong in ["", "find.example/?q=%s", "https://find.example/", "https://%s/", "javascript:alert('%s')", "file:///c:/%s", "https://find.example/? %s", "https://me@find.example/?%s"] {
+        let s = SearchCfg { engine: Engine.Own, own: wrong.clone(), ..SearchCfg.default() }
+        assert s.web("x").0 == "Google"
+    }
+    for i in 0..Engine.KNOWN.len() {
+        let k = Engine.KNOWN[i]
+        assert site(k.2).is_some()
+    }
+    assert Engine.KNOWN.len() + 1 == Engine.ALL.len()
+}
+
+priv fn cfg_toml_part(l: Look, key: str) -> f32 {
+    if key == "shadows" { return l.shadows }
+    l.corners
+}
+
+test "config toml: values_are_clamped" {
+    let c = Config.parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n")
+    assert c.look.tint == 0.95 && c.look.accent == "" && c.alerts.seconds == 2
+    for key in ["shadows", "corners"] {
+        let raws = ["0", "35.4", "-3", "1000.0", "nan", "\"dark\""]
+        let expected: [f32; 6] = [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]
+        for i in 0..raws.len() {
+            let l = Config.parse("[look]\n${key} = ${raws[i]}").look
+            assert cfg_toml_part(l, key) == expected[i]
+        }
+    }
+    assert Config.parse("[look]\naccent = \"windows\"\n").look.accent == "windows"
+}
+
+test "config toml: guard malformed TOML returns errors and never traps" {
+    let ctrl_s = "a = \"bad"
+    ctrl_s.push_scalar(1)
+    ctrl_s.push("\"")
+    let bad_inputs = [
+        "a = \"unterminated",
+        "a = 'unterminated",
+        "a = \"\"\"unterminated",
+        "a = \"\\q\"",
+        "a = \"\\uD800\"",
+        "[a",
+        "[[a]",
+        "a = 1\na = 2",
+        "[a]\nx = 1\n[a]\ny = 2",
+        "a 1",
+        "a = 1 b = 2",
+        "a = 01",
+        "a = 01.5",
+        "a = 1__2",
+        "a = _1",
+        "a = 1_",
+        "a = 0xGG",
+        "a = [1, 2",
+        "a = { x = 1",
+        "x = 2023-02-30",
+    ]
+    for i in 0..bad_inputs.len() {
+        let t = bad_inputs[i]
+        assert toml_table_parse(t).is_err()
+        assert Config.parse_toml(t).is_err()
+        assert Config.parse(t) == Config.default()
+    }
+    assert toml_table_parse(ctrl_s).is_err()
+}
+
+test "config toml: guard integer overflow and unsigned bounds fall back safely" {
+    for t in [
+        "x = 9223372036854775808",
+        "x = -9223372036854775809",
+        "x = 0x10000000000000000",
+        "x = 0xfffffffffffffffff",
+    ] {
+        assert toml_table_parse(t).is_err()
+        assert Config.parse(t) == Config.default()
+    }
+    assert toml_table_parse("x = 9223372036854775807\ny = -9223372036854775808\n").is_ok()
+    assert toml_table_parse("x = 0x7fff_ffff_ffff_ffff\ny = 0b1010_0101\nz = 0o755\n").is_ok()
+    assert Config.parse("[alerts]\nseconds = -1\n").alerts.seconds == 6
+    assert Config.parse("[bar]\nrecent = 300\n").bar.recent == 0
+    assert Config.parse("[feeds]\nremember = 999999\n").feeds.remember == 1000
+    assert Config.parse("[feeds]\nremember = 5\n").feeds.remember == 10
+    assert Config.parse("[home]\nfocus_minutes = 999999999999\n").home.focus_minutes == 240
+}
+
+test "config toml: guard type mismatches and unknown fields follow upstream salvage" {
+    let c = Config.parse("future_root = 1\n[future.section]\na = 1\n[bar]\nedge = 3\nhide = \"always\"\nfuture_option = \"x\"\n")
+    assert c.bar.edge == Edge.Bottom && c.bar.hide == Hide.Always
+    assert Config.parse("bar = 7\n") == Config.default()
+    assert Config.parse("[home]\ntimers = [1, \"x\"]\n").home.timers[0] == 5
+    assert Config.parse("[home]\ntimers = [1, \"x\"]\n").home.timers[1] == 15
+    assert Config.parse("[bar]\nfuture = { a = 1 }\nhide = 'covered'\n").bar.hide == Hide.Covered
+}
+
+test "config toml: guard recursion depth limits on arrays and inline tables" {
+    let deep_arr = std.text.Builder.new()
+    deep_arr.push_str("x = ")
+    for i in 0..90 { deep_arr.push_str("[") }
+    deep_arr.push_str("1")
+    for i in 0..90 { deep_arr.push_str("]") }
+    let s1 = deep_arr.finish()
+    assert toml_table_parse(s1).is_err()
+    assert Config.parse(s1) == Config.default()
+    assert Config.parse_toml(s1).is_err()
+
+    let deep_inline = std.text.Builder.new()
+    deep_inline.push_str("x = ")
+    for i in 0..90 { deep_inline.push_str("{ a = ") }
+    deep_inline.push_str("1")
+    for i in 0..90 { deep_inline.push_str(" }") }
+    let s2 = deep_inline.finish()
+    assert toml_table_parse(s2).is_err()
+    assert Config.parse_toml(s2).is_err()
+
+    let ok_arr = std.text.Builder.new()
+    ok_arr.push_str("x = ")
+    for i in 0..20 { ok_arr.push_str("[") }
+    ok_arr.push_str("1")
+    for i in 0..20 { ok_arr.push_str("]") }
+    assert toml_table_parse(ok_arr.finish()).is_ok()
+}
+
+test "config toml: guard input length limit and large valid documents" {
+    let b = std.text.Builder.new()
+    b.push_str("#")
+    b.push_str(std.text.repeat("a", MAX_TOML_INPUT + 16))
+    let huge = b.finish()
+    assert huge.len() > MAX_TOML_INPUT
+    assert toml_table_parse(huge).is_err()
+    assert Config.parse(huge) == Config.default()
+
+    let many = std.text.Builder.new()
+    many.push_str("[bar]\ntray_order = [\n")
+    for i in 0..2000 {
+        many.push_str("\"guid:${i}\",\n")
+    }
+    many.push_str("]\n")
+    let doc = many.finish()
+    let c = Config.parse(doc)
+    assert c.bar.tray_order.len() == 2000
+    assert c.bar.tray_order[1999] == "guid:1999"
+}
+
+test "config toml: TOML syntax breadth strings keys arrays inline and array tables" {
+    let lines: Vec<str> = [
+        "# comment at top",
+        "status.seconds = true",
+        "[bar]",
+        "edge = \"top\"",
+        "icons = { \"app.one\" = \"C:\\\\a.png\", 'plain key' = \"v\" }",
+        "start_pins = [",
+        "    \"solo\",",
+        "    { id = 4, name = \"Dev\", apps = [\"e1\", \"e2\",], },",
+        "]",
+        "[bar.screens.\"a.b\"]",
+        "off = true",
+        "[general]",
+        "name = \"\"\"",
+        "line1 \\",
+        "    line2 \\x41\\u0042\\U00000043\\e",
+        "\"\"\"",
+        "[weather]",
+        "town = { name = \"Rome\", region = \"IT\", lat = 41.9, lon = 12.5 }",
+        "stamp = 1979-05-27T07:32:00Z",
+        "",
+    ]
+    let src = std.text.join(lines, "\n")
+    let r = toml_table_parse(src)
+    assert r.is_ok()
+    let c = Config.parse(src)
+    assert c.status.seconds
+    assert c.bar.edge == Edge.Top
+    assert c.bar.screens.get_cloned("a.b") == .Some(OnScreen { off: true, ..OnScreen.default() })
+    assert c.bar.icons.get_cloned("app.one") == .Some("C:\\a.png")
+    let exp_name = "line1 line2 ABC"
+    exp_name.push_scalar(27)
+    exp_name.push("\n")
+    assert c.general.name == exp_name
+    assert c.weather.town == .Some(Town { name: "Rome", r#region: "IT", lat: 41.9, lon: 12.5 })
+    let expected_pins = StartPins { items: [Pin.App("solo"), Pin.Folder(Folder { id: 4, name: "Dev", apps: ["e1", "e2"] })] }
+    assert c.bar.start_pins == .Some(expected_pins)
+
+    let hexs = Config.parse("[home]\nfocus_minutes = 0x10\n")
+    assert hexs.home.focus_minutes == 16
+    let aot_src = "[[bar.start_pins]]\nid = 3\nname = \"F\"\napps = [\"x\", \"y\"]\n"
+    let aot_c = Config.parse(aot_src)
+    assert aot_c.bar.start_pins == .Some(StartPins { items: [Pin.Folder(Folder { id: 3, name: "F", apps: ["x", "y"] })] })
+    assert aot_c.to_toml().contains("[[bar.start_pins]]")
+    assert Config.parse(aot_c.to_toml()) == aot_c
+}
+
+test "config toml: StartPins dedup id allocation dissolve and profile retention" {
+    let src = "[bar]\nstart_pins = [\"a\", { id = 1, name = \"F1\", apps = [\"a\", \"b\"] }, { id = 1, name = \"F2\", apps = [\"b\", \"c\"] }, \"b\", { id = 3, name = \"Keep\", apps = [\"d\", \"e\"] }]\n[bar.profiles.p1]\nname = \"ViaFolder\"\n[bar.profiles.p2]\nname = \"ViaPin\"\n"
+    let c = Config.parse(src)
+    assert c.bar.start_pins == .Some(StartPins { items: [Pin.App("a"), Pin.App("b"), Pin.App("c"), Pin.Folder(Folder { id: 3, name: "Keep", apps: ["d", "e"] })] })
+    assert c.bar.profiles.len() == 0
+
+    let c3 = Config.parse("[bar]\npins = [\"a\", \"b\"]\n[bar.profiles.a]\nname = \"A\"\n[bar.profiles.other]\nname = \"O\"\n")
+    assert c3.bar.profiles.len() == 1 && c3.bar.profiles.contains("a")
+}
+
+test "config toml: pretty serialization layout escaping and round trip fidelity" {
+    let def_text = Config.default().to_toml()
+    assert def_text.contains("[bar.screens]")
+    assert def_text.contains("[bar.icons]")
+    assert def_text.contains("[bar.profiles]")
+    assert Config.parse(def_text) == Config.default()
+
+    let c = Config.default()
+    let keys = ["simple", "a b", "a.b:c/d", "C:\\Tools\\Tasks.exe", "it's", "say \"hi\"", "both \" and ' quotes", "back\\slash and 'quote'", "line1\nline2", "tab\there", "quotes \"\"\" triple", "single ' quote", "Łódź 中文", "ends in quote \""]
+    for i in 0..keys.len() {
+        c.bar.icons.insert(keys[i].clone(), "v\n\"\\'${i}")
+    }
+    c.general.name = "line1\nline2"
+    c.bar.screens.insert("monitor-a", OnScreen { off: true, hide: .None, without: [Island.Disk] })
+    c.bar.start_pins = .Some(StartPins { items: [
+        Pin.App("solo"),
+        Pin.Folder(Folder { id: 1, name: "A", apps: ["x", "y"] }),
+    ] })
+    let text = c.to_toml()
+    assert text.contains("name = \"\"\"\nline1\nline2\"\"\"")
+    assert text.contains("{ id = 1, name = \"A\", apps = [\n    \"x\",\n    \"y\",\n] }")
+    let screen_parts = text.split("[bar.screens.monitor-a]")
+    assert screen_parts.len() == 2
+    assert !screen_parts[1].split("\n\n")[0].contains("hide =")
+    let back = Config.parse(text)
+    assert back.to_toml() == c.to_toml()
+    assert back == c
+    assert back.bar.icons.get_cloned("C:\\Tools\\Tasks.exe") == c.bar.icons.get_cloned("C:\\Tools\\Tasks.exe")
+
+    let only_folders = Config.default()
+    only_folders.bar.start_pins = .Some(StartPins { items: [Pin.Folder(Folder { id: 1, name: "F", apps: ["a", "b"] })] })
+    assert only_folders.to_toml().contains("[[bar.start_pins]]\nid = 1\nname = \"F\"\n")
+    assert Config.parse(only_folders.to_toml()) == only_folders
+}

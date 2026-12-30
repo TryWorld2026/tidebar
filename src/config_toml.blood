@@ -1,0 +1,3899 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure Blood port of Smooth crates/core/src/config.rs at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Independent configuration models (never mixed with UI types in other namespaces).
+// serde rules mirrored from upstream:
+// - struct fields keep snake_case; all enum variants use kebab-case.
+// - every config struct has #[serde(default)]: missing fields take its Default.
+// - no struct has deny_unknown_fields and no field declares an alias: unknown keys are ignored.
+// - Option fields are omitted from serialized tables when None (OnScreen.hide also has
+//   an explicit skip_serializing_if = "Option::is_none").
+// - quick.tiles uses deserialize_with = "known" (invalid array entries dropped).
+// - general.size uses deserialize_with = "percent" ("small"/"large"/"larger", else 100 for strings).
+//
+// Public TOML entry points:
+// - Config.parse(text) -> Config: exact upstream infallible parse, falling back per section/field
+//   and returning Config.default() on malformed TOML, then applying repair().
+// - Config.parse_toml(text) -> Result<Config, str>: same Config result on valid TOML syntax,
+//   or Err with line/column and reason for syntax, integer-overflow, duplicate-key or size/depth errors.
+// - Config.text(c) / Config.to_toml(c): pure equivalent of toml::to_string_pretty(self).
+// - Config.parse_toml_table(text) -> Result<TomlValue, str>: standalone checked TOML table parser.
+
+namespace tidebar.config_toml
+
+pub const MAX_TOML_INPUT: u64 = 4194304 // 4 MiB hard input guard; config files are tiny.
+pub const MAX_TOML_DEPTH: u64 = 64
+pub const MAX_TOML_NODES: u64 = 262144
+
+priv fn pick_code<E: std.Clone + std.Eq>(v: E, pairs: [(E, str)]) -> str {
+    for (item, name) in pairs { if item == v { return name.clone() } }
+    ""
+}
+
+priv fn parse_code<E: std.Clone + std.Eq>(s: str, pairs: [(E, str)]) -> Option<E> {
+    for (item, name) in pairs { if name == s { return .Some(item.clone()) } }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Edge { Bottom, Top, Left, Right }
+pub const Edge.ALL: [Edge; 4] = [.Bottom, .Top, .Left, .Right]
+pub fn Edge.default() -> Edge { .Bottom }
+pub fn Edge.code(e: Edge) -> str { pick_code(e, [(Edge.Bottom, "bottom"), (Edge.Top, "top"), (Edge.Left, "left"), (Edge.Right, "right")]) }
+pub fn Edge.from_code(s: str) -> Option<Edge> { parse_code(s, [(Edge.Bottom, "bottom"), (Edge.Top, "top"), (Edge.Left, "left"), (Edge.Right, "right")]) }
+
+@derive(Copy, Eq)
+pub enum AppsOn { Everywhere, MainAndOwn, Own }
+pub const AppsOn.ALL: [AppsOn; 3] = [.Everywhere, .MainAndOwn, .Own]
+pub fn AppsOn.default() -> AppsOn { .Everywhere }
+pub fn AppsOn.code(e: AppsOn) -> str { pick_code(e, [(AppsOn.Everywhere, "everywhere"), (AppsOn.MainAndOwn, "main-and-own"), (AppsOn.Own, "own")]) }
+pub fn AppsOn.from_code(s: str) -> Option<AppsOn> { parse_code(s, [(AppsOn.Everywhere, "everywhere"), (AppsOn.MainAndOwn, "main-and-own"), (AppsOn.Own, "own")]) }
+
+@derive(Copy, Eq)
+pub enum Several { Next, Show, Apart }
+pub const Several.ALL: [Several; 3] = [.Next, .Show, .Apart]
+pub fn Several.default() -> Several { .Next }
+pub fn Several.code(e: Several) -> str { pick_code(e, [(Several.Next, "next"), (Several.Show, "show"), (Several.Apart, "apart")]) }
+pub fn Several.from_code(s: str) -> Option<Several> { parse_code(s, [(Several.Next, "next"), (Several.Show, "show"), (Several.Apart, "apart")]) }
+
+@derive(Copy, Eq)
+pub enum Previews { Always, Several, Never }
+pub const Previews.ALL: [Previews; 3] = [.Always, .Several, .Never]
+pub fn Previews.default() -> Previews { .Always }
+pub fn Previews.code(e: Previews) -> str { pick_code(e, [(Previews.Always, "always"), (Previews.Several, "several"), (Previews.Never, "never")]) }
+pub fn Previews.from_code(s: str) -> Option<Previews> { parse_code(s, [(Previews.Always, "always"), (Previews.Several, "several"), (Previews.Never, "never")]) }
+
+@derive(Copy, Eq)
+pub enum Marks { Dots, Lines, None }
+pub const Marks.ALL: [Marks; 3] = [.Dots, .Lines, .None]
+pub fn Marks.default() -> Marks { .Dots }
+pub fn Marks.code(e: Marks) -> str { pick_code(e, [(Marks.Dots, "dots"), (Marks.Lines, "lines"), (Marks.None, "none")]) }
+pub fn Marks.from_code(s: str) -> Option<Marks> { parse_code(s, [(Marks.Dots, "dots"), (Marks.Lines, "lines"), (Marks.None, "none")]) }
+
+@derive(Copy, Eq)
+pub enum Wheel { Nothing, Windows, Volume }
+pub const Wheel.ALL: [Wheel; 3] = [.Nothing, .Windows, .Volume]
+pub fn Wheel.default() -> Wheel { .Nothing }
+pub fn Wheel.code(e: Wheel) -> str { pick_code(e, [(Wheel.Nothing, "nothing"), (Wheel.Windows, "windows"), (Wheel.Volume, "volume")]) }
+pub fn Wheel.from_code(s: str) -> Option<Wheel> { parse_code(s, [(Wheel.Nothing, "nothing"), (Wheel.Windows, "windows"), (Wheel.Volume, "volume")]) }
+
+@derive(Copy, Eq)
+pub enum Zone { Middle, Left, Right }
+pub const Zone.ALL: [Zone; 3] = [.Middle, .Left, .Right]
+pub fn Zone.default() -> Zone { .Middle }
+pub fn Zone.code(e: Zone) -> str { pick_code(e, [(Zone.Middle, "middle"), (Zone.Left, "left"), (Zone.Right, "right")]) }
+pub fn Zone.from_code(s: str) -> Option<Zone> { parse_code(s, [(Zone.Middle, "middle"), (Zone.Left, "left"), (Zone.Right, "right")]) }
+
+@derive(Copy, Eq)
+pub enum Layout { Middle, Windows }
+pub const Layout.ALL: [Layout; 2] = [.Middle, .Windows]
+pub fn Layout.default() -> Layout { .Middle }
+pub fn Layout.code(e: Layout) -> str { pick_code(e, [(Layout.Middle, "middle"), (Layout.Windows, "windows")]) }
+pub fn Layout.from_code(s: str) -> Option<Layout> { parse_code(s, [(Layout.Middle, "middle"), (Layout.Windows, "windows")]) }
+
+@derive(Copy, Eq)
+pub enum Backing { Off, Filled, Always }
+pub const Backing.ALL: [Backing; 3] = [.Off, .Filled, .Always]
+pub fn Backing.default() -> Backing { .Off }
+pub fn Backing.code(e: Backing) -> str { pick_code(e, [(Backing.Off, "off"), (Backing.Filled, "filled"), (Backing.Always, "always")]) }
+pub fn Backing.from_code(s: str) -> Option<Backing> { parse_code(s, [(Backing.Off, "off"), (Backing.Filled, "filled"), (Backing.Always, "always")]) }
+
+@derive(Copy, Eq)
+pub enum SwitcherAt { Middle, Bar }
+pub const SwitcherAt.ALL: [SwitcherAt; 2] = [.Middle, .Bar]
+pub fn SwitcherAt.default() -> SwitcherAt { .Middle }
+pub fn SwitcherAt.code(e: SwitcherAt) -> str { pick_code(e, [(SwitcherAt.Middle, "middle"), (SwitcherAt.Bar, "bar")]) }
+pub fn SwitcherAt.from_code(s: str) -> Option<SwitcherAt> { parse_code(s, [(SwitcherAt.Middle, "middle"), (SwitcherAt.Bar, "bar")]) }
+
+@derive(Copy, Eq)
+pub enum Hide { Never, Covered, Always }
+pub const Hide.ALL: [Hide; 3] = [.Never, .Covered, .Always]
+pub fn Hide.default() -> Hide { .Never }
+pub fn Hide.code(e: Hide) -> str { pick_code(e, [(Hide.Never, "never"), (Hide.Covered, "covered"), (Hide.Always, "always")]) }
+pub fn Hide.from_code(s: str) -> Option<Hide> { parse_code(s, [(Hide.Never, "never"), (Hide.Covered, "covered"), (Hide.Always, "always")]) }
+
+@derive(Copy, Eq)
+pub enum TellOn { All, Main, Used }
+pub const TellOn.ALL: [TellOn; 3] = [.All, .Main, .Used]
+pub fn TellOn.default() -> TellOn { .All }
+pub fn TellOn.code(e: TellOn) -> str { pick_code(e, [(TellOn.All, "all"), (TellOn.Main, "main"), (TellOn.Used, "used")]) }
+pub fn TellOn.from_code(s: str) -> Option<TellOn> { parse_code(s, [(TellOn.All, "all"), (TellOn.Main, "main"), (TellOn.Used, "used")]) }
+
+@derive(Copy, Eq)
+pub enum Corner { Off, TopLeft, TopRight, BottomLeft, BottomRight }
+pub const Corner.ALL: [Corner; 5] = [.Off, .TopLeft, .TopRight, .BottomLeft, .BottomRight]
+pub fn Corner.default() -> Corner { .Off }
+pub fn Corner.code(e: Corner) -> str { pick_code(e, [(Corner.Off, "off"), (Corner.TopLeft, "top-left"), (Corner.TopRight, "top-right"), (Corner.BottomLeft, "bottom-left"), (Corner.BottomRight, "bottom-right")]) }
+pub fn Corner.from_code(s: str) -> Option<Corner> { parse_code(s, [(Corner.Off, "off"), (Corner.TopLeft, "top-left"), (Corner.TopRight, "top-right"), (Corner.BottomLeft, "bottom-left"), (Corner.BottomRight, "bottom-right")]) }
+
+@derive(Copy, Eq)
+pub enum Number { Fullest, Session, Week }
+pub const Number.ALL: [Number; 3] = [.Fullest, .Session, .Week]
+pub fn Number.default() -> Number { .Fullest }
+pub fn Number.code(e: Number) -> str { pick_code(e, [(Number.Fullest, "fullest"), (Number.Session, "session"), (Number.Week, "week")]) }
+pub fn Number.from_code(s: str) -> Option<Number> { parse_code(s, [(Number.Fullest, "fullest"), (Number.Session, "session"), (Number.Week, "week")]) }
+
+@derive(Copy, Eq)
+pub enum Count { Left, Used }
+pub const Count.ALL: [Count; 2] = [.Left, .Used]
+pub fn Count.default() -> Count { .Left }
+pub fn Count.code(e: Count) -> str { pick_code(e, [(Count.Left, "left"), (Count.Used, "used")]) }
+pub fn Count.from_code(s: str) -> Option<Count> { parse_code(s, [(Count.Left, "left"), (Count.Used, "used")]) }
+
+@derive(Copy, Eq)
+pub enum Detail { Rings, Apart, Numbers, Marks, Names }
+pub const Detail.ALL: [Detail; 5] = [.Rings, .Apart, .Numbers, .Marks, .Names]
+pub fn Detail.default() -> Detail { .Rings }
+pub fn Detail.code(e: Detail) -> str { pick_code(e, [(Detail.Rings, "rings"), (Detail.Apart, "apart"), (Detail.Numbers, "numbers"), (Detail.Marks, "marks"), (Detail.Names, "names")]) }
+pub fn Detail.from_code(s: str) -> Option<Detail> { parse_code(s, [(Detail.Rings, "rings"), (Detail.Apart, "apart"), (Detail.Numbers, "numbers"), (Detail.Marks, "marks"), (Detail.Names, "names")]) }
+
+@derive(Copy, Eq)
+pub enum Agents { Off, Needed, All }
+pub const Agents.ALL: [Agents; 3] = [.Off, .Needed, .All]
+pub fn Agents.default() -> Agents { .Off }
+pub fn Agents.code(e: Agents) -> str { pick_code(e, [(Agents.Off, "off"), (Agents.Needed, "needed"), (Agents.All, "all")]) }
+pub fn Agents.from_code(s: str) -> Option<Agents> { parse_code(s, [(Agents.Off, "off"), (Agents.Needed, "needed"), (Agents.All, "all")]) }
+
+@derive(Copy, Eq)
+pub enum Showing { Bar, Panel, Hidden }
+pub const Showing.ALL: [Showing; 3] = [.Bar, .Panel, .Hidden]
+pub fn Showing.default() -> Showing { .Bar }
+pub fn Showing.code(e: Showing) -> str { pick_code(e, [(Showing.Bar, "bar"), (Showing.Panel, "panel"), (Showing.Hidden, "hidden")]) }
+pub fn Showing.from_code(s: str) -> Option<Showing> { parse_code(s, [(Showing.Bar, "bar"), (Showing.Panel, "panel"), (Showing.Hidden, "hidden")]) }
+
+@derive(Copy, Eq)
+pub enum DiskShows { Free, Activity }
+pub const DiskShows.ALL: [DiskShows; 2] = [.Free, .Activity]
+pub fn DiskShows.default() -> DiskShows { .Free }
+pub fn DiskShows.code(e: DiskShows) -> str { pick_code(e, [(DiskShows.Free, "free"), (DiskShows.Activity, "activity")]) }
+pub fn DiskShows.from_code(s: str) -> Option<DiskShows> { parse_code(s, [(DiskShows.Free, "free"), (DiskShows.Activity, "activity")]) }
+
+@derive(Copy, Eq)
+pub enum GpuShows { Load, Memory, Temperature }
+pub const GpuShows.ALL: [GpuShows; 3] = [.Load, .Memory, .Temperature]
+pub fn GpuShows.default() -> GpuShows { .Load }
+pub fn GpuShows.code(e: GpuShows) -> str { pick_code(e, [(GpuShows.Load, "load"), (GpuShows.Memory, "memory"), (GpuShows.Temperature, "temperature")]) }
+pub fn GpuShows.from_code(s: str) -> Option<GpuShows> { parse_code(s, [(GpuShows.Load, "load"), (GpuShows.Memory, "memory"), (GpuShows.Temperature, "temperature")]) }
+
+@derive(Copy, Eq)
+pub enum Meters { Full, Compact, Number }
+pub const Meters.ALL: [Meters; 3] = [.Full, .Compact, .Number]
+pub fn Meters.default() -> Meters { .Full }
+pub fn Meters.code(e: Meters) -> str { pick_code(e, [(Meters.Full, "full"), (Meters.Compact, "compact"), (Meters.Number, "number")]) }
+pub fn Meters.from_code(s: str) -> Option<Meters> { parse_code(s, [(Meters.Full, "full"), (Meters.Compact, "compact"), (Meters.Number, "number")]) }
+
+@derive(Copy, Eq)
+pub enum AtRest { Greeting, Date, Weather, Words, Dot, Nothing }
+pub const AtRest.ALL: [AtRest; 6] = [.Greeting, .Date, .Weather, .Words, .Dot, .Nothing]
+pub fn AtRest.default() -> AtRest { .Greeting }
+pub fn AtRest.code(e: AtRest) -> str { pick_code(e, [(AtRest.Greeting, "greeting"), (AtRest.Date, "date"), (AtRest.Weather, "weather"), (AtRest.Words, "words"), (AtRest.Dot, "dot"), (AtRest.Nothing, "nothing")]) }
+pub fn AtRest.from_code(s: str) -> Option<AtRest> { parse_code(s, [(AtRest.Greeting, "greeting"), (AtRest.Date, "date"), (AtRest.Weather, "weather"), (AtRest.Words, "words"), (AtRest.Dot, "dot"), (AtRest.Nothing, "nothing")]) }
+
+@derive(Copy, Eq)
+pub enum Desks { Dots, Numbers }
+pub const Desks.ALL: [Desks; 2] = [.Dots, .Numbers]
+pub fn Desks.default() -> Desks { .Dots }
+pub fn Desks.code(e: Desks) -> str { pick_code(e, [(Desks.Dots, "dots"), (Desks.Numbers, "numbers")]) }
+pub fn Desks.from_code(s: str) -> Option<Desks> { parse_code(s, [(Desks.Dots, "dots"), (Desks.Numbers, "numbers")]) }
+
+@derive(Copy, Eq)
+pub enum Scrolling { Volume, Desktops }
+pub const Scrolling.ALL: [Scrolling; 2] = [.Volume, .Desktops]
+pub fn Scrolling.default() -> Scrolling { .Volume }
+pub fn Scrolling.code(e: Scrolling) -> str { pick_code(e, [(Scrolling.Volume, "volume"), (Scrolling.Desktops, "desktops")]) }
+pub fn Scrolling.from_code(s: str) -> Option<Scrolling> { parse_code(s, [(Scrolling.Volume, "volume"), (Scrolling.Desktops, "desktops")]) }
+
+@derive(Copy, Eq)
+pub enum Shows { Auto, Always, Never }
+pub const Shows.ALL: [Shows; 3] = [.Auto, .Always, .Never]
+pub fn Shows.default() -> Shows { .Auto }
+pub fn Shows.code(e: Shows) -> str { pick_code(e, [(Shows.Auto, "auto"), (Shows.Always, "always"), (Shows.Never, "never")]) }
+pub fn Shows.from_code(s: str) -> Option<Shows> { parse_code(s, [(Shows.Auto, "auto"), (Shows.Always, "always"), (Shows.Never, "never")]) }
+
+@derive(Copy, Eq)
+pub enum Symbol { Clock, Weather, Network, Sound, Battery, Microphone, Camera }
+pub const Symbol.ALL: [Symbol; 7] = [.Clock, .Weather, .Network, .Sound, .Battery, .Microphone, .Camera]
+pub fn Symbol.default() -> Symbol { .Clock }
+pub fn Symbol.code(e: Symbol) -> str { pick_code(e, [(Symbol.Clock, "clock"), (Symbol.Weather, "weather"), (Symbol.Network, "network"), (Symbol.Sound, "sound"), (Symbol.Battery, "battery"), (Symbol.Microphone, "microphone"), (Symbol.Camera, "camera")]) }
+pub fn Symbol.from_code(s: str) -> Option<Symbol> { parse_code(s, [(Symbol.Clock, "clock"), (Symbol.Weather, "weather"), (Symbol.Network, "network"), (Symbol.Sound, "sound"), (Symbol.Battery, "battery"), (Symbol.Microphone, "microphone"), (Symbol.Camera, "camera")]) }
+
+@derive(Copy, Eq)
+pub enum Percentage { Always, Low, Never }
+pub const Percentage.ALL: [Percentage; 3] = [.Always, .Low, .Never]
+pub fn Percentage.default() -> Percentage { .Always }
+pub fn Percentage.code(e: Percentage) -> str { pick_code(e, [(Percentage.Always, "always"), (Percentage.Low, "low"), (Percentage.Never, "never")]) }
+pub fn Percentage.from_code(s: str) -> Option<Percentage> { parse_code(s, [(Percentage.Always, "always"), (Percentage.Low, "low"), (Percentage.Never, "never")]) }
+
+@derive(Copy, Eq)
+pub enum DateShows { Day, Windows, Full, Off }
+pub const DateShows.ALL: [DateShows; 4] = [.Day, .Windows, .Full, .Off]
+pub fn DateShows.default() -> DateShows { .Day }
+pub fn DateShows.code(e: DateShows) -> str { pick_code(e, [(DateShows.Day, "day"), (DateShows.Windows, "windows"), (DateShows.Full, "full"), (DateShows.Off, "off")]) }
+pub fn DateShows.from_code(s: str) -> Option<DateShows> { parse_code(s, [(DateShows.Day, "day"), (DateShows.Windows, "windows"), (DateShows.Full, "full"), (DateShows.Off, "off")]) }
+
+@derive(Copy, Eq)
+pub enum Glass { Live, Wallpaper, Solid }
+pub const Glass.ALL: [Glass; 3] = [.Live, .Wallpaper, .Solid]
+pub fn Glass.default() -> Glass { .Live }
+pub fn Glass.code(e: Glass) -> str { pick_code(e, [(Glass.Live, "live"), (Glass.Wallpaper, "wallpaper"), (Glass.Solid, "solid")]) }
+pub fn Glass.from_code(s: str) -> Option<Glass> { parse_code(s, [(Glass.Live, "live"), (Glass.Wallpaper, "wallpaper"), (Glass.Solid, "solid")]) }
+
+@derive(Copy, Eq)
+pub enum Border { Normal, Clear, Off }
+pub const Border.ALL: [Border; 3] = [.Normal, .Clear, .Off]
+pub fn Border.default() -> Border { .Normal }
+pub fn Border.code(e: Border) -> str { pick_code(e, [(Border.Normal, "normal"), (Border.Clear, "clear"), (Border.Off, "off")]) }
+pub fn Border.from_code(s: str) -> Option<Border> { parse_code(s, [(Border.Normal, "normal"), (Border.Clear, "clear"), (Border.Off, "off")]) }
+
+@derive(Copy, Eq)
+pub enum Theme { Dark, Light, Auto }
+pub const Theme.ALL: [Theme; 3] = [.Dark, .Light, .Auto]
+pub fn Theme.default() -> Theme { .Dark }
+pub fn Theme.code(e: Theme) -> str { pick_code(e, [(Theme.Dark, "dark"), (Theme.Light, "light"), (Theme.Auto, "auto")]) }
+pub fn Theme.from_code(s: str) -> Option<Theme> { parse_code(s, [(Theme.Dark, "dark"), (Theme.Light, "light"), (Theme.Auto, "auto")]) }
+
+@derive(Copy, Eq)
+pub enum Animations { Windows, On, Off }
+pub const Animations.ALL: [Animations; 3] = [.Windows, .On, .Off]
+pub fn Animations.default() -> Animations { .Windows }
+pub fn Animations.code(e: Animations) -> str { pick_code(e, [(Animations.Windows, "windows"), (Animations.On, "on"), (Animations.Off, "off")]) }
+pub fn Animations.from_code(s: str) -> Option<Animations> { parse_code(s, [(Animations.Windows, "windows"), (Animations.On, "on"), (Animations.Off, "off")]) }
+
+@derive(Copy, Eq)
+pub enum MotionStyle { Springy, Calm }
+pub const MotionStyle.ALL: [MotionStyle; 2] = [.Springy, .Calm]
+pub fn MotionStyle.default() -> MotionStyle { .Springy }
+pub fn MotionStyle.code(e: MotionStyle) -> str { pick_code(e, [(MotionStyle.Springy, "springy"), (MotionStyle.Calm, "calm")]) }
+pub fn MotionStyle.from_code(s: str) -> Option<MotionStyle> { parse_code(s, [(MotionStyle.Springy, "springy"), (MotionStyle.Calm, "calm")]) }
+
+@derive(Copy, Eq)
+pub enum Saving { Windows, Always, Never }
+pub const Saving.ALL: [Saving; 3] = [.Windows, .Always, .Never]
+pub fn Saving.default() -> Saving { .Windows }
+pub fn Saving.code(e: Saving) -> str { pick_code(e, [(Saving.Windows, "windows"), (Saving.Always, "always"), (Saving.Never, "never")]) }
+pub fn Saving.from_code(s: str) -> Option<Saving> { parse_code(s, [(Saving.Windows, "windows"), (Saving.Always, "always"), (Saving.Never, "never")]) }
+
+@derive(Copy, Eq)
+pub enum MotionSpeed { Normal, Relaxed, Snappy }
+pub const MotionSpeed.ALL: [MotionSpeed; 3] = [.Normal, .Relaxed, .Snappy]
+pub fn MotionSpeed.default() -> MotionSpeed { .Normal }
+pub fn MotionSpeed.code(e: MotionSpeed) -> str { pick_code(e, [(MotionSpeed.Normal, "normal"), (MotionSpeed.Relaxed, "relaxed"), (MotionSpeed.Snappy, "snappy")]) }
+pub fn MotionSpeed.from_code(s: str) -> Option<MotionSpeed> { parse_code(s, [(MotionSpeed.Normal, "normal"), (MotionSpeed.Relaxed, "relaxed"), (MotionSpeed.Snappy, "snappy")]) }
+
+@derive(Copy, Eq)
+pub enum Clock { Auto, H24, H12 }
+pub const Clock.ALL: [Clock; 3] = [.Auto, .H24, .H12]
+pub fn Clock.default() -> Clock { .Auto }
+pub fn Clock.code(e: Clock) -> str { pick_code(e, [(Clock.Auto, "auto"), (Clock.H24, "h24"), (Clock.H12, "h12")]) }
+pub fn Clock.from_code(s: str) -> Option<Clock> { parse_code(s, [(Clock.Auto, "auto"), (Clock.H24, "h24"), (Clock.H12, "h12")]) }
+
+@derive(Copy, Eq)
+pub enum Units { Celsius, Fahrenheit }
+pub const Units.ALL: [Units; 2] = [.Celsius, .Fahrenheit]
+pub fn Units.default() -> Units { .Celsius }
+pub fn Units.code(e: Units) -> str { pick_code(e, [(Units.Celsius, "celsius"), (Units.Fahrenheit, "fahrenheit")]) }
+pub fn Units.from_code(s: str) -> Option<Units> { parse_code(s, [(Units.Celsius, "celsius"), (Units.Fahrenheit, "fahrenheit")]) }
+
+@derive(Copy, Eq)
+pub enum AppsAs { Grid, List }
+pub const AppsAs.ALL: [AppsAs; 2] = [.Grid, .List]
+pub fn AppsAs.default() -> AppsAs { .Grid }
+pub fn AppsAs.code(e: AppsAs) -> str { pick_code(e, [(AppsAs.Grid, "grid"), (AppsAs.List, "list")]) }
+pub fn AppsAs.from_code(s: str) -> Option<AppsAs> { parse_code(s, [(AppsAs.Grid, "grid"), (AppsAs.List, "list")]) }
+
+@derive(Copy, Eq)
+pub enum StartAt { Pill, Middle, Button }
+pub const StartAt.ALL: [StartAt; 3] = [.Pill, .Middle, .Button]
+pub fn StartAt.default() -> StartAt { .Pill }
+pub fn StartAt.code(e: StartAt) -> str { pick_code(e, [(StartAt.Pill, "pill"), (StartAt.Middle, "middle"), (StartAt.Button, "button")]) }
+pub fn StartAt.from_code(s: str) -> Option<StartAt> { parse_code(s, [(StartAt.Pill, "pill"), (StartAt.Middle, "middle"), (StartAt.Button, "button")]) }
+
+@derive(Copy, Eq)
+pub enum StartButton { Smooth, Squares, Picture, Hidden }
+pub const StartButton.ALL: [StartButton; 4] = [.Smooth, .Squares, .Picture, .Hidden]
+pub fn StartButton.default() -> StartButton { .Smooth }
+pub fn StartButton.code(e: StartButton) -> str { pick_code(e, [(StartButton.Smooth, "smooth"), (StartButton.Squares, "squares"), (StartButton.Picture, "picture"), (StartButton.Hidden, "hidden")]) }
+pub fn StartButton.from_code(s: str) -> Option<StartButton> { parse_code(s, [(StartButton.Smooth, "smooth"), (StartButton.Squares, "squares"), (StartButton.Picture, "picture"), (StartButton.Hidden, "hidden")]) }
+
+@derive(Copy, Eq)
+pub enum StartSize { Small, Normal, Large }
+pub const StartSize.ALL: [StartSize; 3] = [.Small, .Normal, .Large]
+pub fn StartSize.default() -> StartSize { .Small }
+pub fn StartSize.code(e: StartSize) -> str { pick_code(e, [(StartSize.Small, "small"), (StartSize.Normal, "normal"), (StartSize.Large, "large")]) }
+pub fn StartSize.from_code(s: str) -> Option<StartSize> { parse_code(s, [(StartSize.Small, "small"), (StartSize.Normal, "normal"), (StartSize.Large, "large")]) }
+
+@derive(Copy, Eq)
+pub enum Engine { Google, DuckDuckGo, Bing, Brave, Qwant, Startpage, Ecosia, Kagi, Own }
+pub const Engine.ALL: [Engine; 9] = [.Google, .DuckDuckGo, .Bing, .Brave, .Qwant, .Startpage, .Ecosia, .Kagi, .Own]
+pub fn Engine.default() -> Engine { .Google }
+pub fn Engine.code(e: Engine) -> str { pick_code(e, [(Engine.Google, "google"), (Engine.DuckDuckGo, "duck-duck-go"), (Engine.Bing, "bing"), (Engine.Brave, "brave"), (Engine.Qwant, "qwant"), (Engine.Startpage, "startpage"), (Engine.Ecosia, "ecosia"), (Engine.Kagi, "kagi"), (Engine.Own, "own")]) }
+pub fn Engine.from_code(s: str) -> Option<Engine> { parse_code(s, [(Engine.Google, "google"), (Engine.DuckDuckGo, "duck-duck-go"), (Engine.Bing, "bing"), (Engine.Brave, "brave"), (Engine.Qwant, "qwant"), (Engine.Startpage, "startpage"), (Engine.Ecosia, "ecosia"), (Engine.Kagi, "kagi"), (Engine.Own, "own")]) }
+
+@derive(Copy, Eq)
+pub enum Island { Status, Pill, Apps, Memory, Cpu, Gpu, Disk, Network, Ai, Github, ScreenTime, Wallpaper, Tray, Desktops, ShowDesktop }
+pub const Island.ALL: [Island; 15] = [.Status, .Pill, .Apps, .Memory, .Cpu, .Gpu, .Disk, .Network, .Ai, .Github, .ScreenTime, .Wallpaper, .Tray, .Desktops, .ShowDesktop]
+pub fn Island.code(e: Island) -> str { pick_code(e, [(Island.Status, "status"), (Island.Pill, "pill"), (Island.Apps, "apps"), (Island.Memory, "memory"), (Island.Cpu, "cpu"), (Island.Gpu, "gpu"), (Island.Disk, "disk"), (Island.Network, "network"), (Island.Ai, "ai"), (Island.Github, "github"), (Island.ScreenTime, "screen-time"), (Island.Wallpaper, "wallpaper"), (Island.Tray, "tray"), (Island.Desktops, "desktops"), (Island.ShowDesktop, "show-desktop")]) }
+pub fn Island.from_code(s: str) -> Option<Island> { parse_code(s, [(Island.Status, "status"), (Island.Pill, "pill"), (Island.Apps, "apps"), (Island.Memory, "memory"), (Island.Cpu, "cpu"), (Island.Gpu, "gpu"), (Island.Disk, "disk"), (Island.Network, "network"), (Island.Ai, "ai"), (Island.Github, "github"), (Island.ScreenTime, "screen-time"), (Island.Wallpaper, "wallpaper"), (Island.Tray, "tray"), (Island.Desktops, "desktops"), (Island.ShowDesktop, "show-desktop")]) }
+
+@derive(Copy, Eq)
+pub enum Tile { Network, Bluetooth, Sound, Power, Vpn, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, DarkMode, Airplane, Hotspot, BatterySaver, Microphones, Cast, Accessibility }
+pub const Tile.ALL: [Tile; 18] = [.Network, .Bluetooth, .Sound, .Power, .Vpn, .Quiet, .Focus, .Theme, .Screenshot, .ColourPicker, .NightLight, .DarkMode, .Airplane, .Hotspot, .BatterySaver, .Microphones, .Cast, .Accessibility]
+pub fn Tile.code(e: Tile) -> str { pick_code(e, [(Tile.Network, "network"), (Tile.Bluetooth, "bluetooth"), (Tile.Sound, "sound"), (Tile.Power, "power"), (Tile.Vpn, "vpn"), (Tile.Quiet, "quiet"), (Tile.Focus, "focus"), (Tile.Theme, "theme"), (Tile.Screenshot, "screenshot"), (Tile.ColourPicker, "colour-picker"), (Tile.NightLight, "night-light"), (Tile.DarkMode, "dark-mode"), (Tile.Airplane, "airplane"), (Tile.Hotspot, "hotspot"), (Tile.BatterySaver, "battery-saver"), (Tile.Microphones, "microphones"), (Tile.Cast, "cast"), (Tile.Accessibility, "accessibility")]) }
+pub fn Tile.from_code(s: str) -> Option<Tile> { parse_code(s, [(Tile.Network, "network"), (Tile.Bluetooth, "bluetooth"), (Tile.Sound, "sound"), (Tile.Power, "power"), (Tile.Vpn, "vpn"), (Tile.Quiet, "quiet"), (Tile.Focus, "focus"), (Tile.Theme, "theme"), (Tile.Screenshot, "screenshot"), (Tile.ColourPicker, "colour-picker"), (Tile.NightLight, "night-light"), (Tile.DarkMode, "dark-mode"), (Tile.Airplane, "airplane"), (Tile.Hotspot, "hotspot"), (Tile.BatterySaver, "battery-saver"), (Tile.Microphones, "microphones"), (Tile.Cast, "cast"), (Tile.Accessibility, "accessibility")]) }
+
+pub const Engine.KNOWN: [(Engine, str, str); 8] = [
+    (Engine.Google, "Google", "https://www.google.com/search?q=%s"),
+    (Engine.DuckDuckGo, "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+    (Engine.Bing, "Bing", "https://www.bing.com/search?q=%s"),
+    (Engine.Brave, "Brave", "https://search.brave.com/search?q=%s"),
+    (Engine.Qwant, "Qwant", "https://www.qwant.com/?q=%s"),
+    (Engine.Startpage, "Startpage", "https://www.startpage.com/do/search?q=%s"),
+    (Engine.Ecosia, "Ecosia", "https://www.ecosia.org/search?q=%s"),
+    (Engine.Kagi, "Kagi", "https://kagi.com/search?q=%s"),
+]
+
+// Associated external serde model: smooth_core::feeds::Town (`region`, never UI `area`).
+@derive(Eq)
+pub struct Town {
+    pub name: str
+    pub r#region: str
+    pub lat: f64
+    pub lon: f64
+}
+
+// Associated external serde models: smooth_core::start::{StartPins, Pin, Folder}.
+@derive(Eq)
+pub struct Folder {
+    pub id: u32
+    pub name: str
+    pub apps: Vec<str>
+}
+
+@derive(Eq)
+pub enum Pin {
+    App(str)
+    Folder(Folder)
+}
+
+@derive(Eq)
+pub struct StartPins {
+    pub items: Vec<Pin> = []
+}
+pub fn StartPins.default() -> StartPins { StartPins {} }
+
+@derive(Copy, Eq)
+pub enum Maker { T3, Copilot, OpenCode }
+pub const Maker.ALL: [Maker; 3] = [.T3, .Copilot, .OpenCode]
+pub fn Maker.default() -> Maker { .T3 }
+
+/// Something of Windows another program can stand in for (`config::Tool`, not serialized).
+@derive(Copy, Eq)
+pub enum Tool { TaskManager, Files, Settings }
+
+/// Where a dragged tray icon lands. Not a TOML value; first variant is Default.
+@derive(Eq)
+pub enum TrayDrop {
+    Keep
+    Pin(Option<str>)
+    Out
+    Among(str)
+}
+pub fn TrayDrop.default() -> TrayDrop { .Keep }
+
+@derive(Eq)
+pub struct Tools {
+    pub task_manager: str = ""
+    pub file_manager: str = ""
+    pub settings: str = ""
+}
+
+@derive(Eq)
+pub struct General {
+    pub language: str = "auto"
+    pub name: str = ""
+    pub size: f32 = 100.0
+    pub replace_taskbar: bool = true
+    pub win_key: bool = true
+    pub alt_tab: bool = true
+    pub media_keys: bool = true
+    pub clips_key: bool = true
+    pub search_key: bool = true
+    pub clock: Clock = .Auto
+    pub week_starts_monday: bool = true
+    pub welcomed: bool = false
+    pub updates: bool = true
+}
+
+@derive(Eq)
+pub struct Switcher {
+    pub place: SwitcherAt = .Middle
+    pub by_click: bool = false
+    pub this_screen: bool = false
+    pub same_app: bool = false
+}
+
+@derive(Eq)
+pub struct Look {
+    pub theme: Theme = .Auto
+    pub glass: Glass = .Live
+    pub tint: f32 = 0.62
+    pub shadows: f32 = 100.0
+    pub corners: f32 = 100.0
+    pub border: Border = .Normal
+    pub accent: str = ""
+    pub font: str = ""
+    pub animations: Animations = .Windows
+    pub style: MotionStyle = .Springy
+    pub speed: MotionSpeed = .Normal
+    pub marquee: bool = true
+    pub saving: Saving = .Windows
+    pub album_colour: bool = true
+}
+
+@derive(Eq)
+pub struct Bar {
+    pub edge: Edge = .Bottom
+    pub order: Vec<Island> = [.Disk, .Memory, .Cpu, .Status, .Pill, .Apps, .Ai]
+    pub left: Vec<Island> = []
+    pub right: Vec<Island> = []
+    pub locked: bool = false
+    pub all_screens: bool = true
+    pub screens: Map<str, OnScreen> = Map.new()
+    pub apps_on: AppsOn = .Everywhere
+    pub floating_panels: bool = false
+    pub hide: Hide = .Never
+    pub edge_glow: bool = true
+    pub line: bool = false
+    pub reserve_space: bool = true
+    pub distance: f32 = 8.0
+    pub backing: Backing = .Off
+    pub icon_size: f32 = 26.0
+    pub magnify: bool = true
+    pub growth: f32 = 1.4
+    pub hop: bool = true
+    pub round_icons: bool = false
+    pub recycle_bin: bool = false
+    pub middle_click_closes: bool = false
+    pub several: Several = .Next
+    pub wheel: Wheel = .Nothing
+    pub marks: Marks = .Dots
+    pub recent: u8 = 0
+    pub titles: bool = false
+    pub labels: bool = true
+    pub jumps: bool = true
+    pub badges: bool = true
+    pub previews: Previews = .Always
+    pub peek: bool = false
+    pub meters: Meters = .Full
+    pub disk: DiskShows = .Free
+    pub drive: str = ""
+    pub adapter: str = ""
+    pub bits: bool = false
+    pub desktops: Desks = .Dots
+    pub scrolling: Scrolling = .Volume
+    pub gpu: GpuShows = .Load
+    pub card: str = ""
+    pub pins: Option<Vec<str>> = .None
+    pub hidden_apps: Vec<str> = []
+    pub always_show: Vec<str> = []
+    pub icons: Map<str, str> = Map.new()
+    pub profiles: Map<str, Profile> = Map.new()
+    pub start_button: StartButton = .Smooth
+    pub start_pins: Option<StartPins> = .None
+    pub tray_pins: Vec<str> = []
+    pub tray_order: Vec<str> = []
+    pub tray_hidden: Vec<str> = []
+    pub tray_arrow: bool = false
+}
+pub const Bar.ALL_DRIVES: str = "all"
+pub const Bar.ZONES: [Zone; 3] = [.Left, .Middle, .Right]
+pub const Bar.DISTANCE_MAX: f32 = 24.0
+pub const Bar.ICON_SIZE_MIN: f32 = 16.0
+pub const Bar.ICON_SIZE_MAX: f32 = 32.0
+pub const Bar.GROWTH_MIN: f32 = 1.1
+pub const Bar.GROWTH_MAX: f32 = 1.8
+pub const Bar.RECENT_MAX: u8 = 5
+
+@derive(Eq)
+pub struct OnScreen {
+    pub off: bool = false
+    pub hide: Option<Hide> = .None
+    pub without: Vec<Island> = []
+}
+
+@derive(Eq)
+pub struct Profile {
+    pub app: str = ""
+    pub name: str = ""
+    pub icon: str = ""
+    pub command: str = ""
+}
+
+@derive(Eq)
+pub struct Status {
+    pub seconds: bool = false
+    pub date: DateShows = .Day
+    pub two_lines: bool = false
+    pub calendar: bool = false
+    pub hidden: Vec<Symbol> = []
+    pub battery_percent: Percentage = .Always
+    pub devices: bool = false
+    pub keyboard: Shows = .Auto
+    pub keyboard_pill: bool = true
+}
+pub const Status.LOW: u8 = 20
+
+@derive(Eq)
+pub struct PillCfg {
+    pub at_rest: AtRest = .Greeting
+    pub words: str = ""
+    pub brightness: bool = true
+    pub changes: bool = false
+    pub music: bool = true
+    pub quiet: Vec<str> = []
+    pub keys: bool = true
+    pub progress: bool = false
+    pub player: bool = false
+    pub lyrics: bool = false
+}
+
+@derive(Eq)
+pub struct QuickCfg {
+    pub tiles: Vec<Tile> = [.Network, .Bluetooth, .Sound, .Power, .Quiet, .Focus, .Theme, .Screenshot, .ColourPicker, .NightLight, .Cast, .Accessibility]
+    pub percent: bool = false
+    pub all_screens: bool = false
+    pub chime: bool = false
+}
+
+@derive(Eq)
+pub struct Home {
+    pub media: bool = true
+    pub new_songs: bool = false
+    pub timer: bool = true
+    pub stash: bool = true
+    pub todo: bool = true
+    pub notifications: bool = true
+    pub calendar: bool = true
+    pub focus_minutes: i64 = 25
+    pub break_minutes: i64 = 0
+    pub timers: [i64; 2] = [5, 15]
+    pub remind_minutes: i64 = 0
+    pub ring: bool = false
+}
+
+@derive(Eq)
+pub struct WeatherCfg {
+    pub town: Option<Town> = .None
+    pub units: Units = .Celsius
+    pub air: bool = false
+}
+
+@derive(Eq)
+pub struct SearchCfg {
+    pub engine: Engine = .Google
+    pub own: str = ""
+    pub files: bool = true
+    pub everything: bool = false
+    pub windows_start: bool = false
+    pub start_at: StartAt = .Pill
+    pub start_size: StartSize = .Normal
+    pub pinned: bool = true
+    pub recent: bool = true
+    pub places: bool = false
+    pub all_apps: bool = true
+    pub apps_as: AppsAs = .Grid
+    pub folders: bool = false
+    pub hidden: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Alerts {
+    pub do_not_disturb: bool = false
+    pub quiet_shared: bool = true
+    pub in_pill: bool = true
+    pub card: Corner = .Off
+    pub only_ours: bool = false
+    pub flashing: bool = false
+    pub screen: TellOn = .All
+    pub codes: bool = true
+    pub over_full: bool = false
+    pub seconds: u32 = 6
+    pub agents: Agents = .Off
+    pub copilot: Agents = .Off
+    pub opencode: Agents = .Off
+    pub shots: bool = true
+    pub downloads: bool = false
+    pub muted: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Games {
+    pub step_aside: bool = true
+    pub exes: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Feeds {
+    pub github: str = ""
+    pub calendars: Vec<str> = []
+    pub clipboard: bool = true
+    pub skip_secrets: bool = true
+    pub forget_days: u32 = 0
+    pub remember: u64 = 150 // upstream Stash::OTHERS, usize on 64-bit targets.
+}
+
+@derive(Eq)
+pub struct Ai {
+    pub t3: bool = true
+    pub claude: bool = true
+    pub codex: bool = true
+    pub ask_claude: bool = false
+    pub ask_codex: bool = false
+    pub orca: bool = false
+    pub sources: Vec<str> = []
+    pub number: Number = .Fullest
+    pub both: bool = false
+    pub count: Count = .Left
+    pub detail: Detail = .Rings
+    pub grouped: bool = false
+    pub warn: bool = true
+    pub accounts: Map<str, Showing> = Map.new()
+}
+
+pub const General.SIZE_MIN: f32 = 70.0
+pub const General.SIZE_MAX: f32 = 150.0
+pub const STASH_OTHERS: u64 = 150
+pub const I18N_AUTO: str = "auto"
+
+@derive(Eq)
+pub struct Config {
+    pub general: General = General {}
+    pub look: Look = Look {}
+    pub bar: Bar = Bar {}
+    pub switcher: Switcher = Switcher {}
+    pub quick: QuickCfg = QuickCfg {}
+    pub status: Status = Status {}
+    pub pill: PillCfg = PillCfg {}
+    pub home: Home = Home {}
+    pub weather: WeatherCfg = WeatherCfg {}
+    pub search: SearchCfg = SearchCfg {}
+    pub alerts: Alerts = Alerts {}
+    pub games: Games = Games {}
+    pub feeds: Feeds = Feeds {}
+    pub ai: Ai = Ai {}
+    pub tools: Tools = Tools {}
+}
+
+pub fn Config.default() -> Config { Config {} }
+pub fn General.default() -> General { General {} }
+pub fn Look.default() -> Look { Look {} }
+pub fn Bar.default() -> Bar { Bar {} }
+pub fn Switcher.default() -> Switcher { Switcher {} }
+pub fn QuickCfg.default() -> QuickCfg { QuickCfg {} }
+pub fn Status.default() -> Status { Status {} }
+pub fn PillCfg.default() -> PillCfg { PillCfg {} }
+pub fn Home.default() -> Home { Home {} }
+pub fn WeatherCfg.default() -> WeatherCfg { WeatherCfg {} }
+pub fn SearchCfg.default() -> SearchCfg { SearchCfg {} }
+pub fn Alerts.default() -> Alerts { Alerts {} }
+pub fn Games.default() -> Games { Games {} }
+pub fn Feeds.default() -> Feeds { Feeds {} }
+pub fn Ai.default() -> Ai { Ai {} }
+pub fn Tools.default() -> Tools { Tools {} }
+pub fn OnScreen.default() -> OnScreen { OnScreen {} }
+pub fn Profile.default() -> Profile { Profile {} }
+priv fn enum_strings(id: i64) -> Vec<str> {
+    if id == 0 { return ["bottom", "top", "left", "right"] }
+    if id == 1 { return ["everywhere", "main-and-own", "own"] }
+    if id == 2 { return ["next", "show", "apart"] }
+    if id == 3 { return ["always", "several", "never"] }
+    if id == 4 { return ["dots", "lines", "none"] }
+    if id == 5 { return ["nothing", "windows", "volume"] }
+    if id == 6 { return ["middle", "left", "right"] }
+    if id == 7 { return ["middle", "windows"] }
+    if id == 8 { return ["off", "filled", "always"] }
+    if id == 9 { return ["middle", "bar"] }
+    if id == 10 { return ["never", "covered", "always"] }
+    if id == 11 { return ["all", "main", "used"] }
+    if id == 12 { return ["off", "top-left", "top-right", "bottom-left", "bottom-right"] }
+    if id == 13 { return ["fullest", "session", "week"] }
+    if id == 14 { return ["left", "used"] }
+    if id == 15 { return ["rings", "apart", "numbers", "marks", "names"] }
+    if id == 16 { return ["off", "needed", "all"] }
+    if id == 17 { return ["bar", "panel", "hidden"] }
+    if id == 18 { return ["free", "activity"] }
+    if id == 19 { return ["load", "memory", "temperature"] }
+    if id == 20 { return ["full", "compact", "number"] }
+    if id == 21 { return ["greeting", "date", "weather", "words", "dot", "nothing"] }
+    if id == 22 { return ["dots", "numbers"] }
+    if id == 23 { return ["volume", "desktops"] }
+    if id == 24 { return ["auto", "always", "never"] }
+    if id == 25 { return ["clock", "weather", "network", "sound", "battery", "microphone", "camera"] }
+    if id == 26 { return ["always", "low", "never"] }
+    if id == 27 { return ["day", "windows", "full", "off"] }
+    if id == 28 { return ["live", "wallpaper", "solid"] }
+    if id == 29 { return ["normal", "clear", "off"] }
+    if id == 30 { return ["dark", "light", "auto"] }
+    if id == 31 { return ["windows", "on", "off"] }
+    if id == 32 { return ["springy", "calm"] }
+    if id == 33 { return ["windows", "always", "never"] }
+    if id == 34 { return ["normal", "relaxed", "snappy"] }
+    if id == 35 { return ["auto", "h24", "h12"] }
+    if id == 36 { return ["celsius", "fahrenheit"] }
+    if id == 37 { return ["grid", "list"] }
+    if id == 38 { return ["pill", "middle", "button"] }
+    if id == 39 { return ["smooth", "squares", "picture", "hidden"] }
+    if id == 40 { return ["small", "normal", "large"] }
+    if id == 41 { return ["google", "duck-duck-go", "bing", "brave", "qwant", "startpage", "ecosia", "kagi", "own"] }
+    if id == 42 { return ["status", "pill", "apps", "memory", "cpu", "gpu", "disk", "network", "ai", "github", "screen-time", "wallpaper", "tray", "desktops", "show-desktop"] }
+    if id == 43 { return ["network", "bluetooth", "sound", "power", "vpn", "quiet", "focus", "theme", "screenshot", "colour-picker", "night-light", "dark-mode", "airplane", "hotspot", "battery-saver", "microphones", "cast", "accessibility"] }
+    []
+}
+
+priv fn field_specs(sec: i64) -> Vec<(str, i64)> {
+    if sec == 0 { return [("language", 1), ("name", 1), ("size", 4), ("replace_taskbar", 2), ("win_key", 2), ("alt_tab", 2), ("media_keys", 2), ("clips_key", 2), ("search_key", 2), ("clock", 135), ("week_starts_monday", 2), ("welcomed", 2), ("updates", 2)] }
+    if sec == 1 { return [("theme", 130), ("glass", 128), ("tint", 3), ("shadows", 3), ("corners", 3), ("border", 129), ("accent", 1), ("font", 1), ("animations", 131), ("style", 132), ("speed", 134), ("marquee", 2), ("saving", 133), ("album_colour", 2)] }
+    if sec == 2 { return [("edge", 100), ("order", 242), ("left", 242), ("right", 242), ("locked", 2), ("all_screens", 2), ("screens", 13), ("apps_on", 101), ("floating_panels", 2), ("hide", 110), ("edge_glow", 2), ("line", 2), ("reserve_space", 2), ("distance", 3), ("backing", 108), ("icon_size", 3), ("magnify", 2), ("growth", 3), ("hop", 2), ("round_icons", 2), ("recycle_bin", 2), ("middle_click_closes", 2), ("several", 102), ("wheel", 105), ("marks", 104), ("recent", 6), ("titles", 2), ("labels", 2), ("jumps", 2), ("badges", 2), ("previews", 103), ("peek", 2), ("meters", 120), ("disk", 118), ("drive", 1), ("adapter", 1), ("bits", 2), ("desktops", 122), ("scrolling", 123), ("gpu", 119), ("card", 1), ("pins", 10), ("hidden_apps", 17), ("always_show", 17), ("icons", 14), ("profiles", 15), ("start_button", 139), ("start_pins", 11), ("tray_pins", 17), ("tray_order", 17), ("tray_hidden", 17), ("tray_arrow", 2)] }
+    if sec == 3 { return [("place", 109), ("by_click", 2), ("this_screen", 2), ("same_app", 2)] }
+    if sec == 4 { return [("tiles", 300), ("percent", 2), ("all_screens", 2), ("chime", 2)] }
+    if sec == 5 { return [("seconds", 2), ("date", 127), ("two_lines", 2), ("calendar", 2), ("hidden", 225), ("battery_percent", 126), ("devices", 2), ("keyboard", 124), ("keyboard_pill", 2)] }
+    if sec == 6 { return [("at_rest", 121), ("words", 1), ("brightness", 2), ("changes", 2), ("music", 2), ("quiet", 17), ("keys", 2), ("progress", 2), ("player", 2), ("lyrics", 2)] }
+    if sec == 7 { return [("media", 2), ("new_songs", 2), ("timer", 2), ("stash", 2), ("todo", 2), ("notifications", 2), ("calendar", 2), ("focus_minutes", 5), ("break_minutes", 5), ("timers", 9), ("remind_minutes", 5), ("ring", 2)] }
+    if sec == 8 { return [("town", 12), ("units", 136), ("air", 2)] }
+    if sec == 9 { return [("engine", 141), ("own", 1), ("files", 2), ("everything", 2), ("windows_start", 2), ("start_at", 138), ("start_size", 140), ("pinned", 2), ("recent", 2), ("places", 2), ("all_apps", 2), ("apps_as", 137), ("folders", 2), ("hidden", 17)] }
+    if sec == 10 { return [("do_not_disturb", 2), ("quiet_shared", 2), ("in_pill", 2), ("card", 112), ("only_ours", 2), ("flashing", 2), ("screen", 111), ("codes", 2), ("over_full", 2), ("seconds", 7), ("agents", 116), ("copilot", 116), ("opencode", 116), ("shots", 2), ("downloads", 2), ("muted", 17)] }
+    if sec == 11 { return [("step_aside", 2), ("exes", 17)] }
+    if sec == 12 { return [("github", 1), ("calendars", 17), ("clipboard", 2), ("skip_secrets", 2), ("forget_days", 7), ("remember", 8)] }
+    if sec == 13 { return [("t3", 2), ("claude", 2), ("codex", 2), ("ask_claude", 2), ("ask_codex", 2), ("orca", 2), ("sources", 17), ("number", 113), ("both", 2), ("count", 114), ("detail", 115), ("grouped", 2), ("warn", 2), ("accounts", 16)] }
+    if sec == 14 { return [("task_manager", 1), ("file_manager", 1), ("settings", 1)] }
+    []
+}
+priv fn field_kind(sec: i64, key: str) -> i64 {
+    if sec == 0 {
+        if key == "language" { return 1 }
+        if key == "name" { return 1 }
+        if key == "size" { return 4 }
+        if key == "replace_taskbar" { return 2 }
+        if key == "win_key" { return 2 }
+        if key == "alt_tab" { return 2 }
+        if key == "media_keys" { return 2 }
+        if key == "clips_key" { return 2 }
+        if key == "search_key" { return 2 }
+        if key == "clock" { return 135 }
+        if key == "week_starts_monday" { return 2 }
+        if key == "welcomed" { return 2 }
+        if key == "updates" { return 2 }
+    }
+    if sec == 1 {
+        if key == "theme" { return 130 }
+        if key == "glass" { return 128 }
+        if key == "tint" { return 3 }
+        if key == "shadows" { return 3 }
+        if key == "corners" { return 3 }
+        if key == "border" { return 129 }
+        if key == "accent" { return 1 }
+        if key == "font" { return 1 }
+        if key == "animations" { return 131 }
+        if key == "style" { return 132 }
+        if key == "speed" { return 134 }
+        if key == "marquee" { return 2 }
+        if key == "saving" { return 133 }
+        if key == "album_colour" { return 2 }
+    }
+    if sec == 2 {
+        if key == "edge" { return 100 }
+        if key == "order" { return 242 }
+        if key == "left" { return 242 }
+        if key == "right" { return 242 }
+        if key == "locked" { return 2 }
+        if key == "all_screens" { return 2 }
+        if key == "screens" { return 13 }
+        if key == "apps_on" { return 101 }
+        if key == "floating_panels" { return 2 }
+        if key == "hide" { return 110 }
+        if key == "edge_glow" { return 2 }
+        if key == "line" { return 2 }
+        if key == "reserve_space" { return 2 }
+        if key == "distance" { return 3 }
+        if key == "backing" { return 108 }
+        if key == "icon_size" { return 3 }
+        if key == "magnify" { return 2 }
+        if key == "growth" { return 3 }
+        if key == "hop" { return 2 }
+        if key == "round_icons" { return 2 }
+        if key == "recycle_bin" { return 2 }
+        if key == "middle_click_closes" { return 2 }
+        if key == "several" { return 102 }
+        if key == "wheel" { return 105 }
+        if key == "marks" { return 104 }
+        if key == "recent" { return 6 }
+        if key == "titles" { return 2 }
+        if key == "labels" { return 2 }
+        if key == "jumps" { return 2 }
+        if key == "badges" { return 2 }
+        if key == "previews" { return 103 }
+        if key == "peek" { return 2 }
+        if key == "meters" { return 120 }
+        if key == "disk" { return 118 }
+        if key == "drive" { return 1 }
+        if key == "adapter" { return 1 }
+        if key == "bits" { return 2 }
+        if key == "desktops" { return 122 }
+        if key == "scrolling" { return 123 }
+        if key == "gpu" { return 119 }
+        if key == "card" { return 1 }
+        if key == "pins" { return 10 }
+        if key == "hidden_apps" { return 17 }
+        if key == "always_show" { return 17 }
+        if key == "icons" { return 14 }
+        if key == "profiles" { return 15 }
+        if key == "start_button" { return 139 }
+        if key == "start_pins" { return 11 }
+        if key == "tray_pins" { return 17 }
+        if key == "tray_order" { return 17 }
+        if key == "tray_hidden" { return 17 }
+        if key == "tray_arrow" { return 2 }
+    }
+    if sec == 3 {
+        if key == "place" { return 109 }
+        if key == "by_click" { return 2 }
+        if key == "this_screen" { return 2 }
+        if key == "same_app" { return 2 }
+    }
+    if sec == 4 {
+        if key == "tiles" { return 300 }
+        if key == "percent" { return 2 }
+        if key == "all_screens" { return 2 }
+        if key == "chime" { return 2 }
+    }
+    if sec == 5 {
+        if key == "seconds" { return 2 }
+        if key == "date" { return 127 }
+        if key == "two_lines" { return 2 }
+        if key == "calendar" { return 2 }
+        if key == "hidden" { return 225 }
+        if key == "battery_percent" { return 126 }
+        if key == "devices" { return 2 }
+        if key == "keyboard" { return 124 }
+        if key == "keyboard_pill" { return 2 }
+    }
+    if sec == 6 {
+        if key == "at_rest" { return 121 }
+        if key == "words" { return 1 }
+        if key == "brightness" { return 2 }
+        if key == "changes" { return 2 }
+        if key == "music" { return 2 }
+        if key == "quiet" { return 17 }
+        if key == "keys" { return 2 }
+        if key == "progress" { return 2 }
+        if key == "player" { return 2 }
+        if key == "lyrics" { return 2 }
+    }
+    if sec == 7 {
+        if key == "media" { return 2 }
+        if key == "new_songs" { return 2 }
+        if key == "timer" { return 2 }
+        if key == "stash" { return 2 }
+        if key == "todo" { return 2 }
+        if key == "notifications" { return 2 }
+        if key == "calendar" { return 2 }
+        if key == "focus_minutes" { return 5 }
+        if key == "break_minutes" { return 5 }
+        if key == "timers" { return 9 }
+        if key == "remind_minutes" { return 5 }
+        if key == "ring" { return 2 }
+    }
+    if sec == 8 {
+        if key == "town" { return 12 }
+        if key == "units" { return 136 }
+        if key == "air" { return 2 }
+    }
+    if sec == 9 {
+        if key == "engine" { return 141 }
+        if key == "own" { return 1 }
+        if key == "files" { return 2 }
+        if key == "everything" { return 2 }
+        if key == "windows_start" { return 2 }
+        if key == "start_at" { return 138 }
+        if key == "start_size" { return 140 }
+        if key == "pinned" { return 2 }
+        if key == "recent" { return 2 }
+        if key == "places" { return 2 }
+        if key == "all_apps" { return 2 }
+        if key == "apps_as" { return 137 }
+        if key == "folders" { return 2 }
+        if key == "hidden" { return 17 }
+    }
+    if sec == 10 {
+        if key == "do_not_disturb" { return 2 }
+        if key == "quiet_shared" { return 2 }
+        if key == "in_pill" { return 2 }
+        if key == "card" { return 112 }
+        if key == "only_ours" { return 2 }
+        if key == "flashing" { return 2 }
+        if key == "screen" { return 111 }
+        if key == "codes" { return 2 }
+        if key == "over_full" { return 2 }
+        if key == "seconds" { return 7 }
+        if key == "agents" { return 116 }
+        if key == "copilot" { return 116 }
+        if key == "opencode" { return 116 }
+        if key == "shots" { return 2 }
+        if key == "downloads" { return 2 }
+        if key == "muted" { return 17 }
+    }
+    if sec == 11 {
+        if key == "step_aside" { return 2 }
+        if key == "exes" { return 17 }
+    }
+    if sec == 12 {
+        if key == "github" { return 1 }
+        if key == "calendars" { return 17 }
+        if key == "clipboard" { return 2 }
+        if key == "skip_secrets" { return 2 }
+        if key == "forget_days" { return 7 }
+        if key == "remember" { return 8 }
+    }
+    if sec == 13 {
+        if key == "t3" { return 2 }
+        if key == "claude" { return 2 }
+        if key == "codex" { return 2 }
+        if key == "ask_claude" { return 2 }
+        if key == "ask_codex" { return 2 }
+        if key == "orca" { return 2 }
+        if key == "sources" { return 17 }
+        if key == "number" { return 113 }
+        if key == "both" { return 2 }
+        if key == "count" { return 114 }
+        if key == "detail" { return 115 }
+        if key == "grouped" { return 2 }
+        if key == "warn" { return 2 }
+        if key == "accounts" { return 16 }
+    }
+    if sec == 14 {
+        if key == "task_manager" { return 1 }
+        if key == "file_manager" { return 1 }
+        if key == "settings" { return 1 }
+    }
+    0
+}
+@derive(Eq)
+pub enum TomlValue {
+    Table(Map<str, TomlValue>)
+    Array(Vec<TomlValue>)
+    Str(str)
+    F32(f32)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Date(str)
+}
+
+@derive(Copy, Eq)
+priv struct TSlot {
+    id: u64
+    dotted: bool
+}
+
+// tkind for tables: 0 implicit header parent, 1 explicit table, 2 inline table, 3 dotted-key table.
+priv struct TNode {
+    kind: i64 = 0
+    tkind: i64 = 0
+    sealed: bool = false
+    ak: bool = false
+    map: Map<str, TSlot> = Map.new()
+    arr: Vec<u64> = []
+    s: str = ""
+    i: i64 = 0
+    f: f64 = 0.0
+    b: bool = false
+}
+
+priv struct TParser {
+    src: str
+    at: u64 = 0
+    err: str = ""
+    err_at: u64 = 0
+    nodes: Vec<TNode> = []
+}
+
+priv fn tp_fail(mut p: TParser, msg: str) {
+    if p.err.is_empty() {
+        p.err = msg.clone()
+        p.err_at = p.at
+    }
+}
+
+priv fn tp_new_table(mut p: TParser, tkind: i64, sealed: bool) -> u64 {
+    if p.nodes.len() >= MAX_TOML_NODES { tp_fail(mut p, "too many TOML nodes"); return 0 }
+    let id = p.nodes.len()
+    p.nodes.push(TNode { tkind: tkind, sealed: sealed })
+    id
+}
+
+priv fn tp_new_value_node(mut p: TParser, kind: i64) -> u64 {
+    if p.nodes.len() >= MAX_TOML_NODES { tp_fail(mut p, "too many TOML nodes"); return 0 }
+    let id = p.nodes.len()
+    p.nodes.push(TNode { kind: kind, tkind: 2, sealed: true })
+    id
+}
+
+priv fn tp_skip_hws(mut p: TParser) {
+    let n = p.src.len()
+    while p.at < n {
+        let b = p.src.byte(p.at)
+        if b != 32 && b != 9 { break }
+        p.at += 1
+    }
+}
+
+priv fn tp_newline(mut p: TParser) -> bool {
+    if p.at >= p.src.len() { return false }
+    let b = p.src.byte(p.at)
+    if b == 10 { p.at += 1; return true }
+    if b == 13 {
+        if p.at + 1 < p.src.len() && p.src.byte(p.at + 1) == 10 { p.at += 2; return true }
+        tp_fail(mut p, "bare carriage return is not allowed")
+        return false
+    }
+    false
+}
+
+priv fn tp_comment(mut p: TParser) {
+    if p.at >= p.src.len() || p.src.byte(p.at) != 35 { return }
+    p.at += 1
+    let n = p.src.len()
+    while p.at < n {
+        let b = p.src.byte(p.at)
+        if b == 10 || b == 13 { break }
+        if (b < 32 && b != 9) || b == 127 {
+            tp_fail(mut p, "control character in comment")
+            return
+        }
+        p.at += 1
+    }
+}
+
+priv fn tp_skip_trivia(mut p: TParser) {
+    loop {
+        if !p.err.is_empty() { return }
+        tp_skip_hws(mut p)
+        if p.at >= p.src.len() { return }
+        let b = p.src.byte(p.at)
+        if b == 35 { tp_comment(mut p); continue }
+        if b == 10 || b == 13 { tp_newline(mut p); continue }
+        return
+    }
+}
+
+priv fn tp_finish_line(mut p: TParser) {
+    if !p.err.is_empty() { return }
+    tp_skip_hws(mut p)
+    if p.at >= p.src.len() { return }
+    if p.src.byte(p.at) == 35 { tp_comment(mut p) }
+    if !p.err.is_empty() || p.at >= p.src.len() { return }
+    if !tp_newline(mut p) && p.err.is_empty() { tp_fail(mut p, "expected newline after expression") }
+}
+
+priv fn tp_hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    -1
+}
+
+priv fn tp_digit_ok(b: u8, radix: i64) -> bool {
+    if radix == 16 { return tp_hex_val(b) >= 0 }
+    if radix == 10 { return b >= 48 && b <= 57 }
+    if radix == 8 { return b >= 48 && b <= 55 }
+    if radix == 2 { return b == 48 || b == 49 }
+    false
+}
+
+priv fn tp_valid_digits(s: str, radix: i64) -> bool {
+    if s.is_empty() { return false }
+    let prev = false
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 95 {
+            if !prev { return false }
+            prev = false
+        } else {
+            if !tp_digit_ok(b, radix) { return false }
+            prev = true
+        }
+        i += 1
+    }
+    prev
+}
+
+priv fn tp_clean_us(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 95 { std.text.push_byte(mut out, b) }
+        i += 1
+    }
+    out
+}
+
+priv fn tp_push_utf8_at(mut p: TParser, mut out: str) {
+    if p.at >= p.src.len() { return }
+    let d = std.text.decode_char(p.src, p.at)
+    let end = p.at + d.len
+    if end <= p.src.len() {
+        out.push(p.src[p.at..end])
+        p.at = end
+    } else {
+        tp_fail(mut p, "invalid utf8 boundary in string")
+    }
+}
+
+priv fn tp_hex_scalar(mut p: TParser, count: u64, mut out: str) {
+    let n = p.src.len()
+    let cp = 0u64
+    let k = 0u64
+    while k < count {
+        if p.at >= n { tp_fail(mut p, "incomplete unicode escape"); return }
+        let h = tp_hex_val(p.src.byte(p.at))
+        if h < 0 { tp_fail(mut p, "invalid hex digit in escape"); return }
+        cp = cp * 16 + h.to_u64()
+        p.at += 1
+        k += 1
+    }
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        tp_fail(mut p, "unicode escape is not a scalar value")
+        return
+    }
+    std.text.push_scalar(mut out, cp.to_u32())
+}
+
+priv fn tp_escape(mut p: TParser, ml: bool, mut out: str) {
+    if p.at >= p.src.len() { tp_fail(mut p, "unterminated escape"); return }
+    let e = p.src.byte(p.at)
+    p.at += 1
+    if e == 34 { out.push("\""); return }
+    if e == 92 { out.push("\\"); return }
+    if e == 98 { std.text.push_byte(mut out, 8); return }
+    if e == 101 { std.text.push_byte(mut out, 27); return }
+    if e == 102 { std.text.push_byte(mut out, 12); return }
+    if e == 110 { std.text.push_byte(mut out, 10); return }
+    if e == 114 { std.text.push_byte(mut out, 13); return }
+    if e == 116 { std.text.push_byte(mut out, 9); return }
+    if e == 120 { tp_hex_scalar(mut p, 2, mut out); return }
+    if e == 117 { tp_hex_scalar(mut p, 4, mut out); return }
+    if e == 85 { tp_hex_scalar(mut p, 8, mut out); return }
+    tp_fail(mut p, "unknown escape sequence")
+}
+
+priv fn tp_basic_string(mut p: TParser, ml: bool) -> str {
+    let out = ""
+    let n = p.src.len()
+    if ml {
+        p.at += 3
+        if p.at + 1 < n && p.src.byte(p.at) == 13 && p.src.byte(p.at + 1) == 10 { p.at += 2 }
+        else if p.at < n && p.src.byte(p.at) == 10 { p.at += 1 }
+    } else {
+        p.at += 1
+    }
+    while p.err.is_empty() {
+        if p.at >= n { tp_fail(mut p, "unterminated basic string"); return out }
+        let b = p.src.byte(p.at)
+        if b == 34 {
+            if !ml { p.at += 1; return out }
+            let run = 0u64
+            while p.at + run < n && p.src.byte(p.at + run) == 34 { run += 1 }
+            if run < 3 {
+                let j = 0u64
+                while j < run { out.push("\""); j += 1 }
+                p.at += run
+                continue
+            }
+            if run > 5 { tp_fail(mut p, "too many quotes in multiline string"); return out }
+            let j = 0u64
+            while j < run - 3 { out.push("\""); j += 1 }
+            p.at += run
+            return out
+        }
+        if b == 92 {
+            p.at += 1
+            if ml {
+                let save = p.at
+                tp_skip_hws(mut p)
+                if p.err.is_empty() && p.at < n && (p.src.byte(p.at) == 10 || p.src.byte(p.at) == 13) {
+                    if tp_newline(mut p) {
+                        loop {
+                            tp_skip_hws(mut p)
+                            if p.err.is_empty() && p.at < n && (p.src.byte(p.at) == 10 || p.src.byte(p.at) == 13) {
+                                if !tp_newline(mut p) { break }
+                            } else { break }
+                        }
+                        continue
+                    }
+                }
+                p.at = save
+            }
+            tp_escape(mut p, ml, mut out)
+            continue
+        }
+        if b < 32 {
+            if b == 9 { std.text.push_byte(mut out, 9); p.at += 1; continue }
+            if ml && b == 10 { out.push("\n"); p.at += 1; continue }
+            if ml && b == 13 {
+                if p.at + 1 < n && p.src.byte(p.at + 1) == 10 { out.push("\n"); p.at += 2; continue }
+                tp_fail(mut p, "bare carriage return in multiline string"); return out
+            }
+            tp_fail(mut p, "control character in basic string"); return out
+        }
+        if b == 127 { tp_fail(mut p, "delete character in basic string"); return out }
+        if b >= 128 { tp_push_utf8_at(mut p, mut out); continue }
+        std.text.push_byte(mut out, b)
+        p.at += 1
+    }
+    out
+}
+
+priv fn tp_literal_string(mut p: TParser, ml: bool) -> str {
+    let out = ""
+    let n = p.src.len()
+    if ml {
+        p.at += 3
+        if p.at + 1 < n && p.src.byte(p.at) == 13 && p.src.byte(p.at + 1) == 10 { p.at += 2 }
+        else if p.at < n && p.src.byte(p.at) == 10 { p.at += 1 }
+    } else {
+        p.at += 1
+    }
+    while p.err.is_empty() {
+        if p.at >= n { tp_fail(mut p, "unterminated literal string"); return out }
+        let b = p.src.byte(p.at)
+        if b == 39 {
+            if !ml { p.at += 1; return out }
+            let run = 0u64
+            while p.at + run < n && p.src.byte(p.at + run) == 39 { run += 1 }
+            if run < 3 {
+                let j = 0u64
+                while j < run { out.push("'"); j += 1 }
+                p.at += run
+                continue
+            }
+            if run > 5 { tp_fail(mut p, "too many single quotes in multiline literal"); return out }
+            let j = 0u64
+            while j < run - 3 { out.push("'"); j += 1 }
+            p.at += run
+            return out
+        }
+        if b < 32 {
+            if b == 9 { std.text.push_byte(mut out, 9); p.at += 1; continue }
+            if ml && b == 10 { out.push("\n"); p.at += 1; continue }
+            if ml && b == 13 {
+                if p.at + 1 < n && p.src.byte(p.at + 1) == 10 { out.push("\n"); p.at += 2; continue }
+                tp_fail(mut p, "bare carriage return in multiline literal"); return out
+            }
+            tp_fail(mut p, "control character in literal string"); return out
+        }
+        if b == 127 { tp_fail(mut p, "delete character in literal string"); return out }
+        if b >= 128 { tp_push_utf8_at(mut p, mut out); continue }
+        std.text.push_byte(mut out, b)
+        p.at += 1
+    }
+    out
+}
+
+priv fn tp_strip_plus(s: str) -> str {
+    if s.starts_with("+") { return s[1..s.len()] }
+    s.clone()
+}
+
+priv fn tp_float_node(mut p: TParser, f: f64) -> u64 {
+    let id = tp_new_value_node(mut p, 4)
+    if !p.err.is_empty() { return 0 }
+    p.nodes[id].f = f
+    id
+}
+
+priv fn tp_int_node(mut p: TParser, v: i64) -> u64 {
+    let id = tp_new_value_node(mut p, 3)
+    if !p.err.is_empty() { return 0 }
+    p.nodes[id].i = v
+    id
+}
+
+priv fn tp_number(mut p: TParser, tok: str) -> u64 {
+    let n = tok.len()
+    let pos = 0u64
+    let signed = false
+    if tok.byte(0) == 43 || tok.byte(0) == 45 {
+        signed = true
+        pos = 1
+    }
+    if pos >= n { tp_fail(mut p, "invalid number"); return 0 }
+    let rest = tok[pos..]
+    if rest == "inf" || rest == "nan" {
+        let f = std.num.parse_f64(tok) catch { std.Malformed { .. } => 0.0 }
+        if p.err.is_empty() { return tp_float_node(mut p, f) }
+        return 0
+    }
+    if rest.starts_with("0x") || rest.starts_with("0o") || rest.starts_with("0b") {
+        if signed { tp_fail(mut p, "radix integers cannot have a sign"); return 0 }
+        let radix = 16i64
+        if rest.starts_with("0o") { radix = 8 }
+        if rest.starts_with("0b") { radix = 2 }
+        let digits = rest[2..rest.len()]
+        if !tp_valid_digits(digits, radix) { tp_fail(mut p, "invalid digits in radix integer"); return 0 }
+        let clean = tp_clean_us(digits)
+        let u = std.num.parse_u64_radix(clean, radix.to_u8()) catch {
+            std.Malformed { .. } => { tp_fail(mut p, "invalid integer"); return 0 }
+            std.Overflow { .. } => { tp_fail(mut p, "integer out of range"); return 0 }
+        }
+        if u > 9223372036854775807u64 { tp_fail(mut p, "integer exceeds i64 range"); return 0 }
+        return tp_int_node(mut p, u.to_i64())
+    }
+    // Decimal integer or float.
+    let cut = rest.len()
+    let k = 0u64
+    while k < rest.len() {
+        let b = rest.byte(k)
+        if b == 46 || b == 101 || b == 69 { cut = k; break }
+        k += 1
+    }
+    let ipart = rest[0..cut]
+    if !tp_valid_digits(ipart, 10) { tp_fail(mut p, "invalid integer digits"); return 0 }
+    if ipart.len() > 1 && ipart.byte(0) == 48 { tp_fail(mut p, "leading zero in decimal number"); return 0 }
+    if cut == rest.len() {
+        let clean = tp_strip_plus(tp_clean_us(tok))
+        let v = std.num.parse_i64(clean) catch {
+            std.Malformed { .. } => { tp_fail(mut p, "invalid integer"); return 0 }
+            std.Overflow { .. } => { tp_fail(mut p, "integer out of 64-bit range"); return 0 }
+        }
+        return tp_int_node(mut p, v)
+    }
+    // Validate fraction and exponent syntax on the unsigned remainder.
+    let q = cut
+    if q < rest.len() && rest.byte(q) == 46 {
+        q += 1
+        let fs = q
+        while q < rest.len() {
+            let b = rest.byte(q)
+            if b == 101 || b == 69 { break }
+            q += 1
+        }
+        if !tp_valid_digits(rest[fs..q], 10) { tp_fail(mut p, "invalid fraction digits"); return 0 }
+    }
+    if q < rest.len() {
+        if rest.byte(q) != 101 && rest.byte(q) != 69 { tp_fail(mut p, "invalid float syntax"); return 0 }
+        q += 1
+        if q < rest.len() && (rest.byte(q) == 43 || rest.byte(q) == 45) { q += 1 }
+        if !tp_valid_digits(rest[q..rest.len()], 10) { tp_fail(mut p, "invalid exponent digits"); return 0 }
+    }
+    let cleanf = tp_clean_us(tok)
+    let fv = std.num.parse_f64(cleanf) catch { std.Malformed { .. } => { tp_fail(mut p, "invalid float"); return 0 } }
+    tp_float_node(mut p, fv)
+}
+
+priv fn tp_two(s: str, i: u64) -> i64 {
+    if i + 1 >= s.len() { return -1 }
+    let a = s.byte(i)
+    let b = s.byte(i + 1)
+    if a < 48 || a > 57 || b < 48 || b > 57 { return -1 }
+    (a.to_i64() - 48) * 10 + (b.to_i64() - 48)
+}
+
+priv fn tp_days_in(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+priv fn tp_time_end(s: str, start: u64) -> i64 {
+    if start + 8 > s.len() { return -1 }
+    let h = tp_two(s, start)
+    let m = tp_two(s, start + 3)
+    let sec = tp_two(s, start + 6)
+    if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 60 { return -1 }
+    if s.byte(start + 2) != 58 || s.byte(start + 5) != 58 { return -1 }
+    let pos = start + 8
+    if pos < s.len() && s.byte(pos) == 46 {
+        pos += 1
+        let digits_start = pos
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b < 48 || b > 57 { break }
+            pos += 1
+        }
+        if pos == digits_start { return -1 }
+    }
+    pos.to_i64()
+}
+
+priv fn tp_valid_offset(s: str, pos0: i64) -> bool {
+    if pos0 < 0 { return false }
+    let pos = pos0.to_u64()
+    if pos == s.len() { return true }
+    let b = s.byte(pos)
+    if b == 90 || b == 122 { return pos + 1 == s.len() }
+    if b == 43 || b == 45 {
+        if pos + 6 != s.len() || s.byte(pos + 3) != 58 { return false }
+        let h = tp_two(s, pos + 1)
+        let m = tp_two(s, pos + 4)
+        return h >= 0 && h <= 23 && m >= 0 && m <= 59
+    }
+    false
+}
+
+priv fn tp_looks_datetime(tok: str) -> bool {
+    if tok.len() >= 10 && tok.byte(4) == 45 && tok.byte(7) == 45 {
+        let y = tp_two(tok, 0)
+        let y2 = tp_two(tok, 2)
+        return y >= 0 && y2 >= 0
+    }
+    tok.len() >= 8 && tok.byte(2) == 58
+}
+
+priv fn tp_valid_datetime(tok: str) -> bool {
+    if tok.len() >= 8 && tok.byte(2) == 58 {
+        let e = tp_time_end(tok, 0)
+        return e >= 0 && e.to_u64() == tok.len()
+    }
+    if tok.len() < 10 { return false }
+    let y = tp_two(tok, 0) * 100 + tp_two(tok, 2)
+    if tp_two(tok, 0) < 0 || tp_two(tok, 2) < 0 { return false }
+    let m = tp_two(tok, 5)
+    let d = tp_two(tok, 8)
+    if tok.byte(4) != 45 || tok.byte(7) != 45 { return false }
+    if m < 1 || m > 12 || d < 1 || d > tp_days_in(y, m) { return false }
+    if tok.len() == 10 { return true }
+    let sep = tok.byte(10)
+    if sep != 84 && sep != 116 && sep != 32 { return false }
+    tp_valid_offset(tok, tp_time_end(tok, 11))
+}
+
+priv fn tp_value(mut p: TParser, depth: u64) -> u64 {
+    if depth > MAX_TOML_DEPTH { tp_fail(mut p, "TOML nesting too deep"); return 0 }
+    if p.at >= p.src.len() { tp_fail(mut p, "expected a value"); return 0 }
+    let b = p.src.byte(p.at)
+    if b == 34 || b == 39 {
+        let ml = p.at + 2 < p.src.len() && p.src.byte(p.at + 1) == b && p.src.byte(p.at + 2) == b
+        let s = if b == 34 { tp_basic_string(mut p, ml) } else { tp_literal_string(mut p, ml) }
+        if !p.err.is_empty() { return 0 }
+        let id = tp_new_value_node(mut p, 2)
+        if !p.err.is_empty() { return 0 }
+        p.nodes[id].s = s
+        return id
+    }
+    if b == 91 { return tp_array(mut p, depth + 1) }
+    if b == 123 { return tp_inline_table(mut p, depth + 1) }
+    // Bare scalar token up to delimiter.
+    let start = p.at
+    while p.at < p.src.len() {
+        let c = p.src.byte(p.at)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125 || c == 35 { break }
+        p.at += 1
+    }
+    let mut_end = p.at
+    // Allow RFC 3339 space separator between local date and time.
+    if mut_end - start == 10 && mut_end < p.src.len() && p.src.byte(mut_end) == 32 {
+        let nx = mut_end + 1
+        if nx + 8 <= p.src.len() && tp_two(p.src, nx) >= 0 && nx + 2 < p.src.len() && p.src.byte(nx + 2) == 58 {
+            p.at = nx
+            while p.at < p.src.len() {
+                let c = p.src.byte(p.at)
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125 || c == 35 { break }
+                p.at += 1
+            }
+        }
+    }
+    let tok = p.src[start..p.at]
+    if tok == "true" {
+        let id = tp_new_value_node(mut p, 5)
+        if !p.err.is_empty() { return 0 }
+        p.nodes[id].b = true
+        return id
+    }
+    if tok == "false" {
+        let id = tp_new_value_node(mut p, 5)
+        if !p.err.is_empty() { return 0 }
+        return id
+    }
+    if tp_looks_datetime(tok) {
+        if !tp_valid_datetime(tok) { tp_fail(mut p, "invalid date or time"); return 0 }
+        let id = tp_new_value_node(mut p, 6)
+        if !p.err.is_empty() { return 0 }
+        p.nodes[id].s = tok.clone()
+        return id
+    }
+    if tok.is_empty() { tp_fail(mut p, "expected a value"); return 0 }
+    tp_number(mut p, tok)
+}
+
+priv fn tp_key_bare(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+priv fn tp_key_path(mut p: TParser) -> Vec<str> {
+    let keys = Vec.new<str>()
+    loop {
+        if !p.err.is_empty() { return keys }
+        tp_skip_hws(mut p)
+        if p.at >= p.src.len() { tp_fail(mut p, "expected key"); return keys }
+        let b = p.src.byte(p.at)
+        if b == 34 || b == 39 {
+            if p.at + 2 < p.src.len() && p.src.byte(p.at + 1) == b && p.src.byte(p.at + 2) == b {
+                tp_fail(mut p, "multiline strings cannot be keys"); return keys
+            }
+            let s = if b == 34 { tp_basic_string(mut p, false) } else { tp_literal_string(mut p, false) }
+            if !p.err.is_empty() { return keys }
+            keys.push(s)
+        } else {
+            let st = p.at
+            while p.at < p.src.len() && tp_key_bare(p.src.byte(p.at)) { p.at += 1 }
+            if p.at == st { tp_fail(mut p, "expected bare or quoted key"); return keys }
+            keys.push(p.src[st..p.at].clone())
+        }
+        if keys.len() > MAX_TOML_DEPTH { tp_fail(mut p, "key path too deep"); return keys }
+        tp_skip_hws(mut p)
+        if p.at < p.src.len() && p.src.byte(p.at) == 46 {
+            p.at += 1
+            continue
+        }
+        return keys
+    }
+}
+
+priv fn tp_assign(mut p: TParser, cur: u64, keys: Vec<str>, vid: u64) {
+    if keys.is_empty() { tp_fail(mut p, "empty key path"); return }
+    let target = cur
+    let i = 0u64
+    let last_idx = keys.len() - 1
+    while i < last_idx {
+        let k = keys[i].clone()
+        let slot_opt = p.nodes[target].map.get_cloned(k)
+        if slot_opt is .Some(slot) {
+            let nid = slot.id
+            if !slot.dotted || p.nodes[nid].kind != 0 || p.nodes[nid].tkind != 3 {
+                tp_fail(mut p, "dotted key conflicts with existing table or value"); return
+            }
+            target = nid
+        } else {
+            let nt = tp_new_table(mut p, 3, false)
+            if !p.err.is_empty() { return }
+            p.nodes[target].map.insert(k, TSlot { id: nt, dotted: true })
+            target = nt
+        }
+        i += 1
+    }
+    let lk = keys[last_idx].clone()
+    if p.nodes[target].map.contains(lk) { tp_fail(mut p, "duplicate key"); return }
+    p.nodes[target].map.insert(lk, TSlot { id: vid, dotted: false })
+}
+
+priv fn tp_header(mut p: TParser, is_aot: bool) -> u64 {
+    p.at += if is_aot { 2 } else { 1 }
+    tp_skip_hws(mut p)
+    let keys = tp_key_path(mut p)
+    if !p.err.is_empty() || keys.is_empty() { tp_fail(mut p, "empty table header"); return 0 }
+    tp_skip_hws(mut p)
+    if p.at >= p.src.len() || p.src.byte(p.at) != 93 { tp_fail(mut p, "unclosed table header"); return 0 }
+    p.at += 1
+    if is_aot {
+        if p.at >= p.src.len() || p.src.byte(p.at) != 93 { tp_fail(mut p, "unclosed array table header"); return 0 }
+        p.at += 1
+    }
+    tp_finish_line(mut p)
+    if !p.err.is_empty() { return 0 }
+    let target = 0u64
+    let i = 0u64
+    let last_idx = keys.len() - 1
+    while i < last_idx {
+        let k = keys[i].clone()
+        let slot_opt = p.nodes[target].map.get_cloned(k)
+        if slot_opt is .Some(slot) {
+            let nid = slot.id
+            if p.nodes[nid].kind == 1 && p.nodes[nid].ak {
+                let alen = p.nodes[nid].arr.len()
+                if alen == 0 { tp_fail(mut p, "empty array of tables"); return 0 }
+                target = p.nodes[nid].arr[alen - 1]
+            } else if p.nodes[nid].kind == 0 && p.nodes[nid].tkind != 3 && !p.nodes[nid].sealed && !slot.dotted {
+                target = nid
+            } else {
+                tp_fail(mut p, "table header conflicts with an existing value"); return 0
+            }
+        } else {
+            let nt = tp_new_table(mut p, 0, false)
+            if !p.err.is_empty() { return 0 }
+            p.nodes[target].map.insert(k, TSlot { id: nt, dotted: false })
+            target = nt
+        }
+        i += 1
+    }
+    let lk = keys[last_idx].clone()
+    let existing = p.nodes[target].map.get_cloned(lk)
+    if is_aot {
+        let aid = if existing is .Some(slot) {
+            if p.nodes[slot.id].kind != 1 || !p.nodes[slot.id].ak { tp_fail(mut p, "array of tables conflicts with existing key"); return 0 }
+            slot.id
+        } else {
+            let na = tp_new_value_node(mut p, 1)
+            if !p.err.is_empty() { return 0 }
+            p.nodes[na].ak = true
+            p.nodes[target].map.insert(lk.clone(), TSlot { id: na, dotted: false })
+            na
+        }
+        let nt = tp_new_table(mut p, 1, false)
+        if !p.err.is_empty() { return 0 }
+        p.nodes[aid].arr.push(nt)
+        return nt
+    }
+    if existing is .Some(slot) {
+        if p.nodes[slot.id].kind == 0 && p.nodes[slot.id].tkind == 0 && !slot.dotted && !p.nodes[slot.id].sealed {
+            p.nodes[slot.id].tkind = 1
+            return slot.id
+        }
+        tp_fail(mut p, "duplicate or invalid table header")
+        return 0
+    }
+    let nt = tp_new_table(mut p, 1, false)
+    if !p.err.is_empty() { return 0 }
+    p.nodes[target].map.insert(lk, TSlot { id: nt, dotted: false })
+    nt
+}
+
+priv fn tp_array(mut p: TParser, depth: u64) -> u64 {
+    if depth > MAX_TOML_DEPTH { tp_fail(mut p, "array nesting too deep"); return 0 }
+    p.at += 1
+    let id = tp_new_value_node(mut p, 1)
+    if !p.err.is_empty() { return 0 }
+    while p.err.is_empty() {
+        tp_skip_trivia(mut p)
+        if !p.err.is_empty() { return 0 }
+        if p.at >= p.src.len() { tp_fail(mut p, "unclosed array"); return 0 }
+        if p.src.byte(p.at) == 93 { p.at += 1; return id }
+        let vid = tp_value(mut p, depth)
+        if !p.err.is_empty() { return 0 }
+        p.nodes[id].arr.push(vid)
+        tp_skip_trivia(mut p)
+        if !p.err.is_empty() { return 0 }
+        if p.at >= p.src.len() { tp_fail(mut p, "unclosed array"); return 0 }
+        let c = p.src.byte(p.at)
+        if c == 44 { p.at += 1; continue }
+        if c == 93 { p.at += 1; return id }
+        tp_fail(mut p, "expected comma or closing bracket in array")
+    }
+    0
+}
+
+priv fn tp_inline_table(mut p: TParser, depth: u64) -> u64 {
+    if depth > MAX_TOML_DEPTH { tp_fail(mut p, "inline table nesting too deep"); return 0 }
+    p.at += 1
+    let tid = tp_new_table(mut p, 2, true)
+    if !p.err.is_empty() { return 0 }
+    while p.err.is_empty() {
+        tp_skip_trivia(mut p)
+        if !p.err.is_empty() { return 0 }
+        if p.at >= p.src.len() { tp_fail(mut p, "unclosed inline table"); return 0 }
+        if p.src.byte(p.at) == 125 { p.at += 1; return tid }
+        let keys = tp_key_path(mut p)
+        if !p.err.is_empty() { return 0 }
+        tp_skip_hws(mut p)
+        if p.at >= p.src.len() || p.src.byte(p.at) != 61 { tp_fail(mut p, "expected = in inline table"); return 0 }
+        p.at += 1
+        tp_skip_hws(mut p)
+        let vid = tp_value(mut p, depth)
+        if !p.err.is_empty() { return 0 }
+        tp_assign(mut p, tid, keys, vid)
+        if !p.err.is_empty() { return 0 }
+        tp_skip_trivia(mut p)
+        if !p.err.is_empty() { return 0 }
+        if p.at >= p.src.len() { tp_fail(mut p, "unclosed inline table"); return 0 }
+        let c = p.src.byte(p.at)
+        if c == 44 { p.at += 1; continue }
+        if c == 125 { p.at += 1; return tid }
+        tp_fail(mut p, "expected comma or closing brace in inline table")
+    }
+    0
+}
+
+priv fn tp_to_value(p: TParser, id: u64, depth: u64) -> TomlValue {
+    if depth > MAX_TOML_DEPTH + 4 { return .Date("") }
+    let kind = p.nodes[id].kind
+    if kind == 0 {
+        let m = Map.new<str, TomlValue>()
+        for k in p.nodes[id].map.keys() {
+            if p.nodes[id].map.get_cloned(k) is .Some(slot) {
+                m.insert(k.clone(), tp_to_value(p, slot.id, depth + 1))
+            }
+        }
+        return .Table(m)
+    }
+    if kind == 1 {
+        let arr = Vec.new<TomlValue>()
+        for i in 0..p.nodes[id].arr.len() {
+            arr.push(tp_to_value(p, p.nodes[id].arr[i], depth + 1))
+        }
+        return .Array(arr)
+    }
+    if kind == 2 { return .Str(p.nodes[id].s.clone()) }
+    if kind == 3 { return .Int(p.nodes[id].i) }
+    if kind == 4 { return .Float(p.nodes[id].f) }
+    if kind == 5 { return .Bool(p.nodes[id].b) }
+    .Date(p.nodes[id].s.clone())
+}
+
+/// Checked standalone TOML table parser. Returns Err with line/column and reason on any syntax error.
+pub fn toml_table_parse(text: str) -> Result<TomlValue, str> {
+    if text.len() > MAX_TOML_INPUT { return .Err("TOML input exceeds maximum length") }
+    let p = TParser { src: text.clone() }
+    tp_new_table(mut p, 1, false)
+    if p.src.len() >= 3 && p.src.byte(0) == 0xEF && p.src.byte(1) == 0xBB && p.src.byte(2) == 0xBF { p.at = 3 }
+    let cur = 0u64
+    while p.at < p.src.len() && p.err.is_empty() {
+        tp_skip_hws(mut p)
+        if p.at >= p.src.len() { break }
+        let b = p.src.byte(p.at)
+        if b == 35 { tp_comment(mut p); continue }
+        if b == 10 || b == 13 { tp_newline(mut p); continue }
+        if b == 91 {
+            let is_aot = p.at + 1 < p.src.len() && p.src.byte(p.at + 1) == 91
+            let nc = tp_header(mut p, is_aot)
+            if !p.err.is_empty() { break }
+            cur = nc
+            continue
+        }
+        let keys = tp_key_path(mut p)
+        if !p.err.is_empty() { break }
+        tp_skip_hws(mut p)
+        if p.at >= p.src.len() || p.src.byte(p.at) != 61 { tp_fail(mut p, "expected = after key"); break }
+        p.at += 1
+        tp_skip_hws(mut p)
+        let vid = tp_value(mut p, 1)
+        if !p.err.is_empty() { break }
+        tp_assign(mut p, cur, keys, vid)
+        tp_finish_line(mut p)
+    }
+    if !p.err.is_empty() {
+        let line = 1u64
+        let col = 1u64
+        let limit = std.num.min(p.err_at, p.src.len())
+        let i = 0u64
+        while i < limit {
+            if p.src.byte(i) == 10 { line += 1; col = 1 } else { col += 1 }
+            i += 1
+        }
+        return .Err("line ${line} column ${col}: ${p.err}")
+    }
+    let root = tp_to_value(p, 0, 0)
+    if root is .Table(_) { return .Ok(root) }
+    .Err("TOML document root is not a table")
+}
+
+priv fn tv_is_str(v: TomlValue) -> bool { if v is .Str(_) { return true }; false }
+priv fn tv_is_bool(v: TomlValue) -> bool { if v is .Bool(_) { return true }; false }
+priv fn tv_is_num(v: TomlValue) -> bool { if v is .Float(_) { return true }; if v is .F32(_) { return true }; if v is .Int(_) { return true }; false }
+priv fn tv_is_int_range(v: TomlValue, lo: i64, hi: i64) -> bool {
+    if v is .Int(i) { return i >= lo && i <= hi }
+    false
+}
+
+priv fn str_array_fits(v: TomlValue) -> bool {
+    if v is .Array(a) {
+        for i in 0..a.len() {
+            if a.get_cloned(i) is .Some(el) {
+                if !tv_is_str(el) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn enum_str_fits(id: i64, v: TomlValue) -> bool {
+    if v is .Str(s) { return enum_strings(id).contains(s) }
+    false
+}
+
+priv fn enum_vec_fits(id: i64, v: TomlValue) -> bool {
+    if v is .Array(a) {
+        for i in 0..a.len() {
+            if a.get_cloned(i) is .Some(el) {
+                if !enum_str_fits(id, el) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn pin_fits(v: TomlValue) -> bool {
+    if tv_is_str(v) { return true }
+    if v is .Table(m) {
+        if m.get_cloned("id") is .Some(idv) {
+            if !tv_is_int_range(idv, 0, 4294967295) { return false }
+        } else { return false }
+        if m.get_cloned("name") is .Some(nv) {
+            if !tv_is_str(nv) { return false }
+        } else { return false }
+        if m.get_cloned("apps") is .Some(av) { return str_array_fits(av) }
+    }
+    false
+}
+
+priv fn start_pins_fits(v: TomlValue) -> bool {
+    if v is .Array(a) {
+        for i in 0..a.len() {
+            if a.get_cloned(i) is .Some(el) {
+                if !pin_fits(el) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn town_fits(v: TomlValue) -> bool {
+    if v is .Table(m) {
+        if m.get_cloned("name") is .Some(a) { if !tv_is_str(a) { return false } } else { return false }
+        if m.get_cloned("region") is .Some(b) { if !tv_is_str(b) { return false } } else { return false }
+        if m.get_cloned("lat") is .Some(c) { if !tv_is_num(c) { return false } } else { return false }
+        if m.get_cloned("lon") is .Some(d) { if !tv_is_num(d) { return false } } else { return false }
+        return true
+    }
+    false
+}
+
+priv fn on_screen_fits(v: TomlValue) -> bool {
+    if v is .Table(m) {
+        if m.get_cloned("off") is .Some(x) { if !tv_is_bool(x) { return false } }
+        if m.get_cloned("hide") is .Some(x) { if !enum_str_fits(10, x) { return false } }
+        if m.get_cloned("without") is .Some(x) { if !enum_vec_fits(42, x) { return false } }
+        return true
+    }
+    false
+}
+
+priv fn profile_fits(v: TomlValue) -> bool {
+    if v is .Table(m) {
+        for k in ["app", "name", "icon", "command"] {
+            if m.get_cloned(k) is .Some(x) { if !tv_is_str(x) { return false } }
+        }
+        return true
+    }
+    false
+}
+
+priv fn map_field_fits(v: TomlValue, mode: i64) -> bool {
+    if v is .Table(m) {
+        for k in m.keys() {
+            if m.get_cloned(k) is .Some(x) {
+                if mode == 1 { if !on_screen_fits(x) { return false } }
+                if mode == 2 { if !tv_is_str(x) { return false } }
+                if mode == 3 { if !profile_fits(x) { return false } }
+                if mode == 4 { if !enum_str_fits(17, x) { return false } }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn value_fits(kind: i64, v: TomlValue) -> bool {
+    if kind == 1 { return tv_is_str(v) }
+    if kind == 2 { return tv_is_bool(v) }
+    if kind == 3 { return tv_is_num(v) }
+    if kind == 4 { return tv_is_num(v) || tv_is_str(v) }
+    if kind == 5 { if v is .Int(_) { return true }; return false }
+    if kind == 6 { return tv_is_int_range(v, 0, 255) }
+    if kind == 7 { return tv_is_int_range(v, 0, 4294967295) }
+    if kind == 8 { if v is .Int(i) { return i >= 0 }; return false }
+    if kind == 9 {
+        if v is .Array(a) {
+            if a.len() != 2 { return false }
+            if a.get_cloned(0) is .Some(x) { if v_int_not(x) { return false } }
+            if a.get_cloned(1) is .Some(y) { if v_int_not(y) { return false } }
+            return true
+        }
+        return false
+    }
+    if kind == 10 { return str_array_fits(v) }
+    if kind == 11 { return start_pins_fits(v) }
+    if kind == 12 { return town_fits(v) }
+    if kind == 13 { return map_field_fits(v, 1) }
+    if kind == 14 { return map_field_fits(v, 2) }
+    if kind == 15 { return map_field_fits(v, 3) }
+    if kind == 16 { return map_field_fits(v, 4) }
+    if kind == 17 { return str_array_fits(v) }
+    if kind == 18 { return enum_str_fits(10, v) }
+    if kind == 300 { if v is .Array(_) { return true }; return false }
+    if kind >= 200 && kind < 300 { return enum_vec_fits(kind - 200, v) }
+    if kind >= 100 && kind < 200 { return enum_str_fits(kind - 100, v) }
+    true
+}
+
+priv fn v_int_not(v: TomlValue) -> bool {
+    if v is .Int(_) { return false }
+    true
+}
+
+priv fn section_table_fits(sec: i64, m: Map<str, TomlValue>) -> bool {
+    for k in m.keys() {
+        let kind = field_kind(sec, k)
+        if kind != 0 {
+            if m.get_cloned(k) is .Some(v) {
+                if !value_fits(kind, v) { return false }
+            }
+        }
+    }
+    true
+}
+
+// Mirrors upstream section<T>() recovery: whole section first, else salvage keys,
+// retaining fitting array entries and fitting map entries one by one.
+priv fn recover_section_map(sec: i64, v: TomlValue) -> Map<str, TomlValue> {
+    if v is .Table(m0) {
+        if section_table_fits(sec, m0) { return m0.clone() }
+        let good = Map.new<str, TomlValue>()
+        for key in m0.keys() {
+            if m0.get_cloned(key) is .Some(val) {
+                let kind = field_kind(sec, key)
+                if value_fits(kind, val) {
+                    good.insert(key.clone(), val.clone())
+                    continue
+                }
+                if val is .Array(arr) {
+                    let kept = Vec.new<TomlValue>()
+                    for i in 0..arr.len() {
+                        if arr.get_cloned(i) is .Some(el) {
+                            let single = Vec.new<TomlValue>()
+                            single.push(el)
+                            if value_fits(kind, .Array(single)) {
+                                if arr.get_cloned(i) is .Some(orig) { kept.push(orig) }
+                            }
+                        }
+                    }
+                    if kept.is_empty() { continue }
+                    let cand = TomlValue.Array(kept)
+                    if value_fits(kind, cand.clone()) { good.insert(key.clone(), cand) }
+                    continue
+                }
+                if val is .Table(tmap) {
+                    let keptm = Map.new<str, TomlValue>()
+                    for ik in tmap.keys() {
+                        if tmap.get_cloned(ik) is .Some(iv) {
+                            let inner_one = Map.new<str, TomlValue>()
+                            inner_one.insert(ik.clone(), iv.clone())
+                            if value_fits(kind, .Table(inner_one)) {
+                                if tmap.get_cloned(ik) is .Some(iv2) { keptm.insert(ik.clone(), iv2) }
+                            }
+                        }
+                    }
+                    if value_fits(kind, .Table(keptm.clone())) { good.insert(key.clone(), .Table(keptm)) }
+                }
+            }
+        }
+        return good
+    }
+    Map.new<str, TomlValue>()
+}
+
+priv fn tv_str(m: Map<str, TomlValue>, k: str) -> Option<str> {
+    if m.get_cloned(k) is .Some(v) {
+        if v is .Str(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn g_str(m: Map<str, TomlValue>, k: str, fb: str) -> str {
+    if tv_str(m, k) is .Some(s) { return s }
+    fb.clone()
+}
+
+priv fn g_bool(m: Map<str, TomlValue>, k: str, fb: bool) -> bool {
+    if m.get_cloned(k) is .Some(v) { if v is .Bool(b) { return b } }
+    fb
+}
+
+priv fn g_f32(m: Map<str, TomlValue>, k: str, fb: f32) -> f32 {
+    if m.get_cloned(k) is .Some(v) {
+        if v is .F32(x) { return x }
+        if v is .Float(x) { return x.to_f32() }
+        if v is .Int(i) { return i.to_f32() }
+    }
+    fb
+}
+
+priv fn g_f64(m: Map<str, TomlValue>, k: str, fb: f64) -> f64 {
+    if m.get_cloned(k) is .Some(v) {
+        if v is .Float(x) { return x }
+        if v is .Int(i) { return i.to_f64() }
+    }
+    fb
+}
+
+priv fn g_i64(m: Map<str, TomlValue>, k: str, fb: i64) -> i64 {
+    if m.get_cloned(k) is .Some(v) { if v is .Int(i) { return i } }
+    fb
+}
+
+priv fn g_u8(m: Map<str, TomlValue>, k: str, fb: u8) -> u8 {
+    if m.get_cloned(k) is .Some(v) { if v is .Int(i) { return i.to_u8() } }
+    fb
+}
+
+priv fn g_u32(m: Map<str, TomlValue>, k: str, fb: u32) -> u32 {
+    if m.get_cloned(k) is .Some(v) { if v is .Int(i) { return i.to_u32() } }
+    fb
+}
+
+priv fn g_u64(m: Map<str, TomlValue>, k: str, fb: u64) -> u64 {
+    if m.get_cloned(k) is .Some(v) { if v is .Int(i) { return i.to_u64() } }
+    fb
+}
+
+priv fn g_str_vec(m: Map<str, TomlValue>, k: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if m.get_cloned(k) is .Some(v) {
+        if v is .Array(a) {
+            for i in 0..a.len() {
+                if a.get_cloned(i) is .Some(el) { if el is .Str(s) { out.push(s) } }
+            }
+        }
+    }
+    out
+}
+
+priv fn island_vec_or(m: Map<str, TomlValue>, k: str, fb: Vec<Island>) -> Vec<Island> {
+    if !m.contains(k) { return fb.clone() }
+    let out = Vec.new<Island>()
+    if m.get_cloned(k) is .Some(v) {
+        if v is .Array(a) {
+            for i in 0..a.len() {
+                if a.get_cloned(i) is .Some(el) {
+                    if el is .Str(s) { if Island.from_code(s) is .Some(x) { out.push(x) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn percent_val(m: Map<str, TomlValue>, k: str, fb: f32) -> f32 {
+    if m.get_cloned(k) is .Some(v) {
+        if v is .Str(s) {
+            if s == "small" { return 88.0 }
+            if s == "large" { return 114.0 }
+            if s == "larger" { return 130.0 }
+            return 100.0
+        }
+        if v is .Float(x) { return x.to_f32() }
+        if v is .Int(i) { return i.to_f32() }
+    }
+    fb
+}
+
+priv fn timers_val(m: Map<str, TomlValue>) -> [i64; 2] {
+    if m.get_cloned("timers") is .Some(v) {
+        if v is .Array(a) {
+            if a.len() == 2 {
+                if a.get_cloned(0) is .Some(TomlValue.Int(x)) {
+                    if a.get_cloned(1) is .Some(TomlValue.Int(y)) { return [x, y] }
+                }
+            }
+        }
+    }
+    [5, 15]
+}
+
+priv fn decode_on_screen(m: Map<str, TomlValue>) -> OnScreen {
+    let hide: Option<Hide> = if tv_str(m, "hide") is .Some(hs) { Hide.from_code(hs) } else { .None }
+    OnScreen { off: g_bool(m, "off", false), hide: hide, without: island_vec_or(m, "without", []) }
+}
+
+priv fn decode_profile(m: Map<str, TomlValue>) -> Profile {
+    Profile { app: g_str(m, "app", ""), name: g_str(m, "name", ""), icon: g_str(m, "icon", ""), command: g_str(m, "command", "") }
+}
+
+priv fn decode_pins(v: TomlValue) -> StartPins {
+    let items = Vec.new<Pin>()
+    if v is .Array(a) {
+        for i in 0..a.len() {
+            if a.get_cloned(i) is .Some(el) {
+                if el is .Str(s) { items.push(.App(s.clone())) }
+                else if el is .Table(m) {
+                    let f = Folder { id: g_u32(m, "id", 0), name: g_str(m, "name", ""), apps: g_str_vec(m, "apps") }
+                    items.push(.Folder(f))
+                }
+            }
+        }
+    }
+    StartPins { items: items }
+}
+
+priv fn section_map(root: Map<str, TomlValue>, sec: i64, name: str) -> Map<str, TomlValue> {
+    if root.get_cloned(name) is .Some(v) { return recover_section_map(sec, v) }
+    Map.new<str, TomlValue>()
+}
+
+priv fn decode_general(m: Map<str, TomlValue>) -> General {
+    General {
+        language: g_str(m, "language", "auto"),
+        name: g_str(m, "name", ""),
+        size: percent_val(m, "size", 100.0),
+        replace_taskbar: g_bool(m, "replace_taskbar", true),
+        win_key: g_bool(m, "win_key", true),
+        alt_tab: g_bool(m, "alt_tab", true),
+        media_keys: g_bool(m, "media_keys", true),
+        clips_key: g_bool(m, "clips_key", true),
+        search_key: g_bool(m, "search_key", true),
+        clock: Clock.from_code(g_str(m, "clock", "auto")).unwrap_or(.Auto),
+        week_starts_monday: g_bool(m, "week_starts_monday", true),
+        welcomed: g_bool(m, "welcomed", false),
+        updates: g_bool(m, "updates", true),
+    }
+}
+
+priv fn decode_look(m: Map<str, TomlValue>) -> Look {
+    Look {
+        theme: Theme.from_code(g_str(m, "theme", "auto")).unwrap_or(.Auto),
+        glass: Glass.from_code(g_str(m, "glass", "live")).unwrap_or(.Live),
+        tint: g_f32(m, "tint", 0.62),
+        shadows: g_f32(m, "shadows", 100.0),
+        corners: g_f32(m, "corners", 100.0),
+        border: Border.from_code(g_str(m, "border", "normal")).unwrap_or(.Normal),
+        accent: g_str(m, "accent", ""),
+        font: g_str(m, "font", ""),
+        animations: Animations.from_code(g_str(m, "animations", "windows")).unwrap_or(.Windows),
+        style: MotionStyle.from_code(g_str(m, "style", "springy")).unwrap_or(.Springy),
+        speed: MotionSpeed.from_code(g_str(m, "speed", "normal")).unwrap_or(.Normal),
+        marquee: g_bool(m, "marquee", true),
+        saving: Saving.from_code(g_str(m, "saving", "windows")).unwrap_or(.Windows),
+        album_colour: g_bool(m, "album_colour", true),
+    }
+}
+
+priv fn decode_bar(m: Map<str, TomlValue>) -> Bar {
+    let def = Bar.default()
+    let screens = Map.new<str, OnScreen>()
+    if m.get_cloned("screens") is .Some(sv) {
+        if sv is .Table(sm) {
+            for k in sm.keys() {
+                if sm.get_cloned(k) is .Some(v) {
+                    if v is .Table(vm) { screens.insert(k.clone(), decode_on_screen(vm)) }
+                }
+            }
+        }
+    }
+    let icons = Map.new<str, str>()
+    if m.get_cloned("icons") is .Some(iv) {
+        if iv is .Table(im) {
+            for k in im.keys() {
+                if tv_str(im, k) is .Some(s) { icons.insert(k.clone(), s) }
+            }
+        }
+    }
+    let profiles = Map.new<str, Profile>()
+    if m.get_cloned("profiles") is .Some(pv) {
+        if pv is .Table(pm) {
+            for k in pm.keys() {
+                if pm.get_cloned(k) is .Some(v) {
+                    if v is .Table(vm) { profiles.insert(k.clone(), decode_profile(vm)) }
+                }
+            }
+        }
+    }
+    let pins: Option<Vec<str>> = if m.contains("pins") { .Some(g_str_vec(m, "pins")) } else { .None }
+    let start_pins: Option<StartPins> = if m.get_cloned("start_pins") is .Some(sp) { .Some(decode_pins(sp)) } else { .None }
+    Bar {
+        edge: Edge.from_code(g_str(m, "edge", "bottom")).unwrap_or(.Bottom),
+        order: island_vec_or(m, "order", def.order.clone()),
+        left: island_vec_or(m, "left", []),
+        right: island_vec_or(m, "right", []),
+        locked: g_bool(m, "locked", false),
+        all_screens: g_bool(m, "all_screens", true),
+        screens: screens,
+        apps_on: AppsOn.from_code(g_str(m, "apps_on", "everywhere")).unwrap_or(.Everywhere),
+        floating_panels: g_bool(m, "floating_panels", false),
+        hide: Hide.from_code(g_str(m, "hide", "never")).unwrap_or(.Never),
+        edge_glow: g_bool(m, "edge_glow", true),
+        line: g_bool(m, "line", false),
+        reserve_space: g_bool(m, "reserve_space", true),
+        distance: g_f32(m, "distance", 8.0),
+        backing: Backing.from_code(g_str(m, "backing", "off")).unwrap_or(.Off),
+        icon_size: g_f32(m, "icon_size", 26.0),
+        magnify: g_bool(m, "magnify", true),
+        growth: g_f32(m, "growth", 1.4),
+        hop: g_bool(m, "hop", true),
+        round_icons: g_bool(m, "round_icons", false),
+        recycle_bin: g_bool(m, "recycle_bin", false),
+        middle_click_closes: g_bool(m, "middle_click_closes", false),
+        several: Several.from_code(g_str(m, "several", "next")).unwrap_or(.Next),
+        wheel: Wheel.from_code(g_str(m, "wheel", "nothing")).unwrap_or(.Nothing),
+        marks: Marks.from_code(g_str(m, "marks", "dots")).unwrap_or(.Dots),
+        recent: g_u8(m, "recent", 0),
+        titles: g_bool(m, "titles", false),
+        labels: g_bool(m, "labels", true),
+        jumps: g_bool(m, "jumps", true),
+        badges: g_bool(m, "badges", true),
+        previews: Previews.from_code(g_str(m, "previews", "always")).unwrap_or(.Always),
+        peek: g_bool(m, "peek", false),
+        meters: Meters.from_code(g_str(m, "meters", "full")).unwrap_or(.Full),
+        disk: DiskShows.from_code(g_str(m, "disk", "free")).unwrap_or(.Free),
+        drive: g_str(m, "drive", ""),
+        adapter: g_str(m, "adapter", ""),
+        bits: g_bool(m, "bits", false),
+        desktops: Desks.from_code(g_str(m, "desktops", "dots")).unwrap_or(.Dots),
+        scrolling: Scrolling.from_code(g_str(m, "scrolling", "volume")).unwrap_or(.Volume),
+        gpu: GpuShows.from_code(g_str(m, "gpu", "load")).unwrap_or(.Load),
+        card: g_str(m, "card", ""),
+        pins: pins,
+        hidden_apps: g_str_vec(m, "hidden_apps"),
+        always_show: g_str_vec(m, "always_show"),
+        icons: icons,
+        profiles: profiles,
+        start_button: StartButton.from_code(g_str(m, "start_button", "smooth")).unwrap_or(.Smooth),
+        start_pins: start_pins,
+        tray_pins: g_str_vec(m, "tray_pins"),
+        tray_order: g_str_vec(m, "tray_order"),
+        tray_hidden: g_str_vec(m, "tray_hidden"),
+        tray_arrow: g_bool(m, "tray_arrow", false),
+    }
+}
+
+priv fn decode_switcher(m: Map<str, TomlValue>) -> Switcher {
+    Switcher {
+        place: SwitcherAt.from_code(g_str(m, "place", "middle")).unwrap_or(.Middle),
+        by_click: g_bool(m, "by_click", false),
+        this_screen: g_bool(m, "this_screen", false),
+        same_app: g_bool(m, "same_app", false),
+    }
+}
+
+priv fn decode_quick(m: Map<str, TomlValue>) -> QuickCfg {
+    let tiles = if m.contains("tiles") {
+        let out = Vec.new<Tile>()
+        if m.get_cloned("tiles") is .Some(v) {
+            if v is .Array(a) {
+                for i in 0..a.len() {
+                    if a.get_cloned(i) is .Some(el) {
+                        if el is .Str(s) { if Tile.from_code(s) is .Some(t) { out.push(t) } }
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        QuickCfg {}.tiles
+    }
+    QuickCfg {
+        tiles: tiles,
+        percent: g_bool(m, "percent", false),
+        all_screens: g_bool(m, "all_screens", false),
+        chime: g_bool(m, "chime", false),
+    }
+}
+
+priv fn decode_status(m: Map<str, TomlValue>) -> Status {
+    let hidden = Vec.new<Symbol>()
+    if m.get_cloned("hidden") is .Some(v) {
+        if v is .Array(a) {
+            for i in 0..a.len() {
+                if a.get_cloned(i) is .Some(el) {
+                    if el is .Str(s) { if Symbol.from_code(s) is .Some(sym) { hidden.push(sym) } }
+                }
+            }
+        }
+    }
+    Status {
+        seconds: g_bool(m, "seconds", false),
+        date: DateShows.from_code(g_str(m, "date", "day")).unwrap_or(.Day),
+        two_lines: g_bool(m, "two_lines", false),
+        calendar: g_bool(m, "calendar", false),
+        hidden: hidden,
+        battery_percent: Percentage.from_code(g_str(m, "battery_percent", "always")).unwrap_or(.Always),
+        devices: g_bool(m, "devices", false),
+        keyboard: Shows.from_code(g_str(m, "keyboard", "auto")).unwrap_or(.Auto),
+        keyboard_pill: g_bool(m, "keyboard_pill", true),
+    }
+}
+
+priv fn decode_pill(m: Map<str, TomlValue>) -> PillCfg {
+    PillCfg {
+        at_rest: AtRest.from_code(g_str(m, "at_rest", "greeting")).unwrap_or(.Greeting),
+        words: g_str(m, "words", ""),
+        brightness: g_bool(m, "brightness", true),
+        changes: g_bool(m, "changes", false),
+        music: g_bool(m, "music", true),
+        quiet: g_str_vec(m, "quiet"),
+        keys: g_bool(m, "keys", true),
+        progress: g_bool(m, "progress", false),
+        player: g_bool(m, "player", false),
+        lyrics: g_bool(m, "lyrics", false),
+    }
+}
+
+priv fn decode_home(m: Map<str, TomlValue>) -> Home {
+    Home {
+        media: g_bool(m, "media", true),
+        new_songs: g_bool(m, "new_songs", false),
+        timer: g_bool(m, "timer", true),
+        stash: g_bool(m, "stash", true),
+        todo: g_bool(m, "todo", true),
+        notifications: g_bool(m, "notifications", true),
+        calendar: g_bool(m, "calendar", true),
+        focus_minutes: g_i64(m, "focus_minutes", 25),
+        break_minutes: g_i64(m, "break_minutes", 0),
+        timers: timers_val(m),
+        remind_minutes: g_i64(m, "remind_minutes", 0),
+        ring: g_bool(m, "ring", false),
+    }
+}
+
+priv fn decode_weather(m: Map<str, TomlValue>) -> WeatherCfg {
+    let town: Option<Town> = if m.get_cloned("town") is .Some(v) {
+        if v is .Table(tm) {
+            .Some(Town { name: g_str(tm, "name", ""), r#region: g_str(tm, "region", ""), lat: g_f64(tm, "lat", 0.0), lon: g_f64(tm, "lon", 0.0) })
+        } else { .None }
+    } else { .None }
+    WeatherCfg {
+        town: town,
+        units: Units.from_code(g_str(m, "units", "celsius")).unwrap_or(.Celsius),
+        air: g_bool(m, "air", false),
+    }
+}
+
+priv fn decode_search(m: Map<str, TomlValue>) -> SearchCfg {
+    SearchCfg {
+        engine: Engine.from_code(g_str(m, "engine", "google")).unwrap_or(.Google),
+        own: g_str(m, "own", ""),
+        files: g_bool(m, "files", true),
+        everything: g_bool(m, "everything", false),
+        windows_start: g_bool(m, "windows_start", false),
+        start_at: StartAt.from_code(g_str(m, "start_at", "pill")).unwrap_or(.Pill),
+        start_size: StartSize.from_code(g_str(m, "start_size", "normal")).unwrap_or(.Normal),
+        pinned: g_bool(m, "pinned", true),
+        recent: g_bool(m, "recent", true),
+        places: g_bool(m, "places", false),
+        all_apps: g_bool(m, "all_apps", true),
+        apps_as: AppsAs.from_code(g_str(m, "apps_as", "grid")).unwrap_or(.Grid),
+        folders: g_bool(m, "folders", false),
+        hidden: g_str_vec(m, "hidden"),
+    }
+}
+
+priv fn decode_alerts(m: Map<str, TomlValue>) -> Alerts {
+    Alerts {
+        do_not_disturb: g_bool(m, "do_not_disturb", false),
+        quiet_shared: g_bool(m, "quiet_shared", true),
+        in_pill: g_bool(m, "in_pill", true),
+        card: Corner.from_code(g_str(m, "card", "off")).unwrap_or(.Off),
+        only_ours: g_bool(m, "only_ours", false),
+        flashing: g_bool(m, "flashing", false),
+        screen: TellOn.from_code(g_str(m, "screen", "all")).unwrap_or(.All),
+        codes: g_bool(m, "codes", true),
+        over_full: g_bool(m, "over_full", false),
+        seconds: g_u32(m, "seconds", 6),
+        agents: Agents.from_code(g_str(m, "agents", "off")).unwrap_or(.Off),
+        copilot: Agents.from_code(g_str(m, "copilot", "off")).unwrap_or(.Off),
+        opencode: Agents.from_code(g_str(m, "opencode", "off")).unwrap_or(.Off),
+        shots: g_bool(m, "shots", true),
+        downloads: g_bool(m, "downloads", false),
+        muted: g_str_vec(m, "muted"),
+    }
+}
+
+priv fn decode_games(m: Map<str, TomlValue>) -> Games {
+    Games { step_aside: g_bool(m, "step_aside", true), exes: g_str_vec(m, "exes") }
+}
+
+priv fn decode_feeds(m: Map<str, TomlValue>) -> Feeds {
+    Feeds {
+        github: g_str(m, "github", ""),
+        calendars: g_str_vec(m, "calendars"),
+        clipboard: g_bool(m, "clipboard", true),
+        skip_secrets: g_bool(m, "skip_secrets", true),
+        forget_days: g_u32(m, "forget_days", 0),
+        remember: g_u64(m, "remember", STASH_OTHERS),
+    }
+}
+
+priv fn decode_ai(m: Map<str, TomlValue>) -> Ai {
+    let accounts = Map.new<str, Showing>()
+    if m.get_cloned("accounts") is .Some(av) {
+        if av is .Table(am) {
+            for k in am.keys() {
+                if tv_str(am, k) is .Some(s) { if Showing.from_code(s) is .Some(sh) { accounts.insert(k.clone(), sh) } }
+            }
+        }
+    }
+    Ai {
+        t3: g_bool(m, "t3", true),
+        claude: g_bool(m, "claude", true),
+        codex: g_bool(m, "codex", true),
+        ask_claude: g_bool(m, "ask_claude", false),
+        ask_codex: g_bool(m, "ask_codex", false),
+        orca: g_bool(m, "orca", false),
+        sources: g_str_vec(m, "sources"),
+        number: Number.from_code(g_str(m, "number", "fullest")).unwrap_or(.Fullest),
+        both: g_bool(m, "both", false),
+        count: Count.from_code(g_str(m, "count", "left")).unwrap_or(.Left),
+        detail: Detail.from_code(g_str(m, "detail", "rings")).unwrap_or(.Rings),
+        grouped: g_bool(m, "grouped", false),
+        warn: g_bool(m, "warn", true),
+        accounts: accounts,
+    }
+}
+
+priv fn decode_tools(m: Map<str, TomlValue>) -> Tools {
+    Tools {
+        task_manager: g_str(m, "task_manager", ""),
+        file_manager: g_str(m, "file_manager", ""),
+        settings: g_str(m, "settings", ""),
+    }
+}
+
+priv fn config_from_root(root: Map<str, TomlValue>) -> Config {
+    let mut_c = Config {
+        general: decode_general(section_map(root, 0, "general")),
+        look: decode_look(section_map(root, 1, "look")),
+        bar: decode_bar(section_map(root, 2, "bar")),
+        switcher: decode_switcher(section_map(root, 3, "switcher")),
+        quick: decode_quick(section_map(root, 4, "quick")),
+        status: decode_status(section_map(root, 5, "status")),
+        pill: decode_pill(section_map(root, 6, "pill")),
+        home: decode_home(section_map(root, 7, "home")),
+        weather: decode_weather(section_map(root, 8, "weather")),
+        search: decode_search(section_map(root, 9, "search")),
+        alerts: decode_alerts(section_map(root, 10, "alerts")),
+        games: decode_games(section_map(root, 11, "games")),
+        feeds: decode_feeds(section_map(root, 12, "feeds")),
+        ai: decode_ai(section_map(root, 13, "ai")),
+        tools: decode_tools(section_map(root, 14, "tools")),
+    }
+    let old_no_right = if root.get_cloned("bar") is .Some(bv) {
+        if bv is .Table(bm) { !bm.contains("right") } else { false }
+    } else { false }
+    if old_no_right && !mut_c.bar.order.is_empty() && mut_c.bar.order[mut_c.bar.order.len() - 1] == Island.ShowDesktop {
+        mut_c.bar.put(Island.ShowDesktop, .Some(Zone.Right))
+    }
+    mut_c.repair()
+    mut_c
+}
+
+/// Upstream Config::parse: infallible, per-section/per-field recovery and final repair().
+pub fn Config.parse(text: str) -> Config {
+    match toml_table_parse(text) {
+        .Ok(root) => { if root is .Table(m) { return config_from_root(m) }; Config.default() }
+        .Err(_) => Config.default(),
+    }
+}
+
+/// Same configuration result as Config.parse on valid TOML syntax, or Err(reason) for malformed TOML.
+pub fn Config.parse_toml(text: str) -> Result<Config, str> {
+    match toml_table_parse(text) {
+        .Ok(root) => { if root is .Table(m) { return .Ok(config_from_root(m)) }; .Err("root is not a table") }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn Config.parse_toml_table(text: str) -> Result<TomlValue, str> { toml_table_parse(text) }
+
+// __END_CONFIG_TOML__
+
+// === Serde-faithful table construction and toml 0.9 to_string_pretty writer ===
+
+priv fn tv_s(s: str) -> TomlValue { .Str(s.clone()) }
+priv fn tv_b(v: bool) -> TomlValue { .Bool(v) }
+priv fn tv_i(v: i64) -> TomlValue { .Int(v) }
+priv fn tv_f(v: f32) -> TomlValue { .F32(v) }
+priv fn tv_f64(v: f64) -> TomlValue { .Float(v) }
+
+priv fn tv_ss(v: Vec<str>) -> TomlValue {
+    let a: Vec<TomlValue> = []
+    for i in 0..v.len() { a.push(.Str(v[i].clone())) }
+    .Array(a)
+}
+
+priv fn tv_isl(v: Vec<Island>) -> TomlValue {
+    let a: Vec<TomlValue> = []
+    for i in 0..v.len() { a.push(.Str(Island.code(v[i]))) }
+    .Array(a)
+}
+
+priv fn tv_sym(v: Vec<Symbol>) -> TomlValue {
+    let a: Vec<TomlValue> = []
+    for i in 0..v.len() { a.push(.Str(Symbol.code(v[i]))) }
+    .Array(a)
+}
+
+priv fn tv_tile(v: Vec<Tile>) -> TomlValue {
+    let a: Vec<TomlValue> = []
+    for i in 0..v.len() { a.push(.Str(Tile.code(v[i]))) }
+    .Array(a)
+}
+
+priv fn tv_sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn tv_map_ss(m: Map<str, str>) -> TomlValue {
+    let out = Map.new<str, TomlValue>()
+    for k in tv_sorted_keys(m) {
+        if m.get_cloned(k) is .Some(v) { out.insert(k.clone(), tv_s(v)) }
+    }
+    .Table(out)
+}
+
+priv fn tv_on_screen(s: OnScreen) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("off", tv_b(s.off))
+    if s.hide is .Some(h) { m.insert("hide", tv_s(Hide.code(h))) }
+    m.insert("without", tv_isl(s.without))
+    .Table(m)
+}
+
+priv fn tv_map_onscreen(m: Map<str, OnScreen>) -> TomlValue {
+    let out = Map.new<str, TomlValue>()
+    for k in tv_sorted_keys(m) {
+        if m.get_cloned(k) is .Some(v) { out.insert(k.clone(), tv_on_screen(v)) }
+    }
+    .Table(out)
+}
+
+priv fn tv_profile(p: Profile) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("app", tv_s(p.app))
+    m.insert("name", tv_s(p.name))
+    m.insert("icon", tv_s(p.icon))
+    m.insert("command", tv_s(p.command))
+    .Table(m)
+}
+
+priv fn tv_map_profile(m: Map<str, Profile>) -> TomlValue {
+    let out = Map.new<str, TomlValue>()
+    for k in tv_sorted_keys(m) {
+        if m.get_cloned(k) is .Some(v) { out.insert(k.clone(), tv_profile(v)) }
+    }
+    .Table(out)
+}
+
+priv fn tv_map_showing(m: Map<str, Showing>) -> TomlValue {
+    let out = Map.new<str, TomlValue>()
+    for k in tv_sorted_keys(m) {
+        if m.get_cloned(k) is .Some(v) { out.insert(k.clone(), tv_s(Showing.code(v))) }
+    }
+    .Table(out)
+}
+
+priv fn tv_folder(f: Folder) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("id", tv_i(f.id.to_i64()))
+    m.insert("name", tv_s(f.name))
+    m.insert("apps", tv_ss(f.apps))
+    .Table(m)
+}
+
+priv fn tv_start_pins(s: StartPins) -> TomlValue {
+    let a: Vec<TomlValue> = []
+    for i in 0..s.items.len() {
+        if s.items.get_view(i) is .Some(p) {
+            if p is .App(x) { a.push(.Str(x.clone())) }
+            else if p is .Folder(f) { a.push(tv_folder(f.clone())) }
+        }
+    }
+    .Array(a)
+}
+
+priv fn tv_town(t: Town) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("name", tv_s(t.name))
+    m.insert("region", tv_s(t.r#region))
+    m.insert("lat", tv_f64(t.lat))
+    m.insert("lon", tv_f64(t.lon))
+    .Table(m)
+}
+
+priv fn tv_general(c: General) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("language", tv_s(c.language)); m.insert("name", tv_s(c.name)); m.insert("size", tv_f(c.size))
+    m.insert("replace_taskbar", tv_b(c.replace_taskbar)); m.insert("win_key", tv_b(c.win_key)); m.insert("alt_tab", tv_b(c.alt_tab))
+    m.insert("media_keys", tv_b(c.media_keys)); m.insert("clips_key", tv_b(c.clips_key)); m.insert("search_key", tv_b(c.search_key))
+    m.insert("clock", tv_s(Clock.code(c.clock))); m.insert("week_starts_monday", tv_b(c.week_starts_monday))
+    m.insert("welcomed", tv_b(c.welcomed)); m.insert("updates", tv_b(c.updates))
+    .Table(m)
+}
+
+priv fn tv_look(c: Look) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("theme", tv_s(Theme.code(c.theme))); m.insert("glass", tv_s(Glass.code(c.glass))); m.insert("tint", tv_f(c.tint))
+    m.insert("shadows", tv_f(c.shadows)); m.insert("corners", tv_f(c.corners)); m.insert("border", tv_s(Border.code(c.border)))
+    m.insert("accent", tv_s(c.accent)); m.insert("font", tv_s(c.font)); m.insert("animations", tv_s(Animations.code(c.animations)))
+    m.insert("style", tv_s(MotionStyle.code(c.style))); m.insert("speed", tv_s(MotionSpeed.code(c.speed)))
+    m.insert("marquee", tv_b(c.marquee)); m.insert("saving", tv_s(Saving.code(c.saving))); m.insert("album_colour", tv_b(c.album_colour))
+    .Table(m)
+}
+
+priv fn tv_bar(c: Bar) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("edge", tv_s(Edge.code(c.edge))); m.insert("order", tv_isl(c.order)); m.insert("left", tv_isl(c.left)); m.insert("right", tv_isl(c.right))
+    m.insert("locked", tv_b(c.locked)); m.insert("all_screens", tv_b(c.all_screens)); m.insert("screens", tv_map_onscreen(c.screens))
+    m.insert("apps_on", tv_s(AppsOn.code(c.apps_on))); m.insert("floating_panels", tv_b(c.floating_panels)); m.insert("hide", tv_s(Hide.code(c.hide)))
+    m.insert("edge_glow", tv_b(c.edge_glow)); m.insert("line", tv_b(c.line)); m.insert("reserve_space", tv_b(c.reserve_space))
+    m.insert("distance", tv_f(c.distance)); m.insert("backing", tv_s(Backing.code(c.backing))); m.insert("icon_size", tv_f(c.icon_size))
+    m.insert("magnify", tv_b(c.magnify)); m.insert("growth", tv_f(c.growth)); m.insert("hop", tv_b(c.hop))
+    m.insert("round_icons", tv_b(c.round_icons)); m.insert("recycle_bin", tv_b(c.recycle_bin)); m.insert("middle_click_closes", tv_b(c.middle_click_closes))
+    m.insert("several", tv_s(Several.code(c.several))); m.insert("wheel", tv_s(Wheel.code(c.wheel))); m.insert("marks", tv_s(Marks.code(c.marks)))
+    m.insert("recent", tv_i(c.recent.to_i64())); m.insert("titles", tv_b(c.titles)); m.insert("labels", tv_b(c.labels))
+    m.insert("jumps", tv_b(c.jumps)); m.insert("badges", tv_b(c.badges)); m.insert("previews", tv_s(Previews.code(c.previews)))
+    m.insert("peek", tv_b(c.peek)); m.insert("meters", tv_s(Meters.code(c.meters))); m.insert("disk", tv_s(DiskShows.code(c.disk)))
+    m.insert("drive", tv_s(c.drive)); m.insert("adapter", tv_s(c.adapter)); m.insert("bits", tv_b(c.bits))
+    m.insert("desktops", tv_s(Desks.code(c.desktops))); m.insert("scrolling", tv_s(Scrolling.code(c.scrolling)))
+    m.insert("gpu", tv_s(GpuShows.code(c.gpu))); m.insert("card", tv_s(c.card))
+    if c.pins is .Some(p) { m.insert("pins", tv_ss(p)) }
+    m.insert("hidden_apps", tv_ss(c.hidden_apps)); m.insert("always_show", tv_ss(c.always_show))
+    m.insert("icons", tv_map_ss(c.icons)); m.insert("profiles", tv_map_profile(c.profiles))
+    m.insert("start_button", tv_s(StartButton.code(c.start_button)))
+    if c.start_pins is .Some(sp) { m.insert("start_pins", tv_start_pins(sp)) }
+    m.insert("tray_pins", tv_ss(c.tray_pins)); m.insert("tray_order", tv_ss(c.tray_order)); m.insert("tray_hidden", tv_ss(c.tray_hidden))
+    m.insert("tray_arrow", tv_b(c.tray_arrow))
+    .Table(m)
+}
+
+priv fn tv_switcher(c: Switcher) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("place", tv_s(SwitcherAt.code(c.place))); m.insert("by_click", tv_b(c.by_click))
+    m.insert("this_screen", tv_b(c.this_screen)); m.insert("same_app", tv_b(c.same_app))
+    .Table(m)
+}
+
+priv fn tv_quick(c: QuickCfg) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("tiles", tv_tile(c.tiles)); m.insert("percent", tv_b(c.percent))
+    m.insert("all_screens", tv_b(c.all_screens)); m.insert("chime", tv_b(c.chime))
+    .Table(m)
+}
+
+priv fn tv_status(c: Status) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("seconds", tv_b(c.seconds)); m.insert("date", tv_s(DateShows.code(c.date))); m.insert("two_lines", tv_b(c.two_lines))
+    m.insert("calendar", tv_b(c.calendar)); m.insert("hidden", tv_sym(c.hidden)); m.insert("battery_percent", tv_s(Percentage.code(c.battery_percent)))
+    m.insert("devices", tv_b(c.devices)); m.insert("keyboard", tv_s(Shows.code(c.keyboard))); m.insert("keyboard_pill", tv_b(c.keyboard_pill))
+    .Table(m)
+}
+
+priv fn tv_pill(c: PillCfg) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("at_rest", tv_s(AtRest.code(c.at_rest))); m.insert("words", tv_s(c.words)); m.insert("brightness", tv_b(c.brightness))
+    m.insert("changes", tv_b(c.changes)); m.insert("music", tv_b(c.music)); m.insert("quiet", tv_ss(c.quiet))
+    m.insert("keys", tv_b(c.keys)); m.insert("progress", tv_b(c.progress)); m.insert("player", tv_b(c.player)); m.insert("lyrics", tv_b(c.lyrics))
+    .Table(m)
+}
+
+priv fn tv_home(c: Home) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("media", tv_b(c.media)); m.insert("new_songs", tv_b(c.new_songs)); m.insert("timer", tv_b(c.timer))
+    m.insert("stash", tv_b(c.stash)); m.insert("todo", tv_b(c.todo)); m.insert("notifications", tv_b(c.notifications))
+    m.insert("calendar", tv_b(c.calendar)); m.insert("focus_minutes", tv_i(c.focus_minutes)); m.insert("break_minutes", tv_i(c.break_minutes))
+    m.insert("timers", .Array([tv_i(c.timers[0]), tv_i(c.timers[1])])); m.insert("remind_minutes", tv_i(c.remind_minutes)); m.insert("ring", tv_b(c.ring))
+    .Table(m)
+}
+
+priv fn tv_weather(c: WeatherCfg) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    if c.town is .Some(t) { m.insert("town", tv_town(t)) }
+    m.insert("units", tv_s(Units.code(c.units))); m.insert("air", tv_b(c.air))
+    .Table(m)
+}
+
+priv fn tv_search(c: SearchCfg) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("engine", tv_s(Engine.code(c.engine))); m.insert("own", tv_s(c.own)); m.insert("files", tv_b(c.files))
+    m.insert("everything", tv_b(c.everything)); m.insert("windows_start", tv_b(c.windows_start))
+    m.insert("start_at", tv_s(StartAt.code(c.start_at))); m.insert("start_size", tv_s(StartSize.code(c.start_size)))
+    m.insert("pinned", tv_b(c.pinned)); m.insert("recent", tv_b(c.recent)); m.insert("places", tv_b(c.places))
+    m.insert("all_apps", tv_b(c.all_apps)); m.insert("apps_as", tv_s(AppsAs.code(c.apps_as))); m.insert("folders", tv_b(c.folders))
+    m.insert("hidden", tv_ss(c.hidden))
+    .Table(m)
+}
+
+priv fn tv_alerts(c: Alerts) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("do_not_disturb", tv_b(c.do_not_disturb)); m.insert("quiet_shared", tv_b(c.quiet_shared))
+    m.insert("in_pill", tv_b(c.in_pill)); m.insert("card", tv_s(Corner.code(c.card))); m.insert("only_ours", tv_b(c.only_ours))
+    m.insert("flashing", tv_b(c.flashing)); m.insert("screen", tv_s(TellOn.code(c.screen))); m.insert("codes", tv_b(c.codes))
+    m.insert("over_full", tv_b(c.over_full)); m.insert("seconds", tv_i(c.seconds.to_i64())); m.insert("agents", tv_s(Agents.code(c.agents)))
+    m.insert("copilot", tv_s(Agents.code(c.copilot))); m.insert("opencode", tv_s(Agents.code(c.opencode)))
+    m.insert("shots", tv_b(c.shots)); m.insert("downloads", tv_b(c.downloads)); m.insert("muted", tv_ss(c.muted))
+    .Table(m)
+}
+
+priv fn tv_games(c: Games) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("step_aside", tv_b(c.step_aside)); m.insert("exes", tv_ss(c.exes))
+    .Table(m)
+}
+
+priv fn tv_feeds(c: Feeds) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("github", tv_s(c.github)); m.insert("calendars", tv_ss(c.calendars)); m.insert("clipboard", tv_b(c.clipboard))
+    m.insert("skip_secrets", tv_b(c.skip_secrets)); m.insert("forget_days", tv_i(c.forget_days.to_i64())); m.insert("remember", tv_i(c.remember.to_i64()))
+    .Table(m)
+}
+
+priv fn tv_ai(c: Ai) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("t3", tv_b(c.t3)); m.insert("claude", tv_b(c.claude)); m.insert("codex", tv_b(c.codex))
+    m.insert("ask_claude", tv_b(c.ask_claude)); m.insert("ask_codex", tv_b(c.ask_codex)); m.insert("orca", tv_b(c.orca))
+    m.insert("sources", tv_ss(c.sources)); m.insert("number", tv_s(Number.code(c.number))); m.insert("both", tv_b(c.both))
+    m.insert("count", tv_s(Count.code(c.count))); m.insert("detail", tv_s(Detail.code(c.detail)))
+    m.insert("grouped", tv_b(c.grouped)); m.insert("warn", tv_b(c.warn)); m.insert("accounts", tv_map_showing(c.accounts))
+    .Table(m)
+}
+
+priv fn tv_tools(c: Tools) -> TomlValue {
+    let m = Map.new<str, TomlValue>()
+    m.insert("task_manager", tv_s(c.task_manager)); m.insert("file_manager", tv_s(c.file_manager)); m.insert("settings", tv_s(c.settings))
+    .Table(m)
+}
+
+priv fn cfg_root(c: Config) -> Map<str, TomlValue> {
+    let root = Map.new<str, TomlValue>()
+    root.insert("general", tv_general(c.general)); root.insert("look", tv_look(c.look)); root.insert("bar", tv_bar(c.bar))
+    root.insert("switcher", tv_switcher(c.switcher)); root.insert("quick", tv_quick(c.quick)); root.insert("status", tv_status(c.status))
+    root.insert("pill", tv_pill(c.pill)); root.insert("home", tv_home(c.home)); root.insert("weather", tv_weather(c.weather))
+    root.insert("search", tv_search(c.search)); root.insert("alerts", tv_alerts(c.alerts)); root.insert("games", tv_games(c.games))
+    root.insert("feeds", tv_feeds(c.feeds)); root.insert("ai", tv_ai(c.ai)); root.insert("tools", tv_tools(c.tools))
+    root
+}
+
+priv fn pretty_key_bare(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+priv fn push_basic_body(mut out: std.text.Builder, s: str, is_ml: bool) {
+    let max_dq: u64 = if is_ml { 2 } else { 0 }
+    let at: u64 = 0
+    while at < s.len() {
+        let unesc_end: u64 = at
+        let esc = ""
+        let has_esc = false
+        let stop_ctrl = false
+        let seq_dq: u64 = 0
+        let i = at
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == 34 {
+                seq_dq += 1
+                if seq_dq > max_dq { esc = "\\\""; has_esc = true; break }
+            } else {
+                seq_dq = 0
+            }
+            if b == 8 { esc = "\\b"; has_esc = true; break }
+            if b == 9 { esc = "\\t"; has_esc = true; break }
+            if b == 10 && !is_ml { esc = "\\n"; has_esc = true; break }
+            if b == 12 { esc = "\\f"; has_esc = true; break }
+            if b == 13 { esc = "\\r"; has_esc = true; break }
+            if b == 92 { esc = "\\\\"; has_esc = true; break }
+            if (b < 32 && b != 10) || b == 127 { stop_ctrl = true; break }
+            unesc_end = i + 1
+            i += 1
+        }
+        if unesc_end > at { out.push_str_range(s, at, unesc_end - at) }
+        if has_esc {
+            out.push_str(esc)
+            at = unesc_end + 1
+        } else if stop_ctrl {
+            out.push_str("\\u00")
+            out.push_str(std.text.fmt_hex_u64_upper(s.byte(unesc_end).to_u64(), 2))
+            at = unesc_end + 1
+        } else {
+            at = unesc_end
+        }
+    }
+}
+
+priv fn pretty_str(s: str) -> str {
+    let max_sq: u64 = 0
+    let max_dq: u64 = 0
+    let cur_sq: u64 = 0
+    let cur_dq: u64 = 0
+    let esc_flag = false
+    let newline = false
+    let escape_codes = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39 {
+            cur_sq += 1
+            if cur_sq > max_sq { max_sq = cur_sq }
+        } else { cur_sq = 0 }
+        if b == 34 {
+            cur_dq += 1
+            if cur_dq > max_dq { max_dq = cur_dq }
+        } else { cur_dq = 0 }
+        if b == 92 { esc_flag = true }
+        else if b == 10 { newline = true }
+        else if (b < 32 && b != 9) || b == 127 { escape_codes = true }
+    }
+    let code: i64 = 0
+    if !escape_codes && !esc_flag && max_dq == 0 && !newline { code = 0 }
+    else if !escape_codes && max_sq == 0 && !newline { code = 1 }
+    else if !escape_codes && !esc_flag && max_dq <= 2 { code = 2 }
+    else if !escape_codes && max_sq <= 2 { code = 3 }
+    else { code = if newline { 2 } else { 0 } }
+    let out = std.text.Builder.new()
+    let delim = if code == 0 { "\"" } else if code == 1 { "'" } else if code == 2 { "\"\"\"" } else { "'''" }
+    out.push_str(delim)
+    if (code == 2 || code == 3) && newline { out.push_str("\n") }
+    if code == 0 || code == 2 { push_basic_body(mut out, s, code == 2) } else { out.push_str(s) }
+    out.push_str(delim)
+    out.finish()
+}
+
+priv fn pretty_key(k: str) -> str {
+    if !k.is_empty() {
+        let all_bare = true
+        for i in 0..k.len() { if !pretty_key_bare(k.byte(i)) { all_bare = false } }
+        if all_bare { return k.clone() }
+    }
+    let escape_codes = false
+    let has_escape = false
+    let dq = false
+    let sq = false
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b == 92 { has_escape = true }
+        if b == 34 { dq = true }
+        if b == 39 { sq = true }
+        if (b < 32 && b != 9) || b == 127 { escape_codes = true }
+    }
+    let out = std.text.Builder.new()
+    if !escape_codes && !has_escape && !dq {
+        out.push_str("\"")
+        push_basic_body(mut out, k, false)
+        out.push_str("\"")
+        return out.finish()
+    }
+    if !escape_codes && !sq {
+        out.push_str("'")
+        out.push_str(k)
+        out.push_str("'")
+        return out.finish()
+    }
+    out.push_str("\"")
+    push_basic_body(mut out, k, false)
+    out.push_str("\"")
+    out.finish()
+}
+
+priv fn fmt_f32_toml(x: f32) -> str {
+    if std.f32.is_nan(x) { return "nan" }
+    if std.f32.is_infinite(x) {
+        if (std.f32.to_bits(x) & 0x80000000) != 0 { return "-inf" }
+        return "inf"
+    }
+    if x == 0.0 {
+        if (std.f32.to_bits(x) & 0x80000000) != 0 { return "-0.0" }
+        return "0.0"
+    }
+    let s = std.text.show(x)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { return "${s}.0" }
+    s
+}
+
+priv fn fmt_f64_toml(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) {
+        if (std.f64.to_bits(x) & 0x8000000000000000) != 0 { return "-inf" }
+        return "inf"
+    }
+    if x == 0.0 {
+        if (std.f64.to_bits(x) & 0x8000000000000000) != 0 { return "-0.0" }
+        return "0.0"
+    }
+    let s = std.text.show(x)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { return "${s}.0" }
+    s
+}
+
+priv fn tv_is_aot(v: TomlValue) -> bool {
+    if v is .Array(a) {
+        if a.is_empty() { return false }
+        for i in 0..a.len() {
+            if a.get_view(i) is .Some(el) {
+                if !(el is .Table(_)) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn pretty_val(v: TomlValue) -> str {
+    match v {
+        .Str(s) => { return pretty_str(s) }
+        .F32(x) => { return fmt_f32_toml(x) }
+        .Float(x) => { return fmt_f64_toml(x) }
+        .Int(i) => { return std.text.show(i) }
+        .Bool(b) => { return if b { "true" } else { "false" } }
+        .Date(s) => { return s.clone() }
+        .Array(a) => {
+            if a.is_empty() { return "[]" }
+            let items: Vec<str> = []
+            for i in 0..a.len() {
+                if a.get_view(i) is .Some(el) { items.push(pretty_val(el.clone())) }
+            }
+            if items.len() >= 2 { let joined = std.text.join(items, ",\n    "); return "[\n    ${joined},\n]" }
+            if items.len() == 1 { return "[${items[0]}]" }
+            return "[]"
+        }
+        .Table(m) => {
+            if m.len() == 0 { return "{}" }
+            let out = std.text.Builder.new()
+            out.push_str("{")
+            let first = true
+            for k in m.keys() {
+                if m.get_cloned(k) is .Some(x) {
+                    if !first { out.push_str(",") }
+                    first = false
+                    out.push_str(" ${pretty_key(k)} = ${pretty_val(x)}")
+                }
+            }
+            out.push_str(" }")
+            return out.finish()
+        }
+    }
+}
+
+priv struct DocBlock {
+    header: str = ""
+    body: str = ""
+}
+
+priv fn doc_walk(m: Map<str, TomlValue>, path: Vec<str>, is_root: bool, is_aot: bool, mut blocks: Vec<DocBlock>) {
+    let body_b = std.text.Builder.new()
+    let has_children = false
+    for k in m.keys() {
+        if m.get_cloned(k) is .Some(v) {
+            let is_t = v is .Table(_)
+            let is_a = tv_is_aot(v)
+            if is_t || is_a { has_children = true }
+            if !is_t && !is_a {
+                body_b.push_str("${pretty_key(k)} = ${pretty_val(v)}\n")
+            }
+        }
+    }
+    let body = body_b.finish()
+    let required = if is_root { !body.is_empty() } else { is_aot || !body.is_empty() || !has_children }
+    if required {
+        let header = ""
+        if !is_root {
+            let parts: Vec<str> = []
+            for i in 0..path.len() { parts.push(pretty_key(path[i])) }
+            let joined = std.text.join(parts, ".")
+            header = if is_aot { "[[${joined}]]" } else { "[${joined}]" }
+        }
+        blocks.push(DocBlock { header: header, body: body })
+    }
+    for k in m.keys() {
+        if m.get_cloned(k) is .Some(v) {
+            if v is .Table(vm) {
+                let np = path.clone()
+                np.push(k.clone())
+                doc_walk(vm, np, false, false, mut blocks)
+            } else if tv_is_aot(v) {
+                if v is .Array(arr) {
+                    for j in 0..arr.len() {
+                        if arr.get_cloned(j) is .Some(el) {
+                            if el is .Table(im) {
+                                let np = path.clone()
+                                np.push(k.clone())
+                                doc_walk(im, np, false, true, mut blocks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Upstream Config::text / toml::to_string_pretty.
+pub fn Config.text(c: Config) -> str {
+    let blocks: Vec<DocBlock> = []
+    doc_walk(cfg_root(c), [], true, false, mut blocks)
+    let parts: Vec<str> = []
+    for i in 0..blocks.len() {
+        if blocks.get_view(i) is .Some(bl) {
+            if bl.header.is_empty() { parts.push(bl.body.clone()) }
+            else { parts.push("${bl.header}\n${bl.body}") }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn Config.to_toml(c: Config) -> str { c.text() }
+
+pub fn Config.with(c: Config, change: str) -> Option<Config> {
+    let root = cfg_root(c)
+    match toml_table_parse(change) {
+        .Err(_) => { return .None }
+        .Ok(rv) => {
+            if rv is .Table(nm) {
+                for section in nm.keys() {
+                    if !root.contains(section) { return .None }
+                    if root.get_cloned(section) is .Some(sv) {
+                        if sv is .Table(tm) {
+                            if nm.get_cloned(section) is .Some(nv) {
+                                if nv is .Table(addm) {
+                                    for k in addm.keys() {
+                                        if addm.get_cloned(k) is .Some(kv) { tm.insert(k.clone(), kv.clone()) }
+                                    }
+                                    root.insert(section.clone(), .Table(tm))
+                                } else { return .None }
+                            } else { return .None }
+                        } else { return .None }
+                    } else { return .None }
+                }
+            } else { return .None }
+        }
+    }
+    .Some(config_from_root(root))
+}
+
+pub fn Config.reset(c: Config, keys: [str]) -> Config {
+    let root = cfg_root(c)
+    let first = cfg_root(Config.default())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let dot: i64 = -1
+        for j in 0..k.len() { if k.byte(j) == 46 { dot = j.to_i64(); break } }
+        if dot < 0 { continue }
+        let dp = dot.to_u64()
+        let section = k[0..dp].clone()
+        let field = k[dp + 1..].clone()
+        if root.get_cloned(section) is .Some(sv) {
+            if sv is .Table(tm) {
+                let replaced = false
+                if first.get_cloned(section) is .Some(fv) {
+                    if fv is .Table(fm) {
+                        if fm.get_cloned(field) is .Some(defv) { tm.insert(field.clone(), defv.clone()); replaced = true }
+                    }
+                }
+                if !replaced { let _ = tm.shift_remove(field) }
+                root.insert(section.clone(), .Table(tm))
+            }
+        }
+    }
+    let out = config_from_root(root)
+    for i in 0..keys.len() {
+        if keys[i] == "bar.order" { out.bar.place_tray() }
+    }
+    out
+}
+
+priv fn strip_bom_prefix(text: str) -> str {
+    let t = text.clone()
+    while t.len() >= 3 && t.byte(0) == 239 && t.byte(1) == 187 && t.byte(2) == 191 {
+        t = t[3..].clone()
+    }
+    t
+}
+
+pub fn Config.changed(text: str) -> Option<Config> {
+    let t = strip_bom_prefix(text)
+    if t.trim().is_empty() { return .None }
+    if toml_table_parse(t).is_err() { return .None }
+    .Some(Config.parse(t))
+}
+
+priv fn known_section_name(s: str) -> bool {
+    let names: Vec<str> = ["general", "look", "bar", "switcher", "quick", "status", "pill", "home", "weather", "search", "alerts", "games", "feeds", "ai", "tools"]; names.contains(s)
+}
+
+pub fn Config.given(text: str) -> Option<Config> {
+    let t = strip_bom_prefix(text)
+    match toml_table_parse(t) {
+        .Err(_) => { return .None }
+        .Ok(root) => {
+            if root is .Table(m) {
+                let ours = false
+                for k in m.keys() {
+                    if known_section_name(k) {
+                        if m.get_view(k) is .Some(v) {
+                            if v is .Table(_) { ours = true }
+                        }
+                    }
+                }
+                if ours { return .Some(Config.parse(t)) }
+            }
+            .None
+        }
+    }
+}
+
+/// Upstream Config::load: missing/unreadable -> default; syntactically broken -> keep `<stem>.broken.toml` copy.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Config.default() }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return Config.default() }
+    if toml_table_parse(text).is_err() {
+        let broken = std.path.with_extension(path, "broken.toml") catch { std.NotFound { .. } => "${path}.broken.toml" }
+        let _ = std.sys.Fs.copy_file(path, broken) catch { std.sys.IoError { .. } => 0 }
+    }
+    Config.parse(text)
+}
+
+/// Upstream Config::save via store::write_atomic.
+pub fn Config.save(c: Config, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return false }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(c.text())) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// === Public model helpers and behavior methods (1:1 with upstream config.rs) ===
+
+priv fn vec_inserted<T: std.Clone>(v: Vec<T>, at: u64, move item: T) -> Vec<T> {
+    let pos = std.num.min(at, v.len())
+    let out: Vec<T> = []
+    for i in 0..pos { if v.get_cloned(i) is .Some(x) { out.push(x) } }
+    out.push(item)
+    for i in pos..v.len() { if v.get_cloned(i) is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn island_without(row: Vec<Island>, drop: Island) -> Vec<Island> {
+    let out: Vec<Island> = []
+    for i in 0..row.len() {
+        if row[i] != drop { out.push(row[i]) }
+    }
+    out
+}
+
+priv fn str_without(row: Vec<str>, drop: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..row.len() {
+        let s = row[i].clone()
+        if s != drop { out.push(s) }
+    }
+    out
+}
+
+priv fn str_dedup(row: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..row.len() {
+        let s = row[i].clone()
+        if !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn tile_dedup(row: Vec<Tile>) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..row.len() {
+        if !out.contains(row[i]) { out.push(row[i]) }
+    }
+    out
+}
+
+priv fn str_pos(row: Vec<str>, want: str) -> i64 {
+    for i in 0..row.len() { if row[i] == want { return i.to_i64() } }
+    -1
+}
+
+priv fn island_pos(row: Vec<Island>, want: Island) -> i64 {
+    for i in 0..row.len() { if row[i] == want { return i.to_i64() } }
+    -1
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn Island.meter(i: Island) -> bool {
+    i == Island.Memory || i == Island.Cpu || i == Island.Gpu || i == Island.Disk || i == Island.Network
+}
+
+pub fn Island.fixed(i: Island) -> bool {
+    i == Island.Pill || i == Island.Apps || i == Island.Status
+}
+
+pub fn Tile.wide(t: Tile) -> bool {
+    t == Tile.Network || t == Tile.Bluetooth || t == Tile.Sound || t == Tile.Power || t == Tile.Vpn
+}
+
+pub fn Edge.upright(e: Edge) -> bool { e == Edge.Left || e == Edge.Right }
+
+pub fn StartPins.contains(s: StartPins, id: str) -> bool {
+    for i in 0..s.items.len() {
+        if s.items.get_view(i) is .Some(p) {
+            if p is .App(a) { if a == id { return true } }
+            else if p is .Folder(f) { if f.apps.contains(id) { return true } }
+        }
+    }
+    false
+}
+
+// Upstream smooth_core::start::StartPins::repair (case-sensitive app identity).
+pub fn StartPins.repair(mut s: StartPins) {
+    let seen_apps: Set<str> = Set.new<str>()
+    let seen_ids: Set<u32> = Set.new<u32>()
+    let next: Vec<Pin> = []
+    for i in 0..s.items.len() {
+        if s.items.get_view(i) is .Some(p) {
+            if p is .App(a) {
+                if seen_apps.insert(a.clone()) { next.push(.App(a.clone())) }
+            } else if p is .Folder(f) {
+                let id = f.id
+                if !seen_ids.insert(id) {
+                    id = 1
+                    while !seen_ids.insert(id) { id += 1 }
+                }
+                let apps: Vec<str> = []
+                for j in 0..f.apps.len() {
+                    let a = f.apps[j].clone()
+                    if seen_apps.insert(a.clone()) { apps.push(a) }
+                }
+                next.push(.Folder(Folder { id: id, name: f.name.clone(), apps: apps }))
+            }
+        }
+    }
+    let dissolved: Vec<Pin> = []
+    for i in 0..next.len() {
+        if next.get_cloned(i) is .Some(p) {
+            if p is .Folder(f) {
+                if f.apps.len() == 1 {
+                    if f.apps.get_cloned(0) is .Some(a) { dissolved.push(.App(a)) }
+                } else if f.apps.len() > 1 {
+                    dissolved.push(p)
+                }
+            } else {
+                dissolved.push(p)
+            }
+        }
+    }
+    s.items = dissolved
+}
+
+pub fn tray_key(owner: str, number: u32) -> str {
+    if number > 0xFFFF { return "${owner}:any" }
+    "${owner}:${number}"
+}
+
+priv fn parse_u32_rust(s: str) -> Option<u32> {
+    let i: u64 = 0
+    if s.len() > 0 && s.byte(0) == 43 { i = 1 }
+    if i >= s.len() { return .None }
+    let v: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 4294967295 { return .None }
+        i += 1
+    }
+    .Some(v.to_u32())
+}
+
+priv fn lasting(key: str) -> str {
+    if key.starts_with("guid:") { return key.clone() }
+    let i = key.len()
+    while i > 0 {
+        i -= 1
+        if key.byte(i) == 58 {
+            let owner = key[0..i].clone()
+            let num = key[i + 1..].clone()
+            if parse_u32_rust(num) is .Some(n) { return tray_key(owner, n) }
+            return key.clone()
+        }
+    }
+    key.clone()
+}
+
+
+pub fn Bar.row(b: Bar, z: Zone) -> Vec<Island> {
+    if z == Zone.Left { return b.left.clone() }
+    if z == Zone.Middle { return b.order.clone() }
+    b.right.clone()
+}
+
+priv fn bar_set_row(mut b: Bar, z: Zone, v: Vec<Island>) {
+    if z == Zone.Left { b.left = v.clone() }
+    else if z == Zone.Middle { b.order = v.clone() }
+    else { b.right = v.clone() }
+}
+
+pub fn Bar.islands(b: Bar) -> Vec<Island> {
+    let out = b.left.clone()
+    for i in 0..b.order.len() { out.push(b.order[i]) }
+    for i in 0..b.right.len() { out.push(b.right[i]) }
+    out
+}
+
+pub fn Bar.zone(b: Bar, i: Island) -> Option<Zone> {
+    if b.left.contains(i) { return .Some(Zone.Left) }
+    if b.order.contains(i) { return .Some(Zone.Middle) }
+    if b.right.contains(i) { return .Some(Zone.Right) }
+    .None
+}
+
+pub fn Bar.put(mut b: Bar, i: Island, to: Option<Zone>) {
+    if b.zone(i) == to { return }
+    b.left = island_without(b.left.clone(), i)
+    b.order = island_without(b.order.clone(), i)
+    b.right = island_without(b.right.clone(), i)
+    if to is .Some(z) {
+        let row = b.row(z)
+        let at: u64 = if z == Zone.Right && i != Island.ShowDesktop { 0 } else { row.len() }
+        bar_set_row(mut b, z, vec_inserted(row, at, i))
+    }
+}
+
+pub fn Bar.move_to(mut b: Bar, i: Island, to: Zone, after: Option<Island>) {
+    b.left = island_without(b.left.clone(), i)
+    b.order = island_without(b.order.clone(), i)
+    b.right = island_without(b.right.clone(), i)
+    let row = b.row(to)
+    let at: u64 = 0
+    if after is .Some(a) {
+        let p = island_pos(row.clone(), a)
+        if p >= 0 { at = (p + 1).to_u64() }
+    }
+    bar_set_row(mut b, to, vec_inserted(row, at, i))
+}
+
+pub fn Bar.layout(b: Bar) -> Option<Layout> {
+    if b.left.is_empty() {
+        let all_sd = true
+        for i in 0..b.right.len() { if b.right[i] != Island.ShowDesktop { all_sd = false } }
+        if all_sd { return .Some(Layout.Middle) }
+    }
+    if b.zone(Island.Apps) == .Some(Zone.Left) && b.zone(Island.Pill) == .Some(Zone.Middle) && b.zone(Island.Status) == .Some(Zone.Right) {
+        return .Some(Layout.Windows)
+    }
+    .None
+}
+
+pub fn Bar.arrange(mut b: Bar, to: Layout) {
+    if b.layout() == .Some(to) { return }
+    let all_islands = b.islands()
+    let widgets: Vec<Island> = []
+    for i in 0..all_islands.len() {
+        let x = all_islands[i]
+        if !x.fixed() && x != Island.Tray && x != Island.ShowDesktop { widgets.push(x) }
+    }
+    let has_tray = b.zone(Island.Tray).is_some()
+    let has_status = b.zone(Island.Status).is_some()
+    let has_sd = b.zone(Island.ShowDesktop).is_some()
+    let status: Vec<Island> = []
+    if has_tray { status.push(Island.Tray) }
+    if has_status { status.push(Island.Status) }
+    if to == Layout.Middle {
+        let row: Vec<Island> = []
+        for i in 0..widgets.len() { if widgets[i] != Island.Ai { row.push(widgets[i]) } }
+        for i in 0..status.len() { row.push(status[i]) }
+        row.push(Island.Pill)
+        row.push(Island.Apps)
+        for i in 0..widgets.len() { if widgets[i] == Island.Ai { row.push(widgets[i]) } }
+        b.left = []
+        b.order = row
+        if has_sd { b.right = [Island.ShowDesktop] } else { b.right = [] }
+    } else {
+        b.left = [Island.Apps]
+        b.order = [Island.Pill]
+        let row: Vec<Island> = []
+        for i in 0..widgets.len() { row.push(widgets[i]) }
+        for i in 0..status.len() { row.push(status[i]) }
+        row.push(Island.ShowDesktop)
+        b.right = row
+    }
+}
+
+pub fn Bar.reset_layout(mut b: Bar) {
+    let fresh = Bar.default()
+    b.left = fresh.left
+    b.order = fresh.order
+    b.right = fresh.right
+    b.place_tray()
+    for k in b.screens.keys() {
+        if b.screens.get_cloned(k) is .Some(s) {
+            let ns = s
+            ns.without = []
+            b.screens.insert(k.clone(), ns)
+        }
+    }
+}
+
+pub fn Bar.has_tray(b: Bar) -> bool { b.tray_arrow || !b.tray_pins.is_empty() }
+
+pub fn Bar.place_tray(mut b: Bar) {
+    if b.zone(Island.Tray).is_none() && b.has_tray() {
+        let z = b.zone(Island.Status) ?? Zone.Middle
+        let row = b.row(z)
+        let sp = island_pos(row.clone(), Island.Status)
+        let at: u64 = if sp >= 0 { sp.to_u64() } else { 0 }
+        bar_set_row(mut b, z, vec_inserted(row, at, Island.Tray))
+    }
+}
+
+pub fn Bar.drives(b: Bar, all: [str]) -> Vec<str> {
+    if b.drive.len() == 1 {
+        for i in 0..all.len() {
+            let item = all[i]
+            if !item.is_empty() {
+                let first = item[0..1].clone()
+                if b.drive == first { return [item.clone()] }
+            }
+        }
+    }
+    if b.drive == Bar.ALL_DRIVES { let out: Vec<str> = []; for i in 0..all.len() { out.push(all[i].clone()) }; return out }
+    if all.len() == 0 { return [] }
+    [all[0].clone()]
+}
+
+pub fn Bar.bars(b: Bar, all: [str]) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if b.all_screens {
+        for i in 0..all.len() {
+            let on = true
+            if b.screens.get_cloned(all[i]) is .Some(s) { on = !s.off }
+            if on { v.push(i) }
+        }
+    }
+    if v.is_empty() && all.len() > 0 { v.push(0) }
+    v
+}
+
+pub fn Bar.on_screen(mut b: Bar, screen: str, f: (mut OnScreen) -> ()) {
+    let s = b.screens.shift_remove(screen) ?? OnScreen {}
+    f(mut s)
+    if s != (OnScreen {}) { b.screens.insert(screen.clone(), s) }
+}
+
+pub fn Bar.toggle_screen(mut b: Bar, screen: str, all: [str]) {
+    let on = b.bars(all)
+    for i in 0..on.len() {
+        let k = on[i]
+        if k < all.len() {
+            b.on_screen(all[k]) { s => s.off = false }
+        }
+    }
+    let has = false
+    for i in 0..on.len() {
+        let k = on[i]
+        if k < all.len() && all[k] == screen { has = true }
+    }
+    let turn_off = has && on.len() > 1
+    b.on_screen(screen) { s => s.off = turn_off }
+}
+
+pub fn Bar.hide_on(b: Bar, screen: str) -> Hide {
+    if b.screens.get_cloned(screen) is .Some(s) {
+        if s.hide is .Some(h) { return h }
+    }
+    b.hide
+}
+
+pub fn Bar.is_on(b: Bar, i: Island, screen: str) -> bool {
+    if b.screens.get_cloned(screen) is .Some(s) { return !s.without.contains(i) }
+    true
+}
+
+pub fn Bar.toggle_tray_pin(mut b: Bar, key: str) {
+    if b.tray_pins.contains(key) {
+        b.tray_pins = str_without(b.tray_pins.clone(), key)
+    } else {
+        b.drop_tray(key, .Pin(.None))
+    }
+}
+
+pub fn Bar.toggle_tray_hidden(mut b: Bar, key: str) {
+    if b.tray_hidden.contains(key) {
+        b.tray_hidden = str_without(b.tray_hidden.clone(), key)
+    } else {
+        b.tray_pins = str_without(b.tray_pins.clone(), key)
+        b.tray_hidden.push(key.clone())
+    }
+}
+
+pub fn Bar.drop_tray(mut b: Bar, key: str, to: TrayDrop) {
+    let is_pin = false
+    let before_str: Option<str> = .None
+    match to {
+        .Keep => { return }
+        .Among(_) => { return }
+        .Out => {}
+        .Pin(before) => {
+            is_pin = true
+            if before is .Some(bs) { before_str = .Some(bs.clone()) }
+        }
+    }
+    if before_str == .Some(key.clone()) { return }
+    b.tray_pins = str_without(b.tray_pins.clone(), key)
+    if is_pin {
+        let at = b.tray_pins.len()
+        if before_str is .Some(bs) {
+            let p = str_pos(b.tray_pins.clone(), bs)
+            if p >= 0 { at = p.to_u64() }
+        }
+        b.tray_pins = vec_inserted(b.tray_pins, at, key.clone())
+        b.tray_hidden = str_without(b.tray_hidden.clone(), key)
+        b.place_tray()
+    }
+}
+
+pub fn Bar.floats(b: Bar) -> bool { b.floating_panels || b.edge.upright() }
+
+pub fn Bar.grows(b: Bar) -> f32 { std.f32.min(b.growth, 47.0 / b.icon_size) }
+
+pub fn Bar.repair(mut b: Bar) {
+    let seen: Vec<Island> = []
+    let left_out: Vec<Island> = []
+    for i in 0..b.left.len() {
+        let x = b.left[i]
+        if !seen.contains(x) { seen.push(x); left_out.push(x) }
+    }
+    let right_out: Vec<Island> = []
+    for i in 0..b.right.len() {
+        let x = b.right[i]
+        if !seen.contains(x) { seen.push(x); right_out.push(x) }
+    }
+    let order_out: Vec<Island> = []
+    for i in 0..b.order.len() {
+        let x = b.order[i]
+        if !seen.contains(x) { seen.push(x); order_out.push(x) }
+    }
+    b.left = left_out
+    b.right = right_out
+    b.order = order_out
+    let pill_at = b.order.len() / 2
+    if !seen.contains(Island.Pill) { b.order = vec_inserted(b.order, pill_at, Island.Pill) }
+    if !seen.contains(Island.Status) { b.order = vec_inserted(b.order, 0, Island.Status) }
+    if !seen.contains(Island.Apps) { b.order.push(Island.Apps) }
+    let clean_screens = Map.new<str, OnScreen>()
+    for k in b.screens.keys() {
+        if b.screens.get_cloned(k) is .Some(s) {
+            let ns = OnScreen { off: s.off, hide: s.hide, without: island_without(s.without, Island.Pill) }
+            if ns != (OnScreen {}) { clean_screens.insert(k.clone(), ns) }
+        }
+    }
+    b.screens = clean_screens
+    let kept_profiles = Map.new<str, Profile>()
+    for k in b.profiles.keys() {
+        let keep = b.hidden_apps.contains(k)
+        if b.pins is .Some(pl) { if pl.contains(k) { keep = true } }
+        if b.start_pins is .Some(sp) { if sp.contains(k) { keep = true } }
+        if keep {
+            if b.profiles.get_cloned(k) is .Some(p) { kept_profiles.insert(k.clone(), p) }
+        }
+    }
+    b.profiles = kept_profiles
+    b.tray_pins = str_dedup(lasting_vec(b.tray_pins))
+    b.tray_order = str_dedup(lasting_vec(b.tray_order))
+    b.tray_hidden = str_dedup(lasting_vec(b.tray_hidden))
+    let hidden_keep: Vec<str> = []
+    for i in 0..b.tray_hidden.len() {
+        let h = b.tray_hidden[i].clone()
+        if !b.tray_pins.contains(h) { hidden_keep.push(h) }
+    }
+    b.tray_hidden = hidden_keep
+    b.distance = if std.f32.is_finite(b.distance) { std.f32.round(std.f32.clamp(b.distance, 0.0, Bar.DISTANCE_MAX)) } else { 8.0 }
+    b.growth = if std.f32.is_finite(b.growth) { std.f32.clamp(b.growth, Bar.GROWTH_MIN, Bar.GROWTH_MAX) } else { 1.4 }
+    b.recent = if b.recent < Bar.RECENT_MAX { b.recent } else { Bar.RECENT_MAX }
+    b.icon_size = if std.f32.is_finite(b.icon_size) { std.f32.round(std.f32.clamp(b.icon_size, Bar.ICON_SIZE_MIN, Bar.ICON_SIZE_MAX)) } else { 26.0 }
+}
+
+priv fn lasting_vec(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(lasting(v[i])) }
+    out
+}
+
+priv fn lang_supported(s: str) -> bool {
+    let langs: Vec<str> = ["auto", "en", "cs", "de", "es", "fr", "it", "hu", "pl", "pt", "vi", "tr", "ru", "ja", "zh-cn", "zh-tw", "ko"]; langs.contains(s)
+}
+
+priv fn accent_valid(s: str) -> bool {
+    let t = s.trim()
+    let h = t.clone()
+    let body = if h.starts_with("#") { h[1..].clone() } else { h.clone() }
+    if body.len() != 6 { return false }
+    for i in 0..6 {
+        if !std.text.is_ascii_hexdigit(body.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn Config.repair(mut c: Config) {
+    if !lang_supported(c.general.language) { c.general.language = "auto" }
+    c.general.size = if std.f32.is_finite(c.general.size) { std.f32.round(std.f32.clamp(c.general.size, General.SIZE_MIN, General.SIZE_MAX)) } else { 100.0 }
+    c.bar.repair()
+    c.quick.tiles = tile_dedup(c.quick.tiles)
+    let cur_sp: Option<StartPins> = c.bar.start_pins.clone()
+    if cur_sp is .Some(sp) {
+        let p: StartPins = sp.clone()
+        p.repair()
+        c.bar.start_pins = .Some(p)
+    }
+    c.look.tint = if std.f32.is_finite(c.look.tint) { std.f32.clamp(c.look.tint, 0.3, 0.95) } else { 0.62 }
+    c.look.shadows = if std.f32.is_finite(c.look.shadows) { std.f32.round(std.f32.clamp(c.look.shadows, 0.0, 100.0)) } else { 100.0 }
+    c.look.corners = if std.f32.is_finite(c.look.corners) { std.f32.round(std.f32.clamp(c.look.corners, 0.0, 100.0)) } else { 100.0 }
+    if c.look.accent != "" && c.look.accent != "windows" && !accent_valid(c.look.accent) { c.look.accent = "" }
+    c.alerts.seconds = clamp_u32(c.alerts.seconds, 2, 60)
+    c.home.focus_minutes = clamp_i64(c.home.focus_minutes, 1, 240)
+    c.home.break_minutes = clamp_i64(c.home.break_minutes, 0, 60)
+    c.home.remind_minutes = clamp_i64(c.home.remind_minutes, 0, 1440)
+    c.home.timers = [clamp_i64(c.home.timers[0], 1, 180), clamp_i64(c.home.timers[1], 1, 180)]
+    if c.feeds.remember < 10 { c.feeds.remember = 10 } else if c.feeds.remember > 1000 { c.feeds.remember = 1000 }
+}
+
+pub fn Config.hides_banners(c: Config) -> bool { c.alerts.in_pill && c.alerts.only_ours }
+
+pub fn Config.reads_notifications(c: Config) -> bool { c.home.notifications || c.alerts.in_pill || c.alerts.codes }
+
+pub fn Tools.set_slot(mut t: Tools, tool: Tool, val: str) {
+    match tool {
+        .TaskManager => { t.task_manager = val.clone() }
+        .Files => { t.file_manager = val.clone() }
+        .Settings => { t.settings = val.clone() }
+    }
+}
+
+pub fn Tools.slot_value(t: Tools, tool: Tool) -> str {
+    match tool {
+        .TaskManager => { t.task_manager.clone() }
+        .Files => { t.file_manager.clone() }
+        .Settings => { t.settings.clone() }
+    }
+}
+
+pub fn Tools.chosen(t: Tools, tool: Tool) -> Option<str> {
+    let raw = t.slot_value(tool)
+    let unquoted = std.text.trim_matches(raw.trim(), "\"")
+    let p = unquoted.trim()
+    if p.is_empty() { return .None }
+    .Some(p.clone())
+}
+
+pub fn Tool.of(target: str, folder: bool) -> Option<(Tool, str)> {
+    if std.text.lower(target).starts_with("ms-settings:") { return .Some((Tool.Settings, target.clone())) }
+    let low = std.text.lower(target)
+    let file_start: u64 = 0
+    for i in 0..low.len() { if low.byte(i) == 92 { file_start = i + 1 } }
+    let name = low[file_start..].clone()
+    if name == "taskmgr.exe" { return .Some((Tool.TaskManager, "")) }
+    if name == "explorer.exe" { return .Some((Tool.Files, "")) }
+    if folder {
+        let extra = if target.ends_with("\\") { "\\" } else { "" }
+        return .Some((Tool.Files, "\"${target}${extra}\""))
+    }
+    .None
+}
+
+pub fn site(address: str) -> Option<str> {
+    let rest = if address.starts_with("https://") {
+        address[8..].clone()
+    } else if address.starts_with("http://") {
+        address[7..].clone()
+    } else { return .None }
+    let sep: i64 = -1
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 { sep = i.to_i64(); break }
+    }
+    if sep < 0 { return .None }
+    let sp = sep.to_u64()
+    let host = rest[0..sp].clone()
+    let path = rest[sp..].clone()
+    if host.is_empty() || host.contains("%") || host.contains("@") { return .None }
+    if !path.contains("%s") { return .None }
+    for c in rest.chars() {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) { return .None }
+    }
+    if host.starts_with("www.") { return .Some(host[4..].clone()) }
+    .Some(host)
+}
+
+priv fn search_encode(q: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if alnum || b == 45 || b == 95 || b == 46 || b == 126 {
+            str_push_byte(mut out, b)
+        } else {
+            out.push("%")
+            out.push_scalar(hex.byte((b / 16).to_u64()).to_u32())
+            out.push_scalar(hex.byte((b % 16).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+priv fn str_push_byte(mut s: str, b: u8) { s.push_scalar(b.to_u32()) }
+
+pub fn SearchCfg.web(s: SearchCfg, q: str) -> (str, str) {
+    let name: str = ""
+    let address: str = ""
+    for i in 0..Engine.KNOWN.len() {
+        let k = Engine.KNOWN[i]
+        if k.0 == s.engine { name = k.1.clone(); address = k.2.clone() }
+    }
+    if name.is_empty() {
+        let own_site = site(s.own)
+        if own_site is .Some(h) { name = h.clone(); address = s.own.clone() }
+    }
+    if name.is_empty() { name = Engine.KNOWN[0].1.clone(); address = Engine.KNOWN[0].2.clone() }
+    let out_name = name.clone()
+    let out_addr = address.replace("%s", search_encode(q))
+    (out_name, out_addr)
+}
+
+priv fn command_ends_exe(s: str) -> bool {
+    let l = std.text.lower(s)
+    l.ends_with(".exe") || l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".com")
+}
+
+priv fn profile_cut(line: str, at: u64, skip: u64) -> (str, str) {
+    let p = std.text.trim_matches(line[0..at].clone(), "\"")
+    let start = std.num.min(at + skip, line.len())
+    (p, line[start..].clone().trim())
+}
+
+pub fn Profile.start_with(p: Profile, exists: (str) -> bool) -> (str, str) {
+    let line = p.command.trim()
+    if line.starts_with("\"") {
+        for i in 1..line.len() {
+            if line.byte(i) == 34 { return profile_cut(line, i, 1) }
+        }
+    }
+    let stops: Vec<u64> = []
+    for i in 0..line.len() { if line.byte(i) == 32 { stops.push(i) } }
+    stops.push(line.len())
+    let cut: u64 = stops[0]
+    for i in 0..stops.len() {
+        let st = stops[i]
+        let cand = line[0..st].clone()
+        if command_ends_exe(cand) && exists(cand) { cut = st; return profile_cut(line, cut, 0) }
+    }
+    for i in 0..stops.len() {
+        let st = stops[i]
+        if command_ends_exe(line[0..st].clone()) { cut = st; return profile_cut(line, cut, 0) }
+    }
+    profile_cut(line, cut, 0)
+}
+
+priv fn fs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == std.sys.FileKind.File
+}
+
+pub fn Profile.start(p: Profile) -> (str, str) needs { std.sys.Fs } {
+    profile_start_fs(p.command)
+}
+
+priv fn profile_start_fs(command: str) -> (str, str) needs { std.sys.Fs } {
+    let line = command.trim()
+    if line.starts_with("\"") {
+        for i in 1..line.len() {
+            if line.byte(i) == 34 { return profile_cut(line, i, 1) }
+        }
+    }
+    let stops: Vec<u64> = []
+    for i in 0..line.len() { if line.byte(i) == 32 { stops.push(i) } }
+    stops.push(line.len())
+    for i in 0..stops.len() {
+        let st = stops[i]
+        let cand = line[0..st].clone()
+        if command_ends_exe(cand) && fs_is_file(cand) { return profile_cut(line, st, 0) }
+    }
+    for i in 0..stops.len() {
+        let st = stops[i]
+        if command_ends_exe(line[0..st].clone()) { return profile_cut(line, st, 0) }
+    }
+    profile_cut(line, stops[0], 0)
+}
+
+pub fn Status.shows(s: Status, sym: Symbol) -> bool { !s.hidden.contains(sym) }
+
+pub fn Status.show(mut s: Status, sym: Symbol, on: bool) {
+    let h: Vec<Symbol> = []
+    for i in 0..s.hidden.len() { if s.hidden[i] != sym { h.push(s.hidden[i]) } }
+    if !on { h.push(sym) }
+    s.hidden = h
+}
+
+pub fn Status.names_keyboard(s: Status, layouts: [i64]) -> bool {
+    if s.keyboard == Shows.Always { return true }
+    if s.keyboard == Shows.Never { return false }
+    if layouts.len() > 1 { return true }
+    for i in 0..layouts.len() {
+        let m = layouts[i] & 0x3FF
+        if m == 0x04 || m == 0x11 || m == 0x12 { return true }
+    }
+    false
+}
+
+pub fn QuickCfg.toggle(mut q: QuickCfg, t: Tile) {
+    if q.tiles.contains(t) { q.tiles = tile_without(q.tiles, t) } else { q.tiles.push(t) }
+}
+
+priv fn tile_without(v: Vec<Tile>, drop: Tile) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..v.len() { if v[i] != drop { out.push(v[i]) } }
+    out
+}
+
+pub fn QuickCfg.step(mut q: QuickCfg, t: Tile, back: bool) {
+    let alike: Vec<u64> = []
+    for i in 0..q.tiles.len() { if q.tiles[i].wide() == t.wide() { alike.push(i) } }
+    let n: i64 = -1
+    for i in 0..alike.len() {
+        if alike.get_cloned(i) is .Some(idx) {
+            if idx < q.tiles.len() && q.tiles[idx] == t { n = i.to_i64() }
+        }
+    }
+    if n < 0 { return }
+    let m: i64 = if back { n - 1 } else { n + 1 }
+    if m < 0 || m >= alike.len().to_i64() { return }
+    if alike.get_cloned(n.to_u64()) is .Some(a) {
+        if alike.get_cloned(m.to_u64()) is .Some(bpos) { q.tiles.swap(a, bpos) }
+    }
+}
+
+pub fn General.size_at(v: f32) -> f32 {
+    std.f32.round((General.SIZE_MIN + (General.SIZE_MAX - General.SIZE_MIN) * v) / 5.0) * 5.0
+}
+
+pub fn Alerts.of(s: Alerts, by: Maker) -> Agents {
+    match by {
+        .T3 => { s.agents }
+        .Copilot => { s.copilot }
+        .OpenCode => { s.opencode }
+    }
+}
+
+pub fn Alerts.any_agents(s: Alerts) -> bool {
+    s.agents != Agents.Off || s.copilot != Agents.Off || s.opencode != Agents.Off
+}
+
+pub fn Ai.shown(s: Ai, used: f32) -> f32 {
+    if s.count == Count.Left { return 1.0 - used }
+    used
+}
