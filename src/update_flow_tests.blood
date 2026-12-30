@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.update_flow
+
+// Uses only CreateFileW/CloseHandle symbols already declared in package.blood. Opening
+// share_mode=0 on a synthetic file inside our own TempDir tests real Windows locking.
+shareable extern service ExclusiveFileProbe {
+    fn open_exclusive(@ptr path: [u16], access: u32, share: u32, sa: u64, disp: u32, flags: u32, templ: u64) -> u64 = "CreateFileW";
+    fn close_handle(h: u64) -> i32 = "CloseHandle";
+}
+
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn fresh_dir(tag: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let base = std.sys.temp_dir()
+    let seed = std.sys.Fs.temp_seed("tidebar-update-flow")
+    let dir = std.path.join(base, "tidebar-update-flow-${tag}-${seed.0}-${seed.1}-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind: k, path: p } => return .Err(std.sys.io(k, p))
+    }
+    .Ok(dir)
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn v999() -> tidebar.release.Version {
+    tidebar.release.Version.parse("9.9.9") ?? tidebar.release.Version {}
+}
+
+priv fn test_release() -> tidebar.release.Release {
+    tidebar.release.Release { version: v999(), size: 13u64, sum: sha256_hex(std.bytes.of_str("not a program").view_of()) }
+}
+
+test "update_flow: upstream names and Rust with_extension edge cases" {
+    let exe = r"C:\Some.folder\smooth.exe"
+    assert new_path(exe) == r"C:\Some.folder\smooth.new.exe"
+    assert old_path(exe) == r"C:\Some.folder\smooth.old.exe"
+    assert target_from_old(old_path(exe)) == exe
+    assert target_from_old(exe) == exe
+    assert new_path(".gitignore") == ".gitignore.new.exe"
+    assert old_path(".gitignore") == ".gitignore.old.exe"
+    assert with_extension(".gitignore", "") == ".gitignore"
+    assert new_path(".hidden.exe") == ".hidden.new.exe"
+    assert old_path(".hidden.exe") == ".hidden.old.exe"
+    assert new_path("a.b.c.exe") == "a.b.c.new.exe"
+    assert new_path(r"C:\a.b\c") == r"C:\a.b\c.new.exe"
+    assert old_path(r"C:\a.b\c") == r"C:\a.b\c.old.exe"
+    assert new_path("C:/dir.name/a.b") == "C:/dir.name/a.new.exe"
+    assert new_path("C:/dir.name/c") == "C:/dir.name/c.new.exe"
+    assert with_extension("foo.", "") == "foo"
+    assert with_extension("foo.", "exe") == "foo.exe"
+    assert expected_version_text(v999()) == "Tidebar 9.9.9"
+}
+
+test "update_flow: progress throttle emits every two percent and clamps safely" {
+    let p0 = progress_step(0u64, 1000u64, 0u64)
+    assert p0.told == 0u64 && !p0.emit && p0.fraction == 0.0
+    let p1 = progress_step(10u64, 1000u64, p0.told)
+    assert p1.told == 0u64 && !p1.emit
+    let p2 = progress_step(20u64, 1000u64, p1.told)
+    assert p2.told == 2u64 && p2.emit && (p2.fraction - 0.02).abs() < 0.00001
+    let p2_again = progress_step(21u64, 1000u64, p2.told)
+    assert p2_again.told == 2u64 && !p2_again.emit
+
+    let zero_total = progress_step(1u64, 0u64, 0u64)
+    assert zero_total.told == 100u64 && zero_total.emit && zero_total.fraction == 1.0
+    assert progress_step(0u64, 0u64, 0u64).told == 0u64
+    let over = progress_step(5000u64, 1000u64, 50u64)
+    assert over.told == 100u64 && over.emit
+    let huge = progress_step(18446744073709551606u64, 18446744073709551615u64, 0u64)
+    assert huge.told == 99u64 && huge.emit
+    let huge_third = progress_step(6148914691236517202u64, 18446744073709551606u64, 0u64)
+    assert huge_third.told == 33u64 && huge_third.emit
+}
+
+test "update_flow: SHA-256 NIST vectors and exact integrity verification" {
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let b56 = Vec.filled<u8>(56u64, 97u8)
+    assert sha256_hex(b56.view_of()) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    assert sha256_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let abc_sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert verify_download(std.bytes.of_str("abc").view_of(), 3u64, abc_sum)
+    assert !verify_download(std.bytes.of_str("abc").view_of(), 4u64, abc_sum)
+    assert !verify_download(std.bytes.of_str("abd").view_of(), 3u64, abc_sum)
+    assert !verify_download(std.bytes.of_str("abc").view_of(), 3u64, abc_sum.upper())
+    assert !verify_download(std.bytes.of_str("abc").view_of(), 3u64, abc_sum[..63])
+    assert !verify_download(std.bytes.of_str("abc").view_of(), 3u64, "not-a-sha256")
+}
+
+test "update_flow: says pure runner only accepts clean timeout-free stdout" {
+    let trimmed = says_with_runner("fake.exe", 20000i64, { _p, _t => SayResult { spawned: true, code: 0i32, stdout: "  Tidebar 9.9.9 \r\n" } })
+    assert trimmed == .Some("Tidebar 9.9.9")
+    let timeout = says_with_runner("fake.exe", 20i64, { _p, _t => SayResult { spawned: true, timed_out: true, code: 0i32, stdout: "Tidebar 9.9.9" } })
+    assert timeout is .None
+    let nonzero = says_with_runner("fake.exe", 20i64, { _p, _t => SayResult { spawned: true, code: 2i32, stdout: "Tidebar 9.9.9" } })
+    assert nonzero is .None
+    let failed_spawn = says_with_runner("missing.exe", 20i64, { _p, _t => SayResult { spawned: false } })
+    assert failed_spawn is .None
+}
+
+test "update_flow: real cmd runner reads stdout not stderr and kills timeouts" {
+    provide { std.sys.Host } {
+        let good = run_probe("cmd.exe", ["/d", "/c", "echo Tidebar 9.9.9"], 5000i64)
+        assert says_from_result(good) == .Some("Tidebar 9.9.9")
+        let separated = run_probe("cmd.exe", ["/d", "/c", "echo wrong>&2 & echo Tidebar 9.9.9"], 5000i64)
+        assert says_from_result(separated) == .Some("Tidebar 9.9.9")
+        let bad_code = run_probe("cmd.exe", ["/d", "/c", "echo Tidebar 9.9.9 & exit /b 3"], 5000i64)
+        assert bad_code.spawned && !bad_code.timed_out && bad_code.code == 3i32
+        assert says_from_result(bad_code) is .None
+
+        let timer = std.time.Timer.start()
+        let timed = run_probe("cmd.exe", ["/d", "/c", "for /l %i in () do @rem"], 120i64)
+        assert timed.spawned && timed.timed_out && timer.elapsed_ms() < 10000u64
+        assert says_from_result(timed) is .None
+        // Reap confirmation: another child can start normally right after timeout abort.
+        let after = run_probe("cmd.exe", ["/d", "/c", "echo clean"], 5000i64)
+        assert says_from_result(after) == .Some("clean")
+        let absent = says("Z:\\tidebar-definitely-missing-model10-probe.exe")
+        assert absent is .None
+    }
+}
+
+test "update_flow: swap plan preserves every replace rollback and error branch" {
+    assert swap_actions(SwapOutcomes {}) == [.WriteNew, .CheckVersion, .MakeRoomOld, .RenameExeOld, .RenameNewExe, .SpawnHandover]
+    assert swap_actions(SwapOutcomes { write_ok: false }) == [.WriteNew]
+    assert swap_actions(SwapOutcomes { version_matches: false }) == [.WriteNew, .CheckVersion, .RemoveNew]
+    assert swap_actions(SwapOutcomes { rename_exe_old_ok: false }) == [.WriteNew, .CheckVersion, .MakeRoomOld, .RenameExeOld]
+    assert swap_actions(SwapOutcomes { rename_new_exe_ok: false }) == [.WriteNew, .CheckVersion, .MakeRoomOld, .RenameExeOld, .RenameNewExe, .RenameOldExe]
+    assert swap_actions(SwapOutcomes { handover_spawn_ok: false }) == [.WriteNew, .CheckVersion, .MakeRoomOld, .RenameExeOld, .RenameNewExe, .SpawnHandover, .RenameExeNew, .RenameOldExe]
+
+    assert swap_result(SwapOutcomes {}) == .Ok(())
+    assert swap_result(SwapOutcomes { write_ok: false, version_matches: false }) == .Err(.WriteNew)
+    assert swap_result(SwapOutcomes { version_matches: false, rename_exe_old_ok: false }) == .Err(.VersionMismatch)
+    assert swap_result(SwapOutcomes { rename_exe_old_ok: false, rename_new_exe_ok: false }) == .Err(.SwapFailed)
+    assert swap_result(SwapOutcomes { rename_new_exe_ok: false, handover_spawn_ok: false }) == .Err(.SwapFailed)
+    assert swap_result(SwapOutcomes { handover_spawn_ok: false }) == .Err(.HandoverSpawnFailed)
+
+    let v = v999()
+    assert handover_args(v, 1234u32, false) == ["--handover", "1234", "9.9.9"]
+    assert handover_args(v, 1234u32, true) == ["--handover", "1234", "9.9.9", "--try"]
+}
+
+test "update_flow: hand_over ok early return window there and spawn failure branches" {
+    let base = HandOverObs { pid: 77u32, version: "9.9.9", args: ["--flag"], me_path: r"C:\smooth.old.exe", memory_file: r"C:\update.json" }
+    let early = hand_over_plan(HandOverObs { me_path: r"C:\smooth.exe", args: ["--flag"], ..base.clone() })
+    assert early.ok && early.early && early.actions.is_empty()
+
+    let normal = hand_over_plan(base)
+    assert normal.ok && !normal.early && normal.target == r"C:\smooth.exe"
+    assert normal.actions == [.Start(r"C:\smooth.exe", ["--flag"]), .Wait(r"C:\smooth.exe", 20000i64)]
+
+    let window_there = hand_over_plan(HandOverObs { first_wait: .TimedOutWindowThere, ..base.clone() })
+    assert window_there.ok && window_there.actions == normal.actions
+
+    let spawned_bad = hand_over_plan(HandOverObs { first_start_spawned: false, ..base.clone() })
+    assert !spawned_bad.ok
+    assert spawned_bad.actions == [
+        .Start(r"C:\smooth.exe", ["--flag"]),
+        .Remove(r"C:\smooth.new.exe"),
+        .Rename(r"C:\smooth.exe", r"C:\smooth.new.exe"),
+        .Rename(r"C:\smooth.old.exe", r"C:\smooth.exe"),
+        .WriteFailed(r"C:\update.json", "9.9.9"),
+        .Start(r"C:\smooth.exe", ["--flag"])
+    ]
+}
+
+test "update_flow: hand_over timeout no window rollback writes failed then starts again" {
+    let obs = HandOverObs { pid: 77u32, version: "9.9.9", args: ["a", "b"], me_path: r"C:\smooth.old.exe", memory_file: r"C:\update.json", old_ended_within_20s: false, first_wait: .TimedOutNoWindow, last_start_spawned: false }
+    let p = hand_over_plan(obs)
+    assert !p.ok && p.wrote_failed
+    assert !p.last_start_spawned
+    assert p.actions == [
+        .EndOld(77u32),
+        .Start(r"C:\smooth.exe", ["a", "b"]),
+        .Wait(r"C:\smooth.exe", 20000i64),
+        .Kill(r"C:\smooth.exe"),
+        .Remove(r"C:\smooth.new.exe"),
+        .Rename(r"C:\smooth.exe", r"C:\smooth.new.exe"),
+        .Rename(r"C:\smooth.old.exe", r"C:\smooth.exe"),
+        .WriteFailed(r"C:\update.json", "9.9.9"),
+        .Start(r"C:\smooth.exe", ["a", "b"])
+    ]
+}
+
+test "update_flow: hand_over partial rename failure never writes failed but still starts" {
+    let base = HandOverObs { version: "9.9.9", me_path: r"C:\smooth.old.exe", memory_file: r"C:\update.json", first_wait: .Exited(false) }
+    let first_fail = hand_over_plan(HandOverObs { rename_target_to_new_ok: false, ..base.clone() })
+    assert !first_fail.ok && !first_fail.wrote_failed
+    assert first_fail.actions == [
+        .Start(r"C:\smooth.exe", []),
+        .Wait(r"C:\smooth.exe", 20000i64),
+        .Remove(r"C:\smooth.new.exe"),
+        .Start(r"C:\smooth.exe", [])
+    ]
+    let second_fail = hand_over_plan(HandOverObs { rename_target_to_new_ok: true, rename_me_to_target_ok: false, ..base.clone() })
+    assert !second_fail.ok && !second_fail.wrote_failed
+    assert second_fail.actions == [
+        .Start(r"C:\smooth.exe", []),
+        .Wait(r"C:\smooth.exe", 20000i64),
+        .Remove(r"C:\smooth.new.exe"),
+        .Rename(r"C:\smooth.exe", r"C:\smooth.new.exe"),
+        .Start(r"C:\smooth.exe", [])
+    ]
+}
+
+test "update_flow: failed version memory JSON preserves ran and told in temp file" {
+    provide { std.sys.Host } {
+        let dir = fresh_dir("memory")?
+        defer cleanup_dir(dir)
+        let path = std.path.join(dir, "update.json")
+        std.sys.Fs.write(path, std.bytes.of_str("{\"ran\":\"9.9.8\",\"told\":\"9.9.7\",\"failed\":\"\"}"))?
+        assert record_failed_version(path, "9.9.9")
+        let m = decode_memory(std.sys.Fs.read_text(path)?)
+        assert m.ran == "9.9.8" && m.told == "9.9.7"
+        assert m.failed == "9.9.9"
+        let parsed = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert parsed.get("failed")?.as_str() == .Some("9.9.9")
+        assert parsed.get("ran")?.as_str() == .Some("9.9.8")
+        let decoded = decode_memory(encode_memory(tidebar.release.Memory { ran: "a\"b", told: "1", failed: "版本" }))
+        assert decoded.ran == "a\"b" && decoded.failed == "版本"
+    }
+}
+
+test "update_flow: real make_room waits for exclusive Windows handle then removes file" {
+    provide { std.sys.Host, ExclusiveFileProbe } {
+        let dir = fresh_dir("room")?
+        defer cleanup_dir(dir)
+        let old = std.path.join(dir, "tidebar.old.exe")
+        std.sys.Fs.write(old, std.bytes.of_str("the one before"))?
+        let wide = to_wide(old)
+        {
+            let h = ExclusiveFileProbe.open_exclusive(wide, 0x80000000u32, 0u32, 0u64, 3u32, 0x80u32, 0u64)
+            defer { let _ = ExclusiveFileProbe.close_handle(h) }
+            assert h != 0xFFFFFFFFFFFFFFFFu64
+            let timer = std.time.Timer.start()
+            make_room(old, 80i64)
+            assert timer.elapsed_ms() < 5000u64
+            assert std.sys.Fs.exists(old)?
+        }
+        make_room(old, 20000i64)
+        assert !std.sys.Fs.exists(old)?
+        let timer2 = std.time.Timer.start()
+        make_room(old, 20000i64)
+        assert timer2.elapsed_ms() < 1000u64
+    }
+}
+
+test "update_flow: a_wrong_file_changes_nothing with real temp files and process probe" {
+    provide { std.sys.Host } {
+        let dir = fresh_dir("wrong-file")?
+        defer cleanup_dir(dir)
+        let exe = std.path.join(dir, "tidebar.exe")
+        std.sys.Fs.write(exe, std.bytes.of_str("the old one"))?
+        let bytes = std.bytes.of_str("not a program")
+        let result = replace_at(exe, bytes.view_of(), test_release(), false)
+        assert result == .Err(.VersionMismatch)
+        assert std.sys.Fs.read_text(exe)? == "the old one"
+        assert std.sys.Fs.list(dir)?.len() == 1u64
+    }
+}
