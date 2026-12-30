@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for Smooth shell/src/install.rs port at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors; licensed GPL-3.0-only. This port is licensed GPL-3.0-only.
+// Pure tests only: no real registry, MessageBoxW, processes, shell execution, or user directory access.
+namespace tidebar.install_flow
+
+priv fn in_list(items: Vec<str>, p: str) -> bool {
+    for item in items {
+        if item == p { return true }
+    }
+    false
+}
+
+priv fn if_json(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn json_str_at(v: std.json.Value, key: str) -> str {
+    if if_json(v, key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn parsed_ok(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn earlier_desc(op: EarlierOp) -> str {
+    match op {
+        .Keep => "Keep"
+        .Delete => "Delete"
+        .Write(c) => "Write:${c}"
+    }
+}
+
+test "install_flow: constants paths before_us and replace_ext semantics" {
+    assert FLAG == "--claude-statusline"
+    assert APP_NAME == "Tidebar"
+    assert RUN_KEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    assert APPROVED_KEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+    assert REMOVE_SUBKEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tidebar"
+    assert INSTALL_REL_DIR == "Programs\\Tidebar" && INSTALLED_EXE_NAME == "Tidebar.exe"
+    assert home_under("C:\\Users\\Ada\\AppData\\Local") == "C:\\Users\\Ada\\AppData\\Local\\Programs\\Tidebar"
+    assert home_under("C:\\Root\\") == "C:\\Root\\Programs\\Tidebar"
+    assert installed_exe_under("C:\\L") == "C:\\L\\Programs\\Tidebar\\Tidebar.exe"
+    assert shortcut_under("C:\\Roaming") == "C:\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Tidebar.lnk"
+    assert installed_at("C:\\L\\Programs\\Tidebar\\Tidebar.exe", "C:\\L")
+    assert !installed_at("C:\\L\\Programs\\Tidebar\\tidebar.exe", "C:\\L")
+    assert before_us("C:\\Users\\Ada\\.claude\\settings.json") == "C:\\Users\\Ada\\.claude\\settings.json.before-smooth"
+    assert replace_ext("C:\\a\\.config", "json.before-smooth") == "C:\\a\\.config.json.before-smooth"
+    assert replace_ext("C:\\a\\file.tar.gz", "bak") == "C:\\a\\file.tar.bak"
+    assert replace_ext("C:\\a\\noext", "") == "C:\\a\\noext"
+    assert earlier_line_under("D:\\data") == "D:\\data\\claude-line.txt"
+    assert claude_settings_path(.None, "C:\\Users\\Ada") == "C:\\Users\\Ada\\.claude\\settings.json"
+    assert claude_settings_path(.Some("D:\\cfg"), "C:\\Users\\Ada") == "D:\\cfg\\settings.json"
+    assert claude_settings_path(.Some(""), "C:\\Users\\Ada") == "settings.json"
+    assert claude_account_for(.Some("C:\\Users\\Ada\\.claude"), "C:\\Users\\Ada\\.claude") == ""
+    assert claude_account_for(.Some("C:\\Users\\Ada\\.claude-work"), "C:\\Users\\Ada\\.claude") == "work"
+    assert claude_account_for(.None, "C:\\Users\\Ada\\.claude") == ""
+}
+
+test "install_flow: starts_with split reuse and autostart approved states" {
+    let existing: Vec<str> = ["C:\\Apps\\Tidebar.exe", "C:\\My Apps\\Other.exe"]
+    assert starts_with("\"C:\\Apps\\Tidebar.exe\"", { p => in_list(existing, p) })
+    assert starts_with("\"C:\\Apps\\Tidebar.exe\" --later", { p => in_list(existing, p) })
+    assert starts_with("C:\\Apps\\Tidebar.exe --later", { p => in_list(existing, p) })
+    assert starts_with("\"C:\\My Apps\\Other.exe\" /flag", { p => in_list(existing, p) })
+    assert !starts_with("\"C:\\Apps\\Missing.exe\" --later", { p => in_list(existing, p) })
+    assert !starts_with("", { _ => true })
+    assert !starts_with("   ", { _ => true })
+    let run_val: Option<str> = .Some("\"C:\\Apps\\Tidebar.exe\"")
+    assert autostart_value(run_val, .Some(0u8), { p => in_list(existing, p) })
+    assert autostart_value(run_val, .Some(2u8), { p => in_list(existing, p) })
+    assert autostart_value(run_val, .None, { p => in_list(existing, p) })
+    assert !autostart_value(run_val, .Some(1u8), { p => in_list(existing, p) })
+    assert !autostart_value(run_val, .Some(3u8), { p => in_list(existing, p) })
+    let none_run: Option<str> = .None
+    assert !autostart_value(none_run, .None, { p => in_list(existing, p) })
+    // Another copy that is still there was chosen, and stays.
+    assert mend_autostart_plan(.Some("\"C:\\Apps\\Tidebar.exe\""), "D:\\New\\Tidebar.exe", { p => in_list(existing, p) }).is_none()
+    assert mend_autostart_plan(none_run, "D:\\New\\Tidebar.exe", { p => in_list(existing, p) }).is_none()
+    assert mend_autostart_plan(.Some("\"C:\\Old\\gone.exe\""), "D:\\New\\Tidebar.exe", { p => in_list(existing, p) }) == .Some("\"D:\\New\\Tidebar.exe\"")
+}
+
+test "install_flow: registry uninstall refresh self-delete string and data choices" {
+    let texts = uninstall_reg_texts("C:\\P\\Tidebar.exe", "C:\\P", 4096, "0.4.0")
+    assert texts.len() == 6
+    assert texts[0] == ("DisplayName", "Tidebar")
+    assert texts[1] == ("DisplayVersion", "0.4.0")
+    assert texts[2] == ("Publisher", PUBLISHER)
+    assert texts[3] == ("DisplayIcon", "C:\\P\\Tidebar.exe")
+    assert texts[4] == ("InstallLocation", "C:\\P")
+    assert texts[5] == ("UninstallString", "\"C:\\P\\Tidebar.exe\" --uninstall")
+    let nums = uninstall_reg_u32s(4096)
+    assert nums.len() == 3
+    assert nums[0] == ("EstimatedSize", 4096u32)
+    assert nums[1] == ("NoModify", 1u32) && nums[2] == ("NoRepair", 1u32)
+    assert refresh_plan("C:\\L\\Programs\\Tidebar\\Tidebar.exe", "C:\\L", .Some("0.3.0"), 204800) == .Some(("0.3.0", 200u32))
+    assert refresh_plan("C:\\Other.exe", "C:\\L", .Some("0.3.0"), 204800).is_none()
+    assert refresh_plan("C:\\L\\Programs\\Tidebar\\Tidebar.exe", "C:\\L", .None, 204800).is_none()
+    assert self_delete_shell_line("C:\\L\\Tidebar.exe", "C:\\L") == "/C ping -n 4 127.0.0.1 >nul & del /q \"C:\\L\\Tidebar.exe\" & rmdir \"C:\\L\""
+    assert ours_data_dir(false, true) && !ours_data_dir(true, true) && !ours_data_dir(false, false)
+    assert uninstall_data_action(false, true) == UninstallDataAction.None
+    assert uninstall_data_action(false, false) == UninstallDataAction.None
+    assert uninstall_data_action(true, true) == UninstallDataAction.DeleteDataDir
+    assert uninstall_data_action(true, false) == UninstallDataAction.ForgetMemory
+}
+
+test "install_flow: parse_settings accepts empty BOM objects and rejects everything else" {
+    let miss = parse_settings(SettingsInput.Missing)
+    assert miss.ok && !miss.present && miss.value.is_object() && miss.value.len() == 0
+    for text in ["", "   \n\t  "] {
+        let p = parse_settings(SettingsInput.Text(text.clone()))
+        assert p.ok && p.present && p.value.len() == 0
+    }
+    let bom = parse_settings(SettingsInput.Text("\u{feff}\u{feff}{\"theme\":\"dark\"}\n"))
+    assert bom.ok && bom.present && json_str_at(bom.value, "theme") == "dark"
+    assert !parse_settings(SettingsInput.Text("[]")).ok
+    assert !parse_settings(SettingsInput.Text("42")).ok
+    assert !parse_settings(SettingsInput.Text("\"hello\"")).ok
+    assert !parse_settings(SettingsInput.Text("null")).ok
+    assert !parse_settings(SettingsInput.Text("{broken")).ok
+    let re = parse_settings(SettingsInput.ReadError("denied"))
+    assert !re.ok && re.error == "denied"
+    assert line_of(parsed_ok(r#"{"statusLine":{"type":"command","command":"x"}}"#)) == .Some("x")
+    assert line_of(parsed_ok(r#"{"statusLine":{"command":42}}"#)).is_none()
+    assert line_of(parsed_ok(r#"{"statusLine":"x"}"#)).is_none()
+}
+
+test "install_flow: knows_which_copy_a_status_line_runs upstream and extra cases" {
+    assert copy_of("C:/Apps/smooth.exe --claude-statusline") == .Some("C:/Apps/smooth.exe")
+    assert copy_of("\"C:/My Apps/smooth.exe\" --claude-statusline") == .Some("C:/My Apps/smooth.exe")
+    assert copy_of("\"C:/My Apps/Tidebar.exe\" --claude-statusline") == .Some("C:/My Apps/Tidebar.exe")
+    assert copy_of("C:\\Tools\\Tidebar.exe --claude-statusline") == .Some("C:\\Tools\\Tidebar.exe")
+    for own in [
+        "bash -c 'C:/Apps/smooth.exe --claude-statusline | head -1'",
+        "& \"C:/Apps/smooth.exe\" --claude-statusline",
+        "C:/wrap.exe C:/Apps/smooth.exe --claude-statusline",
+        "~/smooth.exe --claude-statusline",
+        "ccusage statusline"
+    ] {
+        assert copy_of(own).is_none()
+    }
+    assert copy_of("C:/a:b.exe --claude-statusline").is_none()
+    assert copy_of("\"C:/a.exe --claude-statusline").is_none()
+    assert copy_of("--claude-statusline").is_none()
+    assert copy_of("\" --claude-statusline").is_none()
+    assert copy_of("C:relative.exe --claude-statusline").is_none()
+    assert claude_ready_with(SettingsInput.Text(r#"{"statusLine":{"command":"C:/Apps/Tidebar.exe --claude-statusline"}}"#), { p => p == "C:/Apps/Tidebar.exe" })
+    assert !claude_ready_with(SettingsInput.Text(r#"{"statusLine":{"command":"C:/Apps/Tidebar.exe --claude-statusline"}}"#), { _ => false })
+    // A custom wrapper containing FLAG has copy=None and is not treated as a broken link.
+    assert claude_ready_with(SettingsInput.Text(r#"{"statusLine":{"command":"ccusage --claude-statusline"}}"#), { _ => false })
+    assert !claude_ready_with(SettingsInput.Text(r#"{"statusLine":{"command":"C:/Apps/Tidebar.exe"}}"#), { _ => true })
+    assert !claude_ready_with(SettingsInput.Text("{broken"), { _ => true })
+}
+
+test "install_flow: claude_setup_plan Keep Write Delete backup rules and key preservation" {
+    let orig = "{\"theme\":\"dark\",\"statusLine\":{\"type\":\"command\",\"command\":\"C:/mine/line.exe\",\"padding\":2},\"env\":{\"A\":\"B\"}}\n"
+    let sp = claude_setup_plan(SettingsInput.Text(orig.clone()), "C:\\U\\.claude\\settings.json", true, true, false, "C:\\Program Files\\Tidebar\\Tidebar.exe")
+    assert sp.ok && sp.write_backup
+    assert sp.backup_path == "C:\\U\\.claude\\settings.json.before-smooth"
+    assert sp.backup_source_text == orig
+    assert earlier_desc(sp.earlier) == "Write:C:/mine/line.exe"
+    assert sp.new_settings_text.ends_with("\n")
+    let v = parsed_ok(sp.new_settings_text)
+    assert json_str_at(v, "theme") == "dark"
+    assert json_str_at(if_json(v, "env") ?? std.json.Value.Null, "A") == "B"
+    let sl = if_json(v, "statusLine") ?? std.json.Value.Null
+    assert json_str_at(sl, "type") == "command"
+    assert json_str_at(sl, "command") == "\"C:/Program Files/Tidebar/Tidebar.exe\" --claude-statusline"
+    assert if_json(sl, "padding").is_some()
+
+    // Existing FLAG line keeps earlier_line and reuses path without spaces unquoted.
+    let flag_json = r#"{"statusLine":{"command":"\"C:/Old/Tidebar.exe\" --claude-statusline"},"model":"m"}"#
+    let kp = claude_setup_plan(SettingsInput.Text(flag_json), "s.json", true, true, true, "C:\\Tools\\T.exe")
+    assert kp.ok && !kp.write_backup && kp.backup_source_text.is_empty()
+    assert earlier_desc(kp.earlier) == "Keep"
+    assert json_str_at(if_json(parsed_ok(kp.new_settings_text), "statusLine") ?? std.json.Value.Null, "command") == "C:/Tools/T.exe --claude-statusline"
+    assert kp.backup_path == "s.json.before-smooth"
+
+    let none_sp = claude_setup_plan(SettingsInput.Missing, "C:\\U\\.claude\\settings.json", true, false, false, "C:\\Tools\\T.exe")
+    assert none_sp.ok && !none_sp.write_backup && earlier_desc(none_sp.earlier) == "Delete"
+    assert json_str_at(if_json(parsed_ok(none_sp.new_settings_text), "statusLine") ?? std.json.Value.Null, "command") == "C:/Tools/T.exe --claude-statusline"
+
+    let bad = claude_setup_plan(SettingsInput.Text("{bad"), "s.json", true, true, false, "C:\\T.exe")
+    assert !bad.ok && !bad.write_backup && bad.new_settings_text.is_empty() && earlier_desc(bad.earlier) == "Keep"
+    let no_parent = claude_setup_plan(SettingsInput.Missing, "C:\\No\\.claude\\settings.json", false, false, false, "C:\\T.exe")
+    assert !no_parent.ok && !no_parent.write_backup && !no_parent.error.is_empty()
+    assert earlier_desc(no_parent.earlier) == "Keep"
+}
+
+test "install_flow: claude_undo_plan restores earlier command removes statusLine and leaves foreign untouched" {
+    let ours = r#"{"theme":"dark","statusLine":{"type":"command","command":"C:/T.exe --claude-statusline","padding":1},"model":"m"}"#
+    let restored = claude_undo_plan(SettingsInput.Text(ours.clone()), .Some("ccusage statusline"))
+    assert restored.ok && restored.write_settings && restored.new_settings_text.ends_with("\n")
+    let rv = parsed_ok(restored.new_settings_text)
+    assert json_str_at(rv, "theme") == "dark" && json_str_at(rv, "model") == "m"
+    let rsl = if_json(rv, "statusLine") ?? std.json.Value.Null
+    assert json_str_at(rsl, "command") == "ccusage statusline"
+    assert json_str_at(rsl, "type") == "command"
+    assert rsl.len() == 3
+
+    let removed = claude_undo_plan(SettingsInput.Text(ours), .None)
+    assert removed.ok && removed.write_settings
+    let rmv = parsed_ok(removed.new_settings_text)
+    assert if_json(rmv, "statusLine").is_none()
+    assert json_str_at(rmv, "theme") == "dark" && json_str_at(rmv, "model") == "m"
+
+    // No FLAG -> early Ok without writing settings back, original bytes stay completely untouched.
+    let foreign = "{ \"theme\" : \"light\" , \"statusLine\" : { \"command\" : \"mine\" } }\n"
+    let untouched = claude_undo_plan(SettingsInput.Text(foreign), .Some("old"))
+    assert untouched.ok && !untouched.write_settings && untouched.new_settings_text.is_empty()
+    let no_sl = claude_undo_plan(SettingsInput.Missing, .None)
+    assert no_sl.ok && !no_sl.write_settings
+    let bad = claude_undo_plan(SettingsInput.Text("[1]"), .None)
+    assert !bad.ok && !bad.write_settings
+}
+
+test "install_flow: git_bash_path PATH early exit filtering and told priority" {
+    assert split_win_path(r#";"C:\Tools\Git\bin";;C:\Other;"#) == ["C:\\Tools\\Git\\bin", "C:\\Other"]
+    let existing: Vec<str> = [
+        "C:\\Tools\\BASH.EXE",
+        "C:\\Git\\usr\\bin\\bash.exe",
+        "D:\\Git\\bin\\bash.exe",
+        "C:\\Custom\\sh.exe"
+    ]
+    // Missing PATH returns None even when CLAUDE_CODE_GIT_BASH_PATH exists (upstream order `var_os("PATH")?` before told).
+    assert git_bash_path("C:\\Windows", .None, .Some("C:\\Custom\\sh.exe"), existing).is_none()
+    // SystemRoot (and C:\WindowsApps due to starts_with windows) and windowsapps are skipped; told comes first.
+    let pv = "C:\\Windows\\System32;C:\\Program Files\\WindowsApps\\X;C:\\WindowsApps\\Sub;C:\\Tools;D:\\Git\\bin"
+    assert git_bash_path("C:\\Windows", .Some(pv.clone()), .Some("C:\\Custom\\sh.exe"), existing) == .Some("C:\\Custom\\sh.exe")
+    // Told is checked as-is (not told + bash.exe), and falls back to first existing PATH bash.exe.
+    assert git_bash_path("C:\\Windows", .Some(pv.clone()), .Some("C:\\Custom\\missing.exe"), existing) == .Some("C:\\Tools\\bash.exe")
+    assert git_bash_path("C:\\Windows", .Some(pv.clone()), .None, existing) == .Some("C:\\Tools\\bash.exe")
+    assert git_bash_path("C:\\Windows", .Some("C:\\Nowhere"), .None, existing).is_none()
+}
+
+test "install_flow: earlier_line_command and claude_line_output pure outputs" {
+    let b = earlier_line_command(true, false, .Some("C:\\Git\\bin\\bash.exe"), "C:\\PS\\powershell.exe", "my line")
+    assert b.program == "C:\\Git\\bin\\bash.exe" && b.args == ["-c", "my line"]
+    let b2 = earlier_line_command(false, true, .Some("C:\\Git\\bin\\bash.exe"), "C:\\PS\\powershell.exe", "x")
+    assert b2.program == "C:\\Git\\bin\\bash.exe"
+    let ps = earlier_line_command(true, true, .None, "C:\\PS\\powershell.exe", "my line")
+    assert ps.program == "C:\\PS\\powershell.exe" && ps.args == ["-NoProfile", "-Command", "my line"]
+
+    let plans = [
+        tidebar.usage.Plan { name: "p1", windows: [
+            tidebar.usage.Window { label: "", used: 0.25, length: 18000 },
+            tidebar.usage.Window { label: "", used: 0.4, length: 604800 }
+        ] },
+        tidebar.usage.Plan { name: "p2", windows: [
+            tidebar.usage.Window { label: "", used: 0.5, length: 86400 }
+        ] }
+    ]
+    assert claude_line_output(r#"{"model":{"display_name":"Claude Sonnet 4.5"}}"#, plans, true) == "Claude Sonnet 4.5 · 5h 75% left · 7d 60% left · 7d 50% left"
+    assert claude_line_output(r#"{"model":{"display_name":"Claude Sonnet 4.5"}}"#, plans, false) == "Claude Sonnet 4.5 · 5h 25% used · 7d 40% used · 7d 50% used"
+    assert claude_line_output("not json", plans, false) == "Claude · 5h 25% used · 7d 40% used · 7d 50% used"
+    assert claude_line_output(r#"{"model":{}}"#, [], true) == "Claude"
+}
