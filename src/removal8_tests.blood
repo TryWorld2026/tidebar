@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offline tests for uninstall matching/confirmed execution and Windows Start layout import.
+// Never reads the real registry, never runs ShellExecuteW or PowerShell, never touches user files.
+namespace tidebar.main
+
+priv fn r8_row(sub: str, name: str, cmd: str) -> tidebar.removal_host.RawUninstallRow {
+    tidebar.removal_host.RawUninstallRow {
+        subkey: sub.clone(),
+        display_name: name.clone(),
+        uninstall_string: cmd.clone()
+    }
+}
+
+priv fn r8_entry(key: str, name: str, cmd: str) -> tidebar.uninstall.Entry {
+    tidebar.uninstall.Entry { key: key.clone(), name: name.clone(), command: cmd.clone() }
+}
+
+priv fn r8_plan(mode: tidebar.removal_host.RemoveMode, title: str) -> tidebar.removal_host.RemovePlan {
+    tidebar.removal_host.RemovePlan { mode: mode.clone(), title: title.clone() }
+}
+
+priv fn r8_state(n: u64) -> State {
+    let st = render_state(false)
+    st.panel = .Start
+    st.catalog = []
+    st.favorites.paths = []
+    for i in 0..n {
+        st.catalog.push(tidebar.launcher.Entry {
+            name: "App${i}",
+            path: "C:\\Pins\\App${i}.lnk",
+            target: "C:\\Tools\\App${i}\\app.exe"
+        })
+    }
+    st.favorite_path = "removal8/favorites.json"
+    let paths: Vec<str> = st.catalog.map { e => e.path.clone() }
+    apply_pins(mut st, tidebar.startpins.StartPins.of_paths(paths))
+    st
+}
+
+priv fn r8_has_act(items: [(str, Act)], want: Act) -> bool {
+    for item in items {
+        if item.1 == want { return true }
+    }
+    false
+}
+
+priv fn r8_menu_has_label(items: [(str, Act)], sub: str) -> bool {
+    for item in items {
+        if item.0.contains(sub) { return true }
+    }
+    false
+}
+
+test "removal8: registry hives prefixes filters msi and WindowsInstaller fallback" {
+    let clean = r8_row("Alpha", "Alpha 1.0", r#""C:\Apps\Alpha\uninst.exe" /quiet"#)
+    let msi = r8_row("{GUID-1}", "Msi App", "MsiExec.exe /I{GUID-1}")
+    let msi_fw = r8_row("{GUID-2}", "Msi Fallback", "")
+    msi_fw.windows_installer = 1u32
+    let blank = r8_row("Blank", "   ", r"C:\Blank\un.exe")
+    let sys1 = r8_row("Sys1", "SysOne", r"C:\Sys1\un.exe")
+    sys1.system_component = 1u32
+    let sys2 = r8_row("Sys2", "SysTwo", r"C:\Sys2\un.exe")
+    sys2.system_component = 2u32
+    let norem = r8_row("NoRem", "NoRemove", r"C:\NR\un.exe")
+    norem.no_remove = 1u32
+    let child = r8_row("Child", "ChildApp", r"C:\Child\un.exe")
+    child.parent_key_name = "ParentApp"
+    let nocmd = r8_row("NoCmd", "NoCommand", "   ")
+
+    let h0: Vec<tidebar.removal_host.RawUninstallRow> = [clean, msi, msi_fw, blank, sys1, sys2, norem, child, nocmd]
+    let h1: Vec<tidebar.removal_host.RawUninstallRow> = [r8_row("WowSub", "WowApp", r"C:\Wow\un.exe")]
+    let h2: Vec<tidebar.removal_host.RawUninstallRow> = [r8_row("CuSub", "UserApp", r"C:\User\un.exe")]
+    let all = tidebar.removal_host.entries_from_hives([h0, h1, h2])
+    assert all.len() == 6
+    assert all[0].key == "0Alpha" && all[0].command == r#""C:\Apps\Alpha\uninst.exe" /quiet"#
+    assert all[1].key == "0{GUID-1}" && all[1].command == "MsiExec.exe /X{GUID-1}"
+    assert all[2].key == "0{GUID-2}" && all[2].command == "MsiExec.exe /X{GUID-2}"
+    assert all[3].key == "0Sys2"
+    assert all[4].key == "1WowSub"
+    assert all[5].key == "2CuSub"
+    assert tidebar.removal_host.entry_from_row(3u64, r8_row("X", "X", "x.exe")).is_none()
+}
+
+test "removal8: listed key prefix parser rejects invalid hive and subkey shapes" {
+    assert tidebar.removal_host.listed_key_parts("0AppKey") == .Some((0u64, "AppKey".clone()))
+    assert tidebar.removal_host.listed_key_parts("1{GUID}") == .Some((1u64, "{GUID}".clone()))
+    assert tidebar.removal_host.listed_key_parts("2UserKey") == .Some((2u64, "UserKey".clone()))
+    for bad in ["", "0", "1", "3App", "9App", "xApp", "-1App", "0\\Sub", "1\\", "0A\0B"] {
+        assert tidebar.removal_host.listed_key_parts(bad).is_none()
+    }
+}
+
+test "removal8: steam id strict digits reject uri and shell injection characters" {
+    assert tidebar.removal_host.steam_id_ok("1")
+    assert tidebar.removal_host.steam_id_ok("220")
+    assert tidebar.removal_host.steam_id_ok("12345678901234567890")
+    assert tidebar.removal_host.steam_uninstall_uri("220") == .Some("steam://uninstall/220")
+    for bad in ["", "123456789012345678901", "220&calc", "220|calc", "1/2", "1\\2", "1:2", "1 2", " 220", "\"220\"", "-1", "+220", "22\n0"] {
+        assert !tidebar.removal_host.steam_id_ok(bad)
+        assert tidebar.removal_host.steam_uninstall_uri(bad).is_none()
+    }
+    assert tidebar.removal_host.steam_from_app("steam://rungameid/220", "") == .Some("220".clone())
+    assert tidebar.removal_host.steam_from_app("STEAM://RUNGAMEID/730", "") == .Some("730".clone())
+    assert tidebar.removal_host.steam_from_app("steam://rungameid/220&calc", "").is_none()
+}
+
+test "removal8: match_app modes and real uninstall title for shared or renamed entries" {
+    let es: Vec<tidebar.uninstall.Entry> = [
+        r8_entry("0RealUninstallKey", "Dock Suite 4.2 (x64)", r#""D:\Dock\uninst.exe" /S"#)
+    ]
+    let steam = tidebar.removal_host.match_app("Half-Life", "steam://rungameid/220", "", "", es.view_of(), "C:\\Windows")
+    assert steam.mode == .Steam && steam.steam_id == "220"
+
+    let entry = tidebar.removal_host.match_app("Dock", r"D:\Dock\dock.exe", "", "", es.view_of(), "C:\\Windows")
+    assert entry.mode == .Entry
+    assert entry.title == "Dock Suite 4.2 (x64)"
+    let t_zh = tidebar.i18n.Translator.load(tidebar.i18n.ZH_CN)
+    assert tidebar.removal_host.question_text(entry, "Dock", t_zh) == "要卸载 Dock Suite 4.2 (x64) 吗？"
+    let t_en = tidebar.i18n.Translator.load(tidebar.i18n.SOURCE)
+    assert tidebar.removal_host.question_text(entry, "Dock", t_en) == "Uninstall Dock Suite 4.2 (x64)?"
+
+    let msix = tidebar.removal_host.match_app("StoreApp", "", r"shell:AppsFolder\Contoso!App", "Contoso!App", es.view_of(), "C:\\Windows")
+    assert msix.mode == .List
+    let own = tidebar.removal_host.match_app("OwnTool", r"D:\Own\tool.exe", "", "", [], "C:\\Windows")
+    assert own.mode == .List
+    assert !tidebar.removal_host.own_target(r"C:\Windows\System32\calc.exe", "C:\\Windows")
+    assert !tidebar.removal_host.own_target(r"c:\windows\notepad.exe", "C:\\Windows")
+    let sys = tidebar.removal_host.match_app("WindowsPart", r"C:\Windows\System32\tool.exe", "", "", [], "C:\\Windows")
+    assert sys.mode == .Unsupported
+}
+
+test "removal8: exec_plan listed recheck blocks missing entry and never wraps in cmd" {
+    let plan = tidebar.removal_host.RemovePlan {
+        mode: .Entry,
+        entry: r8_entry("0Foo", "Foo", r#""D:\Foo Folder\uninstall.exe" /S"#),
+        title: "Foo"
+    }
+    let missing = tidebar.removal_host.exec_plan(plan, false, { _ => true })
+    assert missing.kind == .Blocked && missing.status == .Missing
+    let ok = tidebar.removal_host.exec_plan(plan, true, { p => p == r"D:\Foo Folder\uninstall.exe" })
+    assert ok.kind == .Shell && ok.program == r"D:\Foo Folder\uninstall.exe" && ok.args == "/S"
+    assert ok.program != "cmd.exe"
+
+    let unq_plan = tidebar.removal_host.RemovePlan {
+        mode: .Entry,
+        entry: r8_entry("0Bar", "Bar", r"D:\Apps\Bar\un.exe /quiet"),
+        title: "Bar"
+    }
+    let unquoted = tidebar.removal_host.exec_plan(unq_plan, true, { p => p == r"D:\Apps\Bar\un.exe" })
+    assert unquoted.kind == .Shell && unquoted.program == r"D:\Apps\Bar\un.exe" && unquoted.args == "/quiet"
+
+    let bad_steam = tidebar.removal_host.RemovePlan { mode: .Steam, steam_id: "220&calc", title: "S" }
+    assert tidebar.removal_host.exec_plan(bad_steam, true, { _ => true }).kind == .Blocked
+    let good_steam = tidebar.removal_host.exec_plan(tidebar.removal_host.RemovePlan { mode: .Steam, steam_id: "220" }, true, { _ => true })
+    assert good_steam.kind == .Shell && good_steam.target_url == "steam://uninstall/220"
+    let list = tidebar.removal_host.exec_plan(r8_plan(.List, "Any"), false, { _ => false })
+    assert list.kind == .OpenList
+}
+
+test "removal8: pure confirmation flow ignores stale seq and emits run once" {
+    let f0 = tidebar.removal_host.RemovalFlow {}
+    let s1 = tidebar.removal_host.start_match(f0, 0u64, "Foo", r"C:\Foo\foo.exe", r"C:\Foo\foo.exe", "")
+    assert s1.flow.stage == .Matching && s1.flow.seq == 1u64
+    assert s1.job.is_some()
+    // Direct confirm while still matching never queues a run job.
+    assert tidebar.removal_host.confirm(s1.flow).job.is_none()
+
+    let plan = r8_plan(.List, "Foo")
+    let idle_wrong = tidebar.removal_host.apply_match(s1.flow, 99u64, plan, true)
+    assert idle_wrong.stage == .Matching
+    let conf = tidebar.removal_host.apply_match(s1.flow, 1u64, plan, true)
+    assert conf.stage == .Confirm
+    let c1 = tidebar.removal_host.confirm(conf)
+    assert c1.flow.stage == .Running && c1.job.is_some()
+    assert tidebar.removal_host.confirm(c1.flow).job.is_none()
+
+    // Cancel during confirmation invalidates pending seq and emits nothing to run.
+    let f2 = tidebar.removal_host.start_match(f0, 0u64, "Foo", "", "", "")
+    let cancelled = tidebar.removal_host.cancel(f2.flow)
+    assert cancelled.stage == .Idle && cancelled.seq != f2.flow.seq
+    assert tidebar.removal_host.apply_match(cancelled, f2.flow.seq, plan, true).stage == .Idle
+    assert tidebar.removal_host.confirm(cancelled).job.is_none()
+    assert tidebar.removal_host.cancel(c1.flow).stage == .Running
+
+    // Unsupported match result drops straight back to Idle without confirmation.
+    let uns = tidebar.removal_host.start_match(f0, 2u64, "Sys", "", "", "")
+    let after_uns = tidebar.removal_host.apply_match(uns.flow, uns.flow.seq, tidebar.removal_host.RemovePlan {}, true)
+    assert after_uns.stage == .Idle
+}
+
+test "removal8: menu acts post lookup first cancel nothing confirm once and ignore stale replies" {
+    let ch = std.sync.Channel.new<ActionJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+    let st = r8_state(3)
+    st.pin_menu = .Some(PinMenu { folder: 0u32, app: 0u64, is_folder: false })
+
+    // First click only queues a Match query, never an uninstall Run.
+    assert removal_layout_act(mut st, ch, .PinUninstall(0u64))
+    assert st.removal_flow.stage == .Matching
+    assert st.pin_menu.is_some()
+    if ch.try_recv() is .Ok(job) {
+        if job is .Removal(rj) {
+            if rj is .Match(s, _, _, _, _, _) { assert s == st.removal_flow.seq } else { assert false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert ch.try_recv().is_err()
+
+    // Cancel in confirmation drops flow without posting any job; late Match for old seq is ignored.
+    let seq = st.removal_flow.seq
+    let eplan = tidebar.removal_host.RemovePlan {
+        mode: .Entry,
+        entry: r8_entry("0Foo", "Foo Uninstall", r"C:\Foo\un.exe"),
+        title: "Foo Uninstall"
+    }
+    action_result(mut st, .RemovalMatched(seq, 0u64, eplan.clone()))
+    assert st.removal_flow.stage == .Confirm
+    assert st.pin_menu_sel == 1u64
+    assert removal_layout_act(mut st, ch, .PinUninstallCancel)
+    assert st.removal_flow.stage == .Idle && st.removal_flow.seq != seq
+    assert ch.try_recv().is_err()
+    action_result(mut st, .RemovalMatched(seq, 0u64, eplan.clone()))
+    assert st.removal_flow.stage == .Idle
+    assert removal_layout_act(mut st, ch, .PinUninstallConfirm)
+    assert ch.try_recv().is_err()
+
+    // Re-match -> confirm posts exactly one Run job; duplicate confirm posts none.
+    assert removal_layout_act(mut st, ch, .PinUninstall(0u64))
+    let seq2 = st.removal_flow.seq
+    let _ = ch.try_recv()
+    action_result(mut st, .RemovalMatched(seq2, 0u64, eplan))
+    assert st.removal_flow.stage == .Confirm
+    // Stale RemovalDone cannot clear or overwrite current confirmation.
+    action_result(mut st, .RemovalDone(seq2 - 1u64, tidebar.removal_host.RunOutcome { status: .Failed, message: "stale" }))
+    assert st.removal_flow.stage == .Confirm
+    assert removal_layout_act(mut st, ch, .PinUninstallConfirm)
+    assert st.removal_flow.stage == .Running && st.pin_menu.is_none()
+    if ch.try_recv() is .Ok(job) {
+        if job is .Removal(rj) {
+            if rj is .Run(s, _) { assert s == seq2 } else { assert false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert removal_layout_act(mut st, ch, .PinUninstallConfirm)
+    assert ch.try_recv().is_err()
+    // ERROR_CANCELLED (user cancelled UAC) clears error quietly.
+    st.error = "old"
+    action_result(mut st, .RemovalDone(seq2, tidebar.removal_host.RunOutcome { status: .Cancelled, message: "" }))
+    assert st.removal_flow.stage == .Idle && st.error.is_empty()
+}
+
+test "removal8: full action queue rolls back match request and start layout import" {
+    let ch = std.sync.Channel.new<ActionJob>(1)
+    defer { std.sync.Channel.release(move ch) }
+    assert ch.try_send(.ReleaseCheck(7u64)) is .Ok(_)
+
+    let st = r8_state(2)
+    assert removal_layout_act(mut st, ch, .PinUninstall(0u64))
+    assert st.removal_flow.stage == .Idle && st.pin_menu.is_none() && !st.error.is_empty()
+    assert !st.error.contains("?")
+
+    assert removal_layout_act(mut st, ch, .StartLayoutImport)
+    assert !st.layout_importing && !st.error.is_empty()
+
+    // Drain the filler and verify layout import posts one job, blocks repeats until reply.
+    assert ch.try_recv().is_ok()
+    assert removal_layout_act(mut st, ch, .StartLayoutImport)
+    assert st.layout_importing && st.layout_seq == 1u64 && st.pin_menu.is_none()
+    assert removal_layout_act(mut st, ch, .StartLayoutImport)
+    assert ch.try_recv().is_ok()
+    assert ch.try_recv().is_err()
+}
+
+test "removal8: menu items confirmation question folder boundary and UIA names" {
+    let st = r8_state(3)
+    assert pin_menu_items(st).is_empty()
+
+    st.pin_menu = .Some(PinMenu { folder: 0u32, app: 1u64, is_folder: false })
+    let normal = pin_menu_items(st)
+    assert r8_has_act(normal, .PinUninstall(1u64))
+    assert r8_has_act(normal, .StartLayoutImport)
+    assert r8_menu_has_label(normal, "卸载")
+    assert r8_menu_has_label(normal, "从 Windows 导入开始布局")
+    assert normal[normal.len() - 2u64].1 == .StartLayoutImport
+
+    // Confirmation state shows localized Uninstall {}? with real removal title and confirm/cancel.
+    st.removal_flow = tidebar.removal_host.RemovalFlow {
+        stage: .Confirm,
+        seq: 3u64,
+        slot: 1u64,
+        app_name: "App1",
+        plan: tidebar.removal_host.RemovePlan {
+            mode: .Entry,
+            entry: r8_entry("0K", "Real Uninstaller 9.1", r"C:\un.exe"),
+            title: "Real Uninstaller 9.1"
+        }
+    }
+    let conf_items = pin_menu_items(st)
+    assert conf_items.len() == 3
+    assert conf_items[0].1 == .None
+    assert conf_items[0].0.contains("Real Uninstaller 9.1")
+    assert conf_items[1].1 == .PinUninstallConfirm && conf_items[1].0.contains("Real Uninstaller 9.1")
+    assert conf_items[2].1 == .PinUninstallCancel
+
+    // Folder menus keep their original 3-item shape and never offer uninstall.
+    let fstate = r8_state(3)
+    let next = fstate.start_pins.clone()
+    assert next.group(.App(fstate.catalog[0].path.clone()), .App(fstate.catalog[1].path.clone()), "组")
+    let fid = next.folder_ids()[0]
+    apply_pins(mut st, next)
+    st.pin_menu = .Some(PinMenu { folder: fid, app: 0u64, is_folder: true })
+    let fitems = pin_menu_items(st)
+    assert fitems.len() == 3
+    assert !r8_menu_has_label(fitems, "卸载")
+    assert !r8_has_act(fitems, .StartLayoutImport)
+
+    // Child tile menu inside an open folder also keeps its original 3-item layout.
+    st.pin_menu = .Some(PinMenu { folder: fid, app: 0u64, is_folder: false })
+    assert pin_menu_items(st).len() == 3
+
+    assert act_a11y_name(.PinUninstall(0u64)) == "卸载"
+    assert act_a11y_name(.PinUninstallConfirm) == "确认卸载"
+    assert act_a11y_name(.PinUninstallCancel) == "取消卸载"
+    assert act_a11y_name(.StartLayoutImport) == "从 Windows 导入开始布局"
+
+    // Esc path: cancel confirmation first, then back_start_view closes menu without closing panel.
+    st.pin_menu = .Some(PinMenu { folder: 0u32, app: 0u64, is_folder: false })
+    st.removal_flow = tidebar.removal_host.cancel(st.removal_flow)
+    assert back_start_view(mut st)
+    assert st.pin_menu.is_none() && st.panel == .Start && st.removal_flow.stage == .Idle
+}
+
+test "removal8: layout merge maps catalog paths drops unknown blanks and keeps folders" {
+    let catalog: Vec<tidebar.launcher.Entry> = [
+        tidebar.launcher.Entry { name: "编辑器", path: r"C:\Pins\Editor.lnk", target: r"C:\Tools\Editor\editor.exe" },
+        tidebar.launcher.Entry { name: "商店应用", path: r"shell:AppsFolder\Contoso.Editor!App", app_id: "Contoso.Editor!App" },
+        tidebar.launcher.Entry { name: "普通程序", path: r"C:\Pins\Plain.lnk", target: r"D:\Apps\plain.exe" }
+    ]
+    let vars: Vec<(str, str)> = [("APPDATA", r"C:\Users\Me\AppData\Roaming")]
+    let f0 = tidebar.startpins.StartPins {}
+    let initial = tidebar.startpins.StartPins.of_paths(["C:\\Keep\\One.lnk", "C:\\Keep\\Two.lnk"])
+    assert initial.group(.App("C:\\Keep\\One.lnk".clone()), .App("C:\\Keep\\Two.lnk".clone()), "保留组")
+    assert initial.items.len() == 1
+
+    let json = r#"{"pinnedList":[
+        {"desktopAppLink":"%APPDATA%\\Programs\\EDITOR.LNK"},
+        {"desktopAppLink":"c:\\pins\\editor.lnk"},
+        {"packagedAppId":"contoso.editor!app"},
+        {"desktopAppId":"D:\\APPS\\PLAIN.EXE"},
+        {"desktopAppLink":"C:\\Unknown\\Missing.lnk"},
+        {"packagedAppId":"Unknown.App!Id"},
+        {"desktopAppLink":"C:\\Keep\\ONE.lnk"}
+    ]}"#
+    if tidebar.start_layout_io.merge_catalog_layout(json, initial, catalog.view_of(), vars.view_of()) is .Some(merged) {
+        let paths = merged.all_paths()
+        for p in paths {
+            assert !p.trim().is_empty()
+        }
+        assert paths.contains(r"C:\Pins\Editor.lnk")
+        assert paths.contains(r"shell:AppsFolder\Contoso.Editor!App")
+        assert paths.contains(r"C:\Pins\Plain.lnk")
+        assert !paths.contains("C:\\Unknown\\Missing.lnk")
+        assert !paths.contains("Unknown.App!Id")
+        assert paths.contains("C:\\Keep\\One.lnk") && paths.contains("C:\\Keep\\Two.lnk")
+        assert merged.folder_ids().len() == 1
+        // Duplicate catalog mapping was deduplicated by the final repair.
+        assert paths.len() == 5
+    } else {
+        assert false
+    }
+
+    assert tidebar.start_layout_io.merge_catalog_layout("not json", initial, catalog.view_of(), vars.view_of()).is_none()
+    assert tidebar.start_layout_io.merge_catalog_layout("{}", initial, catalog.view_of(), vars.view_of()).is_none()
+    assert tidebar.start_layout_io.merge_catalog_layout("<html>404</html>", initial, catalog.view_of(), vars.view_of()).is_none()
+    // Pure merge helper never leaves blank strings from unresolved closures.
+    if tidebar.start_layout_io.merge_layout_with(json, f0, { _ => "   " }) is .Some(p) {
+        assert p.all_paths().is_empty()
+    } else {
+        assert false
+    }
+}
+
+test "removal8: layout temp path spec env and timeout bounds reject unsafe inputs" {
+    let good_path = r"C:\Temp\tidebar-start-layout-42-99.json"
+    assert tidebar.start_layout_io.layout_temp_path("C:\\Temp", 42u32, 99u64) == .Some(good_path.clone())
+    assert tidebar.start_layout_io.layout_temp_path(r"C:\Temp\\", 42u32, 99u64) == .Some(good_path.clone())
+    for bad_dir in ["", "Temp", "C:", "C:\\bad\0dir"] {
+        assert tidebar.start_layout_io.layout_temp_path(bad_dir, 1u32, 1u64).is_none()
+    }
+    let long_dir = "C:\\"
+    for _ in 0..260 { long_dir.push("a") }
+    assert tidebar.start_layout_io.layout_temp_path(long_dir, 1u32, 1u64).is_none()
+
+    assert tidebar.start_layout_io.powershell_path_from_system(r"C:\Windows\System32") == r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    assert tidebar.start_layout_io.powershell_path_from_system("powershell") == ""
+    assert tidebar.start_layout_io.powershell_path_from_system("relative/dir") == ""
+
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    let spec = tidebar.start_layout_io.make_export_spec(good_path, ps)
+    assert tidebar.start_layout_io.valid_spec(spec)
+    assert tidebar.start_layout_io.LAYOUT_PS_COMMAND == "Export-StartLayout -Path $$env:TIDEBAR_LAYOUT"
+    assert !spec.command.contains(good_path)
+
+    let mut_timeout = spec
+    mut_timeout.timeout_ms = tidebar.start_layout_io.LAYOUT_TIMEOUT_MS + 1u64
+    assert !tidebar.start_layout_io.valid_spec(mut_timeout)
+    let zero_timeout = spec
+    zero_timeout.timeout_ms = 0u64
+    assert !tidebar.start_layout_io.valid_spec(zero_timeout)
+    let rel_prog = spec
+    rel_prog.program = "powershell.exe"
+    assert !tidebar.start_layout_io.valid_spec(rel_prog)
+    let injected = spec
+    injected.command = "Export-StartLayout -Path C:\\evil.json"
+    assert !tidebar.start_layout_io.valid_spec(injected)
+    let tamper_env = spec
+    tamper_env.env_name = "PATH"
+    assert !tidebar.start_layout_io.valid_spec(tamper_env)
+
+    // Environment block inherits parent vars and replaces (not duplicates) TIDEBAR_LAYOUT.
+    let base_env: Vec<(str, str)> = [("SystemRoot", "C:\\Windows"), ("PATH", r"C:\bin"), ("TIDEBAR_LAYOUT", "old")]
+    let envs = tidebar.start_layout_io.build_export_env(base_env.view_of(), spec)
+    assert envs.contains("SystemRoot=C:\\Windows")
+    assert envs.contains("PATH=C:\\bin")
+    assert envs.contains("TIDEBAR_LAYOUT=${good_path}")
+    assert !envs.contains("TIDEBAR_LAYOUT=old")
+    let layout_count: u64 = 0u64
+    for e in envs {
+        if e.starts_with("TIDEBAR_LAYOUT=") { layout_count += 1u64 }
+    }
+    assert layout_count == 1u64
+    assert tidebar.start_layout_io.env_lookup(base_env.view_of(), "systemroot") == "C:\\Windows"
+
+    let one_var: Vec<(str, str)> = [("userprofile", r"C:\Users\A")]
+    assert tidebar.start_layout_io.expand_env("%USERPROFILE%\\Desktop\\A.lnk", one_var.view_of()) == r"C:\Users\A\Desktop\A.lnk"
+    assert tidebar.start_layout_io.expand_env("%MISSING%\\A.lnk", []) == "%MISSING%\\A.lnk"
+
+    let errs: Vec<tidebar.start_layout_io.ExportError> = [
+        .BadTempPath, .BadProgram, .Timeout, .SpawnFailed, .NonZero(2u32), .MissingFile, .TooLarge, .BadEncoding, .InvalidJson
+    ]
+    for e in errs {
+        assert !tidebar.start_layout_io.export_error_text(e).is_empty()
+    }
+}
+
+test "removal8: finish_export fake results enforce timeout nonzero size utf8 and temp cleanup" {
+    provide { std.sys.MemFs } {
+        let dir = "C:\\Temp"
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+        let path = "C:\\Temp\\tidebar-start-layout-77-1.json"
+        let good_json = r#"{"pinnedList":[{"desktopAppLink":"C:\\Pins\\A.lnk"}]}"#
+
+        // Timeout with an already-existing temp file: Timeout returned, file deleted by defer.
+        std.sys.Fs.write(path, std.bytes.of_str(good_json)) catch { std.sys.IoError { .. } => {} }
+        let r_timeout = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult { spawned: true, timed_out: true, code: 0u32 }, .None)
+        if r_timeout is .Err(e) { assert e is .Timeout } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Non-zero exit code: NonZero returned and temp file removed.
+        std.sys.Fs.write(path, std.bytes.of_str(good_json)) catch { std.sys.IoError { .. } => {} }
+        let r_nz = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult { spawned: true, timed_out: false, code: 3u32 }, .None)
+        if r_nz is .Err(e) { assert e is .NonZero(3u32) } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Spawn failure.
+        let r_sp = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult { spawned: false }, .None)
+        if r_sp is .Err(e) { assert e is .SpawnFailed } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Missing output file on exit code 0.
+        let r_miss = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult {}, .None)
+        if r_miss is .Err(e) { assert e is .MissingFile } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Oversized (> 4 MiB) file is rejected before decoding and deleted.
+        let big_bytes: Vec<u8> = Vec.filled(tidebar.start_layout_io.LAYOUT_MAX_BYTES + 1u64, 97u8)
+        std.sys.Fs.write(path, big_bytes) catch { std.sys.IoError { .. } => {} }
+        let r_big = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult {}, .None)
+        if r_big is .Err(e) { assert e is .TooLarge } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Invalid UTF-8 bytes rejected with BadEncoding.
+        let bad_utf8: Vec<u8> = [123u8, 255u8, 254u8]
+        std.sys.Fs.write(path, bad_utf8) catch { std.sys.IoError { .. } => {} }
+        let r_enc = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult {}, .None)
+        if r_enc is .Err(e) { assert e is .BadEncoding } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Non-layout text/HTML returns InvalidJson.
+        let r_json = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult {}, .Some("<html>error</html>"))
+        if r_json is .Err(e) { assert e is .InvalidJson } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Valid JSON succeeds and still removes the temporary file.
+        let r_ok = tidebar.start_layout_io.finish_export(path, tidebar.start_layout_io.RunResult {}, .Some(good_json.clone()))
+        if r_ok is .Ok(text) { assert text == good_json } else { assert false }
+        assert !(std.sys.Fs.exists(path) ?? false)
+
+        // Arbitrary non-temp filename is rejected up front and NEVER deleted.
+        let keep = "C:\\Temp\\important.json"
+        std.sys.Fs.write(keep, std.bytes.of_str(good_json)) catch { std.sys.IoError { .. } => {} }
+        let r_keep = tidebar.start_layout_io.finish_export(keep, tidebar.start_layout_io.RunResult {}, .None)
+        if r_keep is .Err(e) { assert e is .BadTempPath } else { assert false }
+        assert std.sys.Fs.exists(keep) ?? false
+    }
+}
+
+test "removal8: apply_layout_reply persists atomically rolls back on failure and ignores stale seq" {
+    provide { std.sys.MemFs } {
+        let st = r8_state(4)
+        assert save_pins(mut st, st.start_pins.clone())
+        let next_pins = tidebar.startpins.StartPins.of_paths([
+            st.catalog[1].path.clone(), st.catalog[2].path.clone(), st.catalog[3].path.clone()
+        ])
+        st.layout_seq = 4u64
+        st.layout_importing = true
+        assert apply_layout_reply(mut st, .StartLayout(4u64, .Some(next_pins.clone()), ""))
+        assert !st.layout_importing
+        assert st.error == "已导入 Windows 开始菜单布局"
+        assert st.start_pins.all_paths().len() == 3
+        assert tidebar.favorites.load_start(st.favorite_path) == st.start_pins
+
+        // Stale seq is ignored without touching disk or in-memory pins.
+        st.layout_seq = 9u64
+        let before = st.start_pins.clone()
+        assert !apply_layout_reply(mut st, .StartLayout(4u64, .Some(tidebar.startpins.StartPins {}), ""))
+        assert st.start_pins == before
+        assert tidebar.favorites.load_start(st.favorite_path) == before
+
+        // Save failure (empty favorite_path in MemFs fails) rolls back in-memory pins.
+        st.favorite_path = ""
+        st.layout_seq = 10u64
+        assert !apply_layout_reply(mut st, .StartLayout(10u64, .Some(next_pins), ""))
+        assert st.start_pins == before
+        assert st.error == "固定应用保存失败"
+
+        // Failure message from exporter is surfaced.
+        st.favorite_path = "removal8/favorites.json"
+        st.layout_seq = 11u64
+        st.layout_importing = true
+        assert !apply_layout_reply(mut st, .StartLayout(11u64, .None, "导出超时"))
+        assert !st.layout_importing && st.error == "导出超时"
+    }
+}
