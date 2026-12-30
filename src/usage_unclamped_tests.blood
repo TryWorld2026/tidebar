@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage
+
+priv fn uu_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.000001
+}
+
+test "usage unclamped: claude preserves fractions above 1 and below 0" {
+    let cases: Vec<(f64, f32)> = [
+        (0.0, 0.0 / 100.0),
+        (42.5, 42.5 / 100.0),
+        (100.0, 100.0 / 100.0),
+        (137.5, 137.5 / 100.0),
+        (250.0, 250.0 / 100.0),
+        (-20.0, -20.0 / 100.0)
+    ]
+    for (pct, share) in cases {
+        let json = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":${pct},\"resets_at\":5000}}}"
+        let .Some(p) = claude(json, 100) else { assert false; return }
+        assert p.windows.len() == 1
+        assert std.f32.to_bits(p.windows[0].used) == std.f32.to_bits(share)
+        assert uu_near(p.windows[0].used, share)
+    }
+    let over = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":137.5,\"resets_at\":5000}}}", 100)
+    if over is .Some(p) {
+        assert p.windows[0].used != 1.0
+    } else {
+        assert false
+    }
+}
+
+test "usage unclamped: codex preserves used_percent and usedPercent without clamping and honours limit_id" {
+    let cases: Vec<(str, f32)> = [
+        ("0", 0.0 / 100.0),
+        ("42.5", 42.5 / 100.0),
+        ("100", 100.0 / 100.0),
+        ("137.5", 137.5 / 100.0),
+        ("250", 250.0 / 100.0),
+        ("-20", -20.0 / 100.0)
+    ]
+    for (raw, share) in cases {
+        let a = "{\"payload\":{\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":${raw},\"resets_at\":900}}}}"
+        let .Some(pa) = codex(a, 10) else { assert false; return }
+        assert std.f32.to_bits(pa.windows[0].used) == std.f32.to_bits(share)
+
+        let b = "{\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"usedPercent\":${raw},\"resetsAt\":900}}}"
+        let .Some(pb) = codex(b, 10) else { assert false; return }
+        assert std.f32.to_bits(pb.windows[0].used) == std.f32.to_bits(share)
+    }
+    let other = "{\"rate_limits\":{\"limit_id\":\"codex_other\",\"primary\":{\"usedPercent\":137.5}}}"
+    assert codex(other, 10).is_none()
+}
+
+test "usage unclamped: t3 preserves usedPercent without clamping" {
+    let cases: Vec<(str, f32)> = [
+        ("0", 0.0 / 100.0),
+        ("42.5", 42.5 / 100.0),
+        ("100", 100.0 / 100.0),
+        ("137.5", 137.5 / 100.0),
+        ("250", 250.0 / 100.0),
+        ("-20", -20.0 / 100.0)
+    ]
+    for (raw, share) in cases {
+        let json = "{\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"label\":\"Session\",\"usedPercent\":${raw},\"windowDurationMins\":300}]}}"
+        let .Some(p) = t3(json) else { assert false; return }
+        assert p.windows.len() == 1
+        assert std.f32.to_bits(p.windows[0].used) == std.f32.to_bits(share)
+    }
+}
+
+test "usage unclamped: non-finite and f32-overflow percentages are rejected like upstream" {
+    assert claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":1e40,\"resets_at\":5000}}}", 100).is_none()
+    assert claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":\"1e40\",\"resets_at\":5000}}}", 100).is_none()
+    assert claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":\"inf\",\"resets_at\":5000}}}", 100).is_none()
+    assert claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":\"NaN\",\"resets_at\":5000}}}", 100).is_none()
+    assert codex("{\"rate_limits\":{\"primary\":{\"used_percent\":1e40}}}", 10).is_none()
+    assert codex("{\"rate_limits\":{\"primary\":{\"usedPercent\":\"-1e40\"}}}", 10).is_none()
+    let t3_json = "{\"driver\":\"cursor\",\"usageLimits\":{\"windows\":[{\"label\":\"Session\",\"usedPercent\":1e40},{\"label\":\"Weekly\",\"usedPercent\":\"137.5\"}]}}"
+    let .Some(tp) = t3(t3_json) else { assert false; return }
+    assert tp.windows.len() == 1
+    assert std.f32.to_bits(tp.windows[0].used) == std.f32.to_bits(1.375)
+}
+
+test "usage unclamped: claude_app and own keep upstream 0..100 percent clamping" {
+    let app_hi = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":137,\"sd\":250}}]}"
+    let .Some(p_hi) = claude_app(app_hi, 200) else { assert false; return }
+    assert p_hi.windows.len() == 2
+    assert p_hi.windows[0].used == 1.0
+    assert p_hi.windows[1].used == 1.0
+
+    let app_lo = "{\"samples\":[{\"t\":100000,\"u\":{\"fh\":-5}}]}"
+    let .Some(p_lo) = claude_app(app_lo, 200) else { assert false; return }
+    assert p_lo.windows[0].used == 0.0
+
+    let own_hi = own("{\"name\":\"A\",\"windows\":[{\"used\":300}]}", "local", 0)
+    assert own_hi.len() == 1 && own_hi[0].windows[0].used == 1.0
+    let own_lo = own("{\"name\":\"A\",\"windows\":[{\"used\":-5}]}", "local", 0)
+    assert own_lo.len() == 1 && own_lo[0].windows[0].used == 0.0
+}
+
+test "usage unclamped: Plan.main picks the fullest above 100 percent and current zeroes expired windows" {
+    let json = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":120,\"resets_at\":10000},\"seven_day\":{\"used_percentage\":150,\"resets_at\":10000}}}"
+    let .Some(p) = claude(json, 100) else { assert false; return }
+    let m = p.main(.Fullest, 500)
+    if m is .Some(w) {
+        assert std.f32.to_bits(w.used) == std.f32.to_bits(150.0 / 100.0)
+        assert w.used != 1.0
+        assert w.current(9999).used == 150.0 / 100.0
+        assert w.current(10000).used == 0.0
+    } else {
+        assert false
+    }
+}
+
+test "usage unclamped: usage_window_runs_out matches upstream Window.runs_out on unclamped windows" {
+    // Upstream: left = resets_at - now, gone = length - left; None when left <= 0,
+    // gone <= length/20 or used_percent <= 1.0; else empty = ((100 - used)*gone/used) as i64,
+    // Some(max(empty, 0)) iff empty < left.
+    let .Some(p150) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":150,\"resets_at\":10000}}}", 0) else { assert false; return }
+    let over_run = tidebar.usage_turn.usage_window_runs_out(p150.windows[0], 2000)
+    assert over_run is .Some(0)
+    assert tidebar.usage_turn.usage_window_runs_out(p150.windows[0], 10000).is_none()
+    // length = 18000, length/20 = 900, left = 10000 - now; gone <= 900 iff now <= -7100.
+    assert tidebar.usage_turn.usage_window_runs_out(p150.windows[0], -7100).is_none()
+    assert tidebar.usage_turn.usage_window_runs_out(p150.windows[0], -7099) is .Some(0)
+
+    let .Some(p80) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":80,\"resets_at\":18000}}}", 0) else { assert false; return }
+    let r80 = tidebar.usage_turn.usage_window_runs_out(p80.windows[0], 9000)
+    if r80 is .Some(s) {
+        assert (s - 2250).abs() < 3
+    } else {
+        assert false
+    }
+
+    let .Some(p1) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":1,\"resets_at\":18000}}}", 0) else { assert false; return }
+    assert tidebar.usage_turn.usage_window_runs_out(p1.windows[0], 9000).is_none()
+    let .Some(pneg) = claude("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":-20,\"resets_at\":18000}}}", 0) else { assert false; return }
+    assert tidebar.usage_turn.usage_window_runs_out(pneg.windows[0], 9000).is_none()
+}
+
+test "usage unclamped: claude_line_output formats 137 and 137.5 windows like upstream ai.shown" {
+    let json = "{\"model\":{\"display_name\":\"Sonnet\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":137,\"resets_at\":5000}}}"
+    let .Some(p) = claude(json, 0) else { assert false; return }
+    let plans: [Plan] = [p.clone()]
+    assert tidebar.install_flow.claude_line_output(json, plans, false) == "Sonnet \u{b7} 5h 137% used"
+    assert tidebar.install_flow.claude_line_output(json, plans, true) == "Sonnet \u{b7} 5h -37% left"
+
+    let json_half = "{\"model\":{\"display_name\":\"Sonnet\"},\"rate_limits\":{\"five_hour\":{\"used_percentage\":137.5,\"resets_at\":5000}}}"
+    let .Some(ph) = claude(json_half, 0) else { assert false; return }
+    let plans_half: [Plan] = [ph.clone()]
+    // 137.5 -> 138 (ties even), -37.5 -> -38 (ties even)
+    assert tidebar.install_flow.claude_line_output(json_half, plans_half, false) == "Sonnet \u{b7} 5h 138% used"
+    assert tidebar.install_flow.claude_line_output(json_half, plans_half, true) == "Sonnet \u{b7} 5h -38% left"
+}
