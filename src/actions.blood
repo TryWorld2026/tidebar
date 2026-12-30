@@ -28,31 +28,44 @@ priv enum ActionReply {
 priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, Desktop, std.sys.Fs, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
+    // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
+    let time_buf = Win.alloc(64)
+    defer { if time_buf != 0 { Win.free(time_buf) } }
     // Picker is root-provided and carries the read-only SQLite / process bridge symbols.
     let tracker = UsageTracker {}
     let copilot_cache: Map<str, CopilotKept> = Map.new()
-    let ticks = 0u64
+    let current_seq = 0u64
+    let last_now_unix = 0i64
+    let next_periodic_ms = Desktop.now() + 15_000u64
     while !stop.load(.Relaxed) {
-        let got = actions.recv_timeout(5_000_000_000u64)
+        // Bounded 200ms wait keeps stop responsive and lets the monotonic deadline run
+        // regardless of unrelated job traffic on `actions`.
+        let got = actions.recv_timeout(200_000_000u64)
         match got {
             .Ok(job) => {
                 if stop.load(.Relaxed) { break }
-                ticks = 0
                 let reply = match job {
                     .UsageSource(path, now_unix, seq) => {
-                        let stamp = source_stamp(path)
-                        let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
-                        let note = sc.note.clone()
-                        tracker.set(path, sc, stamp)
+                        if seq != 0 { current_seq = seq }
+                        last_now_unix = now_unix
+                        let note = ""
+                        if path.len() <= 1024 && (!path.is_empty()) && (tracker.order.contains(path) || tracker.order.len() < 32) {
+                            let stamp = source_stamp(path)
+                            let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
+                            note = sc.note.clone()
+                            tracker.set(path, sc, stamp)
+                        }
                         ActionReply.SourceScan(tracker.aggregate(note), seq, false)
                     }
                     .UsageRefresh(paths, now_unix, seq) => {
-                        tracker.retain(paths.clone())
-                        for p in paths {
-                            if !tracker.order.contains(p) && tracker.order.len() < 32 { tracker.order.push(p.clone()) }
-                        }
-                        let order_copy = tracker.order.clone()
-                        for p in order_copy {
+                        if seq != 0 { current_seq = seq }
+                        last_now_unix = now_unix
+                        // Never pre-push `tracker.order`: UsageTracker.set appends new slots
+                        // itself and caps at 32. retain + set keeps clean order without duplicates.
+                        let clean = usage_clean_paths(paths)
+                        tracker.retain(clean)
+                        for p in clean {
+                            if stop.load(.Relaxed) { break }
                             let stamp = source_stamp(p)
                             let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
                             tracker.set(p, sc, stamp)
@@ -60,6 +73,7 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
                         ActionReply.SourceScan(tracker.aggregate(""), seq, true)
                     }
                     .Usage(path, now) => {
+                        last_now_unix = now
                         let body = tidebar.ics.read_file(path, 4194304) ?? ""
                         let plans = tidebar.usage.parse(body, now)
                         let windows = 0u64
@@ -95,31 +109,30 @@ priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.
                 let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
             }
             .Err(err) => {
-                match err {
-                    .Closed => break
-                    .Timeout => {
-                        if !tracker.order.is_empty() {
-                            ticks += 1
-                            if ticks >= 3 {
-                                ticks = 0
-                                let now_unix = utc(Desktop.now())
-                                let before = tracker.aggregate("")
-                                let order_copy = tracker.order.clone()
-                                for p in order_copy {
-                                    if stop.load(.Relaxed) { break }
-                                    let stamp = source_stamp(p)
-                                    if stamp != tracker.stamp(p) || stamp == "dir" || stamp == "missing" {
-                                        let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
-                                        tracker.set(p, sc, stamp)
-                                    }
-                                }
-                                let agg = tracker.aggregate("")
-                                if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
-                                    let _ = results.try_send(.Action(.SourceScan(agg, 0, true)))
-                                    let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
-                                }
-                            }
-                        }
+                if err is .Closed { break }
+            }
+        }
+        if stop.load(.Relaxed) { break }
+        let now_mono = Desktop.now()
+        if now_mono >= next_periodic_ms {
+            next_periodic_ms = now_mono + 15_000u64
+            if !tracker.order.is_empty() && current_seq != 0 && !stop.load(.Relaxed) {
+                let now_unix = if time_buf != 0 { utc(time_buf) } else { last_now_unix }
+                let before = tracker.aggregate("")
+                let order_copy = tracker.order.clone()
+                for p in order_copy {
+                    if stop.load(.Relaxed) { break }
+                    let stamp = source_stamp(p)
+                    if stamp != tracker.stamp(p) || stamp == "dir" || stamp == "missing" {
+                        let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                        tracker.set(p, sc, stamp)
+                    }
+                }
+                if !stop.load(.Relaxed) {
+                    let agg = tracker.aggregate("")
+                    if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
+                        let _ = results.try_send(.Action(.SourceScan(agg, current_seq, true)))
+                        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
                     }
                 }
             }
@@ -133,93 +146,149 @@ priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: 
     if actions.try_send(action.clone()) is .Ok(_) { st.notes_pending += 1 }
 }
 
-/// Pure panel-action handler for `.Usage` panel tags: mutates State and queues background
-/// jobs, returning a strictly validated local protocol URI if an external open was requested.
-/// Never opens URLs itself, so tests can exercise it without touching the desktop.
-priv fn usage_handle_tag(mut st: State, actions: std.sync.Channel<ActionJob>, tag: u64) -> str {
-    if st.panel != .Usage || tag < USAGE_TAG_BASE { return "" }
-    if tag == USAGE_TAG_REFRESH {
-        if st.reading_usage || st.sources.agent_paths.is_empty() { return "" }
-        let seq = st.sources.agent_seq + 1
-        st.sources.agent_seq = seq
-        st.sources.agent_note = "正在后台刷新已选来源…"
-        if actions.try_send(.UsageRefresh(st.sources.agent_paths.clone(), st.wall, seq)) is .Ok(_) {
-            st.reading_usage = true
-        } else {
-            st.sources.agent_note = "后台读取任务繁忙，请稍后重试"
+priv fn usage_clean_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if out.len() >= 32 { break }
+        if p.is_empty() || p.len() > 1024 || out.contains(p) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Queues a refresh of the already-saved sources on startup or explicit refresh.
+/// Never blocks the UI thread and rolls back the sequence bump if enqueue fails.
+priv fn restore_usage_sources(mut st: State, actions: std.sync.Channel<ActionJob>) -> bool {
+    if st.reading_usage || st.sources.agent_paths.is_empty() { return false }
+    let clean = usage_clean_paths(st.sources.agent_paths)
+    if clean.is_empty() { return false }
+    let prev_seq = st.sources.agent_seq
+    let prev_note = st.sources.agent_note.clone()
+    let seq = prev_seq + 1
+    st.sources.agent_seq = seq
+    st.sources.agent_note = "正在后台恢复已选来源…"
+    if actions.try_send(.UsageRefresh(clean, st.wall, seq)) is .Ok(_) {
+        st.reading_usage = true
+        return true
+    }
+    st.sources.agent_seq = prev_seq
+    st.sources.agent_note = prev_note
+    st.error = "无法启动后台来源刷新，请稍后重试"
+    false
+}
+
+/// Pure state/action handler for the Usage panel's formal `Act` variants.
+/// Mutates State and queues background jobs, returning a strictly validated local
+/// protocol URI if an external open was requested. Never opens URLs itself.
+priv fn usage_handle_act(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) -> str needs { std.sys.Fs } {
+    if st.panel != .Usage { return "" }
+    match action {
+        .UsageRefresh => { let _ = restore_usage_sources(mut st, actions) }
+        .UsageAlerts => {
+            let prev = st.sources.clone()
+            st.sources.agent_alerts = !st.sources.agent_alerts
+            st.sources.agent_note = if st.sources.agent_alerts { "已开启会话待处理提醒（仅增量变化时提醒）" } else { "已关闭会话待处理提醒" }
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev
+                st.error = "提醒设置保存失败，已恢复原设置"
+            } else {
+                st.error = ""
+            }
         }
-        return ""
-    }
-    if tag == USAGE_TAG_ALERTS {
-        st.sources.agent_alerts = !st.sources.agent_alerts
-        st.sources.agent_note = if st.sources.agent_alerts { "已开启会话待处理提醒（仅增量变化时提醒）" } else { "已关闭会话待处理提醒" }
-        return ""
-    }
-    if tag == USAGE_TAG_MANAGE {
-        st.sources.agent_manage = !st.sources.agent_manage
-        st.scroll = 0
-        return ""
-    }
-    if tag == USAGE_TAG_CLEAR {
-        let seq = st.sources.agent_seq + 1
-        st.sources.agent_seq = seq
-        st.sources.agent_paths = []
-        st.sources.agent_sessions = []
-        st.sources.agent_last_scan = 0
-        st.quotas = []
-        st.scroll = 0
-        st.reading_usage = false
-        st.error = ""
-        st.sources.agent_note = "已清除本地来源与旧状态"
-        let _ = actions.try_send(.UsageRefresh([], st.wall, seq))
-        return ""
-    }
-    if tag >= USAGE_TAG_REMOVE_BASE && tag < USAGE_TAG_REMOVE_BASE + 64 {
-        let idx = tag - USAGE_TAG_REMOVE_BASE
-        if idx >= st.sources.agent_paths.len() { return "" }
-        let removed = st.sources.agent_paths[idx].clone()
-        let next: Vec<str> = []
-        for p in st.sources.agent_paths {
-            if p != removed && !next.contains(p) { next.push(p.clone()) }
+        .UsageManage => {
+            st.sources.agent_manage = !st.sources.agent_manage
+            st.scroll = 0
         }
-        st.sources.agent_paths = next.clone()
-        let seq = st.sources.agent_seq + 1
-        st.sources.agent_seq = seq
-        st.sources.agent_note = "正在移除来源并更新会话…"
-        if actions.try_send(.UsageRefresh(next, st.wall, seq)) is .Ok(_) {
-            st.reading_usage = true
-        } else {
-            st.sources.agent_note = "后台读取任务繁忙，请稍后重试"
+        .UsageClear => {
+            let prev_sources = st.sources.clone()
+            let prev_quotas = st.quotas.clone()
+            let prev_scroll = st.scroll
+            let prev_reading = st.reading_usage
+            let seq = st.sources.agent_seq + 1
+            st.sources.agent_seq = seq
+            st.sources.agent_paths = []
+            st.sources.agent_sessions = []
+            st.sources.agent_last_scan = 0
+            st.quotas = []
+            st.scroll = 0
+            st.reading_usage = false
+            st.error = ""
+            st.sources.agent_note = "已清除本地来源与旧状态"
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev_sources
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                st.error = "清除来源保存失败，已恢复原状态"
+                return ""
+            }
+            if actions.try_send(.UsageRefresh([], st.wall, seq)) is .Err(_) {
+                st.sources = prev_sources.clone()
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                let _ = save_sources(prev_sources, st.folder)
+                st.error = "无法停止后台来源扫描，已恢复原状态"
+            }
         }
-        return ""
-    }
-    if tag >= USAGE_TAG_OPEN_BASE && tag < USAGE_TAG_OPEN_BASE + 256 {
-        if usage_open_target(st, tag - USAGE_TAG_OPEN_BASE) is .Some(u) {
-            if tidebar.agent_platform.strict_agent_uri(u) { return u }
+        .UsageRemove(idx) => {
+            if idx >= st.sources.agent_paths.len() { return "" }
+            let prev_sources = st.sources.clone()
+            let prev_quotas = st.quotas.clone()
+            let prev_scroll = st.scroll
+            let prev_reading = st.reading_usage
+            let next: Vec<str> = []
+            for i in 0..st.sources.agent_paths.len() {
+                if i != idx && !next.contains(st.sources.agent_paths[i]) { next.push(st.sources.agent_paths[i].clone()) }
+            }
+            st.sources.agent_paths = next.clone()
+            let seq = st.sources.agent_seq + 1
+            st.sources.agent_seq = seq
+            st.sources.agent_note = "正在移除来源并更新会话…"
+            st.error = ""
+            if !save_sources(st.sources, st.folder) {
+                st.sources = prev_sources
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                st.error = "移除来源保存失败，已恢复原状态"
+                return ""
+            }
+            if actions.try_send(.UsageRefresh(next, st.wall, seq)) is .Ok(_) {
+                st.reading_usage = true
+            } else {
+                st.sources = prev_sources.clone()
+                st.quotas = prev_quotas
+                st.scroll = prev_scroll
+                st.reading_usage = prev_reading
+                let _ = save_sources(prev_sources, st.folder)
+                st.error = "无法启动移除后的来源刷新，已恢复原状态"
+            }
         }
-        return ""
+        .UsageOpen(idx) => {
+            if usage_open_target(st, idx) is .Some(u) {
+                if tidebar.agent_platform.strict_agent_uri(u) { return u }
+            }
+        }
+        _ => {}
     }
     ""
 }
 
 priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) needs { Win, Desktop, std.sys.Fs, std.Unsafe } {
-    if action is .Plan(tag) && tag >= USAGE_TAG_BASE && st.panel == .Usage {
-        let uri = usage_handle_tag(mut st, actions, tag)
-        if tag == USAGE_TAG_ALERTS || tag == USAGE_TAG_CLEAR || (tag >= USAGE_TAG_REMOVE_BASE && tag < USAGE_TAG_REMOVE_BASE + 64) {
-            let _ = save_sources(st.sources, st.folder)
-        }
-        if !uri.is_empty() && tidebar.agent_platform.strict_agent_uri(uri) {
-            let buf = Win.alloc(4096)
-            if buf != 0 {
-                defer { Win.free(buf) }
-                let _ = wide(buf, 2000, uri)
-                if Desktop.open_url(0, 0, buf, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
-                else { st.error = "未能打开本地会话协议链接" }
+    match action {
+        .UsageRefresh | .UsageAlerts | .UsageManage | .UsageClear | .UsageRemove(_) | .UsageOpen(_) => {
+            let uri = usage_handle_act(mut st, actions, action)
+            if !uri.is_empty() && tidebar.agent_platform.strict_agent_uri(uri) {
+                let buf = Win.alloc(4096)
+                if buf != 0 {
+                    defer { Win.free(buf) }
+                    let _ = wide(buf, 2000, uri)
+                    if Desktop.open_url(0, 0, buf, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+                    else { st.error = "未能打开本地会话协议链接" }
+                }
             }
         }
-        return
-    }
-    match action {
         .Notifications => {
             st.prefs.notifications = !st.prefs.notifications
             st.notes_denied = false
@@ -251,15 +320,14 @@ priv fn action_result(mut st: State, reply: ActionReply) {
             } else if st.panel == .Usage { st.error = "无法读取报告，请选择 4 MB 内的有效用量文件" }
         }
         .SourceScan(sc, seq, allow_alert) => {
-            if seq != 0 {
-                if seq != st.sources.agent_seq { return }
-            } else if st.reading_usage {
-                return
-            }
+            // Periodic and queued replies all carry the originating sequence; seq 0 and
+            // stale replies after clear/remove/selection never touch current state.
+            if seq == 0 || seq != st.sources.agent_seq { return }
+            let keep_note = st.sources.agent_paths.is_empty() && !st.reading_usage && !st.sources.agent_note.is_empty()
             let prev = st.sources.agent_sessions.clone()
             let first = st.sources.agent_last_scan == 0
             st.sources.agent_sessions = sc.agents.clone()
-            st.sources.agent_note = sc.note.clone()
+            if !keep_note { st.sources.agent_note = sc.note.clone() }
             st.sources.agent_last_scan = if st.wall > 0 { st.wall } else { 1 }
             st.quotas = sc.plans.clone()
             st.reading_usage = false
@@ -270,7 +338,7 @@ priv fn action_result(mut st: State, reply: ActionReply) {
                 else if st.scroll >= count { st.scroll = count - 1 }
             }
             if allow_alert && !first && st.sources.agent_alerts {
-                if tidebar.agents.pick_alert(prev, sc.agents.clone(), .Needed) is .Some(a) {
+                if tidebar.agents.pick_alert(prev, sc.agents, .Needed) is .Some(a) {
                     notify(mut st, "${a.by.name()} · ${tidebar.agents.doing(a.phase)}", .None)
                 }
             }
