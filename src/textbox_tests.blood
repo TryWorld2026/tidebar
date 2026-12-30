@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.textbox
+
+// 1:1 port of the 7 unit tests in Smooth `crates/core/src/edit.rs` plus boundary coverage.
+
+test "textbox: typing and deleting polish" {
+    let t = TextBox {}
+    for s in ["ż", "ó", "ł", "w", "\n"] {
+        t.insert(s)
+    }
+    assert (t.text.clone(), t.caret) == ("żółw", 4u64)
+    t.delete(.Left)
+    t.go(.Start, false)
+    t.delete(.Right)
+    assert (t.text.clone(), t.caret) == ("ół", 0u64)
+}
+
+test "textbox: selections" {
+    let t = TextBox.new("one two three")
+    t.go(.WordLeft, true)
+    assert t.selected() == "three"
+    t.insert("3")
+    assert t.text == "one two 3"
+    t.select_all()
+    t.go(.Left, false)
+    assert (t.caret, t.selected()) == (0u64, "")
+    t.go(.WordRight, false)
+    assert t.caret == 4u64
+    t.delete(.WordRight)
+    assert t.text == "one 3"
+    t.insert("a\r\nb")
+    assert t.text == "one a b3"
+}
+
+test "textbox: an emoji is one sign" {
+    for sign in ["❤️", "👍🏽", "👨‍👩‍👧", "🏳️‍🌈", "🇧🇩", "1️⃣", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "😀"] {
+        let n = std.text.char_count(sign)
+        let t = TextBox.new("a${sign}b")
+        t.go(.Left, false)
+        t.go(.Left, false)
+        assert t.caret == 1u64
+        t.go(.Right, true)
+        assert (t.caret, t.selected()) == (1u64 + n, sign.clone())
+        t.place(1u64 + n, false)
+        t.delete(.Left)
+        assert (t.text.clone(), t.caret) == ("ab", 1u64)
+        t.insert(sign)
+        t.place(1u64, false)
+        t.delete(.Right)
+        assert (t.text.clone(), t.caret) == ("ab", 1u64)
+    }
+}
+
+test "textbox: signs next to each other stay apart" {
+    for pair in [("🇧🇩🇵🇱", "🇧🇩"), ("🇧🇩🇵🇱🇩🇪", "🇧🇩🇵🇱"), ("👍🏽👍🏽", "👍🏽"), ("👍❤️", "👍"), ("11", "1"), ("a🇧🇩", "a")] {
+        let t = TextBox.new(pair.0)
+        t.delete(.Left)
+        assert t.text == pair.1
+    }
+    // The same joiner is an ordinary part of words in some languages.
+    let t = TextBox.new("क्\u{200d}ष")
+    t.delete(.Left)
+    assert t.text == "क्\u{200d}"
+}
+
+test "textbox: accents behind their letter" {
+    let t = TextBox.new("cafe\u{301}s")
+    t.go(.Left, false)
+    t.go(.Left, false)
+    assert t.caret == 3u64
+    t.go(.Right, false)
+    assert t.caret == 5u64
+    t.delete(.Left)
+    assert (t.text.clone(), t.caret) == ("cafes", 4u64)
+    t.place(0u64, false)
+    t.delete(.Left)
+    assert (t.text.clone(), t.caret) == ("cafes", 0u64)
+}
+
+test "textbox: ime composition and commit" {
+    let t = TextBox.new("明天看牙")
+    t.place(2u64, false)
+    t.set_preedit("xia'wu", 6u64)
+    assert t.composing()
+    assert t.text == "明天看牙"
+    assert t.display_text() == "明天xia'wu看牙"
+    assert t.display_caret() == 8u64
+    assert t.preedit_range() == .Some((2u64, 8u64))
+
+    t.commit_preedit("下午")
+    assert !t.composing()
+    assert t.text == "明天下午看牙"
+    assert t.display_text() == "明天下午看牙"
+    assert t.caret == 4u64
+    assert t.preedit_range() is .None
+}
+
+test "textbox: ime replaces selection only on commit" {
+    let t = TextBox.new("hello world")
+    t.go(.WordLeft, true)
+    t.set_preedit("shi'jie", 3u64)
+    assert t.display_text() == "hello shi'jie"
+    assert t.display_caret() == 9u64
+    assert t.preedit_range() == .Some((6u64, 13u64))
+    // Nothing is lost until something is there to replace it.
+    t.end_preedit()
+    assert !t.composing()
+    assert (t.display_text(), t.selected()) == ("hello world", "world")
+    t.set_preedit("", 0u64)
+    assert !t.composing()
+    t.set_preedit("shi'jie", 7u64)
+    t.commit_preedit("世界")
+    assert (t.text.clone(), t.caret, t.selected()) == ("hello 世界", 8u64, "")
+}
+
+test "textbox: char indexing with CJK and non-BMP emoji" {
+    let t = TextBox.new("a中😀b")
+    // UTF-8 bytes = 9, UTF-16 units = 5, Rust chars / Unicode scalars = 4.
+    assert t.len() == 4u64
+    assert t.text.len() == 9u64
+    assert t.caret == 4u64 && t.anchor == 4u64
+    assert t.before(2u64) == "a中"
+    assert t.before(0u64) == ""
+    assert t.before(99u64) == "a中😀b"
+
+    t.place(2u64, false)
+    assert t.before(t.caret) == "a中"
+    t.set_preedit("拼😀", 1u64)
+    assert t.composing()
+    assert t.display_text() == "a中拼😀😀b"
+    assert t.display_caret() == 3u64
+    assert t.preedit_range() == .Some((2u64, 4u64))
+
+    // Commit inserts at character boundary 2 and keeps original 😀b intact.
+    t.commit_preedit("好🚀")
+    assert !t.composing()
+    assert (t.text.clone(), t.caret, t.anchor) == ("a中好🚀😀b", 4u64, 4u64)
+
+    // Selection across non-BMP emoji then cancel preedit restores selection.
+    t.place(2u64, false)
+    t.place(4u64, true)
+    assert t.selection() == (2u64, 4u64)
+    assert t.selected() == "好🚀"
+    t.set_preedit("覆盖😀中", 99u64)
+    assert t.composing()
+    assert t.display_text() == "a中覆盖😀中😀b"
+    assert t.display_caret() == 6u64
+    assert t.preedit_range() == .Some((2u64, 6u64))
+    t.end_preedit()
+    assert !t.composing()
+    assert (t.text.clone(), t.selected()) == ("a中好🚀😀b", "好🚀")
+}
+
+test "textbox: clean_line and preedit cursor clamping" {
+    let t = TextBox.new("base")
+    t.set_preedit("a\r\nb\nc\rd\t\u{1}\u{7f}\u{85}\u{a0}\n\n\r", 99u64)
+    assert t.composing()
+    let expected = "a b c d"
+    for _i in 0..4u64 { expected.push(" ") }
+    expected.push("\u{a0}")
+    if t.preedit is .Some(p) {
+        assert p.text == expected
+        assert p.cursor == std.text.char_count(p.text)
+    }
+    t.set_preedit("\r\n", 5u64)
+    assert !t.composing() && t.preedit is .None
+
+    t.place(2u64, false)
+    t.insert("x\r\ny\t\u{85}\n\r")
+    let want = "bax y"
+    want.push(" ")
+    want.push(" se")
+    assert t.text == want && t.caret == 7u64
+
+    // Vertical tab/form feed are controls mapped to space; NBSP is preserved.
+    let v = TextBox.new("")
+    v.insert("\u{b}\u{c}z\u{a0}")
+    assert v.text == "  z\u{a0}" && v.caret == 4u64
+}
+
+test "textbox: out of range indices never trap" {
+    let t = TextBox.new("中文😀")
+    t.place(999u64, false)
+    assert (t.caret, t.anchor) == (3u64, 3u64)
+
+    // Public fields can be set out of range directly; skip/take clamp like Rust iterators.
+    t.caret = 10u64
+    t.anchor = 1u64
+    assert t.selection() == (1u64, 10u64)
+    assert t.selected() == "文😀"
+    t.set_preedit("ab", 1u64)
+    assert t.display_text() == "中ab"
+    assert t.display_caret() == 2u64
+    assert t.preedit_range() == .Some((1u64, 3u64))
+    t.insert("Z")
+    assert t.text == "中Z" && t.caret == 2u64 && t.anchor == 2u64
+
+    t.set("中文😀")
+    t.caret = std.u64.MAX
+    t.anchor = std.u64.MAX
+    t.set_preedit("xy", 1u64)
+    assert t.display_text() == "中文😀xy"
+    assert t.display_caret() == std.u64.MAX
+    assert t.preedit_range() == .Some((std.u64.MAX, std.u64.MAX))
+    t.insert("Q")
+    assert t.text == "中文😀Q"
+    t.go(.Left, false)
+    assert t.caret == 3u64
+    t.go(.Right, false)
+    assert t.caret == 4u64
+    t.caret = 99u64
+    t.anchor = 99u64
+    t.delete(.Left)
+    assert (t.text.clone(), t.caret) == ("中文😀", 3u64)
+
+    let empty = TextBox {}
+    assert empty.is_empty() && empty.len() == 0u64
+    for m in [Move.Left, Move.Right, Move.WordLeft, Move.WordRight, Move.Start, Move.End] {
+        empty.go(m, true)
+        empty.delete(m)
+        assert empty.text.is_empty() && empty.caret == 0u64 && empty.anchor == 0u64
+        assert empty.selected() == "" && empty.display_caret() == 0u64
+    }
+}
+
+test "textbox: reversed selection and movement collapse rules" {
+    let t = TextBox.new("one two three")
+    t.place(13u64, false)
+    t.place(4u64, true)
+    // caret=4, anchor=13: selection is ordered (4, 13) = "two three".
+    assert (t.caret, t.anchor) == (4u64, 13u64)
+    assert t.selection() == (4u64, 13u64)
+    assert t.selected() == "two three"
+    t.go(.Right, false)
+    assert (t.caret, t.anchor) == (13u64, 13u64)
+    assert t.selected() == ""
+
+    t.place(13u64, false)
+    t.place(4u64, true)
+    t.go(.Left, false)
+    assert (t.caret, t.anchor) == (4u64, 4u64)
+
+    // Shift-style selection backwards extends without moving anchor.
+    t.place(7u64, false)
+    t.go(.WordLeft, true)
+    assert (t.caret, t.anchor, t.selected()) == (4u64, 7u64, "two")
+    t.go(.Right, true)
+    assert (t.caret, t.anchor) == (5u64, 7u64)
+    assert t.selected() == "wo"
+}
+
+test "textbox: preedit lifecycle, commit edges and move variants" {
+    let t = TextBox.new("hello world")
+    t.go(.WordLeft, true)
+    t.set_preedit("shi", 1u64)
+    // Movement, placement and select_all all cancel preedit without losing the selection.
+    t.go(.Left, true)
+    assert !t.composing()
+    t.set_preedit("ni", 2u64)
+    t.place(5u64, true)
+    assert !t.composing()
+    assert t.selection() == (5u64, 11u64)
+
+    t.set_preedit("x", 1u64)
+    t.select_all()
+    assert !t.composing() && t.selection() == (0u64, 11u64)
+    t.set_preedit("  ", 1u64)
+    assert t.composing()
+    t.end_preedit()
+    assert t.selected() == "hello world"
+
+    t.set_preedit("x", 1u64)
+    t.commit_preedit("")
+    assert !t.composing()
+    assert (t.text.clone(), t.selection()) == ("hello world", (0u64, 11u64))
+
+    // Upstream commit_preedit checks raw `s.is_empty()`, so "\n" still runs insert("")
+    // which replaces the current selection after clean_line.
+    t.set_preedit("y", 1u64)
+    t.commit_preedit("\n")
+    assert !t.composing() && t.text == ""
+
+    let d = TextBox.new("one two three")
+    d.place(13u64, false)
+    d.delete(.WordLeft)
+    assert (d.text.clone(), d.caret) == ("one two ", 8u64)
+    d.delete(.WordRight)
+    assert (d.text.clone(), d.caret) == ("one two ", 8u64)
+    d.place(4u64, false)
+    d.delete(.Start)
+    assert (d.text.clone(), d.caret) == ("two ", 0u64)
+    d.place(3u64, false)
+    d.delete(.End)
+    assert (d.text.clone(), d.caret) == ("two", 3u64)
+}
+
+test "textbox: 2000 character insert cap in characters" {
+    let base = ""
+    for _i in 0..1998u64 { base.push("中") }
+    let t = TextBox.new(base)
+    assert t.len() == 1998u64
+    t.insert("😀😀😀😀😀")
+    assert t.len() == 2000u64
+    assert t.caret == 2000u64
+
+    // Replacing 5 characters at positions 1995..2000 frees 5 slots of room at the cap.
+    t.place(1995u64, false)
+    t.place(2000u64, true)
+    assert t.caret == 2000u64
+    t.insert("abcdefghijklmno")
+    assert t.len() == 2000u64
+    assert t.before(1995u64) == base[0..(1995u64 * 3u64)]
+    assert t.text.ends_with("abcde")
+}
+
+test "textbox: continuous preedit overwrite and set reset" {
+    let t = TextBox.new("旧文本🙂")
+    t.place(1u64, false)
+    t.set_preedit("first", 5u64)
+    assert t.composing()
+    t.set_preedit("second拼", 2u64)
+    assert t.text == "旧文本🙂"
+    assert t.display_text() == "旧second拼文本🙂"
+    assert t.display_caret() == 3u64
+    assert t.preedit_range() == .Some((1u64, 8u64))
+    if t.preedit is .Some(p) { assert p.cursor == 2u64 }
+
+    t.set("重置🚀")
+    assert (t.text.clone(), t.caret, t.anchor) == ("重置🚀", 3u64, 3u64)
+    assert !t.composing() && t.preedit is .None
+
+    t.set_preedit("tmp", 3u64)
+    t.set_preedit("", 0u64)
+    assert !t.composing()
+    t.set_preedit("ok", 1u64)
+    t.commit_preedit("新")
+    assert (t.text.clone(), t.caret) == ("重置🚀新", 4u64)
+}
