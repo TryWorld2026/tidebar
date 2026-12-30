@@ -38,6 +38,18 @@ pub shareable extern service Notifications {
     @indirect priv fn call0(f: u64, obj: u64) -> i32;
     @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
     @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    // Win32 / COM symbols below are all already listed in package.blood `ffi.symbols`.
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn reg_get(root: u64, sub: u64, name: u64, flags: u32, typ: u64, data: u64, size: u64) -> i32 = "RegGetValueW";
+    priv fn reg_open(root: u64, sub: u64, opt: u32, sam: u32, out: u64) -> i32 = "RegOpenKeyExW";
+    priv fn reg_enum(key: u64, index: u32, name: u64, name_len: u64, reserved: u64, cls: u64, cls_len: u64, ft: u64) -> i32 = "RegEnumKeyExW";
+    priv fn reg_close(key: u64) -> i32 = "RegCloseKey";
+    priv fn clipboard_owner() -> u64 = "GetClipboardOwner";
+    priv fn win_thread(h: u64, pid: u64) -> u32 = "GetWindowThreadProcessId";
+    priv fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle";
+    priv fn query_image(h: u64, how: u32, buf: u64, size: u64) -> i32 = "QueryFullProcessImageNameW";
 }
 
 priv const TICKS_PER_SEC: i64 = 10000000i64
@@ -77,6 +89,15 @@ priv const IID_APP_INFO_LO: u64 = 0x4de86a09cf7f59b3u64
 priv const IID_APP_INFO_HI: u64 = 0xd18068d59257c0a6u64
 priv const IID_ADAPTIVE_TEXT_LO: u64 = 0x4326609a46d4a3beu64
 priv const IID_ADAPTIVE_TEXT_HI: u64 = 0xa3342087debf0ba4u64
+priv const IID_TOAST_NOTIFICATION_LO: u64 = 0x4e60059e997e2675u64
+priv const IID_TOAST_NOTIFICATION_HI: u64 = 0x808b7c916017068bu64
+priv const IID_TOAST_NOTIFICATION2_LO: u64 = 0x490e143a9dfb9fd1u64
+priv const IID_TOAST_NOTIFICATION2_HI: u64 = 0xe72d13a7fbb9bf90u64
+priv const IID_XML_NODE_SERIALIZER_LO: u64 = 0x4991e6dd5cc5b382u64
+priv const IID_XML_NODE_SERIALIZER_HI: u64 = 0x0cbde7d2d806efabu64
+/// `INotificationActivationCallback` (Win32 COM): 53e31837-6600-4a81-9395-75cffe746f94.
+priv const IID_ACTIVATION_CALLBACK_LO: u64 = 0x4a81660053e31837u64
+priv const IID_ACTIVATION_CALLBACK_HI: u64 = 0x946f74fecf759593u64
 priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
 priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
 
@@ -89,6 +110,17 @@ pub struct Note {
     pub aumid: str,
     /// Unix timestamp in whole seconds (UTC).
     pub at: i64,
+    pub face: Option<Face> = .None,
+    pub click: Option<Click> = .None,
+    pub source: Option<str> = .None,
+    pub asks: bool = false,
+    pub group: str = "",
+}
+
+/// Sender with website attribution when present (`app · source`, Smooth `Note::whole_sender`).
+pub fn whole_sender(n: Note) -> str {
+    if n.source is .Some(s) && !s.is_empty() { return "${n.app} · $s" }
+    n.app.clone()
 }
 
 priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
@@ -97,6 +129,7 @@ priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p
 priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
 priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
 priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
 
 priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
     load64(load64(obj) + index * 8u64)
@@ -413,6 +446,51 @@ priv fn fallback_app(aumid: str) -> str {
     aumid.clone()
 }
 
+priv fn split_note_lines(ls: Vec<str>) -> (str, str) {
+    let title = if ls.is_empty() { "" } else { ls[0u64].clone() }
+    let rest: Vec<str> = []
+    for i in 1u64..ls.len() { rest.push(ls[i].clone()) }
+    (title, std.text.join(rest, "\n"))
+}
+
+/// Read original toast XML (`IToastNotification.Content` -> `IXmlNodeSerializer.GetXml`) and
+/// `IToastNotification2.Group` from a `UserNotification` via COM `QueryInterface`.
+/// Both are optional WinRT interfaces; returns `("", "")` when unavailable.
+priv fn toast_details(user: u64, scratch: u64) -> (str, str) needs { Notifications, std.Unsafe } {
+    let notif_raw = get_obj(user, 6u64, scratch + 16u64)
+    let toast = cast_owned(notif_raw, IID_TOAST_NOTIFICATION_LO, IID_TOAST_NOTIFICATION_HI, scratch + 16u64)
+    if toast == 0u64 { return ("", "") }
+    defer release_com(toast)
+
+    let t2 = query_iid(toast, IID_TOAST_NOTIFICATION2_LO, IID_TOAST_NOTIFICATION2_HI, scratch + 16u64)
+    let group = if t2 != 0u64 {
+        let g = read_hstring(t2, 9u64, scratch)
+        release_com(t2)
+        g
+    } else { "" }
+
+    let content = get_obj(toast, 6u64, scratch + 16u64)
+    let ser = cast_owned(content, IID_XML_NODE_SERIALIZER_LO, IID_XML_NODE_SERIALIZER_HI, scratch + 16u64)
+    if ser == 0u64 { return ("", group) }
+    defer release_com(ser)
+    (read_hstring(ser, 6u64, scratch), group)
+}
+
+/// Choose the toast click action: Claude session link (when group/aumid match), else XML `launch`.
+/// `Open` targets additionally pass Tidebar's strict `openable_link` boundary; `Tell` is only ever
+/// forwarded to `INotificationActivationCallback.Activate` for the sending `aumid`, never to a shell.
+pub fn note_click(xml: str, aumid: str, group: str) -> Option<Click> {
+    let sess = session(aumid, group)
+    if sess is .Some(link) {
+        return if openable_link(link) { .Some(Click.Open(link)) } else { .None }
+    }
+    match click(xml) {
+        .Some(Click.Open(link)) => if openable_link(link) { .Some(Click.Open(link)) } else { .None }
+        .Some(Click.Tell(words)) => if words.len() <= 16384u64 && !words.contains("\0") { .Some(Click.Tell(words)) } else { .None }
+        .None => .None
+    }
+}
+
 priv fn read_one_note(item: u64, scratch: u64) -> Option<Note> needs { Notifications, std.Unsafe } {
     let user = cast_owned(item, IID_USER_NOTIFICATION_LO, IID_USER_NOTIFICATION_HI, scratch + 16u64)
     if user == 0u64 { return .None }
@@ -431,11 +509,25 @@ priv fn read_one_note(item: u64, scratch: u64) -> Option<Note> needs { Notificat
     let aumid = app_pair.1
     let app = if app_pair.0.is_empty() { fallback_app(aumid) } else { app_pair.0 }
 
-    let ls = toast_text_lines(user, scratch)
-    let title = if ls.is_empty() { "" } else { ls[0u64].clone() }
-    let rest: Vec<str> = []
-    for i in 1u64..ls.len() { rest.push(ls[i].clone()) }
-    .Some(Note { id: id, title: title, body: std.text.join(rest, "\n"), app: app, aumid: aumid, at: at })
+    let details = toast_details(user, scratch)
+    if !details.0.is_empty() {
+        let xml = details.0
+        let group = details.1
+        let from_xml = lines(xml, [])
+        let pair = if from_xml.is_empty() { split_note_lines(toast_text_lines(user, scratch)) } else { split_note_lines(from_xml) }
+        let src = source(xml, [])
+        return .Some(Note {
+            id: id, title: pair.0, body: pair.1, app: app, aumid: aumid, at: at,
+            face: face(xml), click: note_click(xml, aumid, group), source: src, asks: asks(xml), group: group
+        })
+    }
+
+    // Smooth `notify.rs` `ask()` official-API fallback: no source/click, `asks = true`.
+    let pair = split_note_lines(toast_text_lines(user, scratch))
+    .Some(Note {
+        id: id, title: pair.0, body: pair.1, app: app, aumid: aumid, at: at,
+        asks: true
+    })
 }
 
 priv fn newest_first(a: Note, b: Note) -> std.Ordering {
@@ -529,4 +621,274 @@ pub fn settings_uri() -> str {
 /// Human-readable explanation for the UI when `list` returns `.None` (denied or unsupported on unpackaged apps).
 pub fn access_help() -> str {
     "Windows 通知访问不可用或被拒绝：WinRT UserNotificationListener 对无包标识（unpackaged）的桌面应用或受组策略/隐私设置限制的环境可能直接拒绝读取。后台轮询（request_access=false）不会弹出授权框；可在界面显式调用 list(true) 由用户授权一次，并引导用户打开 Windows 设置 > 系统 > 通知（${settings_uri()}）检查通知与访问权限。若解包身份不被 Windows 支持，请以 MSIX/sparse 包标识运行；返回 .None 时界面应显示此说明而非空白列表。"
+}
+
+// --- Safe toast activation callback and clipboard-source metadata ---
+// Ported from Smooth `platform/src/notify.rs` (`clicked`, `tell`) and `platform/src/apps.rs` (`listener`),
+// commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, GPL-3.0-only.
+// `words` from notification XML are NEVER passed to ShellExecute/CreateProcess or a command shell;
+// they are passed only as `invokedargs` to the sender's registered `INotificationActivationCallback`.
+
+const HKEY_CURRENT_USER_N: u64 = 0xFFFFFFFF80000001u64
+const HKEY_LOCAL_MACHINE_N: u64 = 0xFFFFFFFF80000002u64
+const HKEY_CLASSES_ROOT_N: u64 = 0xFFFFFFFF80000000u64
+const KEY_READ_N: u32 = 0x20019u32
+const RRF_REG_SZ_BOTH: u32 = 6u32
+
+/// AUMID safe to place in a registry subkey or `shell:AppsFolder\` item: bounded ASCII id chars only.
+pub fn valid_aumid(s: str) -> bool {
+    if s.is_empty() || s.len() > 200u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            b == 46u8 || b == 95u8 || b == 33u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    .None
+}
+
+priv fn hex_u32_be(text: str, start: u64, count: u64) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..count {
+        let digit = (hex_nibble(text.byte(start + i)) ?? 0u8).to_u64()
+        out = (out << 4u64) | digit
+    }
+    out
+}
+
+/// Parse a GUID string (`{...}` optional, 8-4-4-4-12 or 32 hex digits) into the exact two
+/// little-endian `u64` words of an in-memory `GUID` (Data1/Data2/Data3 native-endian, last 8 bytes in order). Pure.
+pub fn guid_words(s: str) -> Option<(u64, u64)> {
+    let t = s.trim()
+    let body = if t.starts_with("{") && t.ends_with("}") { t[1u64..t.len() - 1u64].clone() } else { t.clone() }
+    if body.len() == 36u64 {
+        if body.byte(8) != 45u8 || body.byte(13) != 45u8 || body.byte(18) != 45u8 || body.byte(23) != 45u8 { return .None }
+    } else if body.len() != 32u64 {
+        return .None
+    }
+    let compact = body.replace("-", "")
+    if compact.len() != 32u64 { return .None }
+    for i in 0u64..compact.len() {
+        let .Some(_) = hex_nibble(compact.byte(i)) else { return .None }
+    }
+    let d1 = hex_u32_be(compact, 0u64, 8u64)
+    let d2 = hex_u32_be(compact, 8u64, 4u64)
+    let d3 = hex_u32_be(compact, 12u64, 4u64)
+    let lo = d1 | (d2 << 32u64) | (d3 << 48u64)
+    let hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        let at = 16u64 + i * 2u64
+        let b = ((hex_nibble(compact.byte(at)) ?? 0u8).to_u64() << 4u64) | (hex_nibble(compact.byte(at + 1u64)) ?? 0u8).to_u64()
+        hi |= b << (i * 8u64)
+    }
+    .Some((lo, hi))
+}
+
+/// Write UTF-16 (surrogate pairs preserved) into `buf` with room for at least `max_units` units; NUL-terminated.
+priv fn wide_text(buf: u64, max_units: u64, s: str) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if c == 0u32 { break }
+        if c < 0x10000u32 {
+            if n + 1u64 >= max_units { break }
+            store16(buf + n * 2u64, c.to_u16())
+            n += 1u64
+        } else {
+            if n + 2u64 >= max_units { break }
+            let v = c - 0x10000u32
+            store16(buf + n * 2u64, (0xD800u32 + (v >> 10u32)).to_u16())
+            store16(buf + (n + 1u64) * 2u64, (0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            n += 2u64
+        }
+    }
+    store16(buf + n * 2u64, 0u16)
+    n
+}
+
+priv fn utf16_n(ptr: u64, units: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    let n = std.num.min(units, 8192u64)
+    let i: u64 = 0u64
+    while i < n {
+        let u = load16(ptr + i * 2u64).to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let low = load16(ptr + (i + 1u64) * 2u64).to_u32()
+            if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                std.text.push_scalar(mut out, 0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { std.text.push_scalar(mut out, 0xFFFDu32) }
+        else { std.text.push_scalar(mut out, u) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read a registry string value (`REG_SZ` / `REG_EXPAND_SZ`), bounded. Never touches user files.
+priv fn reg_text_value(root: u64, sub: str, value: str) -> str needs { Notifications, std.Unsafe } {
+    if sub.len() > 900u64 || value.len() > 120u64 { return "" }
+    let paths = Notifications.alloc(4096u64)
+    let data = Notifications.alloc(8208u64)
+    if paths == 0u64 || data == 0u64 {
+        if paths != 0u64 { Notifications.free(paths) }
+        if data != 0u64 { Notifications.free(data) }
+        return ""
+    }
+    defer { Notifications.free(paths); Notifications.free(data) }
+    wide_ascii(paths, sub)
+    wide_ascii(paths + 2048u64, value)
+    let sizep = data + 8192u64
+    store32(sizep, 0u32)
+    if Notifications.reg_get(root, paths, paths + 2048u64, RRF_REG_SZ_BOTH, 0u64, 0u64, sizep) != 0i32 { return "" }
+    let n = load32(sizep).to_u64()
+    if n < 2u64 || n > 8192u64 { return "" }
+    store32(sizep, n.to_u32())
+    if Notifications.reg_get(root, paths, paths + 2048u64, RRF_REG_SZ_BOTH, 0u64, data, sizep) != 0i32 { return "" }
+    let got = load32(sizep).to_u64()
+    let units = std.num.min(got / 2u64, 4096u64)
+    utf16_n(data, units).trim().clone()
+}
+
+const PACKAGES_KEY: str = "Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages"
+
+priv fn package_root_under(root: u64, sub: str, name_prefix: str, hash_suffix: str) -> str needs { Notifications, std.Unsafe } {
+    let buf = Notifications.alloc(4096u64)
+    if buf == 0u64 { return "" }
+    defer Notifications.free(buf)
+    wide_ascii(buf, sub)
+    store64(buf + 2048u64, 0u64)
+    if Notifications.reg_open(root, buf, 0u32, KEY_READ_N, buf + 2048u64) != 0i32 { return "" }
+    let hkey = load64(buf + 2048u64)
+    defer { if hkey != 0u64 { let _ = Notifications.reg_close(hkey) } }
+    let names = Notifications.alloc(1024u64)
+    let lens = Notifications.alloc(16u64)
+    if names == 0u64 || lens == 0u64 {
+        if names != 0u64 { Notifications.free(names) }
+        if lens != 0u64 { Notifications.free(lens) }
+        return ""
+    }
+    defer { Notifications.free(names); Notifications.free(lens) }
+    let index: u32 = 0u32
+    while index < 2048u32 {
+        store32(lens, 512u32)
+        let rc = Notifications.reg_enum(hkey, index, names, lens, 0u64, 0u64, 0u64, 0u64)
+        if rc != 0i32 { break }
+        let count = std.num.min(load32(lens).to_u64(), 512u64)
+        let kname = utf16_n(names, count)
+        if kname.starts_with(name_prefix) && kname.ends_with(hash_suffix) {
+            let folder = reg_text_value(root, "$sub\\$kname", "PackageRootFolder")
+            if !folder.is_empty() { return folder }
+        }
+        index += 1u32
+    }
+    ""
+}
+
+priv fn package_root_for_family(family: str) -> str needs { Notifications, std.Unsafe } {
+    let under = std.text.rfind(family, "_") catch { std.NotFound { .. } => return "" }
+    if under == 0u64 || under + 1u64 >= family.len() { return "" }
+    let name_prefix = "${family[0u64..under]}_"
+    let hash_suffix = "_${family[under + 1u64..family.len()]}"
+    let roots = [
+        (HKEY_CURRENT_USER_N, "Software\\Classes\\$PACKAGES_KEY"),
+        (HKEY_LOCAL_MACHINE_N, "Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages"),
+        (HKEY_CLASSES_ROOT_N, PACKAGES_KEY)
+    ]
+    for (root, sub) in roots {
+        let folder = package_root_under(root, sub, name_prefix, hash_suffix)
+        if !folder.is_empty() { return folder }
+    }
+    ""
+}
+
+priv fn manifest_clsid(aumid: str) -> Option<(u64, u64)> needs { Notifications, std.sys.Fs, std.Unsafe } {
+    let bang = aumid.find("!") catch { std.NotFound { .. } => aumid.len() }
+    if bang == 0u64 || bang >= aumid.len() { return .None }
+    let family = aumid[0u64..bang].clone()
+    let app = aumid[bang + 1u64..aumid.len()].clone()
+    let root = package_root_for_family(family)
+    if root.is_empty() { return .None }
+    let path = "$root\\AppxManifest.xml"
+    let data = std.sys.Fs.read_regular_bounded(path, 4194304u64) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let manifest = std.text.from_utf8_lossy(data.view_of())
+    let .Some(cls) = listener(manifest, app) else { return .None }
+    guid_words(cls)
+}
+
+/// Toast activator CLSID from `CustomActivator` (HKCU/HKLM) or the package manifest's
+/// `ToastNotificationActivation` for `FamilyName!AppId`. Bounded, ASCII-validated AUMID only.
+pub fn activator_clsid(aumid: str) -> Option<(u64, u64)> needs { Notifications, std.sys.Fs, std.Unsafe } {
+    if !valid_aumid(aumid) { return .None }
+    let sub = "Software\\Classes\\AppUserModelId\\$aumid"
+    for root in [HKEY_CURRENT_USER_N, HKEY_LOCAL_MACHINE_N] {
+        let text = reg_text_value(root, sub, "CustomActivator")
+        if !text.is_empty() {
+            if guid_words(text) is .Some(g) { return .Some(g) }
+        }
+    }
+    manifest_clsid(aumid)
+}
+
+
+/// Deliver toast activation `words` to the sending app's registered `INotificationActivationCallback`.
+/// `words` are passed ONLY as `invokedArgs` to slot 3 of `INotificationActivationCallback` on a COM server
+/// identified by the app's own activator CLSID - never to a shell, `ShellExecuteW`, or `CreateProcess`.
+/// Runs blocking COM creation on the caller (intended for a worker thread), balanced with `RoInitialize`.
+pub fn tell_sender(aumid: str, words: str) -> bool needs { Notifications, std.sys.Fs, std.Unsafe } {
+    if !valid_aumid(aumid) || words.is_empty() || words.len() > 16384u64 || words.contains("\0") { return false }
+    let .Some(cls) = activator_clsid(aumid) else { return false }
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+    // Layout: [0..16] CLSID, [16..32] IID, [32..40] out obj, [64..] aumid (<=1024B), [2048..] words (<=32768B).
+    let buf = Notifications.alloc(40960u64)
+    if buf == 0u64 { return false }
+    defer Notifications.free(buf)
+    store64(buf, cls.0)
+    store64(buf + 8u64, cls.1)
+    store64(buf + 16u64, IID_ACTIVATION_CALLBACK_LO)
+    store64(buf + 24u64, IID_ACTIVATION_CALLBACK_HI)
+    store64(buf + 32u64, 0u64)
+    wide_text(buf + 64u64, 512u64, aumid)
+    wide_text(buf + 2048u64, 16384u64, words)
+    let hr = Notifications.co_create(buf, 0u64, 4u32, buf + 16u64, buf + 32u64)
+    let obj = load64(buf + 32u64)
+    if hr < 0i32 || obj == 0u64 {
+        release_com(obj)
+        return false
+    }
+    defer release_com(obj)
+    Notifications.call4(slot(obj, 3u64), obj, buf + 64u64, buf + 2048u64, 0u64, 0u64) >= 0i32
+}
+
+/// Full executable path of the process that currently owns the clipboard, or `""` when unknown.
+/// Only called when `prefs.stash` has already enabled clipboard reads. Never reads clipboard data itself.
+pub fn clipboard_owner_program() -> str needs { Notifications, std.Unsafe } {
+    let owner = Notifications.clipboard_owner()
+    if owner == 0u64 { return "" }
+    let buf = Notifications.alloc(8192u64)
+    if buf == 0u64 { return "" }
+    defer Notifications.free(buf)
+    store32(buf, 0u32)
+    store32(buf + 16u64, 0u32)
+    if Notifications.win_thread(owner, buf + 16u64) == 0u32 { return "" }
+    let pid = load32(buf + 16u64)
+    if pid == 0u32 { return "" }
+    let proc = Notifications.open_process(0x1000u32, 0, pid)
+    if proc == 0u64 { return "" }
+    defer { let _ = Notifications.close_handle(proc) }
+    store32(buf, 2048u32)
+    if Notifications.query_image(proc, 0u32, buf + 64u64, buf) == 0i32 { return "" }
+    utf16_n(buf + 64u64, load32(buf).to_u64())
 }

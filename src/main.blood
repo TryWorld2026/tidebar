@@ -13,11 +13,12 @@ pub fn main() -> u8 {
             }
             if args.contains("--help") {
                 std.sys.Stdio.eprintln("Tidebar [--try] [--diagnostics] [--light] [--no-anim] [--no-media] [--home|--start|--quick|--switcher|--clips|--settings|--tools|--audio|--power|--tray|--weather|--github|--network|--bluetooth|--players|--desks|--layouts|--performance|--welcome|--privacy|--usage] [--quit|--restore]")
-                std.sys.Stdio.eprintln("Tidebar --render <view> <out.png> [light] [12h] [scale=1.5] [accent=#7aa2f7]")
+                std.sys.Stdio.eprintln("Tidebar --render <view> <out.png> [light] [12h] [scale=1.5] [accent=#7aa2f7]（通知卡/胶囊离屏视图：notice、notice-card、notice-pill）")
+                std.sys.Stdio.eprintln("Tidebar --try --notice-test  （本地弹出通知卡与胶囊预览；无需系统通知授权，不写设置）")
                 return 0
             }
             if !args.is_empty() && args[0] == "--render" {
-                render_image(args) catch { NativeError { call, code } => {
+                notice_render_dispatch(args) catch { NativeError { call, code } => {
                     std.sys.Stdio.eprintln("Tidebar: $call failed ($code)")
                     return 1
                 } }
@@ -59,10 +60,120 @@ priv fn new_state(m: u64, args: Vec<str>, name: str, path: str) -> State needs {
     State {
         habits: if prefs.habits { tidebar.habits.Habits.load("$path/habits.json") } else { tidebar.habits.Habits {} },
         wall: utc(m), folder: path.clone(), sources: load_sources("$path/sources.json"),
-        trial: args.contains("--try"), name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
+        trial: args.contains("--try") || args.contains("--notice-test"), name: name.clone(), dark: prefs.dark && !args.contains("--light"), motion,
         today, day: today, minute, now, apps, timers, stats, loads,
         selection: (0, 0), favorite_path, favorites, start_pins, config_path, prefs, allow_media: !args.contains("--no-media"),
         book: tidebar.agenda.Book.load(agenda_path), path: agenda_path
+    }
+}
+
+priv enum NoticeJob {
+    Tell(str, str)
+}
+
+// COM activator delivery runs off the UI/STA thread. `words` is ONLY ever passed as
+// `invokedArgs` to INotificationActivationCallback.Activate (inside `tell_sender`),
+// never to a command line, shell verb or file path. Fallback only activates/launches AUMID.
+priv fn notice_worker(stop: std.sync.Atomic<bool>, jobs: std.sync.Channel<NoticeJob>) needs { Win, tidebar.notify.Notifications, tidebar.launcher.Launcher, std.sys.Fs, std.Unsafe } {
+    let initialized = Win.initialize(1) >= 0
+    defer { if initialized { Win.uninitialize() } }
+    while !stop.load(.Relaxed) {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if stop.load(.Relaxed) { break }
+        match job {
+            .Tell(aumid, words) => {
+                if !tidebar.notify.tell_sender(aumid, words) && tidebar.notify.valid_aumid(aumid) {
+                    let _ = tidebar.launcher.open(tidebar.launcher.Entry { name: aumid.clone(), path: "shell:AppsFolder\\${aumid}" })
+                }
+            }
+        }
+    }
+}
+
+priv fn note_open_external(mut st: State, m: u64, target: str) needs { Desktop, std.Unsafe } {
+    if !tidebar.notify.openable_link(target) { return }
+    let _ = wide(m + 512, 2048, target)
+    if Desktop.open_url(0, 0, m + 512, 0, 0, 1) > 32 {
+        st.error = ""
+    } else {
+        st.error = "无法打开通知链接"
+    }
+}
+
+priv fn note_focus_or_launch_aumid(mut st: State, aumid: str) needs { tidebar.launcher.Launcher, tidebar.apps.Apps } {
+    if !tidebar.notify.valid_aumid(aumid) { return }
+    let key = "aumid:${aumid.lower()}"
+    for app in st.apps {
+        if app.key == key && app.hwnd != 0u64 {
+            tidebar.apps.activate(app.hwnd)
+            st.error = ""
+            return
+        }
+    }
+    if tidebar.launcher.open(tidebar.launcher.Entry { name: aumid.clone(), path: "shell:AppsFolder\\${aumid}" }) {
+        st.error = ""
+    } else {
+        st.error = "无法打开通知来源应用"
+    }
+}
+
+// Runs only from explicit pointer/keyboard activation of a card/pill spot.
+priv fn note_apply_plan(mut st: State, m: u64, plan: NoteClickPlan, actions: std.sync.Channel<ActionJob>, notice_jobs: std.sync.Channel<NoticeJob>) needs { tidebar.downloads.Downloads, tidebar.launcher.Launcher, Desktop, std.Unsafe, tidebar.apps.Apps } {
+    if plan.dismiss_id && plan.dismiss_note_id != 0u32 {
+        let id = plan.dismiss_note_id
+        note_mark_gone_id(mut st, id)
+        let kept: Vec<tidebar.notify.Note> = []
+        for n in st.notes { if n.id != id { kept.push(n.clone()) } }
+        st.notes = kept
+        load_notes(mut st, actions, .Dismiss(id))
+    }
+    if plan.snooze_timer {
+        st.timers.snooze(plan.timer_focus, st.now)
+        st.alarm = false
+        st.remind_until = 0
+    }
+    if !plan.open_url.is_empty() { note_open_external(mut st, m, plan.open_url) }
+    if !plan.tell_words.is_empty() {
+        if !(notice_jobs.try_send(NoticeJob.Tell(plan.tell_aumid.clone(), plan.tell_words.clone())) is .Ok(_)) {
+            note_focus_or_launch_aumid(mut st, plan.tell_aumid)
+        }
+    } else if !plan.activate_aumid.is_empty() {
+        note_focus_or_launch_aumid(mut st, plan.activate_aumid)
+    }
+    if plan.open_folder || !plan.open_file_leaf.is_empty() {
+        let root = tidebar.downloads.folder_path()
+        let path = notice_download_path(root, plan.open_folder, plan.open_file_leaf)
+        if path.is_empty() {
+            st.error = "无法定位下载文件夹或文件"
+        } else if tidebar.launcher.open(tidebar.launcher.Entry { name: plan.open_file_leaf.clone(), path: path }) {
+            st.error = ""
+        } else {
+            st.error = "无法打开下载位置"
+        }
+    }
+    if plan.open_home {
+        navigate(mut st, .Home)
+        if plan.home_tab >= 0 { st.tab = plan.home_tab }
+    }
+    if plan.has_clips_when {
+        if st.prefs.stash {
+            let found = -1i64
+            for i in 0u64..st.shelf.items.len() {
+                if st.shelf.items[i].kind == .Image && st.shelf.items[i].when == plan.clips_when {
+                    found = i.to_i64()
+                    break
+                }
+            }
+            if found >= 0 {
+                navigate(mut st, .Clips)
+                st.chosen = .Some(found.to_u64())
+                filter_clips(mut st)
+            } else {
+                st.error = "该截图已不在剪贴板记录中"
+            }
+        } else {
+            navigate(mut st, .Home)
+        }
     }
 }
 
@@ -104,14 +215,15 @@ priv fn sync_stats(mut st: State, snapshot: tidebar.stats.Snapshot, revision: u6
     repaint
 }
 
-priv fn clipboard_update(mut st: State, hwnd: u64) -> bool needs { tidebar.stash.Clipboard, std.Unsafe } {
+priv fn clipboard_update(mut st: State, hwnd: u64) -> bool needs { tidebar.stash.Clipboard, tidebar.notify.Notifications, std.Unsafe } {
     let sequence = tidebar.stash.sequence()
     if sequence == st.sequence { return false }
     let .Some(item) = tidebar.stash.read_item(hwnd, mut st.sequence, st.now) else { return false }
+    let shot = st.prefs.stash && clipboard_shot_offer(mut st, item)
     tidebar.stash.insert_item(mut st.shelf, item)
     if st.tab == 0 && st.panel == .Home { st.scroll = 0 }
     if st.panel == .Clips { filter_clips(mut st) }
-    st.panel == .Home || st.panel == .Clips
+    st.panel == .Home || st.panel == .Clips || shot || note_active(st)
 }
 
 priv fn navigate(mut st: State, next: Panel) {
@@ -143,7 +255,7 @@ priv fn navigate(mut st: State, next: Panel) {
     if next != .Home { st.whole = false }
 }
 
-priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs, tidebar.launcher.Launcher, Win, SessionNative, Desktop, std.Unsafe, tidebar.apps.Apps, tidebar.stats.Sensors } {
+priv fn click(mut st: State, m: u64, act: Act, fraction: f32, actions: std.sync.Channel<ActionJob>, notice_jobs: std.sync.Channel<NoticeJob>) needs { std.sys.Fs, tidebar.launcher.Launcher, Win, SessionNative, Desktop, std.Unsafe, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.downloads.Downloads } {
     match act {
         .Open(next) => navigate(mut st, page(st, next))
         .Launch(index) => launch(mut st, index)
@@ -271,6 +383,7 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
         .Indicators => { st.prefs.indicators = !st.prefs.indicators; st.in_use = tidebar.privacy.InUse {} }
         .Night => {}
         .Snip => {
+            st.shot_keys_at = st.now
             let _ = wide(m+512, 64, "ms-screenclip:")
             if Desktop.open_url(0, 0, m+512, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
             else { st.error = "未能启动 Windows 截图工具" }
@@ -314,6 +427,42 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32) needs { std.sys.Fs
         .RadioToggle(_) | .Vpn(_) | .Wifi(_) | .Player(_) => {}
         .Device(_) | .Microphone | .Session(_) | .Silence(_) | .Plan(_) | .PowerMode(_) | .TrayItem(_) | .RefreshControl => {}
         .Notifications | .ClearAlerts | .RemoveNote(_) | .Ocr(_) | .Run => {}
+        .NoteDismiss(key) => {
+            let .Some(t) = note_take_key(mut st, key) else { return }
+            if t.to is .Timer(_) { st.alarm = false; st.remind_until = 0 }
+            let targets = note_dismiss_targets(t, st.notes)
+            for id in targets {
+                note_mark_gone_id(mut st, id)
+                load_notes(mut st, actions, .Dismiss(id))
+            }
+            if !targets.is_empty() {
+                let kept: Vec<tidebar.notify.Note> = []
+                for n in st.notes { if !targets.contains(n.id) { kept.push(n.clone()) } }
+                st.notes = kept
+            }
+        }
+        .NoteExtra(key) => {
+            let plan = notice_extra_plan(st, key)
+            if note_plan_is_empty(plan) {
+                let _ = note_dismiss_key(mut st, key)
+            } else {
+                if note_take_key(mut st, key).is_none() { return }
+                note_apply_plan(mut st, m, plan, actions, notice_jobs)
+            }
+        }
+        .NoteFolder(key) => {
+            let .Some(t) = note_take_key(mut st, key) else { return }
+            if t.to is .File(_) || t.to is .Folder {
+                let p = NoteClickPlan { open_folder: true }
+                note_apply_plan(mut st, m, p, actions, notice_jobs)
+            }
+        }
+        .NoteOpen(key) => {
+            let plan = notice_open_plan(st, key)
+            let .Some(t) = note_take_key(mut st, key) else { return }
+            if t.to is .Timer(_) { st.alarm = false; st.remind_until = 0 }
+            if !note_plan_is_empty(plan) { note_apply_plan(mut st, m, plan, actions, notice_jobs) }
+        }
         .RecentToggle => { st.prefs.recent = !st.prefs.recent; clear_recent(mut st) }
         .RecentOpen(i) => open_recent(mut st, i)
         .Lock => { if session_lock() { navigate(mut st, .Closed) } else { st.error = "无法锁定工作站" } }
@@ -363,11 +512,13 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
     defer { let _ = Desktop.release_handle(lock) }
     check(Win.initialize(0), "RoInitialize")?
     defer { Win.uninitialize() }
-    if !args.contains("--try") { tidebar.shellbar.restore(path) }
+    if !args.contains("--try") && !args.contains("--notice-test") { tidebar.shellbar.restore(path) }
     let win = make_pair(s.m)?
     defer { win.close() }
     defer { s.rewind(0) }
     let st = new_state(s.m, args, name, path)
+    st.notice_test = args.contains("--notice-test")
+    if st.notice_test { notice_demo(mut st) }
     st.task_pins = tidebar.favorites.Favorites.load("$path/taskbar.json")
     rebuild_dock(mut st)
     if st.prefs.system_theme && !args.contains("--light") { st.dark = tidebar.startup.dark() }
@@ -408,6 +559,8 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
     defer { std.sync.Channel.release(move controls) }
     let actions = std.sync.Channel.new<ActionJob>(0)
     defer { std.sync.Channel.release(move actions) }
+    let notice_jobs = std.sync.Channel.new<NoticeJob>(8)
+    defer { std.sync.Channel.release(move notice_jobs) }
     let data_jobs = std.sync.Channel.new<DataJob>(0)
     defer { std.sync.Channel.release(move data_jobs) }
     let devices = std.sync.Channel.new<DeviceJob>(0)
@@ -427,6 +580,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
         let wireless = fork { control_worker(hwnd, stop, radios, results) }
         let controller = fork { control_worker(hwnd, stop, controls, results) }
         let extra = fork { action_worker(hwnd, stop, actions, results, roaming) }
+        let notifier = fork { notice_worker(stop, notice_jobs) }
         let feeds = fork { data_worker(hwnd, stop, data_jobs, results) }
         let worker = fork { media_worker(hwnd, stop, requests, results) }
         let meters = fork { device_worker(hwnd, initial, stop, devices, results) }
@@ -439,6 +593,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
             devices.close()
             data_jobs.close()
             actions.close()
+            notice_jobs.close()
             radios.close()
             controls.close()
             // Explorer must be visible even while a shell extension is finishing.
@@ -447,6 +602,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
             std.tasks.Task.join_ok(move controller)
             std.tasks.Task.join_ok(move wireless)
             std.tasks.Task.join_ok(move extra)
+            std.tasks.Task.join_ok(move notifier)
             std.tasks.Task.join_ok(move feeds)
             std.tasks.Task.join_ok(move meters)
             std.tasks.Task.join_ok(move catalogue)
@@ -454,7 +610,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
             drain_results(results)
         }
         sample_media(mut st, requests)
-        events(mut s, g, mut win, mut screens, mut monitors, primary, path, mut st, children, mark, requests, devices, loads, data_jobs, actions, controls, radios, transfers, results)?
+        events(mut s, g, mut win, mut screens, mut monitors, primary, path, mut st, children, mark, requests, devices, loads, data_jobs, actions, controls, radios, transfers, results, notice_jobs)?
     }
 }
 
@@ -470,9 +626,9 @@ priv fn sample_media(mut st: State, requests: std.sync.Channel<Job>) {
     }
 }
 
-priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut monitors: Vec<Display>, primary: u64, path: str, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, data_jobs: std.sync.Channel<DataJob>, actions: std.sync.Channel<ActionJob>, controls: std.sync.Channel<Command>, radios: std.sync.Channel<Command>, transfers: std.sync.Channel<Transfer>, results: std.sync.Channel<ResultMsg>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Dispatch, Desktop, ConnectOs, tidebar.incoming.Drop, tidebar.access.Access, Keys, tidebar.shellbar.Shell, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard, tidebar.startup.Login, tidebar.night.Light, tidebar.picker.Picker, SessionNative, tidebar.desks.Workspaces } fails { NativeError } {
+priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut monitors: Vec<Display>, primary: u64, path: str, mut st: State, children: u64, mark: u64, requests: std.sync.Channel<Job>, devices: std.sync.Channel<DeviceJob>, loads: std.sync.Channel<CatalogJob>, data_jobs: std.sync.Channel<DataJob>, actions: std.sync.Channel<ActionJob>, controls: std.sync.Channel<Command>, radios: std.sync.Channel<Command>, transfers: std.sync.Channel<Transfer>, results: std.sync.Channel<ResultMsg>, notice_jobs: std.sync.Channel<NoticeJob>) needs { std.sys.Fs, tidebar.launcher.Launcher, std.Unsafe, Win, Dispatch, Desktop, ConnectOs, tidebar.incoming.Drop, tidebar.access.Access, Keys, tidebar.shellbar.Shell, Thumbnails, tidebar.apps.Apps, tidebar.stats.Sensors, tidebar.stash.Clipboard, tidebar.notify.Notifications, tidebar.downloads.Downloads, tidebar.startup.Login, tidebar.night.Light, tidebar.picker.Picker, SessionNative, tidebar.desks.Workspaces } fails { NativeError } {
     refresh_sources(mut st, s.m, data_jobs)
-    load_notes(mut st, actions, .Notes(false))
+    if !st.notice_test { load_notes(mut st, actions, .Notes(false)) }
     let hook = update_keys(mut st, win.input, 0)
     defer { if hook != 0 { let _ = Keys.remove(hook) } }
     let paste_at = 0i64
@@ -578,6 +734,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if touch.speed == 0.0 { let _ = Desktop.kill_timer(win.input, 9) }
         } else if msg == 0x113 && wp == 1 {
             tick += 1
+            let toast_seq_before = st.toast_seq
             if st.shell_active && tick % 2 == 0 { tidebar.shellbar.maintain(path) }
             let minute = st.minute
             let day = st.today
@@ -598,7 +755,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if st.panel == .Usage && clock_changed { dirty = true; repaint |= bit(PILL) }
             if st.panel == .Players && tick % 3 == 0 { sample_players(mut st, requests) }
             if st.panel == .Quick && tick % 4 == 0 { quick_refresh(mut st, controls, radios) }
-            if tick % 5 == 0 && !st.notes_denied { load_notes(mut st, actions, .Notes(false)) }
+            if tick % 5 == 0 && !st.notes_denied && !st.notice_test { load_notes(mut st, actions, .Notes(false)) }
             if tick % 1800 == 0 || day != st.today { st.refresh_data = true }
             if st.level_until != 0 && st.now >= st.level_until { st.level_until = 0; repaint |= bit(PILL) }
             if st.remind_until != 0 && st.now >= st.remind_until {
@@ -607,7 +764,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             if clock_changed || timers.timer.is_some() || st.timers.timer.is_some() { repaint |= bit(PILL) }
             if clock_changed { repaint |= bit(BAR_AI) | bit(BAR_GITHUB) }
-            if st.prefs.stash && !listening && clipboard_update(mut st, win.input) { repaint |= bit(PILL) }
+            if st.prefs.stash && !listening && clipboard_update(mut st, win.input) { repaint |= bit(PILL) | bit(NOTE_CARD) }
             if st.panel == .Widget(CPU) && tick % 2 == 0 && devices_ready && !detail_pending {
                 detail_pending = devices.try_send(.Detail) is .Ok(_)
             }
@@ -615,6 +772,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             ask_stats = detailed || tick % 2 == 0
             if st.track.is_some() || st.panel == .Home || tick % 2 == 0 { sample_media(mut st, requests) }
             refresh_apps = if subscribed && st.panel == .Closed { tick % 10 == 0 } else { tick % 2 == 0 }
+            if st.toast_seq != toast_seq_before { repaint |= bit(NOTE_CARD) | bit(PILL) }
             dirty = repaint != 0
         } else if msg == 0x113 && wp == 3 {
             let _ = Desktop.kill_timer(win.input, 3)
@@ -635,8 +793,8 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             let _ = Desktop.kill_timer(win.input, 5)
             if !st.prefs.stash { continue }
             if msg == 0x31d { clip_retries = 0 }
-            repaint = bit(PILL)
-            dirty = clipboard_update(mut st, win.input)
+            repaint = bit(PILL) | bit(NOTE_CARD)
+            dirty = clipboard_update(mut st, win.input) || note_active(st)
             if st.sequence != tidebar.stash.sequence() && clip_retries < 20 {
                 // The producer may still own the open clipboard. Retry on a
                 // timer so that input and composition remain responsive.
@@ -669,7 +827,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         } else if msg == SHORTCUT && hook != 0 {
             if wp >= 20 && wp < 29 && wp-20 < st.dock.len() {
                 let act = st.dock[wp-20].action
-                click(mut st, s.m, act, 0.0)
+                click(mut st, s.m, act, 0.0, actions, notice_jobs)
             } else { shortcut(mut st, wp, screens[active]) }
             dirty = true
         } else if msg == OPEN_PANEL {
@@ -697,9 +855,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                         }
                     }
                     .Action(reply) => {
-                        action_result(mut st, reply)
-                        repaint = bit(PILL) | bit(STATUS) | bit(APPS) | bit(BAR_AI)
-                        dirty = st.panel != .Closed || st.prefs.bar_ai
+                        let old_key = if st.toast is .Some(t) { t.key } else { 0u64 }
+                        let filtered = notice_filter_reply(mut st, move reply)
+                        action_result(mut st, filtered)
+                        let new_key = if st.toast is .Some(t) { t.key } else { 0u64 }
+                        repaint = bit(PILL) | bit(STATUS) | bit(APPS) | bit(BAR_AI) | bit(NOTE_CARD)
+                        dirty = st.panel != .Closed || st.prefs.bar_ai || old_key != new_key
                     }
                     .Data(reply) => {
                         apply_data(mut st, reply)
@@ -766,8 +927,8 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                         if epoch == download_epoch && st.prefs.downloads {
                             download_pending = false
                             downloads_done(mut st, names)
-                            repaint = bit(PILL)
-                            dirty = !names.is_empty()
+                            repaint = bit(PILL) | bit(NOTE_CARD)
+                            dirty = !names.is_empty() || note_active(st)
                         }
                     }
                     .DevicesUnavailable => { devices_ready = false; stats_pending = false }
@@ -828,7 +989,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             let ids = st.clip_results
             if !ids.is_empty() && lp & 0x40000000 == 0 {
                 let i = ids[clip_chosen_pos(ids, st.chosen)]
-                click(mut st, s.m, if wp == 80 { .PinClip(i) } else { .DeleteClip(i) }, 0.0)
+                click(mut st, s.m, if wp == 80 { .PinClip(i) } else { .DeleteClip(i) }, 0.0, actions, notice_jobs)
                 dirty = true
             }
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Clips && (
@@ -854,7 +1015,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             repaint = bit(APPS)
             dirty = true
         } else if dest == input && input != 0 && msg == 0x100 && st.field == .Filter && wp >= 49 && wp <= 57 && st.draft.is_empty() {
-            if wp - 49 < sources.len() { click(mut st, s.m, .Window(sources[wp - 49]), 0.0) }
+            if wp - 49 < sources.len() { click(mut st, s.m, .Window(sources[wp - 49]), 0.0, actions, notice_jobs) }
             dirty = true
         } else if dest == input && input != 0 && msg == 0x100 && st.pin_menu.is_some() && (wp == 38 || wp == 40 || wp == 9 || wp == 13) {
             if pin_menu_key(mut st, wp, room) { dirty = true }
@@ -915,6 +1076,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
         } else if msg == 0x113 && wp == 2 {
             repaint = bit(owner(st.panel))
+            let note_hovered = false
             if tick_pin_group(mut st) { dirty = true }
             if input != 0 {
                 let selected = selection(input, st.draft)
@@ -923,6 +1085,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if Desktop.pointer(s.m) != 0 {
                 let x = (signed(s.m)-win.origin_x).to_f32()
                 let y = (signed(s.m+4)-win.origin_y).to_f32()
+                for tile in screens[active].tiles {
+                    if tile.kind == NOTE_CARD && tile.visible {
+                        let r = tile.rect
+                        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { note_hovered = true }
+                    }
+                }
                 let (hit, _) = target(screens[active], x, y)
                 st.hot = hit
                 let down = Desktop.key_state(1) < 0 || Desktop.key_state(2) < 0
@@ -932,6 +1100,10 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 }
                 if hover_app(mut hover, mut st, inside(screens[active], x, y) && hit == .None, down) { dirty = true }
                 pressed = down
+            }
+            if st.toast.is_some() && notice_tick(mut st, note_hovered) {
+                dirty = true
+                repaint |= bit(NOTE_CARD) | bit(PILL)
             }
         } else if msg == 0x200 || msg == 0x201 || msg == 0x202 || msg == 0x205 {
             let x = client_coord(lp)
@@ -1082,7 +1254,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                         dirty = true
                     }
                     if msg == 0x200 && act == .Volume && std.f32.round(f * 100.0).to_i32() != st.stats.volume {
-                        click(mut st, s.m, act, f)
+                        click(mut st, s.m, act, f, actions, notice_jobs)
                         dirty = true
                     }
                 }
@@ -1095,11 +1267,14 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 if act == .Quit { break }
                 if radio_page(st.panel) || (st.panel == .Quick && act is .RadioToggle(_)) { control_action(mut st, radios, act, false, f) }
                 else { control_action(mut st, controls, act, false, f) }
-                service_action(mut st, actions, act)
+                if !st.notice_test {
+                    service_action(mut st, actions, act)
+                    notice_after_service(mut st, act)
+                }
                 if act == .ShowDesktop { let _ = tidebar.shellbar.desktop() }
                 if act == .Night {
                     if st.night is .Some(on) && tidebar.night.switch(!on) { st.night = tidebar.night.get() }
-                    else { click(mut st, s.m, .Settings(7), 0.0) }
+                    else { click(mut st, s.m, .Settings(7), 0.0, actions, notice_jobs) }
                 } else if act is .PickFile(kind) {
                     choose_file(mut st, win.input, kind, actions)
                     let _ = Dispatch.post(win.input, 0x8041, 1, 0)
@@ -1149,7 +1324,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                     }
                 }
                 else if act is .Scroll(by) { scroll(mut st, by, room) }
-                else { click(mut st, s.m, act, f) }
+                else { click(mut st, s.m, act, f, actions, notice_jobs) }
                 dirty = true
             } else if msg == 0x205 {
                 if act is .TrayItem(_) { control_action(mut st, controls, act, true, f) }
@@ -1200,7 +1375,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             if st.panel != .Peek { hover = Hover {} }
             if st.panel == .Preferences || st.panel == .Welcome(2) { st.startup = tidebar.startup.enabled() }
-            if before is .Welcome(_) && st.panel == .Closed && !st.trial && first_launch(st.config_path) {
+            if before is .Welcome(_) && st.panel == .Closed && !st.trial && !st.notice_test && first_launch(st.config_path) {
                 let _ = st.prefs.save(st.config_path)
             }
             if st.panel == .Quick { st.night = tidebar.night.get(); quick_refresh(mut st, controls, radios) }
@@ -1299,7 +1474,13 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             repaint |= bar_island_mask()
             dirty = true
         }
-        if previous != st.prefs && !st.prefs.save(st.config_path) { st.error = "设置保存失败" }
+        if !st.prefs.notifications && notice_clear_sender(mut st) { dirty = true; repaint |= bit(NOTE_CARD) | bit(PILL) }
+        if !st.prefs.downloads && notice_clear_downloads(mut st) { dirty = true; repaint |= bit(NOTE_CARD) | bit(PILL) }
+        if !st.prefs.stash {
+            st.shot_offers = ShotOffersState {}
+            if notice_clear_shots(mut st) { dirty = true; repaint |= bit(NOTE_CARD) | bit(PILL) }
+        }
+        if !st.notice_test && previous != st.prefs && !st.prefs.save(st.config_path) { st.error = "设置保存失败" }
         if st.prefs.all_screens != previous.all_screens || previous.takeover != st.prefs.takeover {
             monitors = displays(s.m, st.prefs.all_screens, st.shell_active)?
             resized = true
@@ -1377,7 +1558,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             tidebar.apps.activate(st.activate_after_close)
             st.activate_after_close = 0
         }
-        let watch = st.panel != .Closed || st.hot != .None
+        let watch = st.panel != .Closed || st.hot != .None || note_active(st)
         if watch != watching {
             if watch { let _ = Desktop.timer(win.input, 2, 45, 0) }
             else { let _ = Desktop.kill_timer(win.input, 2) }

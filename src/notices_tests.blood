@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offline pure tests for Tidebar's interactive notification card/pill, ported rules from Smooth at
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (https://github.com/fursonek/smooth), GPL-3.0-only:
+// `core/src/banner.rs`, `core/src/bubble.rs`, `core/src/stash.rs` (`ShotOffers`, `is_shot`),
+// `platform/src/notify.rs` (`still_gone`), `shell/src/views/note.rs` and `shell/src/acts.rs`.
+// These tests NEVER call notification listener APIs, registry/COM activation, clipboard reads,
+// file/dialog opens or `click`: only pure state, geometry and real `scene.target` hit testing run.
+namespace tidebar.main
+
+priv fn notice_test_state() -> State {
+    let st = render_state(false)
+    st.panel = .Closed
+    st.toast = .None
+    st.toast_seq = 0u64
+    st.toast_last_text = ""
+    st.toast_last_at = -100000i64
+    st.notes.clear()
+    st.notes_seen.clear()
+    st.notes_gone.clear()
+    st.notes_seeded = false
+    st.notes_pending = 0u64
+    st.notes_denied = false
+    st.alerts.clear()
+    st.reminder = ""
+    st.alarm = false
+    st.timers = tidebar.timer.TimerState.new()
+    st.shot_offers = ShotOffersState {}
+    st.imported.clear()
+    st.book = tidebar.agenda.Book.new()
+    st.prefs.notifications = false
+    st.prefs.downloads = false
+    st.prefs.stash = true
+    st.prefs.side = 0
+    st.prefs.top = false
+    st
+}
+
+priv fn notice_test_note(id: u32, title: str, body: str, app: str, aumid: str, at: i64) -> tidebar.notify.Note {
+    tidebar.notify.Note { id: id, title: title.clone(), body: body.clone(), app: app.clone(), aumid: aumid.clone(), at: at }
+}
+
+priv fn opt_str_eq(o: Option<str>, expected: str) -> bool {
+    if o is .Some(v) { return v == expected }
+    false
+}
+
+priv fn cur_toast_key(st: State) -> u64 {
+    if st.toast is .Some(t) { return t.key }
+    0u64
+}
+
+priv fn cur_toast_until(st: State) -> i64 {
+    if st.toast is .Some(t) { return t.until }
+    0i64
+}
+
+priv fn cur_toast_to(st: State) -> NoticeTarget {
+    if st.toast is .Some(t) { return t.to.clone() }
+    .Local
+}
+
+priv fn click_is_open(c: Option<tidebar.notify.Click>, url: str) -> bool {
+    if c is .Some(v) {
+        if v is .Open(u) { return u == url }
+    }
+    false
+}
+
+priv fn click_is_tell(c: Option<tidebar.notify.Click>, words: str) -> bool {
+    if c is .Some(v) {
+        if v is .Tell(t) { return t == words }
+    }
+    false
+}
+
+priv fn target_is_sender(c: NoticeTarget) -> bool { c is .Sender }
+
+priv fn act_is_key(act: Act, k: u64) -> bool {
+    if act is .NoteOpen(x) { return x == k }
+    if act is .NoteDismiss(x) { return x == k }
+    if act is .NoteExtra(x) { return x == k }
+    if act is .NoteFolder(x) { return x == k }
+    false
+}
+
+priv fn rects_overlap(a: tidebar.shapes.Rect, b: tidebar.shapes.Rect) -> bool {
+    !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+}
+
+priv fn button_spots_clear(spots: [Spot], w: f32, h: f32) -> bool {
+    if spots.len() < 2u64 { return false }
+    let count = spots.len()
+    for i in 0u64..count - 1u64 {
+        let r = spots[i].r
+        if r.w <= 0.0 || r.h <= 0.0 { return false }
+        if r.x < 0.0 || r.y < 0.0 || r.x + r.w > w + 0.01 || r.y + r.h > h + 0.01 { return false }
+        for j in i + 1u64..count - 1u64 {
+            if rects_overlap(r, spots[j].r) { return false }
+        }
+    }
+    true
+}
+
+priv fn test_tile(kind: i32, r: BoxRect, spots: Vec<Spot>, visible: bool) -> Tile {
+    Tile {
+        kind: kind,
+        glass: Glass { root: 0, content: 0, props: 0, values: [] },
+        visual: 0,
+        layer: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        outgoing: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        rect: r,
+        visible: visible,
+        spots: spots.clone()
+    }
+}
+
+priv fn test_scene(tile: Tile, window: Pair, concealed: bool) -> Scene {
+    Scene {
+        tiles: [tile.clone()],
+        window: window,
+        palette: tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(0x7aa2f7), 1.0),
+        concealed: concealed,
+        primary: true,
+        start: 0u64
+    }
+}
+
+test "notices: download leaf validation, path joining and executable reveal-only boundary" {
+    for ok in ["a.pdf", "报告 最终版.docx", "setup.exe", "a+b (1).zip", "😀.pdf", "€1.txt", "😀"] {
+        assert tidebar.downloads.valid_open_leaf(ok)
+    }
+    assert tidebar.downloads.valid_open_leaf("😀.exe") && tidebar.downloads.starts_something("😀.exe")
+    assert tidebar.downloads.valid_open_leaf("ＣＯＮ.txt")
+    for bad in ["", ".", "..", "a/b.pdf", "a\\b.pdf", "C:a.pdf", "a\"b", "a<b", "a>b", "a|b", "a?b", "a*b", "a.", "a ", "CON", "con.txt", "LPT1", "com1.pdf", "nul", "aux.zip", "a\nb", "a\tb"] {
+        assert !tidebar.downloads.valid_open_leaf(bad)
+    }
+    assert !tidebar.downloads.valid_open_leaf("a".repeat(1025u64))
+    assert tidebar.downloads.valid_open_leaf("a".repeat(1024u64))
+    assert opt_str_eq(tidebar.downloads.path_for("C:\\Users\\me\\Downloads", "a.pdf"), "C:\\Users\\me\\Downloads\\a.pdf")
+    assert opt_str_eq(tidebar.downloads.path_for("C:\\", "a.pdf"), "C:\\a.pdf")
+    assert opt_str_eq(tidebar.downloads.path_for("C:\\Users\\me\\Downloads\\", "b.txt"), "C:\\Users\\me\\Downloads\\b.txt")
+    assert tidebar.downloads.path_for("C:\\Dl", "..\\a.pdf").is_none()
+    assert tidebar.downloads.path_for("", "a.pdf").is_none()
+    assert tidebar.downloads.path_for("C:\\a\"b", "a.pdf").is_none()
+    assert notice_download_path("C:\\Dl", false, "a.pdf") == "C:\\Dl\\a.pdf"
+    assert notice_download_path("C:\\Dl", false, "setup.exe") == "C:\\Dl"
+    assert notice_download_path("C:\\Dl", false, "run.ps1") == "C:\\Dl"
+    assert notice_download_path("C:\\Dl", true, "a.pdf") == "C:\\Dl"
+    assert notice_download_path("", false, "a.pdf") == ""
+    assert notice_download_path("C:\\a\"b", false, "a.pdf") == ""
+}
+
+test "notices: openable link allowlist and AUMID / sender formatting" {
+    for ok in [
+        "https://example.com", "https://example.com/a?x=1&y=2", "HTTPS://EXAMPLE.COM/x",
+        "ms-settings:display", "ms-settings:notifications",
+        "claude://code/continue?session=local_f2b0-1a"
+    ] {
+        assert tidebar.notify.openable_link(ok)
+    }
+    for bad in [
+        "http://example.com", "https://", "https:///path", "https://?x", "https://#x",
+        "ms-settings:", "ms-settings:/x", "claude://code/continue?session=", "claude://other?session=x",
+        "file:///C:/x", "shell:AppsFolder", "search-ms:query=a", "ms-msdt:/id", "custom-app://do",
+        "C:\\a.exe", "https://example.com/a b", "https://example.com/\"x\"", "https://example.com/'x'",
+        "https://example.com/a\\b", "https://example.com/<x>", "https://example.com/a\nb"
+    ] {
+        assert !tidebar.notify.openable_link(bad)
+    }
+    let long_url = "https://example.com/${"a".repeat(2030u64)}"
+    assert !tidebar.notify.openable_link(long_url)
+    assert tidebar.notify.valid_aumid("Claude_pzs8sxrjxfjjc!Claude")
+    assert tidebar.notify.valid_aumid("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    assert tidebar.notify.valid_aumid("a".repeat(200u64))
+    for bad in ["", "a b", "a/b", "a\\b", "a:b", "a!b!c\n", "a".repeat(201u64)] {
+        assert !tidebar.notify.valid_aumid(bad)
+    }
+    let n = notice_test_note(1u32, "T", "B", "浏览器", "Browser!App", 10i64)
+    assert tidebar.notify.whole_sender(n) == "浏览器"
+    n.source = .Some("example.com")
+    assert tidebar.notify.whole_sender(n) == "浏览器 · example.com"
+    n.source = .Some("")
+    assert tidebar.notify.whole_sender(n) == "浏览器"
+}
+
+test "notices: note_click protocol / Tell boundary and Claude session priority" {
+    assert click_is_open(tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"https://example.com/x\"/>", "App!Id", ""), "https://example.com/x")
+    assert click_is_open(tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"ms-settings:display\"/>", "App!Id", ""), "ms-settings:display")
+    assert tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"custom-app://do\"/>", "App!Id", "").is_none()
+    assert tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"https://example.com/a b\"/>", "App!Id", "").is_none()
+    assert click_is_tell(tidebar.notify.note_click("<toast launch=\"action=open&chat=7\" activationType=\"foreground\"/>", "App!Id", ""), "action=open&chat=7")
+    assert click_is_tell(tidebar.notify.note_click("<toast launch=\"go\" activationType=\"background\"/>", "App!Id", ""), "go")
+    assert tidebar.notify.note_click("<toast launch=\"dismiss\" activationType=\"system\"/>", "App!Id", "").is_none()
+    let big = "a".repeat(16385u64)
+    assert tidebar.notify.note_click("<toast launch=\"${big}\"/>", "App!Id", "").is_none()
+    let ok_words = "a".repeat(16384u64)
+    assert click_is_tell(tidebar.notify.note_click("<toast launch=\"${ok_words}\"/>", "App!Id", ""), ok_words)
+
+    let claude = "Claude_pzs8sxrjxfjjc!Claude"
+    assert click_is_open(
+        tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"https://example.com/ignored\"/>", claude, "session-local_f2b0-1a"),
+        "claude://code/continue?session=local_f2b0-1a"
+    )
+    assert click_is_open(
+        tidebar.notify.note_click("<toast activationType=\"protocol\" launch=\"https://example.com/kept\"/>", "Other!App", "session-local_f2b0-1a"),
+        "https://example.com/kept"
+    )
+}
+
+test "notices: GUID words parse little-endian in-memory layout" {
+    assert tidebar.notify.guid_words("53e31837-6600-4a81-9395-75cffe746f94") is .Some((0x4a81660053e31837u64, 0x946f74fecf759593u64))
+    assert tidebar.notify.guid_words("{53E31837-6600-4A81-9395-75CFFE746F94}") is .Some((0x4a81660053e31837u64, 0x946f74fecf759593u64))
+    assert tidebar.notify.guid_words("53e3183766004a81939575cffe746f94") is .Some((0x4a81660053e31837u64, 0x946f74fecf759593u64))
+    assert tidebar.notify.guid_words("9dfb9fd1-143a-490e-90bf-b9fba7132de7") is .Some((0x490e143a9dfb9fd1u64, 0xe72d13a7fbb9bf90u64))
+    for bad in ["", "53e31837-6600-4a81-9395", "53e31837_6600_4a81_9395_75cffe746f94", "{53e31837-6600-4a81-9395-75cffe746f94", "zzzzzzzz-6600-4a81-9395-75cffe746f94"] {
+        assert tidebar.notify.guid_words(bad).is_none()
+    }
+}
+
+test "notices: upstream banner state machine tests" {
+    let b = BannerState {}
+    assert !banner_missed(mut b)
+    assert !banner_shown(mut b, 0i64)
+    assert banner_missed(mut b)
+    assert !banner_missed(mut b)
+    for pair in [(10000i64, 10800i64), (20000i64, 19500i64)] {
+        banner_shown(mut b, pair.0)
+        banner_told(mut b, pair.1)
+        assert !banner_missed(mut b)
+    }
+    banner_shown(mut b, 30000i64)
+    assert banner_missed(mut b)
+
+    let b2 = BannerState {}
+    assert !banner_shown(mut b2, 0i64)
+    banner_asked(mut b2, 100i64)
+    assert banner_shown(mut b2, 300i64)
+    assert !banner_shown(mut b2, 400i64)
+    banner_asked(mut b2, 1000i64)
+    assert !banner_shown(mut b2, 9000i64)
+
+    let b3 = BannerState {}
+    banner_asked(mut b3, 100i64)
+    assert banner_shown(mut b3, 2100i64)
+    banner_asked(mut b3, 100i64)
+    assert !banner_shown(mut b3, 2101i64)
+}
+
+test "notices: upstream bubble state machine and brightness tests" {
+    let b1 = BubbleState {}
+    assert !bubble_volume(mut b1, 0i64)
+    assert bubble_window(mut b1, 40i64)
+    let b2 = BubbleState {}
+    assert !bubble_window(mut b2, 0i64)
+    assert bubble_volume(mut b2, 40i64)
+
+    let b3 = BubbleState {}
+    assert !bubble_volume(mut b3, 0i64)
+    assert !bubble_volume(mut b3, 100i64)
+    assert !bubble_window(mut b3, 2000i64)
+    assert !bubble_window(mut b3, 2100i64)
+
+    let b4 = BubbleState {}
+    bubble_window(mut b4, 0i64)
+    for i in 0i64..20i64 { assert bubble_volume(mut b4, 20i64 + i * 300i64) }
+    assert bubble_window(mut b4, 6500i64)
+    assert !bubble_window(mut b4, 8500i64)
+
+    let slider: (f32, f32) = (192.0f32, 61.0f32)
+    let other: (f32, f32) = (260.0f32, 61.0f32)
+    assert bubble_brightness(.Some(20i64), .None, false, slider.0, slider.1)
+    assert bubble_brightness(.Some(5000i64), .None, true, slider.0, slider.1)
+    assert bubble_brightness(.Some(900i64), .Some(900i64), false, slider.0, slider.1)
+    assert !bubble_brightness(.Some(5000i64), .Some(5000i64), false, slider.0, slider.1)
+    assert !bubble_brightness(.None, .None, true, other.0, other.1)
+    assert !bubble_brightness(.None, .None, false, other.0, other.1)
+    assert bubble_brightness(.Some(400i64), .None, false, slider.0, slider.1)
+    assert !bubble_brightness(.Some(401i64), .None, false, slider.0, slider.1)
+}
+
+test "notices: upstream ShotOffers sequence, is_shot_program rules and told_by_shot" {
+    let s = ShotOffersState {}
+    assert !shot_offer_recent(s, 0i64)
+    assert shot_offer_accept(mut s, 1u64, 0i64)
+    assert !shot_offer_accept(mut s, 1u64, 140i64)
+    assert !shot_offer_accept(mut s, 1u64, 600i64)
+    assert shot_offer_accept(mut s, 2u64, 610i64)
+    assert !shot_offer_accept(mut s, 2u64, 700i64)
+    assert shot_offer_accept(mut s, 2u64, 1910i64)
+    assert shot_offer_recent(s, 1920i64)
+    assert !shot_offer_recent(s, 6910i64)
+
+    let edge = ShotOffersState {}
+    assert shot_offer_accept(mut edge, 9u64, 1000i64)
+    assert !shot_offer_accept(mut edge, 9u64, 1249i64)
+    assert shot_offer_accept(mut edge, 9u64, 2250i64)
+    assert shot_offer_recent(edge, 7249i64)
+    assert !shot_offer_recent(edge, 7250i64)
+    assert shot_offer_recent(edge, 500i64)
+
+    for taker in [
+        "snippingtool", "screenclippinghost", "screensketch", "sharex", "greenshot", "lightshot",
+        "flameshot", "picpick", "snagit", "snipaste", "pixpin", "snowshot", "sniplite", "ksnip",
+        "gyazo", "monosnap", "fscapture", "winsnap"
+    ] {
+        assert is_shot_program("C:\\Tools\\${taker}.exe", .None)
+        assert is_shot_program("${taker}", .None)
+    }
+    assert is_shot_program("C:\\a\\SNOW_SHOT.EXE", .None)
+    assert is_shot_program("C:\\a\\Snipaste-2.8.exe", .None)
+    for helper in ["", "explorer", "csrss", "svchost", "dllhost", "shellexperiencehost", "applicationframehost"] {
+        let name = "${helper}.exe"
+        assert is_shot_program(name, .Some(0i64))
+        assert is_shot_program(name, .Some(60i64))
+        assert !is_shot_program(name, .Some(61i64))
+        assert !is_shot_program(name, .Some(-1i64))
+        assert !is_shot_program(name, .None)
+    }
+    assert !is_shot_program("notepad.exe", .Some(1i64))
+    assert !is_shot_program("notepad.exe", .None)
+    assert told_by_shot("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", s, 2000i64)
+    assert !told_by_shot("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", s, 6910i64)
+    assert !told_by_shot("Other!App", s, 2000i64)
+}
+
+test "notices: prune_gone, same_message and synthetic dismiss targets" {
+    let g1 = prune_gone([1u32, 2u32, 3u32], [3u32, 2u32, 1u32])
+    assert g1.len() == 3u64 && g1.contains(1u32) && g1.contains(2u32) && g1.contains(3u32)
+    let g2 = prune_gone([1u32, 2u32, 3u32], [1u32, 3u32])
+    assert g2.len() == 2u64 && g2[0u64] == 1u32 && g2[1u64] == 3u32
+    let g3 = prune_gone([1u32, 3u32], [1u32, 3u32, 4u32])
+    assert g3.len() == 2u64 && g3[0u64] == 1u32 && g3[1u64] == 3u32
+    assert prune_gone([1u32, 3u32], []).is_empty()
+    let g5 = prune_gone([3u32, 3u32], [3u32])
+    assert g5.len() == 1u64 && g5[0u64] == 3u32
+
+    let a = notice_test_note(1u32, "Hi", "Body", "App", "Aumid!A", 100i64)
+    let b = notice_test_note(2u32, "Hi", "Body", "App", "Aumid!A", 105i64)
+    assert same_note_message(a, b)
+    b.at = 106i64
+    assert !same_note_message(a, b)
+    b.at = 100i64
+    b.body = "Other"
+    assert !same_note_message(a, b)
+    b.body = "Body"
+    b.aumid = "Aumid!B"
+    assert !same_note_message(a, b)
+    let c = notice_test_note(3u32, "Hi", "Body", "SameApp", "", 100i64)
+    let c2 = notice_test_note(4u32, "Hi", "Body", "SameApp", "", 102i64)
+    assert same_note_message(c, c2)
+    c.app = "Different"
+    assert !same_note_message(c, c2)
+
+    let filed: Vec<tidebar.notify.Note> = [
+        notice_test_note(10u32, "Hi", "Body", "App", "Aumid!A", 102i64),
+        notice_test_note(11u32, "Hi", "Body", "App", "Aumid!A", 104i64),
+        notice_test_note(12u32, "No", "Body", "App", "Aumid!A", 100i64)
+    ]
+    let syn = NoticeToast { note: notice_test_note(0u32, "Hi", "Body", "App", "Aumid!A", 100i64), key: 1u64, until: 9999i64, to: .Sender, shot_item: .None }
+    let t1 = note_dismiss_targets(syn, filed)
+    assert t1.len() == 2u64 && t1[0u64] == 10u32 && t1[1u64] == 11u32
+    let real = NoticeToast { note: notice_test_note(11u32, "x", "y", "App", "A", 0i64), key: 2u64, until: 9999i64, to: .Sender, shot_item: .None }
+    let t2 = note_dismiss_targets(real, filed)
+    assert t2.len() == 1u64 && t2[0u64] == 11u32
+    let file_t = NoticeToast { note: notice_test_note(11u32, "x", "y", "App", "A", 0i64), key: 3u64, until: 9999i64, to: .File("x"), shot_item: .None }
+    assert note_dismiss_targets(file_t, filed).is_empty()
+}
+
+test "notices: batch baseline, newest-last fresh cards and 4 s text dedup" {
+    let st = notice_test_state()
+    st.prefs.notifications = true
+    st.now = 10000i64
+    let n1 = notice_test_note(1u32, "Old", "Body1", "Mail", "Mail!App", 100i64)
+    let n2 = notice_test_note(2u32, "Old2", "Body2", "Mail", "Mail!App", 101i64)
+    let empty = notice_test_note(99u32, "", "", "Mail", "Mail!App", 102i64)
+    let first = notice_filter_batch(mut st, .Some([n1.clone(), n2.clone(), empty]))
+    let .Some(kept1) = first else { assert false; return }
+    assert kept1.len() == 2u64 && st.notes_seeded && st.toast.is_none()
+    assert st.notes_seen.len() == 2u64
+
+    // Input is newest-first [n3, n4, n1]; iteration pushes n4 then n3, leaving newest (n3) on top.
+    let n4 = notice_test_note(4u32, "Second", "Four", "Chat", "Chat!App", 200i64)
+    let n3 = notice_test_note(3u32, "Third", "BodyThree", "Chat", "Chat!App", 300i64)
+    let second = notice_filter_batch(mut st, .Some([n3.clone(), n4.clone(), n1.clone()]))
+    let .Some(kept2) = second else { assert false; return }
+    assert kept2.len() == 3u64
+    let .Some(t1) = st.toast.clone() else { assert false; return }
+    assert t1.note.id == 3u32 && t1.note.title == "Third" && target_is_sender(t1.to)
+    assert t1.until == st.now + 6000i64
+
+    st.now += 1000i64
+    let dup = notice_test_note(5u32, "Third", "BodyThree", "Chat", "Chat!App", 301i64)
+    let third = notice_filter_batch(mut st, .Some([dup, n3.clone(), n1.clone()]))
+    assert third.is_some()
+    let .Some(t2) = st.toast.clone() else { assert false; return }
+    assert t2.key == t1.key && t2.note.id == 3u32
+
+    st.now += 1000i64
+    let other = notice_test_note(6u32, "Different", "Text", "Chat", "Chat!App", 302i64)
+    let _ = notice_filter_batch(mut st, .Some([other, n3.clone(), n1.clone()]))
+    let .Some(t3) = st.toast.clone() else { assert false; return }
+    assert t3.note.id == 6u32 && t3.key != t1.key
+
+    st.prefs.notifications = false
+    assert notice_filter_batch(mut st, .Some([n1])).is_none()
+}
+
+test "notices: dismissed notifications stay gone until Windows drops them" {
+    let st = notice_test_state()
+    st.prefs.notifications = true
+    st.now = 50000i64
+    let n7 = notice_test_note(7u32, "Seven", "B7", "App", "A!7", 10i64)
+    let n8 = notice_test_note(8u32, "Eight", "B8", "App", "A!8", 11i64)
+    st.notes = [n7.clone(), n8.clone()]
+    notice_after_service(mut st, .RemoveNote(7u32))
+    assert st.notes.len() == 1u64 && st.notes[0u64].id == 8u32
+    assert st.notes_gone.contains(7u32)
+
+    assert push_sender_toast(mut st, n7)
+    assert st.toast.is_some()
+    notice_after_service(mut st, .RemoveNote(7u32))
+    assert st.toast.is_none()
+
+    let r1 = notice_filter_batch(mut st, .Some([n8.clone(), n7.clone()]))
+    let .Some(kept1) = r1 else { assert false; return }
+    assert kept1.len() == 1u64 && kept1[0u64].id == 8u32
+    assert st.notes_gone.contains(7u32)
+
+    let r2 = notice_filter_batch(mut st, .Some([n8.clone()]))
+    assert r2.is_some()
+    assert !st.notes_gone.contains(7u32)
+    st.now += 10000i64
+    let n7_new = notice_test_note(7u32, "Seven again", "New body", "App", "A!7", 50i64)
+    let r3 = notice_filter_batch(mut st, .Some([n7_new, n8]))
+    let .Some(kept3) = r3 else { assert false; return }
+    assert kept3.len() == 2u64
+    let .Some(t) = st.toast.clone() else { assert false; return }
+    assert t.note.title == "Seven again"
+
+    st.notes = kept3.clone()
+    notice_after_service(mut st, .ClearAlerts)
+    assert st.notes.is_empty() && st.toast.is_none()
+    assert st.notes_gone.contains(7u32) && st.notes_gone.contains(8u32)
+
+    notice_after_service(mut st, .Notifications)
+    assert !st.notes_seeded && st.notes_seen.is_empty() && st.notes_gone.is_empty() && st.toast.is_none()
+}
+
+test "notices: notice_filter_reply with action_result updates notes and pending counter safely" {
+    let st = notice_test_state()
+    st.prefs.notifications = true
+    st.notes_pending = 1u64
+    st.now = 70000i64
+    let list: Vec<tidebar.notify.Note> = [notice_test_note(21u32, "Base", "Body", "App", "A!21", 1i64)]
+    let reply = notice_filter_reply(mut st, ActionReply.Notes(.Some(list.clone())))
+    action_result(mut st, reply)
+    assert st.notes_pending == 0u64 && !st.notes_denied && st.notes.len() == 1u64
+    assert st.toast.is_none()
+
+    st.notes_pending = 1u64
+    let denied = notice_filter_reply(mut st, ActionReply.Notes(.None))
+    action_result(mut st, denied)
+    assert st.notes_pending == 0u64 && st.notes_denied && st.notes.is_empty()
+
+    st.prefs.notifications = false
+    st.notes_denied = false
+    notice_demo(mut st)
+    let local_key = cur_toast_key(st)
+    assert local_key != 0u64
+    let filtered_off = notice_filter_reply(mut st, ActionReply.Notes(.Some(list)))
+    action_result(mut st, filtered_off)
+    assert !st.notes_denied && st.toast.is_some() && cur_toast_key(st) == local_key
+}
+
+test "notices: focus quiet suppresses sender popup while still recording baseline and kept rows" {
+    let st = notice_test_state()
+    st.prefs.notifications = true
+    st.now = 80000i64
+    let base = notice_test_note(1u32, "One", "B1", "App", "A!1", 1i64)
+    let _ = notice_filter_batch(mut st, .Some([base.clone()]))
+    st.timers.timer = .Some(tidebar.timer.Timer.new(600i64, true, st.now))
+    assert st.timers.quiets_alerts()
+    let incoming = notice_test_note(2u32, "Two", "B2", "App", "A!2", 2i64)
+    let .Some(kept) = notice_filter_batch(mut st, .Some([incoming, base])) else { assert false; return }
+    assert kept.len() == 2u64 && st.notes_seen.contains(2u32)
+    assert st.toast.is_none() && st.notes_seen.contains(1u32)
+}
+
+test "notices: card timer expiry, hover pause extension and stale-key protection" {
+    let st = notice_test_state()
+    st.now = 100000i64
+    assert !note_active(st) && !note_is_notice_act(.Open(.Home))
+    assert note_is_notice_act(.NoteOpen(1u64)) && note_is_notice_act(.NoteDismiss(1u64))
+    assert note_is_notice_act(.NoteExtra(1u64)) && note_is_notice_act(.NoteFolder(1u64))
+
+    push_toast_raw(mut st, notice_test_note(0u32, "T", "B", "App", "", 0i64), .Local, 2000i64, .None)
+    assert note_active(st) && cur_toast_until(st) == 102000i64
+    assert !note_dismiss_key(mut st, 999u64) && st.toast.is_some()
+
+    st.now = 100500i64
+    assert !notice_tick(mut st, true)
+    assert cur_toast_until(st) == 102000i64
+
+    // Within 1200 ms of expiry, hover extends the deadline to now + 1200 ms.
+    st.now = 101600i64
+    assert !notice_tick(mut st, true)
+    assert cur_toast_until(st) == 102800i64
+
+    st.now = 102799i64
+    assert !notice_tick(mut st, false)
+    assert note_active(st)
+    st.now = 102800i64
+    assert notice_tick(mut st, false)
+    assert st.toast.is_none() && !note_active(st)
+
+    // Continuous hover keeps extending so a card never expires under the pointer.
+    st.now = 200000i64
+    push_toast_raw(mut st, notice_test_note(0u32, "T2", "B", "App", "", 0i64), .Local, 2000i64, .None)
+    st.now = cur_toast_until(st) - 50i64
+    assert !notice_tick(mut st, true)
+    assert note_active(st) && cur_toast_until(st) == st.now + 1200i64
+    st.now = cur_toast_until(st) - 1i64
+    assert !notice_tick(mut st, false)
+    st.now = cur_toast_until(st)
+    assert notice_tick(mut st, false)
+    assert st.toast.is_none()
+
+    push_toast_raw(mut st, notice_test_note(0u32, "T3", "B", "App", "", 0i64), .Local, 5000i64, .None)
+    let cur_key = cur_toast_key(st)
+    assert note_take_key(mut st, cur_key + 1u64).is_none()
+    assert st.toast.is_some()
+    let taken = note_take_key(mut st, cur_key)
+    assert taken.is_some() && st.toast.is_none()
+    assert !note_dismiss_key(mut st, cur_key)
+
+    // Expired card is cleared by note_take_key without returning an activation target.
+    push_toast_raw(mut st, notice_test_note(0u32, "Old", "B", "App", "", 0i64), .Local, 100i64, .None)
+    let exp_key = cur_toast_key(st)
+    st.now = cur_toast_until(st)
+    assert note_take_key(mut st, exp_key).is_none()
+    assert st.toast.is_none()
+}
+
+test "notices: demo trigger is isolated from notifications preference and drives real timer_done card" {
+    let st = notice_test_state()
+    st.prefs.notifications = false
+    notice_demo(mut st)
+    assert !st.prefs.notifications
+    assert !st.notice_test
+    assert st.timers.timer.is_some()
+    if st.timers.timer is .Some(t) {
+        assert t.total == 20i64 && !t.focus && t.ends == st.now + 20000i64
+    } else { assert false }
+    assert note_active(st)
+    let demo_key = cur_toast_key(st)
+    assert notice_extra_label(cur_toast_to(st)) == "+5 分钟"
+    assert note_plan_is_empty(notice_open_plan(st, demo_key))
+    let extra = notice_extra_plan(st, demo_key)
+    assert extra.snooze_timer && !extra.timer_focus
+    assert !note_plan_is_empty(extra)
+    st.timers.snooze(extra.timer_focus, st.now)
+    if st.timers.timer is .Some(t) { assert t.total == 300i64 && !t.focus } else { assert false }
+
+    // Restart the demo timer, advance past 20 s, and let the production reminders() fire its card.
+    notice_demo(mut st)
+    st.now += 20100i64
+    reminders(mut st, st.now - 2000i64)
+    assert st.timers.timer.is_none() && st.alarm
+    assert st.reminder.starts_with("计时结束") && st.alerts.len() == 1u64
+    assert st.toast.is_some()
+    if st.toast is .Some(t) {
+        assert t.note.title == "计时结束" && t.to is .Timer(false)
+        assert notice_extra_label(t.to) == "+5 分钟"
+        assert t.until == st.now + 20000i64
+    } else { assert false }
+}
+
+test "notices: downloads completion cards, summary and executable open-folder plan" {
+    let st = notice_test_state()
+    st.prefs.notifications = false
+    downloads_done(mut st, [])
+    assert st.alerts.is_empty() && st.toast.is_none()
+    downloads_done(mut st, ["report.pdf"])
+    assert st.alerts.len() == 1u64 && st.reminder == "下载完成 · report.pdf"
+    assert st.toast.is_some()
+    let .Some(t0) = st.toast.clone() else { assert false; return }
+    if t0.to is .File(name) { assert name == "report.pdf" } else { assert false }
+    assert notice_extra_label(t0.to).is_empty()
+    let lay0 = note_card_layout(t0)
+    assert note_card_spots(t0, 360.0, lay0.h).len() == 3u64 && button_spots_clear(note_card_spots(t0, 360.0, lay0.h), 360.0, lay0.h)
+    let plan0 = notice_open_plan(st, t0.key)
+    assert plan0.open_file_leaf == "report.pdf" && !plan0.open_folder && plan0.open_url.is_empty()
+
+    downloads_done(mut st, ["setup.exe"])
+    let .Some(t1) = st.toast.clone() else { assert false; return }
+    if t1.to is .File(name) { assert name == "setup.exe" } else { assert false }
+    let plan1 = notice_open_plan(st, t1.key)
+    assert plan1.open_folder && plan1.open_file_leaf.is_empty()
+
+    downloads_done(mut st, ["a.pdf", "b.pdf"])
+    assert st.reminder == "已完成 2 个下载"
+    let .Some(t2) = st.toast.clone() else { assert false; return }
+    assert t2.to is .Folder && !t2.note.title.is_empty()
+    assert t2.note.title == "已完成 2 个下载"
+    let lay2 = note_card_layout(t2)
+    assert note_card_spots(t2, 360.0, lay2.h).len() == 3u64
+    let plan2 = notice_open_plan(st, t2.key)
+    assert plan2.open_folder && plan2.open_file_leaf.is_empty()
+
+    let before_key = cur_toast_key(st)
+    let alerts_before = st.alerts.len()
+    downloads_done(mut st, ["../evil.pdf", "con.txt", ""])
+    assert st.alerts.len() == alerts_before
+    assert cur_toast_key(st) == before_key && cur_toast_key(st) != 0u64
+
+    st.timers.timer = .Some(tidebar.timer.Timer.new(600i64, true, st.now))
+    downloads_done(mut st, ["quiet.pdf"])
+    assert st.alerts.len() == alerts_before + 1u64
+    assert cur_toast_key(st) == before_key
+}
+
+test "notices: ICS event Join card, local reminder card and quiet / non-https link rules" {
+    let st = notice_test_state()
+    st.prefs.notifications = false
+    let minutes = st.minute + 5i64
+    let start = st.today.at(minutes)
+    st.imported.push(tidebar.ics.Event {
+        date: st.today, minutes: .Some(minutes), title: "站会", location: "", url: "https://meet.example.com/room",
+        start: start, end: st.today.at(minutes + 30i64), all_day: false
+    })
+    reminders(mut st, st.today.at(st.minute) - 60i64)
+    assert st.toast.is_some()
+    let .Some(t) = st.toast.clone() else { assert false; return }
+    if t.to is .Event(link) { assert opt_str_eq(link, "https://meet.example.com/room") } else { assert false }
+    assert notice_extra_label(t.to) == "加入"
+    assert t.note.title.contains("站会")
+    let extra = notice_extra_plan(st, t.key)
+    assert extra.open_url == "https://meet.example.com/room"
+    let open = notice_open_plan(st, t.key)
+    assert open.open_url == "https://meet.example.com/room" && !open.open_home
+
+    let st2 = notice_test_state()
+    let mins2 = st2.minute + 5i64
+    st2.imported.push(tidebar.ics.Event {
+        date: st2.today, minutes: .Some(mins2), title: "外部日程", location: "", url: "http://insecure.example/room",
+        start: st2.today.at(mins2), end: st2.today.at(mins2 + 30i64), all_day: false
+    })
+    reminders(mut st2, st2.today.at(st2.minute) - 60i64)
+    assert st2.toast.is_some()
+    let .Some(t2) = st2.toast.clone() else { assert false; return }
+    if t2.to is .Event(link2) { assert link2.is_none() } else { assert false }
+    assert notice_extra_label(t2.to).is_empty()
+    assert note_plan_is_empty(notice_extra_plan(st2, t2.key))
+    let p2 = notice_open_plan(st2, t2.key)
+    assert p2.open_url.is_empty() && note_plan_is_empty(p2)
+
+    let st3 = notice_test_state()
+    let day3 = st3.today.days()
+    let mins3 = st3.minute + 5i64
+    assert st3.book.add_event_at(day3, mins3, "喝水")
+    reminders(mut st3, st3.today.at(st3.minute) - 60i64)
+    assert st3.toast.is_some()
+    let .Some(t3) = st3.toast.clone() else { assert false; return }
+    assert t3.to is .Local && t3.note.title == "喝水"
+    assert notice_open_plan(st3, t3.key).open_home
+}
+
+test "notices: screenshot decision content identity cooldown and sender dedup" {
+    let item = tidebar.stash.Item { text: "", when: 555i64, kind: .Image, image: [1u8, 2u8, 3u8, 4u8], width: 100u64, height: 50u64, shot: false }
+    let st = notice_test_state()
+    st.prefs.stash = true
+    st.prefs.notifications = false
+    st.now = 200000i64
+
+    assert !note_shot_decision(mut st, "notepad.exe", .None, item)
+    assert st.toast.is_none()
+    assert note_shot_decision(mut st, "explorer.exe", .Some(10i64), item)
+    assert st.toast.is_some() && st.shot_offers.last.is_some()
+    let .Some(ts) = st.toast.clone() else { assert false; return }
+    assert ts.to is .Shot(555i64) && ts.shot_item.is_some()
+    assert ts.note.title == "截图已复制"
+    let p = notice_open_plan(st, ts.key)
+    assert p.has_clips_when && p.clips_when == 555i64
+    st.prefs.stash = false
+    let off_plan = notice_open_plan(st, ts.key)
+    assert !off_plan.has_clips_when && off_plan.open_home
+    st.prefs.stash = true
+
+    st.now += 100i64
+    let same_img_new_time = tidebar.stash.Item { text: "", when: 999i64, kind: .Image, image: [1u8, 2u8, 3u8, 4u8], width: 100u64, height: 50u64, shot: true }
+    assert !note_shot_decision(mut st, "ShareX.exe", .None, same_img_new_time)
+    let other_img = tidebar.stash.Item { text: "", when: 1000i64, kind: .Image, image: [1u8, 2u8, 3u8, 99u8], width: 100u64, height: 50u64, shot: true }
+    assert note_shot_decision(mut st, "ShareX.exe", .None, other_img)
+    if st.toast is .Some(t) {
+        if t.to is .Shot(when) { assert when == 1000i64 } else { assert false }
+    } else { assert false }
+
+    let snip_note = notice_test_note(77u32, "Screenshot", "Snipping snippet", "Snipping", "Microsoft.ScreenSketch_8wekyb3d8bbwe!App", 1i64)
+    assert !push_sender_toast(mut st, snip_note)
+    if st.toast is .Some(t) {
+        if t.to is .Shot(when) { assert when == 1000i64 } else { assert false }
+    } else { assert false }
+
+    st.now += 10000i64
+    st.toast = .None
+    let plain_sender = notice_test_note(78u32, "Chat msg", "Hello", "Chat", "Chat!App", 2i64)
+    assert push_sender_toast(mut st, plain_sender)
+    assert target_is_sender(cur_toast_to(st))
+    assert note_shot_decision(mut st, "SnippingTool.exe", .None, other_img)
+    if st.toast is .Some(t) {
+        if t.to is .Shot(when) { assert when == 1000i64 } else { assert false }
+    } else { assert false }
+
+    let st3 = notice_test_state()
+    st3.prefs.stash = false
+    assert !note_shot_decision(mut st3, "SnippingTool.exe", .None, item)
+    assert st3.toast.is_none() && st3.shot_offers.last.is_none()
+    let st4 = notice_test_state()
+    st4.timers.timer = .Some(tidebar.timer.Timer.new(600i64, true, st4.now))
+    assert note_shot_decision(mut st4, "SnippingTool.exe", .None, item)
+    assert st4.toast.is_none() && st4.shot_offers.last.is_some()
+
+    assert shot_fingerprint(item) != shot_fingerprint(other_img)
+    let wider = item.clone()
+    wider.width = 101u64
+    assert shot_fingerprint(item) != shot_fingerprint(wider)
+    let longer = item.clone()
+    longer.image.push(5u8)
+    assert shot_fingerprint(item) != shot_fingerprint(longer)
+    assert shot_fingerprint(item) == shot_fingerprint(item)
+}
+
+test "notices: sender click plan link / Tell / fallback and stale card expiry" {
+    let st = notice_test_state()
+    st.now = 300000i64
+
+    let n_open = notice_test_note(50u32, "Link", "Body", "Browser", "Browser!App", 10i64)
+    n_open.click = .Some(tidebar.notify.Click.Open("https://example.com/open"))
+    push_toast_raw(mut st, n_open, .Sender, 6000i64, .None)
+    let p1 = notice_open_plan(st, cur_toast_key(st))
+    assert p1.open_url == "https://example.com/open" && p1.tell_words.is_empty()
+    assert p1.dismiss_id && p1.dismiss_note_id == 50u32 && p1.activate_aumid.is_empty()
+
+    let n_tell = notice_test_note(51u32, "Tell", "Body", "Chat", "Chat!App", 10i64)
+    n_tell.click = .Some(tidebar.notify.Click.Tell("action=open&chat=7"))
+    push_toast_raw(mut st, n_tell, .Sender, 6000i64, .None)
+    let p2 = notice_open_plan(st, cur_toast_key(st))
+    assert p2.tell_words == "action=open&chat=7" && p2.tell_aumid == "Chat!App"
+    assert p2.open_url.is_empty() && p2.activate_aumid.is_empty()
+
+    // Manually-constructed malicious Open/Tell payloads never reach ShellExecute or Tell.
+    n_tell.click = .Some(tidebar.notify.Click.Tell("bad\0words"))
+    push_toast_raw(mut st, n_tell, .Sender, 6000i64, .None)
+    let p3 = notice_open_plan(st, cur_toast_key(st))
+    assert p3.tell_words.is_empty() && p3.open_url.is_empty() && p3.activate_aumid == "Chat!App"
+
+    n_open.click = .Some(tidebar.notify.Click.Open("custom-app://launch"))
+    push_toast_raw(mut st, n_open, .Sender, 6000i64, .None)
+    let p4 = notice_open_plan(st, cur_toast_key(st))
+    assert p4.open_url.is_empty() && p4.activate_aumid == "Browser!App"
+
+    n_open.click = .Some(tidebar.notify.Click.Open("shell:AppsFolder\\x"))
+    push_toast_raw(mut st, n_open, .Sender, 6000i64, .None)
+    assert notice_open_plan(st, cur_toast_key(st)).open_url.is_empty()
+
+    let bad_aumid = notice_test_note(52u32, "Bad", "B", "X", "evil/aumid", 10i64)
+    bad_aumid.click = .Some(tidebar.notify.Click.Tell("hello"))
+    push_toast_raw(mut st, bad_aumid, .Sender, 6000i64, .None)
+    let p5 = notice_open_plan(st, cur_toast_key(st))
+    assert p5.tell_words.is_empty() && p5.activate_aumid.is_empty() && p5.open_url.is_empty()
+
+    let plain = notice_test_note(53u32, "Plain", "B", "App", "Plain!App", 10i64)
+    push_toast_raw(mut st, plain, .Sender, 6000i64, .None)
+    let p6 = notice_open_plan(st, cur_toast_key(st))
+    assert p6.activate_aumid == "Plain!App" && p6.tell_words.is_empty() && p6.open_url.is_empty()
+
+    st.now += 7000i64
+    assert note_plan_is_empty(notice_open_plan(st, cur_toast_key(st)))
+    assert note_plan_is_empty(notice_extra_plan(st, cur_toast_key(st)))
+}
+
+test "notices: focus vs normal Timer and Shot targets open/extra plans" {
+    let st = notice_test_state()
+    st.now = 400000i64
+    let card = notice_test_note(0u32, "计时结束", "Body", "计时器", "", st.wall)
+
+    push_toast_raw(mut st, card, .Timer(true), 20000i64, .None)
+    let focus_open = notice_open_plan(st, cur_toast_key(st))
+    assert focus_open.open_home && focus_open.timer_focus && !focus_open.snooze_timer
+    let focus_extra = notice_extra_plan(st, cur_toast_key(st))
+    assert focus_extra.snooze_timer && focus_extra.timer_focus
+
+    push_toast_raw(mut st, card, .Timer(false), 20000i64, .None)
+    let normal_open = notice_open_plan(st, cur_toast_key(st))
+    assert !normal_open.open_home && !normal_open.timer_focus
+    assert notice_extra_plan(st, cur_toast_key(st)).snooze_timer
+    assert notice_extra_label(cur_toast_to(st)) == "+5 分钟"
+
+    push_toast_raw(mut st, card, .Local, 20000i64, .None)
+    assert notice_open_plan(st, cur_toast_key(st)).open_home
+    assert note_plan_is_empty(notice_extra_plan(st, cur_toast_key(st)))
+}
+
+test "notices: card geometry avoids bar on 4 edges and real scene.target hits buttons" {
+    let card = notice_test_note(0u32, "标题文字", "正文第一行内容。\n第二行内容。", "应用", "App!Id", 10i64)
+    let st = notice_test_state()
+    let to_variants: Vec<NoticeTarget> = [.Sender, .Timer(true), .Event(.Some("https://example.com")), .File("a.pdf"), .Folder, .Local]
+    for to in to_variants {
+        let t = NoticeToast { note: card.clone(), key: 88u64, until: st.now + 60000i64, to: to.clone(), shot_item: .None }
+        for cfg in [(0i32, false), (0i32, true), (1i32, false), (2i32, false)] {
+            for scale in [1.0f32, 1.5f32] {
+                let side = cfg.0
+                let top_edge = cfg.1
+                let win = Pair {
+                    show: 0u64, input: 1u64, width: 1920, top: 0, bottom: 1080, scale: scale,
+                    origin_x: 0, origin_y: 0, left: 0
+                }
+                let prefs = st.prefs
+                prefs.side = side
+                prefs.top = top_edge
+                let layout = note_card_layout(t)
+                let r = note_card_rect(win, layout.h, prefs)
+                let sh_dip = 1080.0f32 / scale
+                assert r.x >= 0.0 && r.y >= 0.0
+                assert r.x + r.w <= 1920.0 + 0.01
+                assert r.y + r.h <= 1080.0 + 0.01
+                assert r.w <= 360.0 * scale + 1.0
+                if side == 0 && !top_edge { assert r.y + r.h <= sh_dip * scale - 78.0 * scale + 1.0 }
+                if side == 0 && top_edge { assert r.y >= 78.0 * scale - 1.0 }
+                if side == 1 { assert r.x >= 78.0 * scale - 1.0 }
+                if side == 2 { assert r.x + r.w <= 1920.0 - 78.0 * scale + 1.0 }
+
+                let spots = note_card_spots(t, r.w / scale, r.h / scale)
+                assert button_spots_clear(spots, r.w / scale, r.h / scale)
+                let tile = test_tile(NOTE_CARD, r, spots, true)
+                let scene = test_scene(tile, win, false)
+                assert note_card_visible_on(scene, st) == false
+                let mut_st = st.clone()
+                mut_st.toast = .Some(t.clone())
+                assert note_card_visible_on(scene, mut_st)
+                for spot in spots {
+                    let px = r.x + (spot.r.x + spot.r.w * 0.5) * scale
+                    let py = r.y + (spot.r.y + spot.r.h * 0.5) * scale
+                    let (hit, _) = target(scene, px, py)
+                    assert hit == spot.act
+                    assert act_is_key(hit, 88u64)
+                }
+                let (body_hit, _) = target(scene, r.x + 80.0 * scale, r.y + 45.0 * scale)
+                assert body_hit == .NoteOpen(88u64)
+                let hidden_scene = test_scene(test_tile(NOTE_CARD, r, spots, false), win, false)
+                let (h1, _) = target(hidden_scene, r.x + 10.0, r.y + 10.0)
+                assert h1 == .None
+                let concealed_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), win, true)
+                assert !note_card_visible_on(concealed_scene, mut_st)
+                let (h2, _) = target(concealed_scene, r.x + 10.0, r.y + 10.0)
+                assert h2 == .None
+            }
+        }
+    }
+}
+
+test "notices: pill geometry, spots and scene.target for close / extra / folder" {
+    let st = notice_test_state()
+    let base = notice_test_note(0u32, "下载完成", "文件 report.pdf", "下载", "", st.wall)
+    for to in [NoticeTarget.File("report.pdf"), .Timer(false), .Sender, .Event(.Some("https://example.com/join"))] {
+        let t = NoticeToast { note: base.clone(), key: 55u64, until: st.now + 60000i64, to: to.clone(), shot_item: .None }
+        let parts = note_pill_parts(t)
+        assert parts.total == note_pill_width(t) && note_pill_for_state(st) > 0.0
+        let w = note_pill_width(t)
+        let spots = note_pill_spots(t, w)
+        assert button_spots_clear(spots, w, 46.0)
+        for spot in spots {
+            if spot.act != .NoteOpen(55u64) {
+                assert spot.r.x >= 61.0 + parts.text_w - 0.01
+            }
+        }
+        let win = Pair { show: 0u64, input: 1u64, width: 1920, top: 0, bottom: 1080, scale: 1.25, origin_x: 0, origin_y: 0, left: 0 }
+        let r = bounds(400.0, 900.0, w * 1.25, 46.0 * 1.25, 23.0)
+        let scene = test_scene(test_tile(PILL, r, spots, true), win, false)
+        for spot in spots {
+            let px = r.x + (spot.r.x + spot.r.w * 0.5) * 1.25
+            let py = r.y + (spot.r.y + spot.r.h * 0.5) * 1.25
+            let (hit, _) = target(scene, px, py)
+            assert hit == spot.act
+        }
+        let mut_seen = st.clone()
+        mut_seen.toast = .Some(t.clone())
+        assert note_pill_for_state(mut_seen) == w
+    }
+    for act in [Act.NoteOpen(123u64), .NoteDismiss(123u64), .NoteExtra(123u64), .NoteFolder(123u64)] {
+        let name = act_a11y_name(act)
+        assert !name.is_empty() && !name.contains("123")
+    }
+    assert ALL_TILES & bit(NOTE_CARD) != 0u32
+    assert bar_full_repaint() & bit(NOTE_CARD) != 0u32
+}
+
+test "notices: non-zero work-area origin and multi-monitor primary flag keep card region and hits" {
+    // User's 2560x1600 @ 150% desktop: work area starts at y=48 (top strip reserved), origin_y=0.
+    let win = Pair {
+        show: 0u64, input: 1u64, width: 2560, top: 48, bottom: 1600, scale: 1.5,
+        origin_x: 0, origin_y: 0, left: 0, canvas_w: 2560, canvas_h: 1600
+    }
+    let d_primary = Display { left: 0, top: 48, right: 2560, bottom: 1600, dpi: 144u32, primary: true }
+    let pair = on_display(win, d_primary)
+    assert pair.top == 48 && pair.left == 0
+    assert pair.top != -pair.origin_y
+
+    let st = notice_test_state()
+    notice_demo(mut st)
+    let .Some(t) = st.toast.clone() else { assert false; return }
+    let layout = note_card_layout(t)
+    let r = note_card_rect(pair, layout.h, st.prefs)
+
+    // Old heuristic would hide the card; explicit Display.primary keeps it visible on primary.
+    let spots = note_card_spots(t, r.w / pair.scale, r.h / pair.scale)
+    let card_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), pair, false)
+    assert card_scene.primary && note_card_visible_on(card_scene, st)
+
+    // Card sits inside the work area and entirely above the bottom pill (whose top was 1519 px).
+    let sh_dip = (pair.bottom - pair.top).to_f32() / pair.scale
+    let bar_top_px = pair.top.to_f32() + (sh_dip - 78.0) * pair.scale
+    let pill_top_px = pair.top.to_f32() + (sh_dip - 46.0 - 8.0) * pair.scale
+    assert r.y >= pair.top.to_f32() - 1.0
+    assert r.x + r.w <= (pair.left + pair.width).to_f32() + 1.0
+    assert r.y + r.h <= bar_top_px + 2.0
+    assert r.y + r.h < pill_top_px - 10.0
+    assert r.y < 1519.0
+
+    // Region-union coordinates (client coords of input HWND): union of visible tiles reaches card top.
+    let pill_rect = bounds(pair.left.to_f32() + 900.0, pill_top_px, 483.0 * 1.5, 46.0 * 1.5, 69.0)
+    let scene_two = Scene {
+        tiles: [test_tile(NOTE_CARD, r, spots, true), test_tile(PILL, pill_rect, [], true)],
+        window: pair,
+        palette: card_scene.palette,
+        primary: d_primary.primary,
+        start: 0u64
+    }
+    let region_top = pill_top_px
+    for tile in scene_two.tiles {
+        if tile.visible && !scene_two.concealed && tile.rect.y < region_top { region_top = tile.rect.y }
+    }
+    assert region_top == r.y && region_top < pill_top_px
+
+    // Spot hit testing uses physical client coordinates, same space input_region and target share.
+    for spot in spots {
+        let px = r.x + (spot.r.x + spot.r.w * 0.5) * pair.scale
+        let py = r.y + (spot.r.y + spot.r.h * 0.5) * pair.scale
+        let (hit, _) = target(scene_two, px, py)
+        assert hit == spot.act && act_is_key(hit, t.key)
+    }
+
+    // Non-primary display at top-left (0,0) must NOT host the card.
+    let d_sec = Display { left: 0, top: 0, right: 1920, bottom: 1080, dpi: 96u32, primary: false }
+    let pair_sec = on_display(win, d_sec)
+    let sec_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), pair_sec, false)
+    sec_scene.primary = d_sec.primary
+    assert !note_card_visible_on(sec_scene, st)
+
+    // Negative virtual origin (secondary monitor left of primary): primary's work left/top != -origin.
+    let wide = Pair {
+        show: 0u64, input: 1u64, width: 1920, top: 0, bottom: 1080, scale: 1.0,
+        origin_x: -1920, origin_y: 0, left: 0
+    }
+    let wide_prim = Pair {
+        show: 0u64, input: 1u64, width: 2560, top: 48, bottom: 1600, scale: 1.5,
+        origin_x: -1920, origin_y: 0, left: 1920
+    }
+    let prim_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), wide_prim, false)
+    assert prim_scene.window.top != -prim_scene.window.origin_y
+    assert note_card_visible_on(prim_scene, st)
+    let sec_left_pair = on_display(wide, Display { left: -1920, top: 0, right: 0, bottom: 1080, dpi: 96u32, primary: false })
+    let sec_left_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), sec_left_pair, false)
+    sec_left_scene.primary = false
+    assert !note_card_visible_on(sec_left_scene, st)
+
+    // Left-docked taskbar makes work left non-zero on primary; primary flag still selects it.
+    let left_dock = Display { left: 60, top: 0, right: 2500, bottom: 1600, dpi: 144u32, primary: true }
+    let left_pair = on_display(win, left_dock)
+    assert left_pair.left != -left_pair.origin_x
+    let left_scene = test_scene(test_tile(NOTE_CARD, r, spots, true), left_pair, false)
+    left_scene.primary = left_dock.primary
+    assert note_card_visible_on(left_scene, st)
+
+    // Panel open or expired toast still suppresses card even on primary display.
+    let open_panel = st.clone()
+    open_panel.panel = .Home
+    assert !note_card_visible_on(left_scene, open_panel)
+    let expired = st.clone()
+    expired.now = t.until
+    assert !note_card_visible_on(left_scene, expired)
+}

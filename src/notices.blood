@@ -18,9 +18,22 @@ priv fn notify(mut st: State, title: str, timer_focus: Option<bool>) {
 }
 
 priv fn downloads_done(mut st: State, names: Vec<str>) {
-    if names.is_empty() { return }
-    let title = if names.len() == 1 { "下载完成 · ${names[0]}" } else { "已完成 ${names.len()} 个下载" }
+    let clean: Vec<str> = []
+    for name in names {
+        if tidebar.downloads.valid_open_leaf(name) { clean.push(name.clone()) }
+    }
+    if clean.is_empty() { return }
+    let title = if clean.len() == 1 { "下载完成 · ${clean[0]}" } else { "已完成 ${clean.len()} 个下载" }
     notify(mut st, title, .None)
+    if !st.timers.quiets_alerts() {
+        if clean.len() == 1 {
+            let n = tidebar.notify.Note { id: 0, title: clean[0].clone(), body: "文件已下载完成，点击查看；右侧按钮打开所在文件夹。", app: "下载", aumid: "", at: st.wall }
+            push_toast_raw(mut st, n, .File(clean[0].clone()), 8000i64, .None)
+        } else {
+            let n = tidebar.notify.Note { id: 0, title: title.clone(), body: "点击查看下载文件夹中的内容。", app: "下载", aumid: "", at: st.wall }
+            push_toast_raw(mut st, n, .Folder, 8000i64, .None)
+        }
+    }
 }
 
 priv fn reminders(mut st: State, last: i64) {
@@ -28,6 +41,8 @@ priv fn reminders(mut st: State, last: i64) {
         st.alarm = true
         let name = if t.focus { "专注结束" } else { "计时结束" }
         notify(mut st, "$name · ${tidebar.date.exact(t.total)}", .Some(t.focus))
+        let card = tidebar.notify.Note { id: 0, title: name.clone(), body: "倒计时已完成：点击收起，右侧 +5 分钟 可再计时。", app: "计时器", aumid: "", at: st.wall }
+        push_toast_raw(mut st, card, .Timer(t.focus), 20000i64, .None)
     }
     let now = st.today.at(st.minute)
     if now <= last { return }
@@ -36,7 +51,15 @@ priv fn reminders(mut st: State, last: i64) {
         if e.end < last { continue }
         let .Some(minutes) = e.minutes else { continue }
         if tidebar.date.soon(e.date.at(minutes), 300, last, now) {
-            notify(mut st, "${tidebar.date.clock(minutes, !st.prefs.twelve)}  ${e.title}", .None)
+            let title = "${tidebar.date.clock(minutes, !st.prefs.twelve)}  ${e.title}"
+            notify(mut st, title, .None)
+            if !st.timers.quiets_alerts() {
+                let link: Option<str> = if e.url.starts_with("https://") && tidebar.notify.openable_link(e.url) { .Some(e.url.clone()) } else { .None }
+                let card_title = if e.title.is_empty() { "日程即将开始" } else { e.title.clone() }
+                let body = if link.is_some() { "会议即将开始，点击「加入」打开会议链接。" } else { "日程即将开始。" }
+                let card = tidebar.notify.Note { id: 0, title: card_title, body: body, app: "日程", aumid: "", at: st.wall }
+                push_toast_raw(mut st, card, .Event(link), 20000i64, .None)
+            }
         }
     }
     for e in st.book.events {
@@ -45,6 +68,10 @@ priv fn reminders(mut st: State, last: i64) {
         if tidebar.date.soon(start, 300, last, now) {
             let title = "${tidebar.date.clock(minutes, !st.prefs.twelve)}  ${e.text}"
             notify(mut st, title, .None)
+            if !st.timers.quiets_alerts() {
+                let card = tidebar.notify.Note { id: 0, title: e.text.clone(), body: title.clone(), app: "提醒", aumid: "", at: st.wall }
+                push_toast_raw(mut st, card, .Local, 20000i64, .None)
+            }
         }
     }
 }
@@ -82,4 +109,412 @@ priv fn alerts(mut ui: Ui, st: State, list: f32, h: f32) needs { Win, std.Unsafe
         p.text(alert.time, p.w-100.0, top, 45.0, 46.0, 11.0, 400, RIGHT, c.faint)
         ui.key(p.w-34.0, mid, "", .Dismiss(i))
     }
+}
+
+// --- Interactive independent toast card and PILL capsule ---
+// Ported from Smooth shell app.rs (`toast`, Tick::Pill hover hold, NoteOpen/NoteDismiss/Snooze),
+// platform notify.rs (`still_gone`, seen baseline, newest-last fresh delivery) and stash.rs `ShotOffers`.
+// Nothing here opens links, runs commands or reads Windows notifications by itself: cards only store
+// validated intent; explicit pointer/keyboard actions in `main.click` execute `notice_open_plan`.
+
+priv fn push_toast_raw(mut st: State, note: tidebar.notify.Note, to: NoticeTarget, dur_ms: i64, shot_item: Option<tidebar.stash.Item>) {
+    st.toast_seq += 1u64
+    let key = st.toast_seq
+    st.toast = .Some(NoticeToast { note: note.clone(), key, until: st.now + dur_ms, to: to.clone(), shot_item: shot_item.clone() })
+}
+
+priv fn push_sender_toast(mut st: State, n: tidebar.notify.Note) -> bool {
+    let text = "${n.title}\n${n.body}"
+    let again = st.toast_last_text == text && saturating_since(st.now, st.toast_last_at) < 4000i64
+    st.toast_last_text = text
+    st.toast_last_at = st.now
+    if again || told_by_shot(n.aumid, st.shot_offers, st.now) || st.timers.quiets_alerts() { return false }
+    push_toast_raw(mut st, n, .Sender, 6000i64, .None)
+    true
+}
+
+priv fn note_mark_gone_id(mut st: State, id: u32) {
+    if u32_contains(st.notes_gone, id) { return }
+    st.notes_gone.push(id)
+    if st.notes_gone.len() > 1024u64 { let _ = st.notes_gone.try_remove(0) }
+}
+
+priv fn notice_filter_batch(mut st: State, rows: Option<Vec<tidebar.notify.Note>>) -> Option<Vec<tidebar.notify.Note>> {
+    if !st.prefs.notifications { return .None }
+    let .Some(list) = rows else { return .None }
+    let present = note_ids(list)
+    let gone_now = prune_gone(st.notes_gone, present)
+    st.notes_gone = gone_now.clone()
+    let kept: Vec<tidebar.notify.Note> = []
+    for n in list {
+        if !u32_contains(gone_now, n.id) && (!n.title.is_empty() || !n.body.is_empty()) {
+            kept.push(n.clone())
+        }
+    }
+    let ids = note_ids(kept)
+    if !st.notes_seeded {
+        st.notes_seen = ids
+        st.notes_seeded = true
+        return .Some(kept)
+    }
+    let fresh: Vec<tidebar.notify.Note> = []
+    for n in kept {
+        if !u32_contains(st.notes_seen, n.id) { fresh.push(n.clone()) }
+    }
+    st.notes_seen = ids
+    loop (i: i64 = fresh.len().to_i64() - 1i64) {
+        if i < 0i64 { break }
+        let _ = push_sender_toast(mut st, fresh[i.to_u64()].clone())
+        continue(i - 1i64)
+    }
+    .Some(kept)
+}
+
+priv fn notice_filter_reply(mut st: State, move reply: ActionReply) -> ActionReply {
+    if reply is .Notes(rows) { return ActionReply.Notes(notice_filter_batch(mut st, rows)) }
+    reply
+}
+
+priv fn notice_after_service(mut st: State, act: Act) {
+    match act {
+        .ClearAlerts => {
+            let ids = note_ids(st.notes)
+            for id in ids { note_mark_gone_id(mut st, id) }
+            st.notes.clear()
+            st.toast = .None
+        }
+        .RemoveNote(id) => {
+            note_mark_gone_id(mut st, id)
+            let kept: Vec<tidebar.notify.Note> = []
+            for n in st.notes { if n.id != id { kept.push(n.clone()) } }
+            st.notes = kept
+            if st.toast is .Some(t) {
+                if t.to is .Sender && t.note.id == id { st.toast = .None }
+            }
+        }
+        .Notifications => {
+            st.notes_seen = []
+            st.notes_gone = []
+            st.notes_seeded = false
+            st.toast_last_text = ""
+            st.toast_last_at = -100000i64
+            if st.toast is .Some(t) {
+                if t.to is .Sender { st.toast = .None }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn note_dismiss_key(mut st: State, key: u64) -> bool {
+    if st.toast is .Some(t) {
+        if t.key != key { return false }
+        st.toast = .None
+        return true
+    }
+    false
+}
+
+priv fn note_take_key(mut st: State, key: u64) -> Option<NoticeToast> {
+    if st.toast is .Some(t) {
+        if t.key != key { return .None }
+    } else {
+        return .None
+    }
+    let .Some(t) = st.toast.clone() else { return .None }
+    st.toast = .None
+    if st.now >= t.until { return .None }
+    .Some(t)
+}
+
+priv fn notice_tick(mut st: State, hovered: bool) -> bool {
+    if st.toast is .Some(t) {
+        if st.now >= t.until {
+            st.toast = .None
+            return true
+        }
+        if hovered {
+            let next = t.clone()
+            if next.until < st.now + 1200i64 { next.until = st.now + 1200i64 }
+            st.toast = .Some(next)
+        }
+    }
+    false
+}
+
+priv fn notice_clear_sender(mut st: State) -> bool {
+    if st.toast is .Some(t) {
+        if t.to is .Sender { st.toast = .None; return true }
+    }
+    false
+}
+
+priv fn notice_clear_downloads(mut st: State) -> bool {
+    if st.toast is .Some(t) {
+        if t.to is .Folder || t.to is .File(_) { st.toast = .None; return true }
+    }
+    false
+}
+
+priv fn notice_clear_shots(mut st: State) -> bool {
+    if st.toast is .Some(t) {
+        if t.to is .Shot(_) { st.toast = .None; return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn shot_fnv_mix(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100000001b3u64 }
+
+@overflow(wrap)
+priv fn shot_fingerprint(item: tidebar.stash.Item) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for shift in [0u64, 16u64, 32u64, 48u64] {
+        h = shot_fnv_mix(h, ((item.width >> shift) & 255u64).to_u8())
+        h = shot_fnv_mix(h, ((item.height >> shift) & 255u64).to_u8())
+    }
+    let n = item.image.len()
+    for shift in [0u64, 16u64, 32u64, 48u64] {
+        h = shot_fnv_mix(h, ((n >> shift) & 255u64).to_u8())
+    }
+    if n > 0u64 {
+        let step = std.num.max(1u64, n / 8192u64)
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            h = shot_fnv_mix(h, item.image[i])
+            continue(i + step)
+        }
+        h = shot_fnv_mix(h, item.image[n - 1u64])
+    }
+    h
+}
+
+priv fn note_shot_decision(mut st: State, program: str, keys: Option<i64>, item: tidebar.stash.Item) -> bool {
+    if !st.prefs.stash { return false }
+    if item.kind != .Image { return false }
+    if !item.shot && !is_shot_program(program, keys) { return false }
+    let key = shot_fingerprint(item)
+    if !shot_offer_accept(mut st.shot_offers, key, st.now) { return false }
+    if st.toast is .Some(t) {
+        if t.note.aumid.starts_with(SNIPPING_PREFIX) { st.toast = .None }
+    }
+    if !st.timers.quiets_alerts() {
+        let card = tidebar.notify.Note { id: 0, title: "截图已复制", body: "点击在剪贴板记录中查看这张截图。", app: "截图", aumid: "", at: st.wall }
+        push_toast_raw(mut st, card, .Shot(item.when), 8000i64, .Some(item.clone()))
+    }
+    true
+}
+
+priv fn clipboard_shot_offer(mut st: State, item: tidebar.stash.Item) -> bool needs { tidebar.notify.Notifications, std.Unsafe } {
+    if item.kind != .Image || !st.prefs.stash { return false }
+    let program = tidebar.notify.clipboard_owner_program()
+    let ago: Option<i64> = if st.shot_keys_at > 0 && st.now >= st.shot_keys_at && st.now - st.shot_keys_at <= 60000 {
+        .Some((st.now - st.shot_keys_at) / 1000)
+    } else { .None }
+    note_shot_decision(mut st, program, ago, item)
+}
+
+priv fn notice_demo(mut st: State) {
+    st.timers.start_timer(20, st.now)
+    let n = tidebar.notify.Note {
+        id: 0, title: "通知卡片与胶囊预览",
+        body: "已启动 20 秒倒计时，到点会再弹提醒卡；点「+5 分钟」再计时 5 分钟，点正文或右上角关闭卡片。",
+        app: "Tidebar", aumid: "", at: st.wall
+    }
+    push_toast_raw(mut st, n, .Timer(false), 60000i64, .None)
+}
+
+priv fn note_first_char(s: str) -> str {
+    let out = ""
+    for cp in s.chars() { out.push_scalar(cp); break }
+    out
+}
+
+priv fn note_face_draw(p: Canvas, st: State, t: NoticeToast, x: f32, y: f32, size: f32) needs { Win, std.Unsafe } {
+    if t.to is .Shot(_) {
+        if t.shot_item is .Some(item) {
+            if clip_draw_tile_image(p, item, tidebar.shapes.rect(x - 2.0, y - 2.0, size + 4.0, size + 4.0), 8.0) { return }
+        }
+        p.fill(x, y, size, size, 9.0, p.c.track)
+        p.glyph("\u{E8B9}", x + size*0.5, y + size*0.5, 16.0, p.c.accent)
+        return
+    }
+    if t.to is .File(_) || t.to is .Folder {
+        p.fill(x, y, size, size, 9.0, p.c.track)
+        p.glyph("\u{E8B7}", x + size*0.5, y + size*0.5, 16.0, p.c.accent)
+        return
+    }
+    if t.to is .Timer(_) {
+        p.fill(x, y, size, size, size*0.5, p.c.track)
+        p.glyph("\u{E916}", x + size*0.5, y + size*0.5, 17.0, p.c.accent)
+        return
+    }
+    let aumid_low = t.note.aumid.lower()
+    if !aumid_low.is_empty() {
+        for app in st.apps {
+            if app.key == "aumid:${aumid_low}" && app.icon != 0u64 {
+                if p.icon(app.icon, x + size*0.5, y + size*0.5, size) { return }
+            }
+        }
+    }
+    p.fill(x, y, size, size, size*0.28, p.c.track)
+    let initial = note_first_char(if t.note.app.is_empty() { t.note.title } else { t.note.app })
+    if initial.is_empty() {
+        p.glyph("\u{EA8F}", x + size*0.5, y + size*0.5, 15.0, p.c.accent)
+    } else {
+        p.text(initial, x, y, size, size, 14.0, 600, CENTER, p.c.accent)
+    }
+}
+
+priv fn note_spots_buttons_draw(mut ui: Ui, spots: Vec<Spot>, label: str) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    for spot in spots {
+        let r = spot.r
+        let act = spot.act
+        if act is .NoteDismiss(_) {
+            if ui.hot == act { p.fill(r.x, r.y, r.w, r.h, 8.0, c.glow) }
+            p.glyph("\u{E711}", r.x + r.w*0.5, r.y + r.h*0.5, 11.5, c.dim)
+        } else if act is .NoteFolder(_) {
+            if ui.hot == act { p.fill(r.x, r.y, r.w, r.h, 8.0, c.glow) }
+            p.glyph("\u{E8B7}", r.x + r.w*0.5, r.y + r.h*0.5, 13.0, c.dim)
+        } else if act is .NoteExtra(_) {
+            let hot = ui.hot == act
+            p.fill(r.x, r.y, r.w, r.h, 8.0, if hot { c.glow } else { c.track })
+            p.text(label, r.x, r.y, r.w, r.h, 12.5, 600, CENTER, if hot { c.accent } else { c.text })
+        }
+    }
+}
+
+priv fn note_card_draw(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let .Some(t) = st.toast else { return }
+    if st.now >= t.until { return }
+    let p = ui.p
+    let c = p.c
+    let w = p.w
+    let h = p.h
+    let layout = note_card_layout(t)
+    p.fill(0.0, 0.0, w, h, 16.0, c.card)
+    p.stroke_round(tidebar.shapes.rect(0.5, 0.5, w - 1.0, h - 1.0), 16.0, 1.0, c.line)
+    note_face_draw(p, st, t, 16.0, 14.0, 36.0)
+    let sender = tidebar.notify.whole_sender(t.note)
+    p.text(if sender.is_empty() { "通知" } else { sender }, 66.0, 11.0, w - 66.0 - 84.0, 16.0, 11.5, 400, LEFT, c.faint)
+    let title = if t.note.title.is_empty() { t.note.app } else { t.note.title }
+    p.text(title, 66.0, 30.0, w - 66.0 - 84.0, 20.0, 13.5, 600, LEFT, c.text)
+    if layout.body_h > 0.0 && !t.note.body.is_empty() {
+        clip_wrap_text(p, t.note.body, tidebar.shapes.rect(66.0, 54.0, w - 84.0, layout.body_h), 12.5, 400, LEFT, c.dim)
+    }
+    let spots = note_card_spots(t, w, h)
+    note_spots_buttons_draw(mut ui, spots, notice_extra_label(t.to))
+    ui.spots = spots
+}
+
+priv fn note_pill_draw(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let .Some(t) = st.toast else { return }
+    if st.now >= t.until { return }
+    let p = ui.p
+    let parts = note_pill_parts(t)
+    note_face_draw(p, st, t, 16.0, 7.0, 32.0)
+    let head = if t.note.title.is_empty() { t.note.app } else { t.note.title }
+    let body_flat = t.note.body.replace("\r\n", " · ").replace("\n", " · ")
+    let sub = if body_flat.is_empty() { t.note.app } else { body_flat }
+    p.text(head, 61.0, 5.0, parts.text_w, 20.0, 13.0, 600, LEFT, p.c.text)
+    p.text(sub, 61.0, 24.0, parts.text_w, 18.0, 11.5, 400, LEFT, p.c.dim)
+    let spots = note_pill_spots(t, p.w)
+    note_spots_buttons_draw(mut ui, spots, notice_extra_label(t.to))
+    ui.spots = spots
+}
+
+priv fn note_pill_brief(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let .Some(t) = st.toast else { return }
+    if st.now >= t.until { return }
+    note_face_draw(ui.p, st, t, (ui.p.w - 32.0)*0.5, (ui.p.h - 32.0)*0.5, 32.0)
+    ui.spots.push(Spot { r: tidebar.shapes.rect(0.0, 0.0, ui.p.w, ui.p.h), act: .NoteOpen(t.key) })
+}
+
+// Offscreen `--render` views for the production card, capsule and `bar` PILL branch.
+// Fixture data only: no settings, clipboard, notification listener or desktop window reads.
+priv fn notice_render_fixture(args: Vec<str>) needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+    let name = args[1]
+    let path = args.get_cloned(2) ?? "out.png"
+    if path.is_empty() || path.len() >= 3840u64 { fail NativeError { call: "render path", code: -1 } }
+    let dark = !args.contains("light")
+    let scale = 1.0f32
+    let base = render_state(dark)
+    let accent = tidebar.shapes.rgb(base.prefs.accent)
+    for arg in args {
+        if arg.starts_with("scale=") {
+            let x = std.num.parse_f64(arg[6..]) catch { std.Malformed { .. } => 0.0 }
+            if !(x >= 0.25 && x <= 4.0) { fail NativeError { call: "invalid scale", code: -1 } }
+            scale = x.to_f32()
+        }
+        if arg.starts_with("accent=") {
+            let .Some(colour) = tidebar.shapes.Color.parse(arg[7..]) else { fail NativeError { call: "invalid accent", code: -1 } }
+            accent = colour
+        }
+    }
+    check(Win.initialize(0), "RoInitialize")?
+    defer { Win.uninitialize() }
+    let s = new_scope()?
+    defer { s.close() }
+    let m = s.m
+    let writer = s.take(Win.writer(0, guid(m, IID_IDWriteFactory), m+32), "DWriteCreateFactory")?
+    let images = s.take(Win.create(guid(m, IID_WicClass), 0, 1, guid(m+16, IID_IWICImagingFactory), m+32), "WICImagingFactory")?
+    let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+    let palette = tidebar.shapes.Palette.new(dark, accent, base.prefs.opacity)
+
+    let st = render_state(dark)
+    let note = tidebar.notify.Note {
+        id: 42u32, title: "设计评审将在 10 分钟后开始", body: "会议室 B · 请带上打印稿；点击「加入」打开会议链接。",
+        app: "示例日历", aumid: "Fixture.Calendar", at: st.wall, source: .Some("example.com")
+    }
+    let card_t = NoticeToast {
+        note: note, key: 7u64, until: st.now + 60000i64,
+        to: .Event(.Some("https://example.com/meet")), shot_item: .None
+    }
+    st.toast = .Some(card_t.clone())
+    st.panel = .Closed
+    st.prefs.side = 0
+    let layout = note_card_layout(card_t)
+    let pill_w = note_pill_width(card_t)
+    if name == "notice-card" {
+        let sheet = offscreen(mut s, g, scale, layout.w, layout.h, palette)?
+        let ui = Ui { p: sheet.p }
+        note_card_draw(mut ui, st)
+        export_png(sheet, path)?
+        return
+    }
+    if name == "notice-pill" {
+        let sheet = offscreen(mut s, g, scale, pill_w, 46.0, palette)?
+        sheet.p.fill(0.0, 0.0, pill_w, 46.0, 23.0, palette.solid)
+        let q = metrics(s.m, g.writer, st)
+        let ui = Ui { p: sheet.p }
+        bar(mut ui, PILL, st, q)
+        export_png(sheet, path)?
+        return
+    }
+    let w = std.f32.max(layout.w, pill_w) + 48.0
+    let h = layout.h + 118.0
+    let sheet = offscreen(mut s, g, scale, w, h, palette)?
+    framed_wallpaper(sheet.p, mut s, w, h)?
+    set_canvas_transform(sheet.p, scale, 24.0, 24.0)
+    let cp = inner_canvas(sheet, g, palette, layout.w, layout.h)
+    let cui = Ui { p: cp }
+    note_card_draw(mut cui, st)
+    set_canvas_transform(sheet.p, scale, 24.0, layout.h + 72.0)
+    let pill_p = inner_canvas(sheet, g, palette, pill_w, 46.0)
+    pill_p.fill(0.0, 0.0, pill_w, 46.0, 23.0, palette.solid)
+    let q = metrics(s.m, g.writer, st)
+    let pui = Ui { p: pill_p }
+    bar(mut pui, PILL, st, q)
+    set_canvas_transform(sheet.p, scale, 0.0, 0.0)
+    export_png(sheet, path)?
+}
+
+priv fn notice_render_dispatch(args: Vec<str>) needs { Win, Offscreen, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
+    if args.len() >= 2u64 && (args[1] == "notice" || args[1] == "notice-card" || args[1] == "notice-pill") {
+        notice_render_fixture(args)?
+        return
+    }
+    render_image(args)?
 }
