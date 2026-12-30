@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for manual Claude/Codex quota ask wiring (namespace tidebar.main).
+// Original behavior reference: Smooth crates/shell/src/ask.rs and platform/src/wins.rs at
+// commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786. Smooth by fursonek and contributors;
+// licensed GPL-3.0-only, and this port is licensed GPL-3.0-only.
+// Pure state/channel tests plus an allow_run=false refusal test in a fresh temp dir.
+// Never locates or runs a real claude.exe/codex.exe and never touches real user config/DBs.
+namespace tidebar.main
+
+priv fn wire_test_plan() -> tidebar.usage.Plan {
+    tidebar.usage.Plan {
+        name: "Claude"
+        windows: [tidebar.usage.Window { label: "", used: 0.25f32, reset: 1900000000, length: 18000, worth: .None }]
+        id: "ask-wire-synthetic-claude"
+        maker: "Claude"
+        balance: .None
+        seen: 10000
+        spare: 0u32
+    }
+}
+
+test "ask wire: panel gate, trial allow_run flag and in-flight serialization" {
+    let st = render_state(false)
+    st.panel = .Home
+    st.trial = false
+    st.notice_test = false
+    st.wall = 10000
+    st.folder = "wire-panel-dir"
+    let ch = std.sync.Channel.new<ActionJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert !ask_begin_click(mut st, ch, true)
+    assert ch.try_recv().is_err() && st.ask_inflight == 0u64
+
+    st.panel = .Usage
+    st.trial = true
+    assert ask_begin_click(mut st, ch, true)
+    assert st.ask_inflight == 1u64 && st.ask_seq == 1u64
+    if ch.try_recv() is .Ok(job) {
+        if job is .AskQuota(spec) {
+            assert spec.who == 1u64 && !spec.allow_run
+            assert spec.seq == 1u64 && spec.dir == "wire-panel-dir" && spec.now_sec == 10000
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Second click (even for the other CLI) while one ask is in flight does not enqueue.
+    assert !ask_begin_click(mut st, ch, false)
+    assert ch.try_recv().is_err()
+
+    // Normal non-trial state sets allow_run = true and targets Codex (who = 2).
+    let st2 = render_state(false)
+    st2.panel = .Usage
+    st2.trial = false
+    st2.notice_test = false
+    st2.wall = 20000
+    st2.folder = "wire-codex-dir"
+    assert ask_begin_click(mut st2, ch, false)
+    assert st2.ask_inflight == 2u64
+    if ch.try_recv() is .Ok(job) {
+        if job is .AskQuota(spec) {
+            assert spec.who == 2u64 && spec.allow_run
+            assert spec.dir == "wire-codex-dir" && spec.now_sec == 20000
+            assert spec.client_version == tidebar.release.Version.text(tidebar.release.Version.own())
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "ask wire: enqueue failure rolls back claim, seq and in-flight state" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.trial = false
+    st.wall = 12345
+    // Capacity 1 filled by another job -> try_send fails and must restore prior AskMemory.
+    let ch = std.sync.Channel.new<ActionJob>(1)
+    defer { std.sync.Channel.release(move ch) }
+    assert ch.try_send(ActionJob.Clear) is .Ok(_)
+
+    assert !ask_begin_click(mut st, ch, true)
+    assert st.ask_inflight == 0u64 && st.ask_seq == 0u64
+    assert st.ask_claude.at is .None
+    assert !st.error.is_empty()
+    // Only the pre-existing filler job remains.
+    if ch.try_recv() is .Ok(job) { assert job is .Clear } else { assert false }
+    assert ch.try_recv().is_err()
+}
+
+test "ask wire: reply seq/who guards, limits merge, note refusal and cooldown" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.trial = false
+    st.notice_test = false
+    st.wall = 10000
+    let ch = std.sync.Channel.new<ActionJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+
+    // Stale sequence and wrong worker are ignored without touching in-flight state.
+    ask_apply_reply(mut st, st.ask_seq + 1u64, 1u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
+    assert st.ask_inflight == 1u64
+    ask_apply_reply(mut st, st.ask_seq, 2u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
+    assert st.ask_inflight == 1u64 && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Idle
+
+    // Matching reply with a Limits report records plan and merges it into quotas.
+    let p = wire_test_plan()
+    ask_apply_reply(mut st, st.ask_seq, 1u64, tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(p)), "")
+    assert st.ask_inflight == 0u64 && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Limits
+    assert st.error.is_empty() && ask_detail(st, true) == "已获取"
+
+    let found = false
+    for q in st.quotas {
+        if q.id == "ask-wire-synthetic-claude" && q.windows.len() == 1u64 {
+            found = true
+            assert (q.windows[0].used - 0.25f32).abs() < 0.0001f32
+        }
+    }
+    assert found
+
+    // Cooldown: within AGAIN_SECS of m.at a manual click is refused without sending a job.
+    st.wall = 10000 + 599
+    assert !ask_begin_click(mut st, ch, true)
+    assert ch.try_recv().is_err() && !st.error.is_empty()
+
+    // Once AGAIN_SECS elapsed, ask again; a non-empty note (e.g. trial refusal) clears m.at so no cooldown.
+    st.wall = 10000 + tidebar.ask_proto.AGAIN_SECS
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    let s = st.ask_seq
+    ask_apply_reply(mut st, s, 1u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "试用模式不启动外部 CLI")
+    assert st.ask_inflight == 0u64 && st.ask_claude.at is .None
+    assert st.error == "试用模式不启动外部 CLI"
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+}
+
+test "ask wire: Spent outcome locks Claude permanently and survives forget" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.trial = false
+    st.wall = 10000
+    let ch = std.sync.Channel.new<ActionJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    let spent = tidebar.ask_proto.AskAnswer { report: .Some(tidebar.usage.Report.Spent), failure: .None }
+    ask_apply_reply(mut st, st.ask_seq, 1u64, spent, "")
+    assert st.ask_inflight == 0u64 && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Spent
+    assert ask_detail(st, true) == "已锁定"
+
+    st.wall = 999999
+    assert !ask_begin_click(mut st, ch, true)
+    assert ch.try_recv().is_err()
+    assert st.error == "此前询问被当作对话计入了额度，本会话已锁定不再询问"
+
+    st.ask_claude.forget()
+    assert st.ask_claude.outcome == tidebar.ask_proto.Outcome.Spent
+    assert !ask_begin_click(mut st, ch, true) && ch.try_recv().is_err()
+
+    // Codex has its own independent AskMemory and remains clickable.
+    assert ask_detail(st, false) == "手动询问"
+    assert ask_begin_click(mut st, ch, false)
+    assert st.ask_inflight == 2u64 && ask_detail(st, false) == "询问中…"
+    assert ch.try_recv() is .Ok(_)
+}
+
+test "ask wire: detail labels map every outcome to a short string" {
+    let st = render_state(false)
+    assert ask_detail(st, true) == "手动询问"
+    st.ask_claude.outcome = .Limits
+    assert ask_detail(st, true) == "已获取"
+    st.ask_claude.outcome = .Nothing
+    assert ask_detail(st, true) == "无数据"
+    st.ask_claude.outcome = .Missing
+    assert ask_detail(st, true) == "未找到CLI"
+    st.ask_claude.outcome = .Old
+    assert ask_detail(st, true) == "版本过旧"
+    st.ask_claude.outcome = .Silent
+    assert ask_detail(st, true) == "超时未答"
+}
+
+test "ask wire: a11y names are exact and usage rows expose both ask rows" {
+    assert act_a11y_name(.AskClaudeQuota) == "询问 Claude Code 额度（手动点击才执行）"
+    assert act_a11y_name(.AskCodexQuota) == "询问 Codex 额度（手动点击才执行）"
+    assert act_a11y_name(.AskClaudeQuota) != act_a11y_name(.AskCodexQuota)
+
+    let st = render_state(false)
+    let rows = usage_rows(st)
+    let seen_claude = false
+    let seen_codex = false
+    for r in rows {
+        if r.kind == URowKind.AskClaude { seen_claude = true }
+        if r.kind == URowKind.AskCodex { seen_codex = true }
+    }
+    assert seen_claude && seen_codex
+    assert usage_count(st) == rows.len()
+}
+
+test "ask wire: ask_run_job with allow_run=false refuses without touching temp files or spawning" {
+    provide { std.sys.Host, tidebar.ver_info.WinVer, std.Unsafe } {
+        let seed = std.sys.Fs.temp_seed("ask-wire-refuse")
+        let dir = "${std.sys.temp_dir()}\\tidebar-ask-wire-refuse-${std.sys.Process.pid()}-${seed.1}"
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} } }
+
+        // A fake executable-looking file in the temp dir must remain byte-identical and never run.
+        let marker = "${dir}\\claude.exe"
+        let content = std.bytes.of_str("synthetic-sentinel-not-a-real-binary")
+        std.sys.Fs.write(marker, content)?
+        let worker_env: Vec<(str, str)> = [("PATH", dir.clone()), ("USERPROFILE", dir.clone()), ("APPDATA", dir.clone()), ("LOCALAPPDATA", dir.clone())]
+
+        let c_job = AskJobSpec { who: 1u64, seq: 1u64, dir: dir.clone(), now_sec: 1000, allow_run: false }
+        let (ca, cn) = ask_run_job(c_job, worker_env)
+        assert cn == "试用模式不启动外部 CLI"
+        if ca.failure is .Some(o) { assert o == tidebar.ask_proto.Outcome.Silent } else { assert false }
+
+        let x_job = AskJobSpec { who: 2u64, seq: 2u64, dir: dir.clone(), now_sec: 1000, allow_run: false }
+        let (xa, xn) = ask_run_job(x_job, worker_env)
+        assert xn == "试用模式不启动外部 CLI" && xa.report is .None
+        let after = std.sys.decode_utf8_lossy(std.sys.Fs.read(marker)?)
+        assert after == "synthetic-sentinel-not-a-real-binary"
+    }
+}
