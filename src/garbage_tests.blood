@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.garbage
+
+// Cross-parser damaged-input regression tests ported from Smooth `crates/core/tests/garbage.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+//
+// Pure in-memory parsers only: no network, filesystem, registry, clipboard, GUI, or external
+// process data. Fixed xorshift64 seeds mirror upstream `Dice`/`damage` on Unicode scalar values;
+// repeat counts are scaled down from upstream's 4000 per seed to keep whole groups within seconds.
+// Upstream targets not ported in this tree (release::read, copilot, TOML Config::parse, TextBox,
+// claude_report/codex_report/orca) are intentionally not exercised here.
+
+@derive(Copy)
+priv struct Dice {
+    x: u64
+}
+
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x = d.x ^ (d.x << 13)
+    d.x = d.x ^ (d.x >> 7)
+    d.x = d.x ^ (d.x << 17)
+    let bound = if n > 0u64 { n } else { 1u64 }
+    d.x % bound
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+priv fn text_of(cs: [u32]) -> str {
+    let out = ""
+    for code in cs {
+        out.push_scalar(code)
+    }
+    out
+}
+
+priv fn damage(seed: str, mut d: Dice) -> str {
+    let bits: [str] = ["€", "🦀", "\u{0}", "\u{301}", "-", "9999999999999999999", "\"", ":", ";", "=", ",", "\n", "", " ", "0", "{", "[", "(", "^", "e", "."]
+    let cs = chars_of(seed)
+    let steps = 1u64 + d.roll(4)
+    let step: u64 = 0
+    while step < steps {
+        step += 1
+        let at = d.roll(cs.len() + 1)
+        let mode = d.roll(4)
+        let next: Vec<u32> = []
+        if mode == 0u64 {
+            for i in 0..at { next.push(cs[i]) }
+            cs = next
+        } else if mode == 1u64 && at < cs.len() {
+            for i in 0..cs.len() {
+                if i != at { next.push(cs[i]) }
+            }
+            cs = next
+        } else if mode == 2u64 && at < cs.len() {
+            // Rust splice(at..at, c[at..to]) equals cs[0..to] followed by cs[at..].
+            let to = std.num.min(at + d.roll(12), cs.len())
+            for i in 0..to { next.push(cs[i]) }
+            for i in at..cs.len() { next.push(cs[i]) }
+            cs = next
+        } else {
+            for i in 0..at { next.push(cs[i]) }
+            for c in bits[d.roll(bits.len())].chars() {
+                let code: u32 = c
+                next.push(code)
+            }
+            for i in at..cs.len() { next.push(cs[i]) }
+            cs = next
+        }
+    }
+    text_of(cs)
+}
+
+test "garbage: calendars ICS and date parsing" {
+    let from = tidebar.date.Date.new(2026, 12, 1)
+    let to = tidebar.date.Date.new(2027, 2, 1)
+    let seeds: [str] = [
+        "BEGIN:VEVENT\nUID:a\nSUMMARY:Stand\\, up\nDTSTART;TZID=Europe/Warsaw:20261130T093000\nDTEND:20261130T100000Z\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,-1FR;UNTIL=20270101\nEXDATE:20261225T093000\nEND:VEVENT",
+        "BEGIN:VEVENT\nSUMMARY:x\nDTSTART;VALUE=DATE:19900315\nDURATION:P1DT2H\nRRULE:FREQ=MONTHLY;COUNT=400;BYDAY=2TU\nRECURRENCE-ID:20261223T093000\nEND:VEVENT",
+        "BEGIN:VEVENT\nDTSTART:20260101\nRRULE:FREQ=DAILY\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART:20240229\nRRULE:FREQ=YEARLY\nEND:VEVENT",
+        "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:A\nBEGIN:STANDARD\nDTSTART:16010101T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:19700308T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nRDATE:20260308T020000\nEND:DAYLIGHT\nEND:VTIMEZONE\nBEGIN:VEVENT\nDTSTART;TZID=\"A\":20261130T093000\nRRULE:FREQ=WEEKLY;UNTIL=20270101T000000Z\nEND:VEVENT",
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:短🦀\nDTSTART:20261130T093000"
+    ]
+    // Clean control: upstream offset closure `x + 3600` seconds maps to 60 offset minutes.
+    assert tidebar.ics.parse(seeds[0], from, to, 60).len() > 0
+    assert tidebar.ics.parse("BEGIN:VCALENDAR\nEND:VCALENDAR", from, to, 60).is_empty()
+    assert tidebar.date.Date.parse("2026-12-24") == .Some(tidebar.date.Date.new(2026, 12, 24))
+
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    for s in seeds {
+        let n: u64 = 0
+        while n <= 120u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            let evs = tidebar.ics.parse(t, from, to, 60)
+            assert evs.len() <= tidebar.ics.EVENTS_CAP
+            for e in evs {
+                assert e.title.len() <= 1200
+                assert e.location.len() <= 4000
+            }
+            let _ = tidebar.ics.meeting(t)
+            let _ = tidebar.ics.whole(t)
+            let parsed = tidebar.date.Date.parse(t)
+            if parsed is .Some(dt) {
+                assert dt.m >= 1u8 && dt.m <= 12u8
+                assert dt.d >= 1u8 && dt.d <= dt.month_len()
+                assert tidebar.date.Date.from_days(dt.days()) == dt
+            }
+            if n % 16u64 == 0u64 {
+                assert evs == tidebar.ics.parse(t, from, to, 60)
+            }
+            n += 1
+        }
+    }
+}
+
+test "garbage: lyrics LRC parsing and line_at invariants" {
+    let clean = tidebar.lyrics.parse("[00:10.00]a\n[00:02.00]b\n[00:05.00]m")
+    assert clean.len() == 3u64
+    assert (tidebar.lyrics.line_at(clean, 7.0) ?? 99u64) == 1u64
+    assert tidebar.lyrics.line_at(clean, 1.0) is .None
+
+    let seeds: [str] = [
+        "[00:12.50] Alpha\n[01:02.00][00:30:25] Beta \n[00:20.00]\nplain text without time\n[99] [00:61.0] skip\n[00:01.5",
+        "[offset:500]\n[00:02.00]zażółć 🦀 gęślą\u{301} jaśń\n[00:00.10]短",
+        "[offset:-999999999999]\n[00:00.00]a\n[01:02:03]b",
+        "[meta:title]\n[offset:abc]\n[9999999999999999999:99]e\n[0:0]",
+        "\u{0}\n🦀\u{301}\n[00:00]\n[00:59.999][00:01.5]"
+    ]
+    let d = Dice { x: 7u64 }
+    for s in seeds {
+        let n: u64 = 0
+        while n <= 180u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            let lines = tidebar.lyrics.parse(t)
+            let i: u64 = 0
+            while i < lines.len() {
+                assert lines[i].seconds >= 0.0
+                if i > 0u64 {
+                    assert lines[i].seconds >= lines[i - 1u64].seconds
+                }
+                i += 1
+            }
+            let probes: [f64] = [0.0, 12.5, 60.0, 1_000_000.0]
+            for sec in probes {
+                let hit = tidebar.lyrics.line_at(lines, sec)
+                if hit is .Some(idx) {
+                    assert idx < lines.len()
+                    assert lines[idx].seconds <= sec
+                    if idx + 1u64 < lines.len() {
+                        assert lines[idx + 1u64].seconds > sec
+                    }
+                } else {
+                    assert lines.is_empty() || lines[0].seconds > sec
+                }
+            }
+            n += 1
+        }
+    }
+}
+
+test "garbage: weather, geocoding, air, contributions and VDF" {
+    let towns_json = r#"{"results":[{"name":"London","latitude":51.5,"longitude":-0.1,"country":"UK","admin1":"England"}]}"#
+    let weather_json = r#"{"current":{"time":"2026-12-24T11:15","temperature_2m":1.5,"apparent_temperature":-2,"relative_humidity_2m":80,"wind_speed_10m":12,"weather_code":3,"is_day":1},"hourly":{"time":["2026-12-24T00:00"],"temperature_2m":[1],"weather_code":[61],"precipitation_probability":[40]},"daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[4],"weather_code":[0],"sunrise":["2026-12-24T07:40"],"sunset":["2026-12-24T15:29"]}}"#
+    let air_json = r#"{"current":{"european_aqi":44,"us_aqi":63}}"#
+    let contrib_html = r#"<td data-date="2026-12-24" id="c-1" data-level="2"></td><tool-tip for="c-1">13 contributions on December 24th.</tool-tip>"#
+    let vdf_text = "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\"\t\t\"C:\\\\Games\"\n }\n}"
+
+    let clean_towns = tidebar.feeds.towns(towns_json, "London")
+    assert clean_towns.len() >= 1u64
+    assert clean_towns[0].name == "London"
+    let clean_w = tidebar.feeds.weather(weather_json)
+    assert clean_w is .Some(_)
+    if clean_w is .Some(w) {
+        assert w.sun() is .Some((false, 929))
+    }
+    let clean_air = tidebar.feeds.air(air_json)
+    assert clean_air is .Some(_)
+    if clean_air is .Some(a) {
+        assert (a[0] - 44.0).abs() < 0.001 && (a[1] - 63.0).abs() < 0.001
+    }
+    assert tidebar.feeds.vdf(vdf_text, "path").len() == 1u64
+
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    let n: u64 = 0
+    while n <= 160u64 {
+        let t1 = if n == 0u64 { towns_json } else { damage(towns_json, mut d) }
+        let towns = tidebar.feeds.towns(t1, "London")
+        for town in towns {
+            assert town.name.len() <= 256
+        }
+        let _ = tidebar.feeds.town_names(t1)
+
+        let t2 = if n == 0u64 { weather_json } else { damage(weather_json, mut d) }
+        if tidebar.feeds.weather(t2) is .Some(w) {
+            assert w.hours(0).len() <= w.hours.len()
+            if w.sun() is .Some(s) {
+                assert s.1 >= 0 && s.1 < 1440
+            }
+        }
+
+        let t3 = if n == 0u64 { air_json } else { damage(air_json, mut d) }
+        if tidebar.feeds.air(t3) is .Some(a) {
+            assert a.len() == 2
+        }
+
+        let t4 = if n == 0u64 { contrib_html } else { damage(contrib_html, mut d) }
+        let contribs = tidebar.feeds.contributions(t4)
+        assert contribs.len() <= t4.len()
+
+        let t5 = if n == 0u64 { vdf_text } else { damage(vdf_text, mut d) }
+        assert tidebar.feeds.vdf(t5, "path").len() < 100u64
+        n += 1
+    }
+}
+
+test "garbage: quickadd event, duration, timer and date sums" {
+    let today = tidebar.date.Date.new(2026, 12, 24)
+    assert tidebar.eventparse.parse("Dentist at 3 pm tomorrow", today, today) is .Some(_)
+    assert tidebar.quickadd.duration("1h 30m") == .Some(5400)
+    assert tidebar.eventparse.sum("tomorrow + 90 days", today) is .Some(_)
+
+    // Non-ASCII bytes right after `digit:` must not be misread as minutes (`time_prefix_len`).
+    for bad_clock in ["1:€", "12:🦀", "1:中", "12:é"] {
+        if tidebar.eventparse.parse(bad_clock, today, today) is .Some(e) {
+            assert e.minutes is .None
+        }
+    }
+    for good in [
+        "Dentist at 3 pm tomorrow", "Dentysta jutro o 15:30", "Obiad w czwartek 12.00",
+        "Dentist on Tuesday, the 5th of January 2027", "Trip 2027-05-05", "2028年1月5日に歯医者",
+        "1월 5일 오후 3시", "Nha sĩ ngày 5 tháng 1 năm 2028", "5 de enero", "🦀\u{301} call at 15:00",
+        "", "1:", "12:3", "25:00", "12:99", "12:ab", "tomorrow", "2027-13-40", "1月5日", "下午3点", "\u{0}"
+    ] {
+        let got = tidebar.eventparse.parse(good, today, today)
+        if got is .Some(e) {
+            if e.minutes is .Some(m) {
+                assert m >= 0 && m < 1440
+            }
+        }
+    }
+
+    let seeds: [str] = [
+        "Dentist at 3 pm tomorrow",
+        "Dentysta jutro o 15:30",
+        "Obiad w czwartek 12.00",
+        "1h 30m",
+        "Dentist on Tuesday, the 5th of January 2027",
+        "Trip 2027-05-05",
+        "2028年1月5日に歯医者",
+        "1월 5일 오후 3시",
+        "Nha sĩ ngày 5 tháng 1 năm 2028",
+        "5 de enero",
+        "99999999999999999999h"
+    ]
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    for s in seeds {
+        let n: u64 = 0
+        while n <= 120u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            if tidebar.eventparse.parse(t, today, today) is .Some(e) {
+                if e.minutes is .Some(m) {
+                    assert m >= 0 && m < 1440
+                }
+            }
+            assert tidebar.quickadd.duration(t) == tidebar.quickadd.duration(t)
+            if tidebar.quickadd.timer(t) is .Some(secs) {
+                assert secs >= 0
+            }
+            n += 1
+        }
+    }
+
+    for s in ["tomorrow + 90 days", "24.12. - 2026-01-01", "friday - today"] {
+        let n: u64 = 0
+        while n <= 150u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            let _ = tidebar.eventparse.sum(t, today)
+            n += 1
+        }
+    }
+}
+
+test "garbage: calculator, verification codes and search parsers" {
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    for s in ["2*(3+4)^2/sqrt(2)", "15% of 80", "-2^-3^2", "1,234.5+1,00,000"] {
+        let n: u64 = 0
+        while n <= 160u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            if tidebar.calc.eval(t, false, false) is .Some(v) {
+                assert std.f64.is_finite(v)
+                assert !tidebar.calc.show(v, false).is_empty()
+                assert !tidebar.calc.show(v, true).is_empty()
+            }
+            if tidebar.calc.eval(t, true, true) is .Some(v) {
+                assert std.f64.is_finite(v)
+                assert !tidebar.calc.show(v, false).is_empty()
+                assert !tidebar.calc.show(v, true).is_empty()
+            }
+            n += 1
+        }
+    }
+    assert tidebar.calc.eval("15% of 80", false, false) == .Some(12.0)
+    // Huge, tiny and boundary floats must format cleanly with exact decimal digits (no u64 shift overflow).
+    for v in [0.0f64, 12.0, -4.0, 12.5, 1234.5, 0.000125, -987.654, 1e-300, 1e-30, 1e-5, 1e15 + 0.25, 1e16, 1e30, -1e30, 1e100, 1e300, 1.7976931348623157e308] {
+        assert !tidebar.calc.show(v, false).is_empty()
+        assert !tidebar.calc.show(v, true).is_empty()
+    }
+    assert tidebar.calc.show(12.0, false) == "12"
+    assert tidebar.calc.show(2.675, false) == "2.675"
+    assert tidebar.calc.show(1e-7, false) == "1e-7"
+    assert tidebar.calc.show(1e30, false) == "1000000000000000019884624838656"
+    assert tidebar.calc.show(1e30, true) == "1000000000000000019884624838656"
+    assert tidebar.notify.find_code("Your login code is 482913") == .Some("482913")
+
+    for s in ["Your code is 482 913", "Kod: 4829-13, ważny 5 minut", "G-482913 is your verification code"] {
+        let n: u64 = 0
+        while n <= 160u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            if tidebar.notify.find_code(t) is .Some(code) {
+                assert code.len() > 0u64 && code.len() <= 32u64
+            }
+            n += 1
+        }
+    }
+
+    for s in ["yt lo fi", "github.com/x?a=b", "wiki Łódź", "https://pi.local:8443/a?b=c"] {
+        let n: u64 = 0
+        while n <= 160u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            let _ = tidebar.search.score(t, "Visual Studio Code")
+            let _ = tidebar.search.score("code", t)
+            let _ = tidebar.search.score_exact(t, "Visual Studio Code")
+            let _ = tidebar.search.shortcut(t)
+            if tidebar.search.as_url(t) is .Some(u) {
+                assert u.len() >= 8u64
+            }
+            let enc = tidebar.search.encode(t)
+            assert enc.len() >= t.len() && enc.len() <= t.len() * 3u64
+            for i in 0u64..enc.len() {
+                assert enc.byte(i) < 128u8
+            }
+            if tidebar.feeds.https_target(t) is .Some(target) {
+                assert !target.0.is_empty()
+            }
+            n += 1
+        }
+    }
+    // Prefix byte checks must respect UTF-8 boundaries; `https:/€xx` is not an `https://` URL.
+    assert tidebar.feeds.https_target("https:/€xx") is .None
+    assert tidebar.feeds.https_target("https:/🦀") is .None
+    assert tidebar.feeds.https_target("https://€x.com/a") is .None
+    assert tidebar.feeds.https_target("https://example.com:8443/a?b=c") is .Some(_)
+    assert tidebar.feeds.https_target("http://example.com/a") is .None
+    assert tidebar.feeds.https_target("https://example.com/a b") is .None
+    if tidebar.feeds.https_target("https://example.com:8443/a?b=c") is .Some(ht) {
+        assert ht.0 == "example.com" && ht.1 == 8443u16 && ht.2 == "/a?b=c"
+    } else {
+        assert false
+    }
+}
+
+priv fn check_plan(p: tidebar.usage.Plan, now: i64) {
+    for w in p.windows {
+        let cur = w.current(now)
+        assert std.f32.is_finite(cur.used)
+        assert cur.used >= 0.0 && cur.used <= 1.0
+        if w.gone(now) is .Some(g) {
+            assert g >= 0.0 && g <= 1.0
+        }
+        if w.worth is .Some(m) {
+            assert std.f64.is_finite(m.amount) && m.amount.abs() < 1e10
+        }
+    }
+    if p.balance is .Some(m) {
+        assert std.f64.is_finite(m.amount) && m.amount.abs() < 1e10
+    }
+    assert p.main(.Fullest, now).is_some() == !p.windows.is_empty()
+    assert p.main(.Session, now).is_some() == !p.windows.is_empty()
+    assert p.main(.Week, now).is_some() == !p.windows.is_empty()
+}
+
+test "garbage: offline usage quota JSON parsers" {
+    let now: i64 = 1_782_290_000
+    let claude_seed = r#"{"rate_limits":{"five_hour":{"used_percentage":58.2,"resets_at":1782300000},"seven_day":{"used_percentage":34,"resets_at":1782900000}},"model":{"display_name":"x"}}"#
+    assert tidebar.usage.claude(claude_seed, now) is .Some(_)
+
+    let own_seeds: [str] = [
+        r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"usageLimits":{"checkedAt":"2026-12-24T21:05:33.309Z","windows":[{"label":"Overall","usedPercent":66.6,"resetsAt":"2027-01-16T12:10:54.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":1}}}"#,
+        r#"[{"name":"Budget","windows":[{"label":"Tokens","used":40,"of":200,"resets_at":"2027-02-01T00:00:00+02:00","minutes":43200,"currency":"USD"}],"balance":12.5,"currency":"EUR"}]"#,
+        r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00"}]}"#,
+        r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#,
+        r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.76,"reset_time":"2026-12-26T17:53:51Z"}]}]}}}"#
+    ]
+    let codex_seed = r#"{"timestamp":"2026-12-24T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":81.0,"window_minutes":300,"resets_at":1782300000},"secondary":{"used_percent":61.0,"window_minutes":10080,"resets_in_seconds":4000},"plan_type":"plus"}}}"#
+
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    let n: u64 = 0
+    while n <= 120u64 {
+        let t = if n == 0u64 { claude_seed } else { damage(claude_seed, mut d) }
+        if tidebar.usage.claude(t, now) is .Some(p) { check_plan(p, now) }
+        if tidebar.usage.claude_of("me", t, now) is .Some(p) { check_plan(p, now) }
+
+        let ca = if n == 0u64 { r#"{"version":2,"samples":[{"t":1782280000000,"org":"x","u":{"fh":9,"sd":28}},{"t":1782289000000,"org":"x","u":{"fh":12,"sd":28}}]}"# } else { damage(r#"{"version":2,"samples":[{"t":1782280000000,"org":"x","u":{"fh":9,"sd":28}},{"t":1782289000000,"org":"x","u":{"fh":12,"sd":28}}]}"#, mut d) }
+        if tidebar.usage.claude_app(ca, now) is .Some(p) { check_plan(p, now) }
+
+        for s in own_seeds {
+            let to = if n == 0u64 { s } else { damage(s, mut d) }
+            for p in tidebar.usage.own(to, "file", 0) { check_plan(p, now) }
+            for p in tidebar.usage.parse(to, now) { check_plan(p, now) }
+        }
+
+        let tx = if n == 0u64 { codex_seed } else { damage(codex_seed, mut d) }
+        if tidebar.usage.codex(tx, 0) is .Some(p) { check_plan(p, now) }
+        if tidebar.usage.t3(tx) is .Some(p) { check_plan(p, now) }
+        n += 1
+    }
+}
+
+test "garbage: toast notification XML parsers" {
+    let face_xml = r#"<toast><visual><image placement="appLogoOverride" hint-crop="circle" src="file:///C%3A/a%C4%85.png"/></visual></toast>"#
+    let lines_xml = r#"<toast><visual><text>a</text><text placement="attribution">www.a.example</text></visual></toast>"#
+    let click_xml = r#"<toast activationType="protocol" launch="ms-settings:a&amp;b"><visual/></toast>"#
+    let manifest_xml = r#"<Application Id="App"><a:ToastNotificationActivation ToastActivatorCLSID="849d5497-0c74-4be8-a4e0-6f1b2a4f2c11"/></Application>"#
+
+    if tidebar.notify.face(face_xml) is .Some(f) {
+        assert f.round
+        assert !f.path.is_empty()
+    } else {
+        assert false
+    }
+    assert tidebar.notify.lines(lines_xml, []).len() == 1u64
+    assert tidebar.notify.source(lines_xml, []) is .Some(_)
+    assert tidebar.notify.click(click_xml) is .Some(_)
+    assert tidebar.notify.listener(manifest_xml, "App") is .Some(_)
+
+    for fx in [
+        r#"<toast><visual><image placement="appLogoOverride" hint-crop="circle" src="file:///C%3A/a%C4%85.png"/></visual></toast>"#,
+        r#"<image placement="appLogoOverride" src="C:/Users/Public/Pictures/a.png"/>"#,
+        r#"<image placement="appLogoOverride" src="https://example.com/a.png"/>"#,
+        r#"<image placement="appLogoOverride"/>"#,
+        r#"<image placement="appLogoOverride" src="file:///C:/a.png""#,
+        r#"<image src="C:/Users/Public/Pictures/a.png"/>"#,
+        r#"<image placement="appLogoOverride" src="€€"/>"#,
+        r#"<image placement="appLogoOverride" src=""/>"#,
+        r#"<image placement="appLogoOverride" src="file://"/>"#,
+        r#"<image placement="appLogoOverride" src="中🦀"/>"#
+    ] {
+        let f = tidebar.notify.face(fx)
+        if f is .Some(face) {
+            assert !face.path.is_empty()
+        }
+    }
+    assert tidebar.notify.face(r#"<image placement="appLogoOverride" src="€€"/>"#) is .None
+    assert tidebar.notify.face(r#"<image placement="appLogoOverride" src=""/>"#) is .None
+    assert tidebar.notify.face(r#"<image placement="appLogoOverride" src="file://"/>"#) is .None
+    assert tidebar.notify.face(r#"<image placement="appLogoOverride" src="C:/Users/Public/Pictures/a.png"/>"#) is .Some(_)
+    assert tidebar.notify.face(r#"<image placement="appLogoOverride" src="https://example.com/a.png"/>"#) is .None
+    assert tidebar.notify.face(r#"<image src="C:/Users/Public/Pictures/a.png"/>"#) is .None
+    if tidebar.notify.face(r#"<image placement="appLogoOverride" src="FILE:///C:/a.png"/>"#) is .Some(fc) {
+        assert fc.path == "C:\\a.png"
+    } else {
+        assert false
+    }
+
+    let seeds: [str] = [face_xml, lines_xml, click_xml, manifest_xml]
+    let d = Dice { x: 0x9E37_79B9_7F4A_7C15u64 }
+    for s in seeds {
+        let n: u64 = 0
+        while n <= 160u64 {
+            let t = if n == 0u64 { s } else { damage(s, mut d) }
+            if tidebar.notify.face(t) is .Some(fc) {
+                assert fc.path.len() > 3u64
+            }
+            let ls = tidebar.notify.lines(t, [])
+            assert ls.len() <= t.len()
+            let _ = tidebar.notify.source(t, [])
+            let _ = tidebar.notify.title_body(t, [])
+            let _ = tidebar.notify.click(t)
+            let _ = tidebar.notify.asks(t)
+            let _ = tidebar.notify.badge(t)
+            let _ = tidebar.notify.listener(t, "App")
+            n += 1
+        }
+    }
+}

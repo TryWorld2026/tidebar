@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Tests for `tidebar.tray`. Pure filtering/identity/geometry logic plus a read-only MTA smoke test.
+/// Never invokes `click` on any real tray icon and never prints icon names or other user data.
+namespace tidebar.tray
+
+priv fn sample_icon(name: str, overflow: bool) -> Icon {
+    Icon { name: name.clone(), overflow: overflow }
+}
+
+test "visible mode accepts SystemTray buttons and rejects ShowDesktop, taskbar apps and Start/Search" {
+    assert accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "SystemTray.AccentButton", "SystemTrayIcon", "OneDrive")
+    assert accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "SystemTray.NormalButton", "SystemTrayIcon", "音量")
+    // ShowDesktop shares AutomationId "SystemTrayIcon" and InvokePattern; must be excluded by class.
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, SHOW_DESKTOP_CLASS, "SystemTrayIcon", "显示桌面")
+    // Taskbar app buttons, Start and Search must never appear as tray icons.
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "Taskbar.TaskListButtonAutomationPeer", "Appid: Example", "Example")
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "ToggleButton", "StartButton", "开始")
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "ToggleButton", "SearchButton", "搜索")
+    // Non-button control types and unnamed/whitespace-only names are excluded.
+    assert !accept_button(MODE_VISIBLE, 50033u32, "SystemTray.AccentButton", "SystemTrayIcon", "Pane")
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "SystemTray.AccentButton", "SystemTrayIcon", "")
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, "SystemTray.AccentButton", "SystemTrayIcon", "  \n\t ")
+    // Chevron / overflow expander is not a tray icon itself.
+    assert !accept_button(MODE_VISIBLE, CONTROL_TYPE_BUTTON, CHEVRON_CLASS, "OverflowChevron", "显示隐藏的图标")
+}
+
+test "overflow and classic modes match NotifyItemIcon and reject chrome" {
+    assert accept_button(MODE_OVERFLOW, CONTROL_TYPE_BUTTON, "SystemTray.NormalButton", "NotifyItemIcon", "应用提示")
+    assert accept_button(MODE_OVERFLOW, CONTROL_TYPE_BUTTON, "SystemTray.NormalButton", "NotifyItemIcon", "长通知状态文本")
+    assert !accept_button(MODE_OVERFLOW, CONTROL_TYPE_BUTTON, SHOW_DESKTOP_CLASS, "SystemTrayIcon", "显示桌面")
+    assert !accept_button(MODE_OVERFLOW, CONTROL_TYPE_BUTTON, "SystemTray.NormalButton", "NotifyItemIcon", "   ")
+    assert !accept_button(MODE_OVERFLOW, CONTROL_TYPE_BUTTON, "Button", "OtherChrome", "Other")
+
+    // Classic mode only runs on TrayNotifyWnd / NotifyIconOverflowWindow toolbars.
+    assert accept_button(MODE_CLASSIC, CONTROL_TYPE_BUTTON, "Button", "", "旧式托盘程序")
+    assert accept_button(MODE_CLASSIC, CONTROL_TYPE_SPLIT_BUTTON, "ToolbarWindow32", "", "分割按钮")
+    assert !accept_button(MODE_CLASSIC, CONTROL_TYPE_BUTTON, CHEVRON_CLASS, "OverflowChevron", "Chevron")
+    assert !accept_button(MODE_CLASSIC, CONTROL_TYPE_BUTTON, "Taskbar.TaskListButtonAutomationPeer", "Appid: X", "App")
+}
+
+test "identity_match binds name exactly and optional aid/class fields" {
+    let minimal = sample_icon("OneDrive", false)
+    assert identity_match(minimal, "OneDrive", "SystemTrayIcon", "SystemTray.AccentButton")
+    assert !identity_match(minimal, "OneDrive (已同步)", "SystemTrayIcon", "SystemTray.AccentButton")
+    assert !identity_match(minimal, "另一个", "SystemTrayIcon", "SystemTray.AccentButton")
+    assert !identity_match(sample_icon("", false), "", "", "")
+
+    // Two icons share AutomationId "SystemTrayIcon"; full snapshot identity separates them.
+    let full = Icon {
+        name: "微信",
+        overflow: false,
+        automation_id: "SystemTrayIcon",
+        class_name: "SystemTray.AccentButton",
+    }
+    assert identity_match(full, "微信", "SystemTrayIcon", "SystemTray.AccentButton")
+    assert !identity_match(full, "QQ", "SystemTrayIcon", "SystemTray.AccentButton")
+    assert !identity_match(full, "微信", "NotifyItemIcon", "SystemTray.AccentButton")
+    assert !identity_match(full, "微信", "SystemTrayIcon", "SystemTray.NormalButton")
+    // Overflow flag is enforced by source root selection in find_match; same name may exist in both lists.
+}
+
+test "center_dist and better_match tie-break deterministically including negative monitors" {
+    let target = Icon { name: "a", x: 100i32, y: 1000i32, width: 40i32, height: 40i32 }
+    // Target center = (120, 1020).
+    let d0 = center_dist(target, 100i32, 1000i32, 40i32, 40i32)
+    assert d0 == 0i64
+    let d_near = center_dist(target, 110i32, 1010i32, 40i32, 40i32)
+    let d_far = center_dist(target, 200i32, 1000i32, 40i32, 40i32)
+    assert d_near > 0i64 && better_match(d_near, d_far) && !better_match(d_far, d_near)
+    // Equal distances keep first match (strict `<`).
+    assert !better_match(d_near, d_near)
+
+    // Negative secondary monitor coordinates do not overflow.
+    let neg = Icon { name: "n", x: -100000i32, y: -500i32, width: 48i32, height: 48i32 }
+    assert center_dist(neg, -100000i32, -500i32, 48i32, 48i32) == 0i64
+
+    // Zero-size caller rect means text-only identity: every candidate has distance 0 -> first kept.
+    let text_only = sample_icon("a", false)
+    assert center_dist(text_only, 123i32, 456i32, 40i32, 40i32) == 0i64
+    assert !better_match(0i64, 0i64)
+}
+
+test "make_lparam packs signed 16-bit coordinates without unsigned conversion traps" {
+    assert make_lparam(0i32, 0i32) == 0u64
+    assert make_lparam(10i32, 20i32) == 0x0014000au64
+    assert make_lparam(-1i32, -2i32) == 0xfffeffffu64
+    assert make_lparam(-1920i32, 1079i32) == 0x0437f880u64
+}
+
+test "same_snapshot deduplicates only exact location and identity" {
+    let a = Icon { name: "App", overflow: false, automation_id: "SystemTrayIcon", x: 10i32, y: 20i32, width: 32i32, height: 32i32 }
+    let b = Icon { name: "App", overflow: false, automation_id: "SystemTrayIcon", x: 10i32, y: 20i32, width: 32i32, height: 32i32 }
+    let c = Icon { name: "App", overflow: false, automation_id: "SystemTrayIcon", x: 50i32, y: 20i32, width: 32i32, height: 32i32 }
+    assert same_snapshot(a, b) && !same_snapshot(a, c)
+    assert !same_snapshot(a, Icon { name: "App", overflow: true, automation_id: "SystemTrayIcon", x: 10i32, y: 20i32, width: 32i32, height: 32i32 })
+
+    let v: Vec<Icon> = []
+    v.push(a)
+    assert has_same(v, b) && !has_same(v, c)
+}
+
+test "put_guid and wide_into ABI layout match COM and Win32 expectations" {
+    provide { std.Unsafe } {
+        provide { Tray } {
+            let buf = Tray.alloc(128u64)
+            assert buf != 0u64
+            put_guid(buf, 0xff48dba4u32, 0x60efu32, 0x4201u32, 0x4e59ef3e105487aau64)
+            assert load_u32(buf) == 0xff48dba4u32
+            assert load_u16(buf + 4u64) == 0x60efu16 && load_u16(buf + 6u64) == 0x4201u16
+            assert load64(buf + 8u64) == 0x4e59ef3e105487aau64
+
+            wide_into(buf, "Tray")
+            assert load_u16(buf) == 84u16 && load_u16(buf + 6u64) == 121u16 && load_u16(buf + 8u64) == 0u16
+            Tray.free(buf)
+        }
+    }
+}
+
+test "click rejects blank names without touching desktop" {
+    provide { std.Unsafe } {
+        provide { Tray } {
+            assert !click(sample_icon("", false), false)
+            assert !click(sample_icon("   \n", true), true)
+        }
+    }
+}
+
+test "read-only MTA list smoke returns well-formed named buttons and overflow separation" {
+    provide { std.Unsafe } {
+        provide { Tray } {
+            // COINIT_MULTITHREADED = 0. Balance CoInitializeEx only when hr >= 0 (S_OK or S_FALSE).
+            let hr_init = Tray.co_init(0u64, 0u32)
+            defer { if hr_init >= 0i32 { Tray.co_uninit() } }
+            let start = Tray.tick_ms()
+            let icons = list()
+            let elapsed = Tray.tick_ms() - start
+            assert elapsed < 30000u64
+            assert icons.len() <= 2048u64
+
+            for icon in icons {
+                assert !icon.name.trim().is_empty()
+                assert icon.width >= 0i32 && icon.height >= 0i32
+                assert icon.class_name != SHOW_DESKTOP_CLASS
+            }
+            // Deduplication holds for every pair in the snapshot (no printing of names/data).
+            for i in 0u64..icons.len() {
+                for j in (i + 1u64)..icons.len() {
+                    assert !same_snapshot(icons[i], icons[j])
+                }
+            }
+        }
+    }
+}
+
+test "read-only re-identification resolves list snapshot on live desktop without invoking" {
+    provide { std.Unsafe } {
+        provide { Tray } {
+            let hr_init = Tray.co_init(0u64, 0u32)
+            defer { if hr_init >= 0i32 { Tray.co_uninit() } }
+            let icons = list()
+            // Explorer Shell_TrayWnd on Windows 11 exposes named tray buttons on a live desktop.
+            assert icons.len() > 0u64
+            let scratch = Tray.alloc(1024u64)
+            assert scratch != 0u64
+            defer Tray.free(scratch)
+            let uia = uia_create(scratch)
+            assert uia != 0u64
+            defer release_com(uia)
+            let cond = create_true_condition(uia, scratch)
+            assert cond != 0u64
+            defer release_com(cond)
+
+            // Resolve every listed icon's live UIA element by its plain-data identity (no clicks).
+            let cap = if icons.len() > 32u64 { 32u64 } else { icons.len() }
+            for i in 0u64..cap {
+                let target = icons[i].clone()
+                let found = find_match(uia, target, cond, scratch)
+                assert found != 0u64
+                // Read-only check of nearest native HWND (RawViewWalker + NativeWindowHandle slots).
+                let hwnd = nearest_native_hwnd(uia, found, scratch)
+                assert hwnd != 0u64
+                release_com(found)
+            }
+
+            // A name that does not exist must never resolve to another tray icon.
+            let absent = Icon { name: "tidebar-missing-tray-icon-9f2c7a-0000" }
+            let missing = find_match(uia, absent, cond, scratch)
+            assert missing == 0u64
+            release_com(missing)
+        }
+    }
+}

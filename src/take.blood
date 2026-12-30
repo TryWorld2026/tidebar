@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Dragging files or text out of the shelf into other programs via OLE drag-and-drop.
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `smooth/crates/shell/src/take.rs`: `Load`, `Source` (`QueryContinueDrag`/`GiveFeedback`),
+//   `start` (worker thread + OLE init/uninit + `AttachThreadInput` with the UI thread +
+//   button-held check), `drag` (copy-only `DROPEFFECT_COPY`, `DRAGDROP_S_DROP` result check),
+//   `files` and `text` (copy formats `CF_HDROP` / `CF_UNICODETEXT` built in HGLOBAL memory).
+// Original authors: fursonek and contributors. Smooth shell and Tidebar are GPL-3.0-only.
+//
+// Contract and restrictions:
+// - `drag` is the worker body: the caller spawns a dedicated thread and calls `drag` on it,
+//   passing the UI thread id in `ui_thread`. `drag` blocks until `SHDoDragDrop` finishes and
+//   balances `OleInitialize`/`OleUninitialize` and `AttachThreadInput` on every exit path.
+// - Only documented Shell/COM APIs are used: `SHCreateDataObject` + `IDataObject::SetData`
+//   for `CF_HDROP` (Unicode `DROPFILES`) or `CF_UNICODETEXT`, then `SHDoDragDrop` with a NULL
+//   `IDropSource` (Windows default source) and `DROPEFFECT_COPY`. It never opens, empties or
+//   writes the real clipboard and never modifies shelf/history items.
+// - Unlike upstream it does not spawn threads itself, keep a global `OURS` flag, post
+//   `Msg::Taken`/`Msg::Dragged` or run the DwmFlush pointer watcher; callers own UI updates.
+// - Files carry `CF_HDROP` (`DROPFILES`), not `CFSTR_SHELLIDLIST` PIDL lists: targets that only
+//   accept shell PIDL items may refuse the drop. Default `IDropSource` follow Windows default
+//   Esc/button cancellation rather than upstream's swapped-button custom `Source` logic.
+namespace tidebar.take
+
+pub shareable extern service Drag {
+    priv fn thread_id_sys() -> u32 = "GetCurrentThreadId"
+    priv fn ole_init(reserved: u64) -> i32 = "OleInitialize"
+    priv fn ole_uninit() = "OleUninitialize"
+    priv fn attach_input(from: u32, to: u32, attach: i32) -> i32 = "AttachThreadInput"
+    priv fn system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    priv fn async_key(vk: i32) -> i16 = "GetAsyncKeyState"
+    priv fn sh_create_data(pidl: u64, cidl: u32, apidl: u64, inner: u64, iid: u64, out: u64) -> i32 = "SHCreateDataObject"
+    priv fn sh_do_drag_drop(hwnd: u64, data: u64, source: u64, ok_effects: u32, effect: u64) -> i32 = "SHDoDragDrop"
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc"
+    priv fn free(p: u64) = "CoTaskMemFree"
+    priv fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    priv fn global_lock(h: u64) -> u64 = "GlobalLock"
+    priv fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    priv fn global_free(h: u64) -> u64 = "GlobalFree"
+    @indirect priv fn vt_set_data(f: u64, obj: u64, fmt: u64, med: u64, release: i32) -> i32
+    @indirect priv fn vt_release(f: u64, obj: u64) -> u32
+}
+
+/// Clipboard format ids (`CF_UNICODETEXT`, `CF_HDROP`).
+pub const CF_UNICODETEXT: u32 = 13
+pub const CF_HDROP: u32 = 15
+
+/// Bounds matching the shelf's `MOST_FILES`, NT path and clipboard limits.
+pub const MAX_FILES: u64 = 2_000
+pub const MAX_PATH_UNITS: u64 = 32_767
+/// Max UTF-16 code units in a dragged text payload (upstream stash `LONGEST` bound).
+pub const MAX_TEXT_UNITS: u64 = 200_000
+/// Max serialized `DROPFILES` block size (4 MiB, shelf `MAX_HDROP_BYTES`).
+pub const MAX_HDROP_BYTES: u64 = 4_194_304
+
+priv const GMEM_MOVEABLE: u32 = 2
+priv const TYMED_HGLOBAL: u32 = 1
+priv const DVASPECT_CONTENT: u32 = 1
+priv const DROPEFFECT_COPY: u32 = 1
+priv const DROPEFFECT_NONE: u32 = 0
+priv const DRAGDROP_S_DROP: i32 = 262_400 // 0x00040100
+priv const SM_SWAPBUTTON: i32 = 23
+priv const VK_LBUTTON: i32 = 1
+priv const VK_RBUTTON: i32 = 2
+
+// IID_IDataObject {0000010E-0000-0000-C000-000000000046} as little-endian u64 halves.
+priv const IID_IDATAOBJECT_LO: u64 = 0x10E
+priv const IID_IDATAOBJECT_HI: u64 = 0x46000000000000C0
+
+// --- Pure payload encoding and validation (no Win32, no thread state). ---
+
+/// UTF-8 `str` to UTF-16 code units without terminator (surrogate pairs for non-BMP scalars).
+priv fn utf16_units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    for c in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xd800 + (v >> 10)).to_u16())
+            out.push((0xdc00 + (v & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let n = v.to_u32()
+    out.push((n & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+/// NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`, or `.None` for empty text, embedded
+/// NUL (which truncates text at drop targets) or more than `MAX_TEXT_UNITS` code units.
+priv fn encode_text(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.contains("\0") { return .None }
+    let units = utf16_units(text)
+    if units.is_empty() || units.len() > MAX_TEXT_UNITS { return .None }
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2 + 2)
+    for u in units { push_u16_le(mut out, u) }
+    push_u16_le(mut out, 0)
+    .Some(out)
+}
+
+/// Unicode `DROPFILES` block (`CF_HDROP`): 20-byte header (`pFiles=20`, `fWide=1`),
+/// slash-normalized (`/` -> `\`, upstream `files`) NUL-separated paths and a final extra NUL.
+/// Rejects empty lists, > `MAX_FILES` entries, empty/NUL-containing/overlong paths and
+/// payloads above `MAX_HDROP_BYTES`.
+priv fn build_hdrop(files: [str]) -> Option<Vec<u8>> {
+    if files.is_empty() || files.len() > MAX_FILES { return .None }
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 20)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 1)
+    for f in files {
+        if f.contains("\0") { return .None }
+        let norm = f.replace("/", "\\")
+        let units = utf16_units(norm)
+        if units.is_empty() || units.len() > MAX_PATH_UNITS { return .None }
+        if out.len() + (units.len() + 2) * 2 + 2 > MAX_HDROP_BYTES { return .None }
+        for u in units { push_u16_le(mut out, u) }
+        push_u16_le(mut out, 0)
+    }
+    push_u16_le(mut out, 0)
+    .Some(out)
+}
+
+/// Selects files (`CF_HDROP`, priority as in shelf) when `files` is non-empty, otherwise text
+/// (`CF_UNICODETEXT`). Returns `.None` when neither makes a valid bounded drag payload.
+priv fn encode_payload(files: [str], text: str) -> Option<(u32, Vec<u8>)> {
+    if !files.is_empty() {
+        let .Some(b) = build_hdrop(files) else { return .None }
+        return .Some((CF_HDROP, b))
+    }
+    let .Some(b) = encode_text(text) else { return .None }
+    .Some((CF_UNICODETEXT, b))
+}
+
+/// Pure preflight check so callers can skip spawning a worker thread for undraggable input.
+pub fn can_drag(files: [str], text: str) -> bool {
+    encode_payload(files, text).is_some()
+}
+
+// --- Worker-side OLE drag execution (never called by tests). ---
+
+priv fn put32(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+}
+
+priv fn put64(p: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(p).write(v)
+}
+
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read()
+}
+
+priv fn zero_mem(p: u64, n: u64) needs { std.Unsafe } {
+    let q = std.ffi.MutPtr<u8>.from_raw(p)
+    for i in 0..n { q.write_at(i, 0) }
+}
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(obj).read() + 8 * index).read()
+}
+
+priv fn release_com(obj: u64) needs { Drag, std.Unsafe } {
+    if obj != 0 { let _ = Drag.vt_release(slot(obj, 2), obj) }
+}
+
+/// Current OS thread id (`GetCurrentThreadId`), so callers can pass a UI thread id to `drag`.
+pub fn thread_id() -> u32 needs { Drag } {
+    Drag.thread_id_sys()
+}
+
+/// Runs one copy-only OLE drag synchronously on the calling (caller-spawned dedicated) thread.
+/// `files` non-empty drags as `CF_HDROP`, otherwise `text` as `CF_UNICODETEXT`. `ui_thread`
+/// (0 to skip) is the UI thread whose input state is shared via `AttachThreadInput` for the
+/// duration of the drag. Returns true only when a drop target completed a copy effect.
+pub fn drag(files: Vec<str>, text: str, ui_thread: u32) -> bool needs { Drag, std.Unsafe } {
+    let .Some((format, payload)) = encode_payload(files.view_of(), text) else { return false }
+    let ole_hr = Drag.ole_init(0)
+    if ole_hr < 0 { return false }
+    defer Drag.ole_uninit()
+
+    // Sharing input state with the UI thread where the button went down lets this thread
+    // take over the pointer (Smooth `start`). Always detached via `defer`.
+    let me = Drag.thread_id_sys()
+    let shared = ui_thread != 0 && ui_thread != me && Drag.attach_input(me, ui_thread, 1) != 0
+    defer {
+        if shared { let _ = Drag.attach_input(me, ui_thread, 0) }
+    }
+
+    let scratch = Drag.alloc(256)
+    if scratch == 0 { return false }
+    defer Drag.free(scratch)
+
+    zero_mem(scratch, 64)
+    put64(scratch, IID_IDATAOBJECT_LO)
+    put64(scratch + 8, IID_IDATAOBJECT_HI)
+    if Drag.sh_create_data(0, 0, 0, 0, scratch, scratch + 32) < 0 { return false }
+    let data = std.ffi.Ptr.from_raw<u64>(scratch + 32).read()
+    if data == 0 { return false }
+    defer release_com(data)
+
+    // With swapped buttons, VK_RBUTTON is the physical left button (upstream `drag`).
+    let vk = if Drag.system_metrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON }
+    if Drag.async_key(vk) >= 0 { return false }
+
+    let h = Drag.global_alloc(GMEM_MOVEABLE, payload.len())
+    if h == 0 { return false }
+    let raw = Drag.global_lock(h)
+    if raw == 0 {
+        let _ = Drag.global_free(h)
+        return false
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    for i in 0..payload.len() { p.write_at(i, payload[i]) }
+    let _ = Drag.global_unlock(h)
+
+    // FORMATETC (32 bytes on x64) and STGMEDIUM (24 bytes on x64) at 8-aligned offsets.
+    let fmt = scratch + 64
+    let med = scratch + 128
+    std.ffi.MutPtr.from_raw<u16>(fmt).write(format.to_u16())
+    put64(fmt + 8, 0)                // ptd = NULL
+    put32(fmt + 16, DVASPECT_CONTENT)
+    put32(fmt + 20, 0xFFFFFFFF)      // lindex = -1
+    put32(fmt + 24, TYMED_HGLOBAL)
+    put32(med, TYMED_HGLOBAL)
+    put64(med + 8, h)                // STGMEDIUM.u.hGlobal
+    put64(med + 16, 0)               // pUnkForRelease = NULL
+
+    // IDataObject::SetData (vtable slot 7), fRelease = TRUE: on success the data object owns
+    // `h` and frees it in Release; on failure we still own and free `h`.
+    if Drag.vt_set_data(slot(data, 7), data, fmt, med, 1) < 0 {
+        let _ = Drag.global_free(h)
+        return false
+    }
+
+    put32(scratch + 192, 0)
+    // NULL hwnd uses the desktop window; NULL IDropSource selects the Windows default source.
+    let r = Drag.sh_do_drag_drop(0, data, 0, DROPEFFECT_COPY, scratch + 192)
+    r == DRAGDROP_S_DROP && load32(scratch + 192) != DROPEFFECT_NONE
+}

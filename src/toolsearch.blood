@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tidebar Windows settings and system tools search: upstream PAGES catalog with
+// Chinese translations, aliases and local ranking, in pure Blood (no launch/shell).
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth):
+// - crates/shell/src/search.rs: `PAGES`, `results` page/tool matching (`found`,
+//   `bare` "windows " prefix, `called` alias threshold `230 * words`, `program_score`
+//   for file targets, `mistaken` keyboard-layout recovery, `-45` tool offset) and
+//   `sort` (score descending, shorter title first).
+// - crates/core/src/lang/zh-cn.txt and zh-tw.txt: Simplified/Traditional Chinese
+//   names and alias translations (`tr(name)`, `tr(also)`).
+// Targets are restricted to upstream `ms-settings:` URIs and System32 basenames so
+// the caller can open URIs directly or join basenames with the system directory.
+// Smooth (including crates/core and crates/shell) and this port are GPL-3.0-only.
+namespace tidebar.toolsearch
+
+@derive(Eq)
+pub struct Tool {
+    pub name: str
+    pub target: str
+    pub glyph: str
+    pub score: i32
+}
+
+priv struct Page {
+    name: str
+    zh: str
+    zhtw: str
+    also: str
+    also_zh: str
+    target: str
+    glyph: str
+}
+
+priv fn is_ws(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || c == 32u32 || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+priv fn alnum(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+    }
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.is_alphanumeric(ch),
+        .None => false,
+    }
+}
+
+priv fn query_chars_ok(q: str) -> bool {
+    let count: u64 = 0u64
+    let any_alnum = false
+    for c in q.chars() {
+        let u: u32 = c
+        count += 1u64
+        if alnum(u) { any_alnum = true }
+    }
+    count >= 2u64 && any_alnum
+}
+
+priv fn has_non_ascii(q: str) -> bool {
+    for i in 0u64..q.len() {
+        if q.byte(i) >= 128u8 { return true }
+    }
+    false
+}
+
+priv fn is_ascii(s: str) -> bool {
+    !has_non_ascii(s)
+}
+
+priv fn word_count(q: str) -> i32 {
+    let n: i32 = 0i32
+    let in_word = false
+    let i: u64 = 0u64
+    while i < q.len() {
+        let dec = std.text.decode_char(q, i)
+        if is_ws(dec.c) {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            n += 1i32
+        }
+        i = i + dec.len
+    }
+    n
+}
+
+priv fn trim_left_ws(s: str) -> str {
+    let start: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        if !is_ws(dec.c) {
+            start = i
+            break
+        }
+        i = i + dec.len
+    }
+    s[start..s.len()].clone()
+}
+
+/// The query after an ASCII-case-insensitive leading `"windows "` (`bare` upstream), or `""`.
+priv fn bare_query(q: str) -> str {
+    if q.len() < 8u64 { return "" }
+    let head = "windows "
+    for i in 0u64..8u64 {
+        let b = q.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != head.byte(i) { return "" }
+    }
+    let rest = trim_left_ws(q[8u64..q.len()])
+    if rest.is_empty() { return "" }
+    rest
+}
+
+/// Best exact score over `", "`-separated alias phrases (`called` before its `enough` filter).
+priv fn alias_score(q: str, aliases: str) -> Option<i32> {
+    let best: i32 = -1i32
+    let has_best = false
+    for w in aliases.split(", ") {
+        if w.is_empty() { continue }
+        if tidebar.search.score_exact(q, w) is .Some(s) && (!has_best || s > best) {
+            best = s
+            has_best = true
+        }
+    }
+    if has_best { .Some(best) } else { .None }
+}
+
+/// Wrong-keyboard-layout match (`mistaken` upstream): `score_exact(other, name) - 90`.
+priv fn mistaken_score(other_q: str, name: str) -> Option<i32> {
+    if other_q.is_empty() { return .None }
+    if is_ascii(other_q) || !is_ascii(name) {
+        if tidebar.search.score_exact(other_q, name) is .Some(s) { return .Some(s - 90i32) }
+    }
+    .None
+}
+
+priv fn is_tool_target(target: str) -> bool {
+    !target.contains(":")
+}
+
+priv fn max_opt(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    if a is .Some(av) {
+        if b is .Some(bv) { return .Some(if av > bv { av } else { bv }) }
+        return .Some(av)
+    }
+    b
+}
+
+/// One candidate's match score before the `-45` offset, split into overall best and
+/// Chinese-text best (`found(q).max(bare...).max(mistaken...)` upstream).
+priv fn page_scores(q: str, bare: str, other_q: str, p: Page) -> (Option<i32>, Option<i32>) {
+    let best: Option<i32> = .None
+    let best_zh: Option<i32> = .None
+    for pass in 0u64..2u64 {
+        let query = if pass == 0u64 { q } else { bare }
+        if query.is_empty() { continue }
+        let enough = 230i32 * word_count(query)
+        best = max_opt(best, tidebar.search.score(query, p.name))
+        let zh_name = max_opt(tidebar.search.score(query, p.zh), tidebar.search.score(query, p.zhtw))
+        best = max_opt(best, zh_name)
+        best_zh = max_opt(best_zh, zh_name)
+        let en_called = alias_score(query, p.also)
+        if en_called is .Some(s) && s > enough { best = max_opt(best, .Some(s - 25i32)) }
+        let zh_called = alias_score(query, p.also_zh)
+        if zh_called is .Some(s) && s > enough {
+            let zs = s - 25i32
+            best = max_opt(best, .Some(zs))
+            best_zh = max_opt(best_zh, .Some(zs))
+        }
+        if is_tool_target(p.target) {
+            best = max_opt(best, tidebar.search.program_score(query, p.target))
+        }
+    }
+    best = max_opt(best, mistaken_score(other_q, p.name))
+    let m_zh = max_opt(mistaken_score(other_q, p.zh), mistaken_score(other_q, p.zhtw))
+    best = max_opt(best, m_zh)
+    best_zh = max_opt(best_zh, m_zh)
+    (best, best_zh)
+}
+
+priv fn tool_cmp(a: Tool, b: Tool) -> std.Ordering {
+    let c = b.score.cmp(a.score)
+    if c == std.Ordering.Equal { a.name.len().cmp(b.name.len()) } else { c }
+}
+
+/// Pages and tools with an allowlisted `ms-settings:` target or System32 file basename.
+/// Upstream entries whose target is a `windowsdefender:` protocol or a `shell:::` folder
+/// (`Windows Security`, `Network connections`, `Power options`, `Credential Manager`)
+/// have no system-directory basename; their common names are folded into the matching
+/// `ms-settings:` pages above so `target` never carries a non-allowlisted shell/protocol
+/// address. `Task Manager` comes from upstream `commands` (`system("taskmgr.exe")`).
+priv fn pages() -> Vec<Page> {
+    let out: Vec<Page> = []
+    out.push(Page { name: "Display", zh: "显示", zhtw: "顯示器", also: "screen resolution, scaling, refresh rate", also_zh: "屏幕分辨率, 缩放, 刷新率, 显示器", target: "ms-settings:display", glyph: "\u{e7f4}" })
+    out.push(Page { name: "Sound", zh: "声音", zhtw: "音效", also: "speakers, microphone, headphones", also_zh: "扬声器, 麦克风, 耳机, 音频", target: "ms-settings:sound", glyph: "\u{e7f5}" })
+    out.push(Page { name: "Volume mixer", zh: "音量混合器", zhtw: "音量混音程式", also: "", also_zh: "", target: "ms-settings:apps-volume", glyph: "\u{e7f5}" })
+    out.push(Page { name: "Bluetooth and devices", zh: "蓝牙和设备", zhtw: "藍牙與裝置", also: "", also_zh: "", target: "ms-settings:bluetooth", glyph: "\u{e702}" })
+    out.push(Page { name: "Wi-Fi", zh: "Wi-Fi", zhtw: "Wi-Fi", also: "", also_zh: "无线网, 无线网络", target: "ms-settings:network-wifi", glyph: "\u{e701}" })
+    out.push(Page { name: "Network and internet", zh: "网络和 Internet", zhtw: "網路和網際網路", also: "Ethernet, proxy, IP address, Network connections", also_zh: "以太网, 代理, IP 地址, 网络连接", target: "ms-settings:network", glyph: "\u{e968}" })
+    out.push(Page { name: "VPN", zh: "VPN", zhtw: "VPN", also: "", also_zh: "", target: "ms-settings:network-vpn", glyph: "\u{ea18}" })
+    out.push(Page { name: "Wallpaper", zh: "壁纸", zhtw: "桌布", also: "desktop background", also_zh: "桌面背景, 壁纸", target: "ms-settings:personalization-background", glyph: "\u{e8b9}" })
+    out.push(Page { name: "Colours", zh: "颜色", zhtw: "色彩", also: "dark mode, light mode, accent color", also_zh: "深色模式, 暗色模式, 浅色模式, 主题色", target: "ms-settings:personalization-colors", glyph: "\u{e771}" })
+    out.push(Page { name: "Lock screen", zh: "锁屏界面", zhtw: "鎖定畫面", also: "", also_zh: "", target: "ms-settings:lockscreen", glyph: "\u{e72e}" })
+    out.push(Page { name: "Fonts", zh: "字体", zhtw: "字型", also: "", also_zh: "", target: "ms-settings:fonts", glyph: "\u{e8d2}" })
+    out.push(Page { name: "Installed apps", zh: "已安装的应用", zhtw: "已安裝的應用程式", also: "uninstall a program, add or remove programs", also_zh: "卸载程序, 添加或删除程序", target: "ms-settings:appsfeatures", glyph: "\u{e71d}" })
+    out.push(Page { name: "Default apps", zh: "默认应用", zhtw: "預設應用程式", also: "default browser, file types", also_zh: "默认浏览器, 文件类型", target: "ms-settings:defaultapps", glyph: "\u{e71d}" })
+    out.push(Page { name: "Startup apps", zh: "启动应用", zhtw: "開機啟動應用程式", also: "", also_zh: "", target: "ms-settings:startupapps", glyph: "\u{e71d}" })
+    out.push(Page { name: "Optional features", zh: "可选功能", zhtw: "選用功能", also: "", also_zh: "", target: "ms-settings:optionalfeatures", glyph: "\u{e710}" })
+    out.push(Page { name: "Windows Update", zh: "Windows 更新", zhtw: "Windows Update", also: "check for updates", also_zh: "检查更新", target: "ms-settings:windowsupdate", glyph: "\u{e777}" })
+    out.push(Page { name: "Recovery", zh: "恢复", zhtw: "復原", also: "reset this PC, advanced startup", also_zh: "重置此电脑, 高级启动", target: "ms-settings:recovery", glyph: "\u{e777}" })
+    out.push(Page { name: "Power and sleep", zh: "电源和睡眠", zhtw: "電源與睡眠", also: "battery, screen timeout, power plan, Power options", also_zh: "电池, 关闭屏幕, 电源计划, 电源选项", target: "ms-settings:powersleep", glyph: "\u{e7e8}" })
+    out.push(Page { name: "Storage", zh: "存储", zhtw: "儲存空間", also: "free up space, temporary files", also_zh: "释放空间, 临时文件", target: "ms-settings:storagesense", glyph: "\u{eda2}" })
+    out.push(Page { name: "Mouse", zh: "鼠标", zhtw: "滑鼠", also: "", also_zh: "", target: "ms-settings:mousetouchpad", glyph: "\u{e713}" })
+    out.push(Page { name: "Touchpad", zh: "触摸板", zhtw: "觸控板", also: "", also_zh: "", target: "ms-settings:devices-touchpad", glyph: "\u{e713}" })
+    out.push(Page { name: "Keyboard", zh: "键盘", zhtw: "鍵盤", also: "on-screen keyboard, sticky keys", also_zh: "屏幕键盘, 粘滞键", target: "ms-settings:easeofaccess-keyboard", glyph: "\u{e765}" })
+    out.push(Page { name: "Language and region", zh: "语言和区域", zhtw: "語言與地區", also: "add a language, keyboard layout", also_zh: "添加语言, 键盘布局, 输入法", target: "ms-settings:regionlanguage", glyph: "\u{e774}" })
+    out.push(Page { name: "Date and time", zh: "日期和时间", zhtw: "日期和時間", also: "time zone", also_zh: "时区", target: "ms-settings:dateandtime", glyph: "\u{e823}" })
+    out.push(Page { name: "Printers and scanners", zh: "打印机和扫描仪", zhtw: "印表機與掃描器", also: "", also_zh: "", target: "ms-settings:printers", glyph: "\u{e8a5}" })
+    out.push(Page { name: "Accounts", zh: "账户", zhtw: "帳號", also: "", also_zh: "帐号", target: "ms-settings:yourinfo", glyph: "\u{e77b}" })
+    out.push(Page { name: "Sign-in options", zh: "登录选项", zhtw: "登入選項", also: "password, PIN, fingerprint", also_zh: "密码, PIN, 指纹", target: "ms-settings:signinoptions", glyph: "\u{e8d7}" })
+    out.push(Page { name: "Privacy and security", zh: "隐私和安全性", zhtw: "隱私權與安全性", also: "camera, location, permissions", also_zh: "相机, 摄像头, 位置, 权限", target: "ms-settings:privacy", glyph: "\u{ea18}" })
+    out.push(Page { name: "Device encryption", zh: "设备加密", zhtw: "裝置加密", also: "BitLocker", also_zh: "BitLocker", target: "ms-settings:deviceencryption", glyph: "\u{e72e}" })
+    out.push(Page { name: "Notifications", zh: "通知", zhtw: "通知", also: "do not disturb", also_zh: "请勿打扰, 勿扰", target: "ms-settings:notifications", glyph: "\u{ea8f}" })
+    out.push(Page { name: "Accessibility", zh: "辅助功能", zhtw: "協助工具", also: "text size, magnifier, animation effects, contrast", also_zh: "文本大小, 放大镜, 动画效果, 对比度", target: "ms-settings:easeofaccess", glyph: "\u{e776}" })
+    out.push(Page { name: "Night light", zh: "夜间模式", zhtw: "夜間光線", also: "", also_zh: "", target: "ms-settings:nightlight", glyph: "\u{f08c}" })
+    out.push(Page { name: "Taskbar", zh: "任务栏", zhtw: "工作列", also: "", also_zh: "", target: "ms-settings:taskbar", glyph: "\u{e71d}" })
+    out.push(Page { name: "About this PC", zh: "关于本机", zhtw: "關於這台電腦", also: "computer name, Windows version, system information", also_zh: "计算机名, 电脑名称, Windows 版本, 系统信息", target: "ms-settings:about", glyph: "\u{e946}" })
+    out.push(Page { name: "Device Manager", zh: "设备管理器", zhtw: "裝置管理員", also: "drivers", also_zh: "驱动程序", target: "devmgmt.msc", glyph: "\u{e950}" })
+    out.push(Page { name: "Computer Management", zh: "计算机管理", zhtw: "電腦管理", also: "", also_zh: "", target: "compmgmt.msc", glyph: "\u{e7f4}" })
+    out.push(Page { name: "Disk Management", zh: "磁盘管理", zhtw: "磁碟管理", also: "partitions, drive letters", also_zh: "分区, 驱动器号, 盘符", target: "diskmgmt.msc", glyph: "\u{eda2}" })
+    out.push(Page { name: "Services", zh: "服务", zhtw: "服務", also: "", also_zh: "", target: "services.msc", glyph: "\u{e713}" })
+    out.push(Page { name: "Windows features", zh: "Windows 功能", zhtw: "Windows 功能", also: "turn Windows features on or off", also_zh: "启用或关闭 Windows 功能", target: "OptionalFeatures.exe", glyph: "\u{e710}" })
+    out.push(Page { name: "Event Viewer", zh: "事件查看器", zhtw: "事件檢視器", also: "", also_zh: "", target: "eventvwr.msc", glyph: "\u{e9d5}" })
+    out.push(Page { name: "Task Scheduler", zh: "任务计划程序", zhtw: "工作排程器", also: "", also_zh: "", target: "taskschd.msc", glyph: "\u{e916}" })
+    out.push(Page { name: "Advanced system settings", zh: "高级系统设置", zhtw: "進階系統設定", also: "environment variables, virtual memory", also_zh: "环境变量, 虚拟内存", target: "SystemPropertiesAdvanced.exe", glyph: "\u{e713}" })
+    out.push(Page { name: "Create a restore point", zh: "创建还原点", zhtw: "建立還原點", also: "System Restore", also_zh: "系统还原", target: "SystemPropertiesProtection.exe", glyph: "\u{e777}" })
+    out.push(Page { name: "Control Panel", zh: "控制面板", zhtw: "控制台", also: "", also_zh: "", target: "control.exe", glyph: "\u{e713}" })
+    out.push(Page { name: "Task Manager", zh: "任务管理器", zhtw: "工作管理員", also: "processes", also_zh: "进程", target: "taskmgr.exe", glyph: "\u{ec4a}" })
+    out
+}
+
+/// Windows settings pages and system tools matching `query`, best first, deduplicated
+/// by `target`. Pure: launches nothing and touches no filesystem or network.
+pub fn search(query: str) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    let q = query.trim()
+    if !query_chars_ok(q) { return out }
+    let bare = bare_query(q)
+    let other_q: str = tidebar.search.other_layout(q) ?? ""
+    let non_ascii = has_non_ascii(q)
+    let seen: Set<str> = Set.new()
+    for p in pages() {
+        let (best, best_zh) = page_scores(q, bare, other_q, p)
+        if best is .Some(s) {
+            if !seen.insert(p.target.clone()) { continue }
+            let use_zh = non_ascii && (if best_zh is .Some(zs) { zs >= s } else { false })
+            out.push(Tool {
+                name: if use_zh { p.zh.clone() } else { p.name.clone() },
+                target: p.target.clone(),
+                glyph: p.glyph.clone(),
+                score: s - 45i32,
+            })
+        }
+    }
+    out.sort_by(tool_cmp)
+    out
+}

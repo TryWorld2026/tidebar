@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/home.rs. Heights in DIPs, including the
+// variable number of calendar rows and the smaller list on short displays.
+// Ported from Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// original authors fursonek and contributors. Licensed GPL-3.0-only.
+namespace tidebar.main
+
+@derive(Copy)
+priv struct Parts { height: f32, weeks: i64, timer: bool, list: f32, media: bool, events: u64 }
+
+priv fn parts(st: State, room: f32) -> Parts {
+    let first = tidebar.date.Date.new(st.day.y, st.day.m, 1)
+    let weeks = if st.whole { (first.weekday().to_i64() + first.month_len().to_i64() + 6) / 7 } else { 1i64 }
+    let count = std.num.clamp(event_count(st, st.day), 1, 4)
+    let base = 246.0 + 40.0 * weeks.to_f32()
+    let media = st.track.is_some() && room >= base + 126.0
+    let height = base + if media { 126.0 } else { 0.0 }
+    let timer = room >= height + 62.0
+    if timer { height += 62.0 }
+    let list = 0.0f32
+    if room >= height + 176.0 { list = 120.0; height += 176.0 }
+    let events = std.num.min(count, 1 + std.f32.max(0.0, (room - height) / 40.0).to_u64())
+    height += (events - 1).to_f32() * 40.0
+    if list > 0.0 {
+        let todos = 42.0 * (st.book.todos.len() + 1).to_f32()
+        let stash = 46.0 * st.shelf.items.len().to_f32()
+        let want = std.f32.clamp(std.f32.max(todos, stash), 186.0, 406.0)
+        let extra = std.f32.min(want - list, room - height)
+        list += extra
+        height += extra
+    }
+    Parts { height: std.f32.min(height, room), weeks, timer, list, media, events }
+}
+
+priv fn field(mut ui: Ui, st: State, id: Field, label: str, x: f32, y: f32, w: f32, h: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let on = st.field == id
+    p.fill(x, y, w, h, 14.0, if on { c.raised } else { c.well })
+    ui.button(x, y, w, h, 14.0, .Field(id))
+    let search = id == .Search || id == .Filter || id == .Clips
+    p.glyph(if search { "\u{E721}" } else { "\u{E710}" }, x + 22.0, y + h * 0.5, 14.0, c.dim)
+    input_text(p, st, id, label, x + 38.0, y, w - 48.0, h, if search { 15.0 } else { 13.0 })
+}
+
+priv fn timer_bar(mut ui: Ui, st: State, y: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    p.fill(18.0, y, p.w - 36.0, 52.0, 16.0, c.card)
+    let cy = y + 26.0
+    if st.timers.timer is .Some(t) {
+        let (time, full) = t.shown(st.now)
+        p.ring(45.0, cy, 13.0, 3.2, full, c.accent, c.track)
+        p.text(time, 72.0, y, 92.0, 52.0, 20.0, 600, LEFT, c.text)
+        let mode = if t.focus { "专注" } else if t.counts_up() { "秒表" } else { "计时器" }
+        p.text(if t.paused.is_some() { "已暂停" } else { mode }, 168.0, y, p.w - 280.0, 52.0, 12.5, 400, LEFT, c.dim)
+        ui.key(p.w - 45.0, cy, "\u{E711}", .Stop)
+        ui.key(p.w - 83.0, cy, if t.paused.is_some() { "\u{F5B0}" } else { "\u{F8AE}" }, .Pause)
+        return
+    }
+    let focus = p.w - 146.0
+    let x = focus - 8.0
+    p.fill(focus, y + 9.0, 118.0, 34.0, 14.0, c.accent)
+    ui.button(focus, y + 9.0, 118.0, 34.0, 14.0, .StartTimer(1500))
+    p.glyph("\u{F272}", focus + 34.0, cy, 14.0, c.on_accent)
+    p.text("专注 25", focus + 47.0, y, 64.0, 52.0, 13.0, 600, LEFT, c.on_accent)
+    for n in [15i64, 5i64] {
+        let label = "$n 分钟"
+        let w = std.f32.max(55.0, measure(p.m, p.writer, label, 13.0, 600) + 23.0)
+        x -= w
+        p.fill(x, y + 9.0, w, 34.0, 14.0, c.raised)
+        ui.button(x, y + 9.0, w, 34.0, 14.0, .StartTimer(n * 60))
+        p.text(label, x, y, w, 52.0, 13.0, 600, CENTER, c.text)
+        x -= 6.0
+    }
+    ui.key(40.0, cy, "\u{E916}", .StartTimer(0))
+    ui.button(55.0, y + 9.0, x - 55.0, 34.0, 10.0, .Field(.Timer))
+    input_text(p, st, .Timer, "计时 1小时30分", 56.0, y, x - 56.0, 52.0, 13.0)
+}
+
+priv fn home_ago(now_ms: i64, when_ms: i64) -> str {
+    let age = std.num.max(0i64, now_ms - when_ms)
+    if age < 60000 { return "现在" }
+    if age < 3600000 { return "${age / 60000} 分钟" }
+    if age < 86400000 { return "${age / 3600000} 小时" }
+    "${age / 86400000} 天"
+}
+
+priv fn home_stash_tile(p: Canvas, item: tidebar.stash.Item, x: f32, y: f32) needs { Win, std.Unsafe } {
+    let c = p.c
+    let cx = x + 17.0
+    let cy = y + 17.0
+    match item.kind {
+        .Image => {
+            p.fill(x, y, 34.0, 34.0, 10.0, c.track)
+            if !clip_draw_image(p, item, x + 2.0, y + 2.0, 30.0, 30.0) { p.glyph("\u{E8B9}", cx, cy, 14.0, c.dim) }
+        }
+        .Files => {
+            p.fill(x, y, 34.0, 34.0, 10.0, c.track)
+            p.glyph("\u{E8A5}", cx, cy, 14.0, c.dim)
+        }
+        .Text => {
+            if clip_hex_color(item.text) is .Some(col) {
+                p.fill(x, y, 34.0, 34.0, 10.0, col)
+            } else {
+                p.fill(x, y, 34.0, 34.0, 10.0, c.track)
+                p.glyph(if clip_is_link(item.text) { "\u{E71B}" } else { "\u{E8D2}" }, cx, cy, 14.0, c.dim)
+            }
+        }
+    }
+}
+
+priv struct HomeDayRow {
+    sort_min: i64,
+    when: str,
+    title: str,
+    place: str,
+    local: Option<u64> = .None,
+    link: Option<u64> = .None,
+    past: bool = false
+}
+
+priv fn home_local_now(st: State) -> i64 {
+    st.today.at(st.minute) + st.wall % 60
+}
+
+priv fn home_day_row_cmp(a: HomeDayRow, b: HomeDayRow) -> std.Ordering {
+    if a.sort_min < b.sort_min { return .Less }
+    if a.sort_min > b.sort_min { return .Greater }
+    a.title.cmp(b.title)
+}
+
+priv fn home_day_rows(st: State, day: tidebar.date.Date) -> Vec<HomeDayRow> {
+    let rows: Vec<HomeDayRow> = []
+    let now_local = home_local_now(st)
+    let h24 = !st.prefs.twelve
+    for i in st.book.on(day.days()) {
+        let e = st.book.events[i]
+        let when = if e.minutes is .Some(m) { tidebar.date.clock(m, h24) } else { "全天" }
+        let past = if day.days() < st.today.days() { true } else {
+            day.days() == st.today.days() && e.minutes.is_some() && day.at(e.minutes ?? 0) < now_local
+        }
+        rows.push(HomeDayRow {
+            sort_min: e.minutes ?? -1,
+            when: when,
+            title: e.text.clone(),
+            place: "",
+            local: .Some(i),
+            link: .None,
+            past: past
+        })
+    }
+    for i in 0..st.imported.len() {
+        let e = st.imported[i]
+        if e.date.days() > day.days() { break }
+        if !on_day(e, day) { continue }
+        let has_span = e.start != 0 && e.end > e.start
+        let part: tidebar.date.Part = .Whole
+        if has_span { part = tidebar.date.part(e.start, e.end, day) }
+        else if e.date == day {
+            if e.minutes is .Some(m) { part = .From(m) }
+        }
+        let (when, sort_min, timed, end_at) = match part {
+            .Whole => ("全天", -1i64, false, e.end),
+            .From(m) => (tidebar.date.clock(m, h24), m, true, if has_span { e.end } else { day.at(m) }),
+            .Until(m) => ("– ${tidebar.date.clock(m, h24)}", -1i64, true, e.end)
+        }
+        let past = if day.days() < st.today.days() { true } else {
+            day.days() == st.today.days() && timed && end_at < now_local
+        }
+        let link: Option<u64> = .None
+        if e.url.starts_with("https://") && e.url.len() < 3800 && tidebar.feeds.https_target(e.url).is_some() { link = .Some(i) }
+        rows.push(HomeDayRow {
+            sort_min: sort_min,
+            when: when,
+            title: e.title.clone(),
+            place: e.location.clone(),
+            local: .None,
+            link: link,
+            past: past
+        })
+    }
+    rows.sort_by(home_day_row_cmp)
+    rows
+}
+
+priv fn home_page_start(total: u64, rows: u64, first: u64) -> u64 {
+    if rows == 0 || total <= rows { return 0u64 }
+    std.num.min(first, total - rows)
+}
+
+priv fn home_todo_box(p: Canvas, cx: f32, cy: f32, done: bool) needs { Win, std.Unsafe } {
+    let c = p.c
+    let x = cx - 9.0
+    let y = cy - 9.0
+    if done {
+        p.fill(x, y, 18.0, 18.0, 6.0, c.accent)
+        p.glyph("\u{E73E}", cx, cy, 11.0, c.on_accent)
+        return
+    }
+    p.fill(x, y, 18.0, 1.5, 0.75, c.faint)
+    p.fill(x, y + 16.5, 18.0, 1.5, 0.75, c.faint)
+    p.fill(x, y, 1.5, 18.0, 0.75, c.faint)
+    p.fill(x + 16.5, y, 1.5, 18.0, 0.75, c.faint)
+}
+
+priv fn tabs(mut ui: Ui, st: State, y: f32, height: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let w = p.w - 36.0
+    p.fill(18.0, y, w, 36.0, 12.0, c.well)
+    let pending = 0u64
+    for todo in st.book.todos { if !todo.done { pending += 1 } }
+    let count = st.alerts.len() + st.notes.len()
+    let labels = ["暂存区", if pending > 0 { "待办  $pending" } else { "待办" }, if count > 0 { "通知  $count" } else { "通知" }]
+    for i in 0..3 {
+        let width = (w - 12.0) / 3.0
+        let x = 21.0 + (width + 3.0) * i.to_f32()
+        let on = st.tab == i.to_i32()
+        if on { p.fill(x, y + 3.0, width, 30.0, 9.5, c.raised) }
+        if i == 0 && on { ui.key(x + width - 17.0, y + 18.0, "\u{E721}", .Open(.Clips)) }
+        if i == 2 && on && count > 0 { ui.key(x + width - 17.0, y + 18.0, "\u{E894}", .ClearAlerts) }
+        ui.button(x, y + 3.0, width, 30.0, 9.5, .Tab(i.to_i32()))
+        p.text(labels[i], x, y, width, 36.0, 12.5, if on { 600 } else { 400 }, CENTER, if on { c.text } else { c.dim })
+    }
+    let list = y + 46.0
+    let h = height
+    if st.tab == 3 {
+        media_lyrics_list(mut ui, st, list, h)
+        return
+    }
+    if st.tab == 2 && count > 0 {
+        alerts(mut ui, st, list, h)
+        return
+    }
+    if st.tab == 0 && !st.shelf.items.is_empty() {
+        for row in 0..(h / 46.0).to_u64() {
+            let i = row + st.scroll
+            if i >= st.shelf.items.len() { break }
+            let item = st.shelf.items[i]
+            let top = list + row.to_f32() * 46.0
+            let mid = top + 23.0
+            let pin_cx = p.w - 64.0
+            let pin_on = item.pinned || st.hot == .PinClip(i) || st.hot == .CopyClip(i)
+            let age_right = if pin_on { p.w - 86.0 } else { p.w - 58.0 }
+            let age_x = age_right - 68.0
+            let text_w = std.f32.max(20.0, age_x - 8.0 - 68.0)
+
+            ui.spot(pin_cx - 13.0, mid - 14.0, 26.0, 28.0, .PinClip(i))
+            ui.spot(p.w - 49.0, mid - 15.0, 30.0, 30.0, .DeleteClip(i))
+            ui.spot(18.0, top + 1.0, p.w - 36.0, 44.0, .CopyClip(i))
+
+            if st.hot == .CopyClip(i) { p.fill(18.0, top + 1.0, w, 44.0, 12.0, c.glow) }
+            home_stash_tile(p, item, 24.0, top + 6.0)
+            let title = clip_item_title(item)
+            let sub = clip_item_about(item)
+            if sub.is_empty() {
+                p.text(title, 68.0, top, text_w, 46.0, 13.0, 400, LEFT, c.text)
+            } else {
+                p.text(title, 68.0, top + 5.0, text_w, 20.0, 14.0, 600, LEFT, c.text)
+                p.text(sub, 68.0, top + 24.0, text_w, 16.0, 11.5, 400, LEFT, c.dim)
+            }
+            p.text(home_ago(st.now, item.when), age_x, top, 68.0, 46.0, 11.5, 400, RIGHT, c.faint)
+            if pin_on { p.glyph(if item.pinned { "\u{E841}" } else { "\u{E718}" }, pin_cx, mid, 12.0, if item.pinned { c.accent } else { c.dim }) }
+            p.glyph("\u{E711}", p.w - 34.0, mid, 13.0, c.dim)
+        }
+        return
+    }
+    if st.tab == 1 {
+        if h >= 42.0 { field(mut ui, st, .Todo, "添加待办事项", 18.0, list + h - 36.0, w, 36.0) }
+        let rows_h = std.f32.max(0.0, h - 42.0)
+        if !st.book.todos.is_empty() {
+            for row in 0..(rows_h / 42.0).to_u64() {
+                let i = row + st.scroll
+                if i >= st.book.todos.len() { break }
+                let todo = st.book.todos[i]
+                let top = list + row.to_f32() * 42.0
+                let mid = top + 21.0
+                ui.spot(p.w - 48.0, mid - 15.0, 30.0, 30.0, .DeleteTodo(i))
+                ui.spot(18.0, top, p.w - 70.0, 42.0, .Check(i))
+                home_todo_box(p, 36.0, mid, todo.done)
+                p.text(todo.text, 56.0, top, p.w - 112.0, 42.0, 13.0, 400, LEFT, if todo.done { c.faint } else { c.text })
+                p.glyph("\u{E711}", p.w - 33.0, mid, 13.0, c.dim)
+            }
+            return
+        }
+    }
+    let top = list + (h - 78.0) / 2.0
+    let (icon, title, sub) = match st.tab {
+        0 => ("\u{F0E3}", "暂无内容", if st.prefs.stash { "新复制的文本会出现在这里" } else { "打开剪贴板历史记录" })
+        1 => ("\u{E9D5}", "全部完成", "记下要做的事")
+        _ => ("\u{EA8F}", "暂无通知", "日程和计时提醒会出现在这里")
+    }
+    p.glyph(icon, p.w * 0.5, top + 13.0, 22.0, c.faint)
+    p.text(title, 18.0, top + 32.0, w, 20.0, 13.0, 600, CENTER, c.dim)
+    let invite = st.tab == 0 && !st.prefs.stash
+    if invite { ui.button(p.w * 0.5 - 90.0, top + 50.0, 180.0, 24.0, 10.0, .Stash) }
+    p.text(sub, 18.0, top + 52.0, w, 18.0, 12.0, 400, CENTER, if invite { c.accent } else { c.faint })
+}
+
+priv fn calendar(mut ui: Ui, st: State, y: f32, weeks: i64, rows: u64) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let d = st.day
+    let month = "${d.y}年${d.m}月"
+    let month_w = measure(p.m, p.writer, month, 14.0, 600)
+    let title = month_w + 13.0
+    ui.button(14.0, y + 3.0, title + 24.0, 28.0, 9.0, .Month)
+    p.text(month, 18.0, y, title, 34.0, 14.0, 600, LEFT, c.text)
+    p.glyph(if st.whole { "\u{E70E}" } else { "\u{E70D}" }, 28.0 + title, y + 17.0, 10.0, c.dim)
+    let prev = if st.whole { d.add_months(-1) } else { d.add(-7) }
+    let next = if st.whole { d.add_months(1) } else { d.add(7) }
+    ui.key(p.w - 63.0, y + 17.0, "\u{E76B}", .Day(prev))
+    ui.key(p.w - 33.0, y + 17.0, "\u{E76C}", .Day(next))
+    if d != st.today {
+        p.fill(p.w - 144.0, y + 3.0, 64.0, 28.0, 12.0, c.raised)
+        ui.button(p.w - 144.0, y + 3.0, 64.0, 28.0, 12.0, .Day(st.today))
+        p.text("今天", p.w - 144.0, y, 64.0, 34.0, 13.0, 600, CENTER, c.text)
+    }
+    let start = if st.whole { tidebar.date.Date.new(d.y, d.m, 1) } else { d }
+    let first = start.week_start(true)
+    let width = (p.w - 60.0) / 7.0
+    let events = home_day_rows(st, d)
+    for i in 0..(weeks * 7).to_u64() {
+        let day = first.add(i.to_i64())
+        let x = 18.0 + (i % 7).to_f32() * (width + 4.0)
+        let mid = x + width * 0.5
+        let top = y + 58.0 + (i / 7).to_f32() * 40.0
+        if i < 7 { p.text(weekday(day), x, y + 34.0, width, 22.0, 11.5, 400, CENTER, c.faint) }
+        if day == d { p.fill(mid - 18.0, top, 36.0, 36.0, 12.0, c.accent) }
+        else if day == st.today { p.fill(mid - 18.0, top, 36.0, 36.0, 12.0, c.accent.alpha(0.23)) }
+        ui.button(mid - 18.0, top, 36.0, 36.0, 12.0, .Day(day))
+        let ink = if day == d { c.on_accent } else if st.whole && day.m != d.m { c.faint } else { c.text }
+        let dots = std.num.min(3, event_count(st, day))
+        for k in 0..dots { p.dot(mid + (k.to_f32() - (dots - 1).to_f32() * 0.5) * 5.0, top + 29.5, 1.7, if day == d { c.on_accent } else { c.accent }) }
+        p.text("${day.d}", mid - 18.0, top - 1.0, 36.0, 32.0, 13.5, 600, CENTER, ink)
+    }
+    let agenda = y + 64.0 + weeks.to_f32() * 40.0
+    let slots = std.num.max(1u64, rows)
+    if events.is_empty() {
+        p.text("暂无日程", 22.0, agenda, p.w - 44.0, 40.0, 13.0, 400, LEFT, c.dim)
+    } else {
+        let paged = events.len() > slots
+        let page_start = home_page_start(events.len(), slots, st.first_event)
+        let shown = std.num.min(slots, events.len() - page_start)
+        let right = if paged { 34.0f32 } else { 0.0f32 }
+        if paged {
+            let pos = page_start + 1u64
+            let end = page_start + shown
+            p.text("$pos–$end / ${events.len()}", month_w + 46.0, y, 150.0, 34.0, 11.0, 400, LEFT, c.dim)
+            if page_start > 0 { ui.key(p.w - 29.0, agenda + 20.0, "\u{E70E}", .Events(-1)) }
+            else { p.glyph("\u{E70E}", p.w - 29.0, agenda + 20.0, 14.0, c.faint) }
+            if page_start + shown < events.len() { ui.key(p.w - 29.0, agenda + slots.to_f32() * 40.0 - 20.0, "\u{E70D}", .Events(1)) }
+            else { p.glyph("\u{E70D}", p.w - 29.0, agenda + slots.to_f32() * 40.0 - 20.0, 14.0, c.faint) }
+        }
+        let wide = 62.0f32
+        for item in events {
+            wide = std.f32.max(wide, measure(p.m, p.writer, item.when, 12.5, 600) + 8.0)
+        }
+        for row in 0..shown {
+            let e = events[page_start + row]
+            let top = agenda + row.to_f32() * 40.0
+            let cy = top + 20.0
+            let card_right = p.w - 18.0 - right
+            let del_cx = card_right - 16.0
+            let after_del = card_right - if e.local.is_some() { 32.0 } else { 0.0 }
+            let jw = measure(p.m, p.writer, "加入", 12.5, 600) + 22.0
+            let has_join = !e.past && e.link.is_some()
+            let join_x = after_del - jw - 5.0
+            let text_limit = after_del - if has_join { jw + 11.0 } else { 0.0 }
+            let text_x = 36.0 + wide
+            let text_w = std.f32.max(1.0, text_limit - text_x)
+            p.fill(18.0, top + 2.0, card_right - 18.0, 36.0, 11.0, c.card)
+            p.fill(25.0, top + 10.0, 3.0, 20.0, 1.5, if e.past { c.faint } else { c.accent })
+            let time = e.when
+            p.text(time, 36.0, top, wide, 40.0, 12.5, 600, LEFT, c.dim)
+            let title_full = measure(p.m, p.writer, e.title, 13.0, 400)
+            let title_w = std.f32.min(title_full, text_w)
+            let ink = if e.past { c.dim } else { c.text }
+            if !e.place.is_empty() && text_w - title_w > 60.0 {
+                p.text(e.title, text_x, top, title_w + 2.0, 40.0, 13.0, 400, LEFT, ink)
+                p.text(e.place, text_x + title_w + 10.0, top, text_w - title_w - 18.0, 40.0, 12.0, 400, LEFT, c.faint)
+            } else {
+                p.text(e.title, text_x, top, text_w, 40.0, 13.0, 400, LEFT, ink)
+            }
+            if e.local is .Some(i) {
+                ui.button(del_cx - 13.0, top + 7.0, 26.0, 26.0, 8.0, .DeleteEvent(i))
+                p.glyph("\u{E711}", del_cx, cy, 13.0, c.dim)
+            }
+            if has_join {
+                if e.link is .Some(li) {
+                    p.fill(join_x, top + 7.0, jw, 26.0, 10.0, c.raised)
+                    ui.button(join_x, top + 7.0, jw, 26.0, 10.0, .Meeting(li))
+                    p.text("加入", join_x, top + 7.0, jw, 26.0, 12.5, 600, CENTER, c.text)
+                }
+            }
+        }
+    }
+    field(mut ui, st, .Agenda, if d == st.today { "添加今日日程，例如 午餐 13:00" } else { "添加当天日程，例如 午餐 13:00" }, 18.0, calendar_field_top(y, weeks, slots), p.w - 36.0, 40.0)
+}
+
+priv fn calendar_field_top(y: f32, weeks: i64, rows: u64) -> f32 {
+    y + 64.0 + weeks.to_f32() * 40.0 + 8.0 + std.num.max(1u64, rows).to_f32() * 40.0
+}
+
+priv fn calendar_top(a: Parts) -> f32 {
+    let y = 80.0f32
+    if a.media { y += 126.0 }
+    if a.timer { y += 62.0 }
+    if a.list > 0.0 { y += 56.0 + a.list }
+    y
+}
+
+priv fn home(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let a = parts(st, p.h)
+    let d = st.today
+    let date = "${d.m}月${d.d}日 星期${["一", "二", "三", "四", "五", "六", "日"][d.weekday()]}"
+    p.text(greeting(st), 18.0, 20.0, p.w - 194.0, 26.0, 19.0, 600, LEFT, c.text)
+    p.text(date, 18.0, 46.0, p.w - 194.0, 18.0, 12.5, 400, LEFT, c.dim)
+    p.text(tidebar.date.clock(st.minute, !st.prefs.twelve), p.w - 186.0, 18.0, 132.0, 50.0, if st.prefs.twelve { 24.0 } else { 30.0 }, 600, RIGHT, c.text)
+    ui.key(p.w - 36.0, 43.0, "\u{E713}", .Open(.Preferences))
+    let y = 80.0f32
+    if a.media { media_player(mut ui, st, y, a.list); y += 126.0 }
+    if a.timer { timer_bar(mut ui, st, y); y += 62.0 }
+    if a.list > 0.0 { tabs(mut ui, st, y, a.list) }
+    calendar(mut ui, st, calendar_top(a), a.weeks, a.events)
+}

@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure fixture tests for `tidebar.night` (Smooth `crates/core/src/night.rs` unit tests plus compare-before-commit rules).
+/// NEVER calls `switch` or `get` and never touches the real registry or settings.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), GPL-3.0-only.
+namespace tidebar.night
+
+/// Written by Windows 11 25H2 (Smooth `OFF`).
+priv fn off_fixture() -> Vec<u8> {
+    [0x43, 0x42, 1, 0, 0x0a, 2, 1, 0, 0x2a, 6, 0x83, 0xbd, 0xbc, 0xd9, 6, 0x2a, 0x2b, 0x0e, 0x13, 0x43, 0x42, 1, 0, 0xd0, 10, 2, 0xc6, 20, 0xdc, 0xaa, 0xe3, 0xb4, 0xc2, 0x9b, 0xe5, 0xee, 1, 0, 0, 0, 0]
+}
+
+priv const FIXTURE_WRITTEN: u64 = 1798250115u64
+
+test "night: Windows 11 fixture parses and switches by hand with monotonic timestamps" {
+    let off = off_fixture()
+    assert off.len() == 41u64
+    assert parse_state(off.view_of()) == .Some((FIXTURE_WRITTEN, false))
+    assert state_on(off.view_of()) == .Some(false)
+
+    let .Some(lit) = switched(off.view_of(), true, FIXTURE_WRITTEN + 60u64) else {
+        assert false
+        return
+    }
+    assert parse_state(lit.view_of()) == .Some((FIXTURE_WRITTEN + 60u64, true))
+    assert state_on(lit.view_of()) == .Some(true)
+    // ON field present: [0x10, 0] right after BODY.
+    assert lit[19u64] == 0x43u8 && lit[22u64] == 0u8 && lit[23u64] == 0x10u8 && lit[24u64] == 0u8
+
+    // Twice in the same second, and the second time still counts as newer.
+    let .Some(back_off) = switched(lit.view_of(), false, FIXTURE_WRITTEN + 60u64) else {
+        assert false
+        return
+    }
+    assert parse_state(back_off.view_of()) == .Some((FIXTURE_WRITTEN + 61u64, false))
+    assert state_on(back_off.view_of()) == .Some(false)
+
+    // The same as Windows writes, but for the parts of a second.
+    let .Some(again) = switched(off.view_of(), false, FIXTURE_WRITTEN - 1u64) else {
+        assert false
+        return
+    }
+    assert again.len() == off.len()
+    assert same_bytes(again[15u64..28u64], off[15u64..28u64])
+    assert same_bytes(again[32u64..again.len()], off[32u64..off.len()])
+}
+
+test "night: schedule-written record without BY_HAND is understood and switched" {
+    let off = off_fixture()
+    // Remove BY_HAND (indices 23..26), shrink body size by 3, as in Smooth `a_schedule_switches_without_a_hand`.
+    let d = off.slice(0u64, 23u64)
+    for b in off.slice(26u64, off.len()) { d.push(b) }
+    d[18u64] = d[18u64] - 3u8
+    assert state_on(d.view_of()) == .Some(false)
+    assert parse_state(d.view_of()) == .Some((FIXTURE_WRITTEN, false))
+
+    // `now` older than `before`: header timestamp advances to before + 1.
+    let .Some(lit) = switched(d.view_of(), true, 0u64) else {
+        assert false
+        return
+    }
+    assert state_on(lit.view_of()) == .Some(true)
+    assert parse_state(lit.view_of()) == .Some((FIXTURE_WRITTEN + 1u64, true))
+
+    // WHEN is optional too: strip WHEN header + 9-byte varint (23..34 after BY_HAND removal).
+    let d2 = d.slice(0u64, 23u64)
+    for b in d.slice(34u64, d.len()) { d2.push(b) }
+    d2[18u64] = d2[18u64] - 11u8
+    assert state_on(d2.view_of()) == .Some(false)
+}
+
+test "night: unknown fields, bad suffix, bad size and every truncation fail closed" {
+    let off = off_fixture()
+    // Every strict prefix is rejected.
+    for n in 0..off.len() {
+        assert parse_state(off[0u64..n]).is_none()
+        assert state_on(off[0u64..n]) == .None
+        assert switched(off[0u64..n], true, 0u64).is_none()
+    }
+
+    // Extra unknown field inside the body -> never switched.
+    let more = off.slice(0u64, 23u64)
+    more.push(0x30u8)
+    more.push(5u8)
+    for b in off.slice(23u64, off.len()) { more.push(b) }
+    more[18u64] = more[18u64] + 2u8
+    assert state_on(more.view_of()) == .None
+    assert switched(more.view_of(), true, 0u64).is_none()
+
+    // BY_HAND value byte altered (not BY_HAND, not WHEN, not ON) -> unknown.
+    let other = off.slice(0u64, off.len())
+    other[25u64] = 1u8
+    assert state_on(other.view_of()) == .None
+    assert switched(other.view_of(), true, 0u64).is_none()
+
+    // Non-zero trailing suffix byte -> unknown.
+    let tail = off.slice(0u64, off.len())
+    tail[40u64] = 1u8
+    assert state_on(tail.view_of()) == .None
+
+    // Unterminated 10-byte varint for `written` -> rejected.
+    let bad_varint = off.slice(0u64, off.len())
+    for i in 10u64..20u64 { bad_varint[i] = 0x80u8 }
+    assert parse_state(bad_varint.view_of()).is_none()
+
+    // u64::MAX written timestamp cannot advance monotonically -> fail closed.
+    let exact_max = off.slice(0u64, 10u64)
+    for b in [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 1u8] { exact_max.push(b) }
+    for b in off.slice(15u64, off.len()) { exact_max.push(b) }
+    assert parse_state(exact_max.view_of()) == .Some((std.u64.MAX, false))
+    assert switched(exact_max.view_of(), true, 100u64).is_none()
+
+    // Extreme `now` that would overflow FILETIME ticks -> fail closed.
+    assert switched(off.view_of(), true, std.u64.MAX).is_none()
+
+    // Empty inputs -> rejected.
+    assert state_on(off[0u64..0u64]) == .None
+    assert switched(off[0u64..0u64], true, 0u64).is_none()
+}
+
+test "night: exhaustive single-byte mutations keep parse and switch validity in agreement" {
+    // Mirrors Smooth `what_is_not_understood_is_not_touched`: on(s) == Some iff switched(s, ...) is Some.
+    let off = off_fixture()
+    for n in 0..off.len() {
+        for b in 0..256u64 {
+            let wrong = off.slice(0u64, off.len())
+            wrong[n] = b.to_u8()
+            assert state_on(wrong.view_of()).is_some() == switched(wrong.view_of(), true, 0u64).is_some()
+        }
+    }
+}
+
+test "night: compare-before-commit guard rejects concurrent changes and wrong state" {
+    let off = off_fixture()
+    let same = off.slice(0u64, off.len())
+    assert commit_still_valid(off.view_of(), same.view_of(), true)
+    assert !commit_still_valid(off.view_of(), same.view_of(), false)
+
+    // Timestamp-only refresh by another writer (same on/off value) is still not the record we compared.
+    let .Some(other_time) = switched(off.view_of(), false, FIXTURE_WRITTEN + 5u64) else {
+        assert false
+        return
+    }
+    assert state_on(other_time.view_of()) == .Some(false)
+    assert !commit_still_valid(off.view_of(), other_time.view_of(), true)
+
+    // Concurrent toggle to ON: never overwrite.
+    let .Some(toggled) = switched(off.view_of(), true, FIXTURE_WRITTEN + 5u64) else {
+        assert false
+        return
+    }
+    assert !commit_still_valid(off.view_of(), toggled.view_of(), false)
+
+    // Unknown fresh record: never commit.
+    let bad = off.slice(0u64, 20u64)
+    assert !commit_still_valid(off.view_of(), bad.view_of(), true)
+
+    // Pure transform round-trip preserves off/on through both directions.
+    let .Some(on_rec) = switched(off.view_of(), true, FIXTURE_WRITTEN + 10u64) else {
+        assert false
+        return
+    }
+    let .Some(off_rec) = switched(on_rec.view_of(), false, FIXTURE_WRITTEN + 10u64) else {
+        assert false
+        return
+    }
+    assert parse_state(on_rec.view_of()) == .Some((FIXTURE_WRITTEN + 10u64, true))
+    assert parse_state(off_rec.view_of()) == .Some((FIXTURE_WRITTEN + 11u64, false))
+}

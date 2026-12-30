@@ -1,0 +1,358 @@
+namespace tidebar.feeds
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth `crates/platform/src/web.rs` and URL path handling at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth and this port are GPL-3.0-only.
+//
+// Native HTTPS GET through WinHTTP (no external processes, no credentials):
+// - Only `https://` URLs without userinfo (`@` in authority) are fetched.
+// - Bound synchronous calls to keep shutdown responsive on offline networks.
+// - Status must be HTTP 200; bodies larger than `limit` are rejected in full (a truncated
+//   document is never parsed as if complete).
+// - Response text is decoded with lossy UTF-8 like Rust `String::from_utf8_lossy`.
+
+pub const WEB_LIMIT: u64 = 8_388_608 // 8 << 20, Smooth `web::LIMIT`.
+
+pub shareable extern service Web {
+    priv fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    priv fn timeouts(h: u64, resolve_ms: i32, connect_ms: i32, send_ms: i32, receive_ms: i32) -> i32 = "WinHttpSetTimeouts";
+    priv fn connect(h: u64, @ptr server: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect";
+    priv fn open_request(h: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    priv fn send_request(h: u64, headers: u64, headers_len: u32, optional: u64, optional_len: u32, total_len: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    priv fn receive_response(h: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    priv fn query_headers_num(h: u64, level: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    priv fn read_data(h: u64, @ptr mut buf: [u8], to_read: u32, mut read: u32) -> i32 = "WinHttpReadData";
+    priv fn close_handle(h: u64) -> i32 = "WinHttpCloseHandle";
+    priv fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    priv fn full_path(@ptr path: [u16], size: u32, @ptr mut out: [u16], file_part: u64) -> u32 = "GetFullPathNameW";
+}
+
+priv const WINHTTP_FLAG_SECURE: u32 = 0x00800000
+priv const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4
+priv const WINHTTP_QUERY_STATUS_CODE: u32 = 19
+priv const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+
+/// Null-terminated UTF-16LE for Win32 `LPCWSTR` parameters. Pure.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// `n` UTF-16 code units to a UTF-8 string (unpaired surrogates become U+FFFD). Pure.
+priv fn wide_str(units: [u16], n: u64) -> str {
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    let limit = if n < units.len() { n } else { units.len() }
+    while i < limit {
+        let c = units[i].to_u32()
+        i += 1
+        if c == 0 {
+            break
+        }
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < limit {
+            let low = units[i].to_u32()
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                i += 1
+                std.text.push_scalar(mut out, 0x10000u32 + ((c - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+                continue
+            }
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            continue
+        }
+        if c >= 0xD800u32 && c <= 0xDFFFu32 {
+            std.text.push_scalar(mut out, 0xFFFDu32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn close_web(h: u64) needs { Web } {
+    if h != 0 {
+        let _ = Web.close_handle(h)
+    }
+}
+
+/// Smooth `request_path` (`web.rs`): what follows the host, with a leading `:port` removed,
+/// `#fragment` dropped, and `/` supplied when the path is missing (including before `?`). Pure.
+pub fn request_path(rest: str) -> str {
+    let at: u64 = 0
+    let n = rest.len()
+    if at < n && rest.byte(at) == ':' {
+        at += 1
+        while at < n && rest.byte(at) >= 48u8 && rest.byte(at) <= 57u8 {
+            at += 1
+        }
+    }
+    let hash = std.text.find_from(rest, "#", at) catch {
+        std.NotFound { .. } => n
+    }
+    let body = if hash < at { rest[at..].clone() } else { rest[at..hash].clone() }
+    if body.is_empty() || body.byte(0) != '/' {
+        return "/${body}"
+    }
+    body
+}
+
+/// Parsed `https://` target: `(host without port or brackets, port, request path)` or `.None`.
+/// Rejects non-HTTPS schemes, userinfo (`@`, credentials), whitespace/control bytes and bad ports. Pure.
+pub fn https_target(url: str) -> Option<(str, u16, str)> {
+    if url.len() < 9 || url.len() > 65536 || !std.text.is_char_boundary(url, 8u64) || !std.text.eq_ignore_ascii_case(url[0..8], "https://") {
+        return .None
+    }
+    let n = url.len()
+    let i: u64 = 8
+    while i < n {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 0u8 {
+            return .None
+        }
+        i += 1
+    }
+    // Authority ends at first '/', '?' or '#'.
+    let a: u64 = 8
+    while a < n {
+        let b = url.byte(a)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        a += 1
+    }
+    let authority = url[8..a].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    let host: str = ""
+    let port: u16 = 443
+    if authority.byte(0) == '[' {
+        // IPv6 literal: brackets are stripped for WinHttpConnect.
+        let close_rel = std.text.find(authority, "]") catch {
+            std.NotFound { .. } => return .None
+        }
+        if close_rel <= 1 {
+            return .None
+        }
+        host = authority[1..close_rel].clone()
+        if close_rel + 1 < authority.len() {
+            if authority.byte(close_rel + 1) != ':' {
+                return .None
+            }
+            let ps = authority[(close_rel + 2)..].clone()
+            if ps.is_empty() {
+                return .None
+            }
+            let p = std.num.parse_u16(ps) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            if p == 0 {
+                return .None
+            }
+            port = p
+        }
+        // `rest` after host: WinHttpCrackUrl leaves `:port` in `rest`, which request_path strips.
+        let after_host = url[(8 + close_rel + 1)..].clone()
+        return .Some((host, port, request_path(after_host)))
+    }
+    let colon_rel = std.text.find(authority, ":") catch {
+        std.NotFound { .. } => authority.len()
+    }
+    host = authority[0..colon_rel].clone()
+    if host.is_empty() {
+        return .None
+    }
+    let hlen = host.len()
+    let hi: u64 = 0
+    while hi < hlen {
+        let b = host.byte(hi)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == '.' || b == '-'
+        if !ok {
+            return .None
+        }
+        hi += 1
+    }
+    if colon_rel < authority.len() {
+        let ps = authority[(colon_rel + 1)..].clone()
+        if ps.is_empty() {
+            return .None
+        }
+        let p = std.num.parse_u16(ps) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if p == 0 {
+            return .None
+        }
+        port = p
+    }
+    let after_host = url[(8 + host.len())..].clone()
+    .Some((host, port, request_path(after_host)))
+}
+
+/// Bounded HTTPS GET returning raw bytes. Non-HTTPS URLs, network errors, non-200 status,
+/// and responses exceeding `limit` return `.None`. Every WinHTTP handle is closed on exit.
+pub fn fetch_bytes(url: str, limit: u64) -> Option<Vec<u8>> needs { Web } {
+    if limit == 0 {
+        return .None
+    }
+    let .Some((host, port, path)) = https_target(url) else { return .None }
+    let host_w = to_wide(host)
+    let path_w = to_wide(path)
+    let verb_w = to_wide("GET")
+    let agent_w = to_wide("Smooth/0.2.0")
+    defer keep_wide(host_w)
+    defer keep_wide(path_w)
+    defer keep_wide(verb_w)
+    defer keep_wide(agent_w)
+
+    let session = Web.open(agent_w, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0u64, 0u64, 0u32)
+    if session == 0 {
+        return .None
+    }
+    defer close_web(session)
+    if Web.timeouts(session, 1500, 1800, 2000, 3000) == 0 {
+        return .None
+    }
+    let conn = Web.connect(session, host_w, port, 0u32)
+    if conn == 0 {
+        return .None
+    }
+    defer close_web(conn)
+    let req = Web.open_request(conn, verb_w, path_w, 0u64, 0u64, 0u64, WINHTTP_FLAG_SECURE)
+    if req == 0 {
+        return .None
+    }
+    defer close_web(req)
+    if Web.send_request(req, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64) == 0 {
+        return .None
+    }
+    if Web.receive_response(req, 0u64) == 0 {
+        return .None
+    }
+    let code: u32 = 0
+    let code_size: u32 = 4
+    if Web.query_headers_num(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0u64, mut code, mut code_size, 0u64) == 0 {
+        return .None
+    }
+    if code != 200 {
+        return .None
+    }
+
+    let out = Vec.with_capacity<u8>(if limit < 65536 { limit } else { 65536 })
+    let chunk: Vec<u8> = Vec.filled<u8>(16384, 0u8)
+    while true {
+        let read: u32 = 0
+        if Web.read_data(req, mut chunk[..], 16384u32, mut read) == 0 {
+            return .None
+        }
+        let n = read.to_u64()
+        if n == 0 {
+            break
+        }
+        if n > limit - out.len() {
+            return .None
+        }
+        for i in 0..n {
+            out.push(chunk[i])
+        }
+    }
+    .Some(out)
+}
+
+priv fn keep_wide(v: Vec<u16>) {}
+
+/// Smooth `web::get_up_to`: bounded HTTPS GET decoded as lossy UTF-8. Requires only `Web`
+/// (callable from contexts with or without `std.Unsafe`).
+pub fn get_up_to(url: str, limit: u64) -> Option<str> needs { Web } {
+    let bytes = fetch_bytes(url, limit) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Smooth `web::get`: HTTPS GET capped at `WEB_LIMIT` (8 MiB), lossy UTF-8 text.
+pub fn get(url: str) -> Option<str> needs { Web } {
+    get_up_to(url, WEB_LIMIT)
+}
+
+/// Local `.ics` file check and absolute path (Smooth `calendar_file` inner `there`).
+/// Uses Win32 file attributes and `GetFullPathNameW`; does no network access.
+priv fn local_calendar_path(path: str) -> Option<str> needs { Web } {
+    let base_at: u64 = 0
+    let sep: u64 = 0
+    while sep < path.len() {
+        let b = path.byte(sep)
+        if b == '/' || b == '\\' {
+            base_at = sep + 1
+        }
+        sep += 1
+    }
+    let dot: u64 = path.len()
+    let i: u64 = base_at
+    while i < path.len() {
+        if path.byte(i) == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    if dot == path.len() || dot == base_at || path.len() - dot != 4 {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(path[(dot + 1)..], "ics") {
+        return .None
+    }
+    let wide = to_wide(path)
+    defer keep_wide(wide)
+    let attrs = Web.file_attributes(wide)
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return .None
+    }
+    let cap: u32 = 32768
+    let buf: Vec<u16> = Vec.filled<u16>(cap.to_u64(), 0u16)
+    defer keep_wide(buf)
+    let got = Web.full_path(wide, cap, mut buf[..], 0u64)
+    if got == 0 || got >= cap {
+        return .Some(path.clone())
+    }
+    .Some(wide_str(buf, got.to_u64()))
+}
+
+/// Percent-decoding matching Smooth `toast::decode` (only valid `%HH` triples decode; then lossy UTF-8). Pure.
+priv fn decode_percent(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            let h1 = hex_val(bytes[i + 1])
+            let h2 = hex_val(bytes[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte(((h1 * 16 + h2) & 0xFF).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    -1
+}

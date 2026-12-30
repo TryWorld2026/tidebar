@@ -1,516 +1,776 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows now-playing media and transport controls via WinRT
+/// `GlobalSystemMediaTransportControlsSessionManager` (raw COM ABI, pure Blood).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/media.rs: `manager()` (`RequestAsync`), `read()` (`GetPlaybackInfo` PlaybackStatus == Playing,
+///   `GetTimelineProperties` Start/End/Position/LastUpdatedTime, 100-ns ticks = 1e7/s, Unix epoch FILETIME offset 11644473600 s,
+///   playback age clamped 0..6h added only when playing), media properties `Title`/`Artist`, transport
+///   `TrySkipPreviousAsync` / `TryTogglePlayPauseAsync` / `TrySkipNextAsync` boolean results, `Cmd::Seek` (`TryChangePlaybackPositionAsync`
+///   TimeSpan = seconds * 1e7 100-ns ticks), and `cover()` / `read()` (`Thumbnail` -> `OpenReadAsync`).
+/// - smooth/crates/platform/src/media.rs: multi-player session enumeration (`GetSessions` -> `IVectorView` `Size`/`GetAt`),
+///   `SourceAppUserModelId` as `Player.name`, `PlaybackStatus == Playing` for `Player.playing`, and per-player track/transport/seek/cover.
+/// Cover art uses `IRandomAccessStreamReference.OpenReadAsync` -> `CreateStreamOverRandomAccessStream` (the `shcore` export behind
+/// `SHCreateStreamOverRandomAccessStream`) -> WIC decoder / 32bppBGRA format converter / scaler -> `CreateIconIndirect`.
+/// Vtable slots and GUIDs verified against `windows` crate 0.62.2 (`IGlobalSystemMediaTransportControlsSession` slot 24 seek,
+/// `...MediaProperties` slot 15 Thumbnail, `IRandomAccessStreamReference` slot 6 OpenReadAsync).
+/// Unlike Smooth's background worker (`answer()` 3 s deadline and `manager()` up to 60 s sleeps), this module is called
+/// from an RoInitialize'd apartment thread (UI calls from MTA): every `IAsyncOperation` poll is bounded by short deadlines and calls
+/// `IAsyncInfo::Cancel` on timeout so a hung player cannot block the UI thread indefinitely.
+/// `cover` returns a NEW owned HICON (or 0) with no caching here: callers cache by song and release via `tidebar.launcher.release`.
+/// Only local GSMTC metadata/transport APIs are used; read paths (`current`/`selected`/`players`/`cover`/`cover_player`) never touch playback, seek, or volume.
+/// Per-player functions take `id` from `players()` (empty `id` selects the default current session, matching `current`/`control`/`seek`/`cover`).
+/// Sessions run on the caller's RoInitialize'd MTA thread (same apartment contract as `connect`/`current`).
+/// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.media
 
-// PRD-ID: C-02
-// Pure logic for the media capsule (no FFI here; win/media.cpp + src/media_bridge.blood
-// supply the GSMTC state and the Core Audio peak level):
-//   - MediaState snapshot + status predicates
-//   - fmt_ms / time_label / progress_permille / effective_pos_ms
-//   - bars_from_peak (peak 0..1000 -> 8 bar heights 0..100) + smooth_bars
-//   - truncate_title / marquee_offset / marquee_text (UTF-8 aware)
-
-pub const STATUS_NONE: i32 = 0
-pub const STATUS_STOPPED: i32 = 1
-pub const STATUS_PLAYING: i32 = 2
-pub const STATUS_PAUSED: i32 = 3
-pub const STATUS_CHANGING: i32 = 4
-
-pub const BAR_COUNT: i32 = 8
-pub const MARQUEE_GAP: i32 = 3
-
-// Native mirror (0 none, 1 closed/stopped, 2 playing, 3 paused, 4 changing) plus the
-// last polled texts/timeline and the peak meter reading. Empty strings when nothing plays.
-pub struct MediaState {
-    status: i32
-    title: str
-    artist: str
-    album: str
-    pos_ms: i64
-    dur_ms: i64
-    peak: i32
+pub shareable extern service Media {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    priv fn system_filetime(out: u64) = "GetSystemTimeAsFileTime";
+    priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    priv fn ro_uninit() = "RoUninitialize";
+    priv fn stream_over_random(stream: u64, iid: u64, out: u64) -> i32 = "CreateStreamOverRandomAccessStream";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn create_dib(hdc: u64, bmi: u64, usage: u32, bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    priv fn create_bitmap(w: u32, h: u32, planes: u32, bpp: u32, bits: u64) -> u64 = "CreateBitmap";
+    priv fn delete_object(obj: u64) -> u32 = "DeleteObject";
+    priv fn create_icon(info: u64) -> u64 = "CreateIconIndirect";
+    priv fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
+    priv fn stream_on_hglobal(h: u64, del: u32, out: u64) -> i32 = "CreateStreamOnHGlobal";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn call_fmt(f: u64, obj: u64, src: u64, fmt: u64, dither: u64, pal: u64, alpha: f64, trans: u64) -> i32;
 }
 
-pub fn empty_state() -> MediaState {
-    MediaState {
-        status: STATUS_NONE,
-        title: "",
-        artist: "",
-        album: "",
-        pos_ms: 0,
-        dur_ms: 0,
-        peak: 0,
-    }
+priv const TICKS_PER_SEC: u64 = 10000000u64
+/// FILETIME / WinRT DateTime ticks between 1601-01-01 and 1970-01-01 (11644473600 s).
+priv const UNIX_EPOCH_TICKS: u64 = 116444736000000000u64
+/// Same 6-hour staleness cap as Smooth `read()`.
+priv const MAX_AGE_SECS: i64 = 21600i64
+/// AsyncStatus enum values from Windows.Foundation.IAsyncInfo.
+priv const ASYNC_STARTED: u32 = 0u32
+priv const ASYNC_COMPLETED: u32 = 1u32
+/// PlaybackStatus enum: Playing = 4 (Closed 0, Opened 1, Changing 2, Stopped 3, Paused 5).
+priv const PLAYBACK_PLAYING: i32 = 4i32
+
+/// Bounded async budgets (milliseconds) so callers on an STA UI thread never wait unboundedly.
+priv const CONNECT_TIMEOUT_MS: u64 = 1500u64
+priv const PROPS_TIMEOUT_MS: u64 = 600u64
+priv const CONTROL_TIMEOUT_MS: u64 = 1000u64
+priv const POLL_INTERVAL_MS: u32 = 4u32
+priv const COVER_TIMEOUT_MS: u64 = 1500u64
+priv const MAX_COVER_PX: u32 = 512u32
+priv const MAX_SOURCE_PX: u32 = 16384u32
+
+priv const CLASS_NAME: str = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager"
+
+// GUID words (little-endian u64 pairs).
+priv const IID_STATICS_LO: u64 = 0x57de11a02050c4eeu64
+priv const IID_STATICS_HI: u64 = 0x458233707cc9d7aeu64
+priv const IID_MANAGER_LO: u64 = 0x504ae86ecace8eacu64
+priv const IID_MANAGER_HI: u64 = 0x49ce1bfff85f31abu64
+priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
+priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
+
+pub struct Track {
+    pub title: str,
+    pub artist: str,
+    pub playing: bool,
+    pub elapsed: i64,
+    pub duration: i64,
 }
 
-pub fn is_playing(status: i32) -> bool { status == STATUS_PLAYING }
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read().to_u32() }
+priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
 
-pub fn is_active(status: i32) -> bool { status == STATUS_PLAYING || status == STATUS_PAUSED }
-
-pub fn status_key(status: i32) -> str {
-    if status == STATUS_PLAYING { "playing" }
-    else if status == STATUS_PAUSED { "paused" }
-    else if status == STATUS_CHANGING { "changing" }
-    else if status == STATUS_STOPPED { "stopped" }
-    else { "none" }
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
 }
 
-// ---------------------------------------------------------------------------
-// Time / progress
-// ---------------------------------------------------------------------------
-
-fn digit_char(d: i32) -> str {
-    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
-    else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
-    else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
-    else { "9" }
+priv fn release_com(obj: u64) needs { Media, std.Unsafe } {
+    if obj != 0u64 { let _ = Media.call0(slot(obj, 2u64), obj) }
 }
 
-fn push_two(mut s: str, n: i32) {
-    s.push(digit_char(n / 10))
-    s.push(digit_char(n - (n / 10) * 10))
-}
-
-// Positive i64 (0..999999) as decimal digits; larger values are clamped to 999999.
-fn push_uint(mut s: str, v: i64) {
-    if v <= 0 { s.push("0"); return }
-    let n = if v > 999999 { 999999 } else { v }
-    if n >= 100000 { s.push(digit_char(((n / 100000) % 10).to_i32())) }
-    if n >= 10000 { s.push(digit_char(((n / 10000) % 10).to_i32())) }
-    if n >= 1000 { s.push(digit_char(((n / 1000) % 10).to_i32())) }
-    if n >= 100 { s.push(digit_char(((n / 100) % 10).to_i32())) }
-    if n >= 10 { s.push(digit_char(((n / 10) % 10).to_i32())) }
-    s.push(digit_char((n % 10).to_i32()))
-}
-
-// "m:ss", or "h:mm:ss" from one hour up. Negative / zero -> "0:00".
-pub fn fmt_ms(ms: i64) -> str {
-    let total: i64 = if ms <= 0 { 0 } else { ms / 1000 }
-    let h = total / 3600
-    let m = (total % 3600) / 60
-    let s = total % 60
-    let out = ""
-    if h > 0 {
-        push_uint(mut out, h)
-        out.push(":")
-        push_two(mut out, m.to_i32())
-    } else {
-        push_uint(mut out, m)
-    }
-    out.push(":")
-    push_two(mut out, s.to_i32())
-    out
-}
-
-pub fn time_label(pos_ms: i64, dur_ms: i64) -> str {
-    if dur_ms <= 0 { return fmt_ms(pos_ms) }
-    "${fmt_ms(pos_ms)} / ${fmt_ms(dur_ms)}"
-}
-
-// 0..1000 permille of the track progress; 0 when the duration is unknown.
-pub fn progress_permille(pos_ms: i64, dur_ms: i64) -> i32 {
-    if dur_ms <= 0 || pos_ms <= 0 { return 0 }
-    if pos_ms >= dur_ms { return 1000 }
-    ((pos_ms * 1000) / dur_ms).to_i32()
-}
-
-// Timeline position advanced by local elapsed time while playing, clamped to the duration.
-pub fn effective_pos_ms(pos_ms: i64, dur_ms: i64, elapsed_ms: i64, playing: bool) -> i64 {
-    let p = if pos_ms < 0 { 0 } else { pos_ms }
-    if playing && elapsed_ms > 0 { p += elapsed_ms }
-    if dur_ms > 0 && p > dur_ms { return dur_ms }
-    p
-}
-
-// ---------------------------------------------------------------------------
-// Waveform bars
-// ---------------------------------------------------------------------------
-
-// Shape of the 8 bars at full drive (percent of base height). Asymmetric mound with the
-// tallest bar just right of centre.
-fn bar_weight(i: i32) -> i32 {
-    if i == 0 { 24 }
-    else if i == 1 { 42 }
-    else if i == 2 { 64 }
-    else if i == 3 { 84 }
-    else if i == 4 { 100 }
-    else if i == 5 { 76 }
-    else if i == 6 { 50 }
-    else { 34 }
-}
-
-fn clamp_bar(v: i32) -> i32 {
-    if v < 0 { 0 } else if v > 100 { 100 } else { v }
-}
-
-// Peak level (0..1000) -> 8 bar heights (0..100). The `frame` counter adds a small
-// deterministic shimmer so a steady tone still looks alive. Silent (peak 0) is flat.
-pub fn bars_from_peak(peak: i32, frame: i32) -> Vec<i32> {
-    let p = if peak < 0 { 0 } else if peak > 1000 { 1000 } else { peak }
-    let base = (p * 100 + 500) / 1000 // rounded 0..100
-    let f = if frame < 0 { -frame } else { frame }
-    let out: Vec<i32> = Vec.new()
-    let i: i32 = 0
-    while i < BAR_COUNT {
-        let shaped = (base * bar_weight(i)) / 100
-        let wave = ((f + i * 5) % 12) - 6 // -6..5
-        let ripple = (wave * base) / 160
-        out.push(clamp_bar(shaped + ripple))
-        i += 1
+/// `(obj, &mut out)` COM call into `out_slot` (8 bytes); returns owned pointer or 0. Never leaks partial results.
+priv fn get_obj(obj: u64, index: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(obj, index), obj, scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
     }
     out
 }
 
-// Frame-rate independent-ish integer smoothing toward `target`: rises use `attack`/8 of the
-// remaining gap, falls use `decay`/8. Values stay within 0..100 and never overshoot. A shorter
-// `prev` is treated as zeros; the result always has `target.len()` entries.
-pub fn smooth_bars(prev: Vec<i32>, target: Vec<i32>, attack: i32, decay: i32) -> Vec<i32> {
-    let a = if attack < 0 { 0 } else if attack > 8 { 8 } else { attack }
-    let d = if decay < 0 { 0 } else if decay > 8 { 8 } else { decay }
-    let out: Vec<i32> = Vec.new()
-    let n = target.len()
-    let i: u64 = 0
+/// QueryInterface by raw GUID words; returns an owned reference or 0.
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Media.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    let out = load64(scratch + 16u64)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// Write ASCII `s` as NUL-terminated UTF-16 into `buf` and return code-unit count (excluding NUL).
+priv fn wide_ascii(buf: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
     while i < n {
-        let t = clamp_bar(target[i])
-        let p = if i < prev.len() { clamp_bar(prev[i]) } else { 0 }
-        let diff = t - p
-        let next = if diff > 0 {
-            p + (diff * a + 4) / 8
-        } else if diff < 0 {
-            p - ((-diff) * d + 4) / 8
-        } else {
-            p
-        }
-        out.push(clamp_bar(next))
-        i += 1
+        let c = s.byte(i).to_u16()
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(c)
+        i += 1u64
     }
-    out
+    std.ffi.MutPtr.from_raw<u16>(buf + n * 2u64).write(0u16)
+    n.to_u32()
 }
 
-// Convenience target for the capsule: playing follows the peak meter (paused/silent rests flat).
-pub fn bars_for_state(s: MediaState, frame: i32) -> Vec<i32> {
-    if s.status == STATUS_PLAYING {
-        return bars_from_peak(s.peak, frame)
-    }
-    bars_from_peak(0, 0)
-}
+/// Convert an owned WinRT HSTRING to a Blood UTF-8 `str` and always call `WindowsDeleteString` once.
+priv fn take_hstring(h: u64) -> str needs { Media, std.Unsafe } {
+    if h == 0u64 { return "" }
+    // Keep the HSTRING alive for the whole UTF-16 decode; WindowsDeleteString runs on every exit after decoding.
+    defer Media.delete_string(h)
+    let lenp = Media.alloc(8u64)
+    if lenp == 0u64 { return "" }
+    defer Media.free(lenp)
+    store32(lenp, 0u32)
+    let raw = Media.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    if raw == 0u64 || n == 0u64 { return "" }
 
-// ---------------------------------------------------------------------------
-// Title helpers (UTF-8 aware, scalar counts)
-// ---------------------------------------------------------------------------
-
-fn scalar_len(ch: u32) -> u64 {
-    if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
-}
-
-// Byte offset of each character boundary; len = char count + 1.
-fn char_offsets(s: str) -> Vec<u64> {
-    let offs: Vec<u64> = Vec.new()
-    offs.push(0)
-    let pos: u64 = 0
-    for ch in std.text.chars(s) {
-        pos += scalar_len(ch)
-        offs.push(pos)
-    }
-    offs
-}
-
-pub fn char_count(s: str) -> i32 {
-    char_offsets(s).len().to_i32() - 1
-}
-
-// Shorten to at most `max_chars` Unicode scalars, marking the cut with an ellipsis.
-// Returns "" for max_chars <= 0 and the original text when it already fits.
-pub fn truncate_title(title: str, max_chars: i32) -> str {
-    if max_chars <= 0 { return "" }
-    let offs = char_offsets(title)
-    let n = offs.len().to_i32() - 1
-    if n <= max_chars { return title.clone() }
-    let keep = max_chars - 1
     let out = ""
-    if keep > 0 {
-        out.push(title[0..offs[keep.to_u64()]])
-    }
-    out.push("…")
-    out
-}
-
-// Scroll offset for a marquee: holds at 0 for `hold_ms`, then advances one character every
-// 1000/speed_cps ms, wrapping around (title + MARQUEE_GAP) characters. 0 when the title fits.
-pub fn marquee_offset(elapsed_ms: i64, title_chars: i32, width: i32, hold_ms: i32, speed_cps: i32) -> i32 {
-    if width <= 0 || title_chars <= width { return 0 }
-    let total = title_chars + MARQUEE_GAP
-    let hold = if hold_ms < 0 { 0 } else { hold_ms }
-    let e64 = if elapsed_ms <= 0 { 0 } else if elapsed_ms > 2000000000 { 2000000000 } else { elapsed_ms }
-    let e = e64.to_i32()
-    if e <= hold { return 0 }
-    let sp = if speed_cps < 1 { 1 } else if speed_cps > 30 { 30 } else { speed_cps }
-    let ms_per = 1000 / sp
-    if ms_per <= 0 { return 0 }
-    let steps = (e - hold) / ms_per
-    steps % total
-}
-
-// Visible window of `width` characters starting at `offset`, cycling through the title with
-// a MARQUEE_GAP-space gap. Returns the title unchanged when it fits.
-pub fn marquee_text(title: str, offset: i32, width: i32) -> str {
-    if width <= 0 { return "" }
-    let offs = char_offsets(title)
-    let n = offs.len().to_i32() - 1
-    if n <= width { return title.clone() }
-    let total = n + MARQUEE_GAP
-    let start = ((offset % total) + total) % total
-    let out = ""
-    let i: i32 = 0
-    while i < width {
-        let idx = (start + i) % total
-        if idx < n {
-            let k = idx.to_u64()
-            out.push(title[offs[k]..offs[k + 1]])
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                let cp = 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
+            }
         } else {
-            out.push(" ")
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
         }
-        i += 1
     }
     out
 }
 
-// One-call helper for the capsule: static title when it fits, otherwise the marquee window.
-pub fn title_at(title: str, width: i32, elapsed_ms: i64, hold_ms: i32, speed_cps: i32) -> str {
-    let n = char_count(title)
-    if n <= width { return title.clone() }
-    let off = marquee_offset(elapsed_ms, n, width, hold_ms, speed_cps)
-    marquee_text(title, off, width)
-}
-
-// ---------------------------------------------------------------------------
-
-test "empty state is silent and inactive" {
-    let s = empty_state()
-    assert s.status == STATUS_NONE
-    assert s.title == "" && s.artist == "" && s.album == ""
-    assert s.pos_ms == 0 && s.dur_ms == 0 && s.peak == 0
-    assert !is_playing(s.status)
-    assert !is_active(s.status)
-    assert status_key(s.status) == "none"
-}
-
-test "status predicates cover playing paused and stopped" {
-    assert is_playing(STATUS_PLAYING)
-    assert !is_playing(STATUS_PAUSED)
-    assert is_active(STATUS_PLAYING) && is_active(STATUS_PAUSED)
-    assert !is_active(STATUS_STOPPED) && !is_active(STATUS_CHANGING)
-    assert status_key(STATUS_PLAYING) == "playing"
-    assert status_key(STATUS_PAUSED) == "paused"
-    assert status_key(STATUS_CHANGING) == "changing"
-    assert status_key(STATUS_STOPPED) == "stopped"
-    assert status_key(99) == "none"
-}
-
-test "fmt_ms formats minutes seconds and hours" {
-    assert fmt_ms(0) == "0:00"
-    assert fmt_ms(-1500) == "0:00"
-    assert fmt_ms(999) == "0:00"
-    assert fmt_ms(1000) == "0:01"
-    assert fmt_ms(59000) == "0:59"
-    assert fmt_ms(60000) == "1:00"
-    assert fmt_ms(245000) == "4:05"
-    assert fmt_ms(3599000) == "59:59"
-    assert fmt_ms(3600000) == "1:00:00"
-    assert fmt_ms(3723000) == "1:02:03"
-    assert fmt_ms(36000000) == "10:00:00"
-    assert fmt_ms(123456789) == "34:17:36"
-}
-
-test "time_label pairs position and duration" {
-    assert time_label(65000, 245000) == "1:05 / 4:05"
-    assert time_label(5000, 0) == "0:05"
-    assert time_label(0, 3661000) == "0:00 / 1:01:01"
-}
-
-test "progress permille clamps ends and scales linearly" {
-    assert progress_permille(0, 0) == 0
-    assert progress_permille(1000, 0) == 0
-    assert progress_permille(-500, 10000) == 0
-    assert progress_permille(5000, 10000) == 500
-    assert progress_permille(2500, 10000) == 250
-    assert progress_permille(10000, 10000) == 1000
-    assert progress_permille(20000, 10000) == 1000
-    assert progress_permille(1, 300000) == 0
-    assert progress_permille(299999, 300000) == 999
-}
-
-test "effective position advances only while playing and clamps to duration" {
-    assert effective_pos_ms(1000, 10000, 500, true) == 1500
-    assert effective_pos_ms(1000, 10000, 500, false) == 1000
-    assert effective_pos_ms(1000, 10000, -500, true) == 1000
-    assert effective_pos_ms(9800, 10000, 500, true) == 10000
-    assert effective_pos_ms(-40, 10000, 0, false) == 0
-    // Unknown duration still advances; no clamp possible.
-    assert effective_pos_ms(500, 0, 250, true) == 750
-}
-
-test "bars from peak stay in range and follow the peak level" {
-    let silent = bars_from_peak(0, 0)
-    assert silent.len().to_i32() == BAR_COUNT
-    let i: u64 = 0
-    while i < silent.len() {
-        assert silent[i] == 0
-        i += 1
+/// Poll an `IAsyncInfo*` `Status` (slot 7) until it leaves `Started` or the deadline elapses.
+/// Returns final AsyncStatus (1 Completed, 0 Started on timeout, or negative on COM failure).
+priv fn wait_async(info: u64, timeout_ms: u64, scratch: u64) -> i32 needs { Media, std.Unsafe } {
+    let start = Media.tick_ms()
+    let max_rounds = timeout_ms / 2u64 + 4u64
+    loop (round: u64 = 0u64) {
+        store32(scratch, ASYNC_STARTED)
+        let hr = Media.call1(slot(info, 7u64), info, scratch)
+        if hr < 0i32 { break -1i32 }
+        let status = load32(scratch)
+        if status != ASYNC_STARTED { break status.to_i32() }
+        let elapsed = Media.tick_ms() - start
+        if elapsed >= timeout_ms || round >= max_rounds {
+            // Last-chance non-blocking status check after the budget expires.
+            store32(scratch, ASYNC_STARTED)
+            let hr2 = Media.call1(slot(info, 7u64), info, scratch)
+            if hr2 >= 0i32 && load32(scratch) == ASYNC_COMPLETED { break 1i32 }
+            break 0i32
+        }
+        Media.sleep(POLL_INTERVAL_MS)
+        continue(round + 1u64)
     }
-    let loud = bars_from_peak(1000, 0)
-    assert loud.len().to_i32() == BAR_COUNT
-    let max_h: i32 = 0
-    let sum_loud: i32 = 0
-    i = 0
-    while i < loud.len() {
-        assert loud[i] >= 0 && loud[i] <= 100
-        if loud[i] > max_h { max_h = loud[i] }
-        sum_loud += loud[i]
-        i += 1
-    }
-    assert max_h >= 90
-    let half = bars_from_peak(500, 0)
-    let sum_half: i32 = 0
-    i = 0
-    while i < half.len() {
-        assert half[i] >= 0 && half[i] <= 100
-        sum_half += half[i]
-        i += 1
-    }
-    assert sum_half < sum_loud
-    assert sum_half > 0
-    // Out-of-range peaks clamp like silent / full scale.
-    assert bars_from_peak(-50, 3)[4] == 0
-    assert bars_from_peak(5000, 0)[4] == loud[4]
 }
 
-test "bars shimmer with the frame counter but stay bounded" {
-    let a = bars_from_peak(800, 0)
-    let b = bars_from_peak(800, 3)
-    let same: bool = true
-    let sum_b: i32 = 0
-    let i: u64 = 0
-    while i < a.len() {
-        if a[i] != b[i] { same = false }
-        assert b[i] >= 0 && b[i] <= 100
-        sum_b += b[i]
-        i += 1
+/// Cancel + Close (best effort) + release both `IAsyncInfo` and the original `IAsyncOperation*` reference.
+priv fn finish_async(async_op: u64, info: u64, cancel: bool) needs { Media, std.Unsafe } {
+    if info != 0u64 {
+        if cancel { let _ = Media.call0(slot(info, 9u64), info) }
+        let _ = Media.call0(slot(info, 10u64), info)
+        release_com(info)
     }
-    assert !same
-    assert sum_b > 0
-    // Negative frame counters behave like their absolute value.
-    let c = bars_from_peak(800, -3)
-    assert c[0] == b[0]
+    release_com(async_op)
 }
 
-test "smooth bars attack fast decay slowly never overshoot" {
-    let target = bars_from_peak(1000, 0)
-    let zero = bars_from_peak(0, 0)
-    // Full attack reaches the target in one step; full decay likewise.
-    let up = smooth_bars(zero, target, 8, 2)
-    let i: u64 = 0
-    while i < target.len() {
-        assert up[i] == target[i]
-        i += 1
+/// Await `IAsyncOperation<COM>` and take `GetResults()` (slot 8) into an owned COM pointer (0 on failure/timeout).
+/// Consumes (releases) `async_op` in every case. `scratch` must be at least 64 writable bytes.
+priv fn await_object(async_op: u64, timeout_ms: u64, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if async_op == 0u64 { return 0u64 }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return 0u64
     }
-    let down = smooth_bars(target, zero, 3, 8)
-    i = 0
-    while i < target.len() {
-        assert down[i] == 0
-        i += 1
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return 0u64
     }
-    // Slow decay: from target toward zero with decay 4/8 stays strictly between.
-    let mid = smooth_bars(target, zero, 3, 4)
-    i = 0
-    while i < target.len() {
-        assert mid[i] >= 0 && mid[i] <= target[i]
-        if target[i] > 1 { assert mid[i] < target[i] && mid[i] > 0 }
-        i += 1
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(async_op, 8u64), async_op, scratch)
+    let result = load64(scratch)
+    finish_async(async_op, info, false)
+    if hr < 0i32 || result == 0u64 {
+        release_com(result)
+        return 0u64
     }
-    // Zero attack holds; a shorter prev is padded with zeros; empty target yields empty.
-    let hold = smooth_bars(target, zero, 0, 0)
-    i = 0
-    while i < hold.len() {
-        assert hold[i] == target[i]
-        i += 1
+    result
+}
+
+/// Await `IAsyncOperation<bool>` and take its boolean `GetResults()` (slot 8). Consumes `async_op` in every case.
+priv fn await_bool(async_op: u64, timeout_ms: u64, scratch: u64) -> bool needs { Media, std.Unsafe } {
+    if async_op == 0u64 { return false }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return false
     }
-    let short_prev: Vec<i32> = Vec.new()
-    short_prev.push(100)
-    let grown = smooth_bars(short_prev, target, 4, 4)
-    assert grown.len() == target.len()
-    assert grown[0] > 0
-    let empty: Vec<i32> = Vec.new()
-    assert smooth_bars(zero, empty, 4, 4).len() == 0
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return false
+    }
+    store32(scratch, 0u32)
+    let hr = Media.call1(slot(async_op, 8u64), async_op, scratch)
+    let ok = hr >= 0i32 && load8(scratch) != 0u32
+    finish_async(async_op, info, false)
+    ok
 }
 
-test "bars_for_state rests flat unless playing" {
-    let s = MediaState { status: STATUS_PLAYING, title: "t", artist: "a", album: "", pos_ms: 0, dur_ms: 0, peak: 1000 }
-    let playing = bars_for_state(s, 0)
-    assert playing[4] >= 90
-    let p = MediaState { status: STATUS_PAUSED, title: "t", artist: "a", album: "", pos_ms: 0, dur_ms: 0, peak: 1000 }
-    let paused = bars_for_state(p, 0)
-    assert paused[4] == 0
+/// `(elapsed, duration)` in whole seconds, following Smooth `media.rs` `read()` and `Track.now()`.
+/// Duration = max(0, EndTime - StartTime); elapsed adds the LastUpdatedTime age (clamped 0..6h) only while playing
+/// and a plausible post-2001 timestamp is present, and clamps the result to `0..duration` (when duration is known). Pure.
+priv fn timeline_seconds(pos_ticks: i64, start_ticks: i64, end_ticks: i64, updated: u64, now: u64, playing: bool) -> (i64, i64) {
+    let span_ticks = end_ticks - start_ticks
+    let duration = if span_ticks > 0i64 { span_ticks / TICKS_PER_SEC.to_i64() } else { 0i64 }
+    let base = pos_ticks / TICKS_PER_SEC.to_i64()
+    let valid_stamp = updated >= UNIX_EPOCH_TICKS && (updated - UNIX_EPOCH_TICKS) / TICKS_PER_SEC > 1000000000u64
+    let age: i64 = if playing && valid_stamp && now >= updated {
+        let secs = ((now - updated) / TICKS_PER_SEC).to_i64()
+        if secs > MAX_AGE_SECS { MAX_AGE_SECS } else { secs }
+    } else { 0i64 }
+    let raw_elapsed = base + age
+    let nonneg = if raw_elapsed > 0i64 { raw_elapsed } else { 0i64 }
+    let elapsed = if duration > 0i64 && nonneg > duration { duration } else { nonneg }
+    (elapsed, duration)
 }
 
-test "truncate title counts unicode scalars and appends ellipsis" {
-    assert truncate_title("Hello", 10) == "Hello"
-    assert truncate_title("Hello", 5) == "Hello"
-    assert truncate_title("Hello world", 8) == "Hello w…"
-    assert truncate_title("Hello", 1) == "…"
-    assert truncate_title("Hello", 0) == ""
-    assert truncate_title("Hello", -3) == ""
-    assert char_count("今天天气很好我们去公园散步吧") == 14
-    let cut = truncate_title("今天天气很好我们去公园散步吧", 8)
-    assert char_count(cut) == 8
-    assert cut == "今天天气很好我…"
-    // Mixed ASCII + emoji (4-byte scalar) + CJK.
-    assert char_count("a😀b今") == 4
-    assert truncate_title("a😀b今", 3) == "a😀…"
-    assert truncate_title("a😀b今", 2) == "a…"
+/// GSMTC session vtable slot for action -1 = previous (17), 0 = toggle play/pause (20), 1 = next (16); 0 = invalid. Pure.
+priv fn transport_slot(action: i32) -> u64 {
+    if action == -1i32 { 17u64 } else if action == 0i32 { 20u64 } else if action == 1i32 { 16u64 } else { 0u64 }
 }
 
-test "marquee offset holds then wraps" {
-    // Title fits: never scrolls.
-    assert marquee_offset(99999, 10, 12, 1000, 6) == 0
-    assert marquee_offset(500, 20, 10, 1000, 6) == 0
-    // Hold period returns 0.
-    assert marquee_offset(0, 20, 10, 1000, 6) == 0
-    assert marquee_offset(1000, 20, 10, 1000, 6) == 0
-    // 6 cps -> one char every 166 ms.
-    assert marquee_offset(1000 + 166, 20, 10, 1000, 6) == 1
-    assert marquee_offset(1000 + 332, 20, 10, 1000, 6) == 2
-    // Total cycle = 20 + 3 = 23 chars; offset wraps back to 0.
-    let cycle_ms: i64 = 1000 + 23 * 166
-    assert marquee_offset(cycle_ms, 20, 10, 1000, 6) == 0
-    assert marquee_offset(cycle_ms + 166, 20, 10, 1000, 6) == 1
-    // Speed and hold clamp instead of dividing by zero.
-    assert marquee_offset(-200, 20, 10, 1000, 6) == 0
-    assert marquee_offset(100, 20, 10, -50, 0) == 0
+/// Maximum number of GSMTC sessions enumerated in one snapshot (bounds work and scratch loops).
+priv const MAX_SESSIONS: u64 = 64u64
+
+/// A selectable GSMTC player entry. `id` is an opaque selection key (`""` is reserved for the default current session);
+/// `name` is the session's `SourceAppUserModelId`; `playing` is whether its PlaybackStatus is Playing.
+/// Plain data only. Ported selection semantics from Smooth `media.rs` (`GetSessions`, `name(s)`).
+pub struct Player {
+    pub id: str,
+    pub name: str,
+    pub playing: bool,
 }
 
-test "marquee text scrolls through a gap and handles unicode" {
-    assert marquee_text("Short", 0, 10) == "Short"
-    assert marquee_text("Short", 5, 0) == ""
-    let t = "abcdefghijkl" // 12 chars, width 5
-    assert marquee_text(t, 0, 5) == "abcde"
-    assert marquee_text(t, 9, 5) == "jkl  " // 2 chars left + 3 gap spaces
-    assert marquee_text(t, 12, 5) == "   ab" // three gap chars then wraps to a b
-    assert marquee_text(t, 13, 5) == "  abc" // two gap chars then wraps to a b c
-    // Offsets are taken modulo the cycle length (12 + 3 = 15).
-    assert marquee_text(t, 15, 5) == "abcde"
-    assert marquee_text(t, 16, 5) == "bcdef"
-    // Unicode title: window cuts on scalar boundaries, no broken UTF-8.
-    let cn = "今天天气很好我们去公园"
-    let win = marquee_text(cn, 2, 4)
-    assert win == "天气很好"
-    assert char_count(win) == 4
+/// Build unique opaque `Player.id` values from session app names. Pure and deterministic for a snapshot:
+/// a non-empty name that occurs once is its own id; duplicate or empty names get `"<index>:<name>"` so no id is ever `""`.
+priv fn player_ids(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (i: u64 = 0u64) {
+        if i >= names.len() { break }
+        let base = names[i]
+        let count: u64 = 0u64
+        loop (j: u64 = 0u64) {
+            if j >= names.len() { break }
+            if names[j] == base { count += 1u64 }
+            continue(j + 1u64)
+        }
+        if !base.is_empty() && count == 1u64 {
+            out.push(base.clone())
+        } else {
+            out.push("${i}:${base}")
+        }
+        continue(i + 1u64)
+    }
+    out
 }
 
-test "title_at switches between static and scrolling title" {
-    assert title_at("Song", 28, 0, 800, 8) == "Song"
-    let long_title = "0123456789abcdef"
-    assert title_at(long_title, 6, 0, 800, 8) == "012345"
-    let scrolled = title_at(long_title, 6, 800 + 125, 800, 8)
-    assert scrolled == "123456"
-    // Width covers the whole title: always static regardless of elapsed time.
-    assert title_at("abc", 3, 50000, 0, 8) == "abc"
+/// Owned references to up to `MAX_SESSIONS` sessions from `IGlobalSystemMediaTransportControlsSessionManager::GetSessions`
+/// (slot 7 -> `IVectorView` with `Size` slot 7, `GetAt` slot 6). Caller releases every pointer in the returned `Vec<u64>`.
+priv fn session_list(manager: u64, scratch: u64) -> Vec<u64> needs { Media, std.Unsafe } {
+    let out: Vec<u64> = []
+    if manager == 0u64 { return out }
+    let view = get_obj(manager, 7u64, scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+
+    store32(scratch + 16u64, 0u32)
+    let hr_sz = Media.call1(slot(view, 7u64), view, scratch + 16u64)
+    if hr_sz < 0i32 { return out }
+    let raw_n = load32(scratch + 16u64).to_u64()
+    let n = if raw_n > MAX_SESSIONS { MAX_SESSIONS } else { raw_n }
+
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        store64(scratch + 8u64, 0u64)
+        let hr_at = Media.call2(slot(view, 6u64), view, i, scratch + 8u64)
+        let s = load64(scratch + 8u64)
+        if hr_at >= 0i32 && s != 0u64 {
+            out.push(s)
+        } else {
+            release_com(s)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// `Session::SourceAppUserModelId` (slot 6, owned HSTRING) decoded to UTF-8; `""` on failure. Smooth `name(s)`.
+priv fn source_app_id(session: u64, scratch: u64) -> str needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(session, 6u64), session, scratch)
+    if hr < 0i32 { return "" }
+    take_hstring(load64(scratch))
+}
+
+/// Resolve `id` to one owned session reference (caller releases). Empty `id` selects the default current session
+/// (`GetCurrentSession` slot 6, identical to `current`). Non-empty `id` matches the opaque ids returned by `players`;
+/// unknown or stale ids return 0 without controlling anything. `scratch` needs 128 writable bytes.
+priv fn session_for_id(manager: u64, id: str, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    if manager == 0u64 { return 0u64 }
+    if id.is_empty() { return get_obj(manager, 6u64, scratch) }
+
+    let list = session_list(manager, scratch)
+    if list.is_empty() { return 0u64 }
+    let names: Vec<str> = []
+    for s in list {
+        names.push(source_app_id(s, scratch))
+    }
+    let ids = player_ids(names)
+    let chosen: u64 = 0u64
+    loop (k: u64 = 0u64) {
+        if k >= list.len() { break }
+        if chosen == 0u64 && ids[k] == id {
+            chosen = list[k]
+        } else {
+            release_com(list[k])
+        }
+        continue(k + 1u64)
+    }
+    chosen
+}
+
+/// Acquire an owned `GlobalSystemMediaTransportControlsSessionManager` reference (0 unavailable).
+/// Caller must have initialized the current thread as STA (`RoInitialize`) and must call `close(manager)` when done.
+pub fn connect() -> u64 needs { Media, std.Unsafe } {
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return 0u64 }
+    defer Media.free(scratch)
+    let name_buf = Media.alloc(256u64)
+    if name_buf == 0u64 { return 0u64 }
+    defer Media.free(name_buf)
+
+    let chars = wide_ascii(name_buf, CLASS_NAME)
+    store64(scratch, 0u64)
+    let hr_str = Media.create_string(name_buf, chars, scratch)
+    let hname = load64(scratch)
+    if hr_str < 0i32 || hname == 0u64 {
+        if hname != 0u64 { Media.delete_string(hname) }
+        return 0u64
+    }
+
+    // GUID at scratch + 32..48; COM result slots at scratch + 0 and scratch + 8.
+    store64(scratch, 0u64)
+    store64(scratch + 32u64, IID_STATICS_LO)
+    store64(scratch + 40u64, IID_STATICS_HI)
+    let hr_fac = Media.activation_factory(hname, scratch + 32u64, scratch)
+    Media.delete_string(hname)
+    let factory = load64(scratch)
+    if hr_fac < 0i32 || factory == 0u64 {
+        release_com(factory)
+        return 0u64
+    }
+
+    // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync (slot 6).
+    let async_req = get_obj(factory, 6u64, scratch + 8u64)
+    release_com(factory)
+    if async_req == 0u64 { return 0u64 }
+
+    // Raw manager pointer from RequestAsync::GetResults; QI for IGlobalSystemMediaTransportControlsSessionManager
+    // so slot 6 (`GetCurrentSession`) is guaranteed regardless of the default interface identity.
+    let raw_mgr = await_object(async_req, CONNECT_TIMEOUT_MS, scratch)
+    if raw_mgr == 0u64 { return 0u64 }
+    let manager = query_iid(raw_mgr, IID_MANAGER_LO, IID_MANAGER_HI, scratch)
+    release_com(raw_mgr)
+    manager
+}
+
+/// Read `session` track metadata/timeline into a `Track`; caller holds a reference to `session` and passes `scratch` >= 128 bytes.
+priv fn track_for_session(session: u64, scratch: u64) -> Option<Track> needs { Media, std.Unsafe } {
+    let playing = playback_playing(session, scratch)
+    let (elapsed, duration) = timeline_for_session(session, playing, scratch)
+
+    // TryGetMediaPropertiesAsync (slot 7) -> IAsyncOperation<MediaProperties>.
+    let props_async = get_obj(session, 7u64, scratch)
+    if props_async == 0u64 { return .None }
+    let props = await_object(props_async, PROPS_TIMEOUT_MS, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+
+    // Title slot 6, Artist slot 9 on IGlobalSystemMediaTransportControlsSessionMediaProperties.
+    let title = read_prop_string(props, 6u64, scratch)
+    if title.is_empty() { return .None }
+    let artist = read_prop_string(props, 9u64, scratch)
+
+    .Some(Track { title, artist, playing, elapsed, duration })
+}
+
+/// Read the current (default) GSMTC session's track. Equivalent to `selected(manager, "")`.
+pub fn current(manager: u64) -> Option<Track> needs { Media, std.Unsafe } {
+    selected(manager, "")
+}
+
+/// List all GSMTC sessions as selectable `Player` plain data (Smooth `GetSessions` + `name(s)` + playback status).
+/// Returns an empty vector when `manager == 0` or sessions cannot be enumerated. Read-only: never controls playback.
+pub fn players(manager: u64) -> Vec<Player> needs { Media, std.Unsafe } {
+    let out: Vec<Player> = []
+    if manager == 0u64 { return out }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return out }
+    defer Media.free(scratch)
+
+    let list = session_list(manager, scratch)
+    let names: Vec<str> = []
+    let flags: Vec<bool> = []
+    for s in list {
+        names.push(source_app_id(s, scratch))
+        flags.push(playback_playing(s, scratch))
+    }
+    let ids = player_ids(names)
+    loop (k: u64 = 0u64) {
+        if k >= list.len() { break }
+        out.push(Player { id: ids[k].clone(), name: names[k].clone(), playing: flags[k] })
+        release_com(list[k])
+        continue(k + 1u64)
+    }
+    out
+}
+
+/// Read the track of the session identified by `id` (empty `id` = default current session). Returns `.None` for
+/// `manager == 0`, missing/unknown session, empty title, or timed-out metadata, and never controls playback.
+pub fn selected(manager: u64, id: str) -> Option<Track> needs { Media, std.Unsafe } {
+    if manager == 0u64 { return .None }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return .None }
+    defer Media.free(scratch)
+    let session = session_for_id(manager, id, scratch)
+    if session == 0u64 { return .None }
+    defer release_com(session)
+    track_for_session(session, scratch)
+}
+
+priv fn read_prop_string(props: u64, index: u64, scratch: u64) -> str needs { Media, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Media.call1(slot(props, index), props, scratch)
+    if hr < 0i32 { return "" }
+    let h = load64(scratch)
+    take_hstring(h)
+}
+
+priv fn playback_playing(session: u64, scratch: u64) -> bool needs { Media, std.Unsafe } {
+    // Session::GetPlaybackInfo (slot 9) -> PlaybackInfo::PlaybackStatus (slot 7).
+    let info = get_obj(session, 9u64, scratch)
+    if info == 0u64 { return false }
+    defer release_com(info)
+    store32(scratch, 0u32)
+    let hr = Media.call1(slot(info, 7u64), info, scratch)
+    hr >= 0i32 && load_i32(scratch) == PLAYBACK_PLAYING
+}
+
+priv fn timeline_for_session(session: u64, playing: bool, scratch: u64) -> (i64, i64) needs { Media, std.Unsafe } {
+    // Session::GetTimelineProperties (slot 8); StartTime 6, EndTime 7, Position 10, LastUpdatedTime 11.
+    // TimeSpan and DateTime are 8-byte single-field ABI structs passed via out-pointers by WinRT vtables.
+    let timeline = get_obj(session, 8u64, scratch)
+    if timeline == 0u64 { return (0i64, 0i64) }
+    defer release_com(timeline)
+
+    let start_ticks = timeline_value(timeline, 6u64, scratch + 32u64).to_i64()
+    let end_ticks = timeline_value(timeline, 7u64, scratch + 40u64).to_i64()
+    let pos_ticks = timeline_value(timeline, 10u64, scratch + 48u64).to_i64()
+    let updated = timeline_value(timeline, 11u64, scratch + 56u64)
+    Media.system_filetime(scratch + 64u64)
+    let now = load64(scratch + 64u64)
+    timeline_seconds(pos_ticks, start_ticks, end_ticks, updated, now, playing)
+}
+
+priv fn timeline_value(timeline: u64, index: u64, out_slot: u64) -> u64 needs { Media, std.Unsafe } {
+    store64(out_slot, 0u64)
+    let hr = Media.call1(slot(timeline, index), timeline, out_slot)
+    if hr < 0i32 { return 0u64 }
+    load64(out_slot)
+}
+
+/// Send a transport command to the default current session. Equivalent to `control_player(manager, "", action)`.
+pub fn control(manager: u64, action: i32) -> bool needs { Media, std.Unsafe } {
+    control_player(manager, "", action)
+}
+
+/// Send a transport command to the session identified by `id` (empty `id` = default current session):
+/// action -1 = previous, 0 = toggle play/pause, 1 = next (Smooth `Cmd::Prev`/`Toggle`/`Next`).
+/// Returns true only when the player accepted the command (`Try*Async` boolean result) within `CONTROL_TIMEOUT_MS`.
+/// Invalid `action`, `manager == 0`, or unknown `id` returns false without sending anything.
+pub fn control_player(manager: u64, id: str, action: i32) -> bool needs { Media, std.Unsafe } {
+    let slot_index = transport_slot(action)
+    if manager == 0u64 || slot_index == 0u64 { return false }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Media.free(scratch)
+
+    let session = session_for_id(manager, id, scratch)
+    if session == 0u64 { return false }
+    defer release_com(session)
+
+    let async_op = get_obj(session, slot_index, scratch)
+    if async_op == 0u64 { return false }
+    await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
+}
+
+/// Seek the default current GSMTC session. Equivalent to `seek_player(manager, "", seconds)`.
+pub fn seek(manager: u64, seconds: i64) -> bool needs { Media, std.Unsafe } {
+    seek_player(manager, "", seconds)
+}
+
+/// Seek the session identified by `id` (empty `id` = default current session) to absolute position `seconds`
+/// (`TryChangePlaybackPositionAsync` slot 24, TimeSpan in 100-ns ticks, Smooth `Cmd::Seek`). Rejects `manager == 0`,
+/// negative `seconds`, i64 tick overflow, and unknown `id` before sending anything. Does not change volume or play state.
+pub fn seek_player(manager: u64, id: str, seconds: i64) -> bool needs { Media, std.Unsafe } {
+    let ticks = seek_ticks(seconds)
+    if manager == 0u64 || ticks < 0i64 { return false }
+    let scratch = Media.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Media.free(scratch)
+
+    let session = session_for_id(manager, id, scratch)
+    if session == 0u64 { return false }
+    defer release_com(session)
+
+    store64(scratch, 0u64)
+    let hr = Media.call2(slot(session, 24u64), session, ticks.to_u64(), scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        return false
+    }
+    await_bool(async_op, CONTROL_TIMEOUT_MS, scratch)
+}
+
+/// 100-ns TimeSpan ticks for a non-negative seek target, or -1 when negative or overflowing i64. Pure.
+priv fn seek_ticks(seconds: i64) -> i64 {
+    if seconds < 0i64 || seconds > 922337203685i64 { return -1i64 }
+    seconds * 10000000i64
+}
+
+/// New owned square HICON decoded from the current session's GSMTC `Thumbnail` (`size` clamped to 1..=512 px; 0 for invalid
+/// size 0, no session, missing thumbnail, timeout, or codec/GDI failure). Callers cache by song and release non-zero handles
+/// via `tidebar.launcher.release` (DestroyIcon). Never plays, pauses, seeks, or changes volume.
+pub fn cover(manager: u64, size: u32) -> u64 needs { Media, std.Unsafe } {
+    cover_player(manager, "", size)
+}
+
+/// New owned square HICON from the session identified by `id` (empty `id` = default current session).
+/// Same size clamp (1..=512 px) and lifetime rules as `cover` (`DestroyIcon` for non-zero handles); returns 0 for invalid
+/// size 0, `manager == 0`, unknown `id`, no thumbnail, timeout, or codec/GDI failure. Never plays, pauses, or seeks.
+pub fn cover_player(manager: u64, id: str, size: u32) -> u64 needs { Media, std.Unsafe } {
+    if manager == 0u64 || size == 0u32 { return 0u64 }
+    let scratch = Media.alloc(256u64)
+    if scratch == 0u64 { return 0u64 }
+    defer Media.free(scratch)
+
+    let session = session_for_id(manager, id, scratch)
+    if session == 0u64 { return 0u64 }
+    defer release_com(session)
+
+    // TryGetMediaPropertiesAsync (slot 7) -> Thumbnail (slot 15, IRandomAccessStreamReference).
+    let props_async = get_obj(session, 7u64, scratch)
+    if props_async == 0u64 { return 0u64 }
+    let props = await_object(props_async, PROPS_TIMEOUT_MS, scratch)
+    if props == 0u64 { return 0u64 }
+    defer release_com(props)
+
+    let thumb = get_obj(props, 15u64, scratch)
+    if thumb == 0u64 { return 0u64 }
+    defer release_com(thumb)
+
+    // IRandomAccessStreamReference::OpenReadAsync (slot 6) -> IAsyncOperation<IRandomAccessStreamWithContentType>.
+    let open_async = get_obj(thumb, 6u64, scratch)
+    if open_async == 0u64 { return 0u64 }
+    let ras = await_object(open_async, COVER_TIMEOUT_MS, scratch)
+    if ras == 0u64 { return 0u64 }
+    defer release_com(ras)
+
+    // SHCreateStreamOverRandomAccessStream macro target in shcore: CreateStreamOverRandomAccessStream(IUnknown*, REFIID, void**).
+    // IID_IStream = 0000000c-0000-0000-c000-000000000046.
+    store64(scratch + 64u64, 0x0cu64)
+    store64(scratch + 72u64, 0x46000000000000c0u64)
+    store64(scratch + 80u64, 0u64)
+    let hr_st = Media.stream_over_random(ras, scratch + 64u64, scratch + 80u64)
+    let istream = load64(scratch + 80u64)
+    if hr_st < 0i32 || istream == 0u64 {
+        release_com(istream)
+        return 0u64
+    }
+    defer release_com(istream)
+
+    let w = if size > MAX_COVER_PX { MAX_COVER_PX } else { size }
+    cover_wic(istream, w, scratch)
+}
+
+/// Decode an IStream thumbnail through WIC to 32bppBGRA, scale to `w` x `w`, and build an owned HICON (0 on failure).
+/// Allocations for output pixels are bounded by `w <= 512` (<= 1 MiB color DIB + <= 32 KiB monochrome mask).
+priv fn cover_wic(istream: u64, w: u32, scratch: u64) -> u64 needs { Media, std.Unsafe } {
+    // CLSID_WICImagingFactory = cacaf262-9370-4615-a13b-9f5539da4c0a, IID_IWICImagingFactory = ec5ec8a9-c395-4314-9c77-54d7a935ff70.
+    store64(scratch + 64u64, 0x46159370cacaf262u64)
+    store64(scratch + 72u64, 0x0a4cda39559f3ba1u64)
+    store64(scratch + 96u64, 0x4314c395ec5ec8a9u64)
+    store64(scratch + 104u64, 0x70ff35a9d754779cu64)
+    store64(scratch + 112u64, 0u64)
+    // CLSCTX_INPROC_SERVER = 1.
+    let hr_fac = Media.co_create(scratch + 64u64, 0u64, 1u32, scratch + 96u64, scratch + 112u64)
+    let factory = load64(scratch + 112u64)
+    if hr_fac < 0i32 || factory == 0u64 {
+        release_com(factory)
+        return 0u64
+    }
+    defer release_com(factory)
+
+    // IWICImagingFactory::CreateDecoderFromStream (slot 4), vendor = null (default), WICDecodeMetadataCacheOnDemand = 0.
+    store64(scratch + 112u64, 0u64)
+    let hr_dec = Media.call4(slot(factory, 4u64), factory, istream, 0u64, 0u64, scratch + 112u64)
+    let decoder = load64(scratch + 112u64)
+    if hr_dec < 0i32 || decoder == 0u64 {
+        release_com(decoder)
+        return 0u64
+    }
+    defer release_com(decoder)
+
+    // IWICBitmapDecoder::GetFrame (slot 13, index 0).
+    store64(scratch + 112u64, 0u64)
+    let hr_frame = Media.call2(slot(decoder, 13u64), decoder, 0u64, scratch + 112u64)
+    let frame = load64(scratch + 112u64)
+    if hr_frame < 0i32 || frame == 0u64 {
+        release_com(frame)
+        return 0u64
+    }
+    defer release_com(frame)
+
+    // IWICBitmapSource::GetSize (slot 3): reject empty or absurdly large source dimensions before pixel decode.
+    store32(scratch + 32u64, 0u32)
+    store32(scratch + 36u64, 0u32)
+    let hr_sz = Media.call2(slot(frame, 3u64), frame, scratch + 32u64, scratch + 36u64)
+    let sw = load32(scratch + 32u64)
+    let sh = load32(scratch + 36u64)
+    if hr_sz < 0i32 || sw == 0u32 || sh == 0u32 || sw > MAX_SOURCE_PX || sh > MAX_SOURCE_PX { return 0u64 }
+
+    // CreateFormatConverter (slot 10) -> IWICFormatConverter::Initialize (slot 8) to GUID_WICPixelFormat32bppBGRA.
+    let converter = get_obj(factory, 10u64, scratch)
+    if converter == 0u64 { return 0u64 }
+    defer release_com(converter)
+    // GUID_WICPixelFormat32bppBGRA = 6fddc324-4e03-4bfe-b185-3d77768dc90f.
+    store64(scratch + 64u64, 0x4bfe4e036fddc324u64)
+    store64(scratch + 72u64, 0x0fc98d76773d85b1u64)
+    // WICBitmapDitherTypeNone = 0, palette = null, alphaThreshold = 0.0, WICBitmapPaletteTypeCustom = 0.
+    let hr_fmt = Media.call_fmt(slot(converter, 8u64), converter, frame, scratch + 64u64, 0u64, 0u64, 0.0, 0u64)
+    if hr_fmt < 0i32 { return 0u64 }
+
+    // CreateBitmapScaler (slot 11) -> IWICBitmapScaler::Initialize (slot 8), WICBitmapInterpolationModeFant = 3.
+    let scaler = get_obj(factory, 11u64, scratch)
+    if scaler == 0u64 { return 0u64 }
+    defer release_com(scaler)
+    let hr_scale = Media.call4(slot(scaler, 8u64), scaler, converter, w.to_u64(), w.to_u64(), 3u64)
+    if hr_scale < 0i32 { return 0u64 }
+
+    // Top-down 32bpp BI_RGB DIB section; negative biHeight = 2^32 - w in u32 two's complement.
+    let bmi = Media.alloc(64u64)
+    if bmi == 0u64 { return 0u64 }
+    defer Media.free(bmi)
+    loop (off: u64 = 0u64) {
+        if off >= 64u64 { break }
+        store64(bmi + off, 0u64)
+        continue(off + 8u64)
+    }
+    store32(bmi, 40u32)
+    store32(bmi + 4u64, w)
+    store32(bmi + 8u64, (4294967296u64 - w.to_u64()).to_u32())
+    store16(bmi + 12u64, 1u16)
+    store16(bmi + 14u64, 32u16)
+    store32(bmi + 20u64, w * w * 4u32)
+
+    store64(scratch + 120u64, 0u64)
+    // DIB_RGB_COLORS = 0.
+    let hbm_color = Media.create_dib(0u64, bmi, 0u32, scratch + 120u64, 0u64, 0u32)
+    if hbm_color == 0u64 { return 0u64 }
+    defer { let _ = Media.delete_object(hbm_color) }
+    let bits = load64(scratch + 120u64)
+    if bits == 0u64 { return 0u64 }
+
+    // IWICBitmapSource::CopyPixels (slot 7): WICRect = null (whole frame), stride = w*4, buffer = w*w*4.
+    let hr_px = Media.call4(slot(scaler, 7u64), scaler, 0u64, w.to_u64() * 4u64, w.to_u64() * w.to_u64() * 4u64, bits)
+    if hr_px < 0i32 { return 0u64 }
+
+    // Monochrome 1bpp mask (all zeros = opaque where alpha is handled by 32bpp icon color data).
+    let mask_stride = ((w + 31u32) / 32u32) * 4u32
+    let mask_bytes = mask_stride * w
+    let mask_buf = Media.alloc(mask_bytes.to_u64())
+    if mask_buf == 0u64 { return 0u64 }
+    defer Media.free(mask_buf)
+    loop (off: u64 = 0u64) {
+        if off >= mask_bytes.to_u64() { break }
+        store32(mask_buf + off, 0u32)
+        continue(off + 4u64)
+    }
+    let hbm_mask = Media.create_bitmap(w, w, 1u32, 1u32, mask_buf)
+    if hbm_mask == 0u64 { return 0u64 }
+    defer { let _ = Media.delete_object(hbm_mask) }
+
+    // ICONINFO x64: BOOL fIcon (0), DWORD xHotspot (4), DWORD yHotspot (8), pad (12), HBITMAP hbmMask (16), HBITMAP hbmColor (24).
+    store32(scratch + 160u64, 1u32)
+    store32(scratch + 164u64, 0u32)
+    store32(scratch + 168u64, 0u32)
+    store32(scratch + 172u64, 0u32)
+    store64(scratch + 176u64, hbm_mask)
+    store64(scratch + 184u64, hbm_color)
+    Media.create_icon(scratch + 160u64)
+}
+
+/// Release the owned manager reference returned by `connect`. Safe to call with 0.
+pub fn close(manager: u64) needs { Media, std.Unsafe } {
+    release_com(manager)
 }

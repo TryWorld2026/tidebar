@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure synthetic tests for `tidebar.take` payload encoding and validation.
+// Ported/adapted from Smooth `crates/shell/src/take.rs` at commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only, fursonek and contributors).
+// Every test is in-memory with invented strings: never runs `drag`, never touches OLE,
+// threads, the real clipboard, windows, processes, disk files or the network.
+namespace tidebar.take
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Decodes the NUL-terminated UTF-16LE string starting at byte offset `at` (test helper).
+priv fn read_wide(b: [u8], at: u64) -> (str, u64) {
+    let units: Vec<u16> = []
+    let pos = at
+    loop {
+        let u = le16(b, pos)
+        pos += 2
+        if u == 0 { break }
+        units.push(u.to_u16())
+    }
+    // Local UTF-16 -> UTF-8 decoder so tests do not rely on other modules.
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    let i = 0u64
+    while i < units.len() {
+        let hi = units[i].to_u32()
+        if hi >= 0xd800 && hi <= 0xdbff && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let _ = out.push_scalar(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+                i += 2
+                continue
+            }
+        }
+        let _ = out.push_scalar(hi)
+        i += 1
+    }
+    (out.into_str_lossy(), pos)
+}
+
+test "take: CF_UNICODETEXT encodes UTF-16LE including surrogate pairs and trailing NUL" {
+    let .Some(b) = encode_text("A\u{1F600}中") else { assert false; return }
+    // 'A' (0x0041), U+1F600 -> D83D DE00, U+4E2D -> 4E2D, NUL.
+    assert b.len() == 10
+    assert le16(b.view_of(), 0) == 0x41
+    assert le16(b.view_of(), 2) == 0xd83d
+    assert le16(b.view_of(), 4) == 0xde00
+    assert le16(b.view_of(), 6) == 0x4e2d
+    assert le16(b.view_of(), 8) == 0
+
+    let (round, next) = read_wide(b.view_of(), 0)
+    assert round == "A\u{1F600}中" && next == 10
+}
+
+test "take: CF_UNICODETEXT validation rejects empty, NUL and overlong text" {
+    assert encode_text("").is_none()
+    assert encode_text("\u{0}").is_none()
+    assert encode_text("abc\u{0}def").is_none()
+
+    let ok_text = "x".repeat(200_000)
+    assert encode_text(ok_text).is_some()
+    let too_long = "x".repeat(200_001)
+    assert encode_text(too_long).is_none()
+    assert can_drag([], too_long) == false
+    assert can_drag([], ok_text) == true
+}
+
+test "take: DROPFILES header, offsets, slash normalization and double NUL" {
+    let files = ["C:/synthetic/dir/a.txt", "D:\\other\\β\u{1F600}.bin"]
+    let .Some(b) = build_hdrop(files) else { assert false; return }
+    let s = b.view_of()
+    assert s.len() % 2 == 0 && s.len() >= 24
+    assert le32(s, 0) == 20       // pFiles
+    assert le32(s, 4) == 0        // pt.x
+    assert le32(s, 8) == 0        // pt.y
+    assert le32(s, 12) == 0       // fNC
+    assert le32(s, 16) == 1       // fWide
+
+    let (p0, next0) = read_wide(s, 20)
+    assert p0 == "C:\\synthetic\\dir\\a.txt"
+    let (p1, next1) = read_wide(s, next0)
+    assert p1 == "D:\\other\\β\u{1F600}.bin"
+    // After the second path's NUL there is exactly the list-terminating NUL.
+    assert next1 == s.len() - 2
+    assert le16(s, next0 - 2) == 0
+    assert le16(s, next1) == 0
+
+    // Slash normalization never turns forward slashes into a second path.
+    assert !p0.contains("/")
+}
+
+test "take: DROPFILES validation rejects bad paths, counts and byte cap" {
+    assert build_hdrop([]).is_none()
+    assert build_hdrop([""]).is_none()
+    assert build_hdrop(["C:\\ok.txt", ""]).is_none()
+    assert build_hdrop(["C:\\bad\0path"]).is_none()
+
+    // Longest accepted path in UTF-16 units is MAX_PATH_UNITS.
+    let max_path = "a".repeat(32_766)
+    max_path.push("b")
+    let .Some(max_b) = build_hdrop([max_path]) else { assert false; return }
+    assert max_b.len() == 20 + 32_767 * 2 + 4
+    assert build_hdrop(["a".repeat(32_768)]).is_none()
+
+    // File count cap (MAX_FILES = 2_000).
+    let many: Vec<str> = []
+    for i in 0..2_000 { many.push("f") }
+    assert build_hdrop(many.view_of()).is_some()
+    many.push("f")
+    assert many.len() == 2_001
+    assert build_hdrop(many.view_of()).is_none()
+
+    // Aggregate byte cap (4 MiB) rejects a set of individually valid huge paths.
+    let huge_path = "p".repeat(30_000)
+    let big: Vec<str> = []
+    for i in 0..75 { big.push(huge_path.clone()) }
+    assert build_hdrop(big.view_of()).is_none()
+}
+
+test "take: encode_payload chooses CF_HDROP for files and CF_UNICODETEXT otherwise" {
+    let .Some((fmt_f, bytes_f)) = encode_payload(["C:/synthetic.txt"], "fallback text") else { assert false; return }
+    assert fmt_f == CF_HDROP
+    let (first, _) = read_wide(bytes_f.view_of(), 20)
+    assert first == "C:\\synthetic.txt"
+
+    let .Some((fmt_t, bytes_t)) = encode_payload([], "text payload") else { assert false; return }
+    assert fmt_t == CF_UNICODETEXT
+    let (txt, _) = read_wide(bytes_t.view_of(), 0)
+    assert txt == "text payload"
+
+    assert encode_payload([], "").is_none()
+    assert can_drag([], "") == false
+    assert can_drag(["C:\\x"], "text") == true
+    assert can_drag([], "text") == true
+    // Non-empty but invalid file list does not silently fall back to text.
+    assert !can_drag([""], "text")
+}

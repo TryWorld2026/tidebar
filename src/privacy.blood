@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// On-demand Windows privacy indicators: microphone, camera and screen sharing.
+// Ported from Smooth at upstream commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+// - crates/platform/src/privacy.rs: `InUse`, `STORE` (CapabilityAccessManager ConsentStore),
+//   `children`, `boot` (`GetSystemTimeAsFileTime` minus `GetTickCount64`), `open`
+//   (`LastUsedTimeStart > boot && LastUsedTimeStop == 0`), `using` (packaged app ids plus
+//   `NonPackaged` `#` -> `\` path decoding), `shared` (presentation mode, duplicated display
+//   source, active `graphicsCaptureProgrammatic` entries), and `watch`'s `system32` alert filter.
+// - crates/wins.rs: `presenting` (`SHQueryUserNotificationState` == `QUNS_PRESENTATION_MODE`).
+// - crates/power.rs: `duplicated` (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` paths sharing a source).
+// Original Smooth authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Unlike Smooth's long-lived `watch` thread (Media Foundation sensor monitor, audio session
+// subscriptions and registry change notifications), on-demand `read()` only reads the ConsentStore
+// registry and shell/display configuration. It never starts sensors, audio sessions or capture,
+// spawns no threads and stores nothing. Tests only exercise pure helpers with fixtures.
+namespace tidebar.privacy
+
+pub shareable extern service Indicators {
+    priv fn reg_get_value(hkey: u64, @ptr subkey: [u16], @ptr value: [u16], flags: u32, mut kind: u32, @ptr mut data: [u8], mut size: u32) -> u32 = "RegGetValueW";
+    priv fn reg_open(root: u64, @ptr subkey: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW";
+    priv fn reg_enum_key(key: u64, index: u32, @ptr mut name: [u16], mut name_len: u32, reserved: u64, class_name: u64, class_len: u64, last_write: u64) -> i32 = "RegEnumKeyExW";
+    priv fn reg_close(key: u64) -> i32 = "RegCloseKey";
+    priv fn system_file_time(@ptr mut parts: [u32]) = "GetSystemTimeAsFileTime";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    priv fn query_user_notification_state(mut state: u32) -> i32 = "SHQueryUserNotificationState";
+    priv fn config_sizes(flags: u32, mut num_paths: u32, mut num_modes: u32) -> i32 = "GetDisplayConfigBufferSizes";
+    priv fn query_config(flags: u32, mut num_paths: u32, @ptr mut paths: [u8], mut num_modes: u32, @ptr mut modes: [u8], topo: u64) -> i32 = "QueryDisplayConfig";
+}
+
+pub struct InUse {
+    pub camera: Vec<str> = [],
+    pub microphone: Vec<str> = [],
+    pub shared: bool = false,
+}
+
+priv const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001
+priv const CONSENT_STORE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore"
+priv const START_VALUE: str = "LastUsedTimeStart"
+priv const STOP_VALUE: str = "LastUsedTimeStop"
+
+priv const KEY_READ: u32 = 0x20019u32
+priv const RRF_RT_ANY: u32 = 0x0000FFFFu32
+priv const KEY_NAME_UNITS: u64 = 256u64
+priv const MAX_SUBKEYS: u64 = 1024u64
+
+priv const QDC_ONLY_ACTIVE_PATHS: u32 = 2u32
+priv const PATH_INFO_BYTES: u64 = 72u64
+priv const MODE_INFO_BYTES: u64 = 64u64
+priv const MAX_PATHS: u64 = 256u64
+priv const ERROR_INSUFFICIENT_BUFFER: i32 = 122i32
+
+priv const QUNS_PRESENTATION_MODE: u32 = 4u32
+
+/// Whether a recorded session counts as currently open: started after boot, stop still zero.
+priv fn open(start: Option<u64>, stop: Option<u64>, boot_time: u64) -> bool {
+    let .Some(s) = start else { return false }
+    let .Some(t) = stop else { return false }
+    s > boot_time && t == 0u64
+}
+
+/// Saturating `now - uptime_ms * 10_000` in FILETIME 100-ns ticks (Smooth `boot`).
+priv fn boot_from(now: u64, uptime_ms: u64) -> u64 {
+    if uptime_ms > now / 10000u64 { return 0u64 }
+    now - uptime_ms * 10000u64
+}
+
+/// Exact 8-byte little-endian REG_QWORD payload.
+priv fn qword_le(bytes: [u8], size: u64) -> Option<u64> {
+    if size != 8u64 || bytes.len() < 8u64 { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0
+    while i < 8u64 {
+        v |= bytes[i].to_u64() << (i * 8u64).to_u32()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// UTF-16 code units to `str`; unpaired surrogates become U+FFFD.
+priv fn decode_units(units: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { out.push_scalar(0xFFFDu32) } else { out.push_scalar(u) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn wide_z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for c: u32 in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// NonPackaged ConsentStore subkey names encode `\` in the executable path as `#`.
+priv fn nonpackaged_path(name: str) -> str {
+    name.replace("#", "\\")
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    b
+}
+
+/// ASCII case-insensitive substring test (matches Windows path case folding for system32).
+priv fn contains_ascii_ci(text: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > text.len() { return false }
+    let limit = text.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let hit = true
+        while j < needle.len() {
+            if ascii_lower_byte(text.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                hit = false
+                break
+            }
+            j += 1
+        }
+        if hit { return true }
+        i += 1
+    }
+    false
+}
+
+/// Upstream display hygiene: sort, dedup and omit Windows' own `\windows\system32\` components.
+priv fn clean_names(mut names: Vec<str>) -> Vec<str> {
+    names.sort()
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let item = names[i].clone()
+        i += 1
+        if contains_ascii_ci(item, "\\windows\\system32\\") { continue }
+        if out.len() > 0u64 && item == out[out.len() - 1u64] { continue }
+        out.push(item)
+    }
+    out
+}
+
+/// Windows shell notification state query -> presentation mode.
+priv fn is_presentation(hr: i32, state: u32) -> bool {
+    hr >= 0i32 && state == QUNS_PRESENTATION_MODE
+}
+
+/// Two active display paths fed by the same adapter source mean clone/duplicate projection.
+priv fn source_duplicated(sources: [(u32, u32, u32)]) -> bool {
+    let i: u64 = 0
+    while i < sources.len() {
+        let a = sources[i]
+        let j: u64 = 0
+        while j < i {
+            let b = sources[j]
+            if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn u32_le(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32() |
+        (bytes[offset + 1u64].to_u32() << 8u32) |
+        (bytes[offset + 2u64].to_u32() << 16u32) |
+        (bytes[offset + 3u64].to_u32() << 24u32)
+}
+
+/// Source `(low, high, id)` triples from a `DISPLAYCONFIG_PATH_INFO` array.
+priv fn path_sources(bytes: [u8], count: u64) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = Vec.new()
+    let n = if count * PATH_INFO_BYTES <= bytes.len() { count } else { bytes.len() / PATH_INFO_BYTES }
+    let i: u64 = 0
+    while i < n {
+        let base = i * PATH_INFO_BYTES
+        out.push((u32_le(bytes, base), u32_le(bytes, base + 4u64), u32_le(bytes, base + 8u64)))
+        i += 1
+    }
+    out
+}
+
+/// Names of subkeys directly under HKCU `path` (bounded count, 256-unit names like Smooth).
+priv fn children(path: str) -> Vec<str> needs { Indicators } {
+    let out: Vec<str> = Vec.new()
+    let sub = wide_z(path)
+    let key: u64 = 0u64
+    if Indicators.reg_open(HKEY_CURRENT_USER, sub.view_of(), 0u32, KEY_READ, mut key) != 0i32 || key == 0u64 {
+        return out
+    }
+    defer { let _ = Indicators.reg_close(key) }
+
+    let i: u64 = 0
+    while i < MAX_SUBKEYS {
+        let buf: Vec<u16> = Vec.filled(KEY_NAME_UNITS, 0u16)
+        let len: u32 = KEY_NAME_UNITS.to_u32()
+        let rc = Indicators.reg_enum_key(key, i.to_u32(), mut buf[..], mut len, 0u64, 0u64, 0u64, 0u64)
+        if rc != 0i32 { break }
+        let n = len.to_u64()
+        if n > 0u64 && n <= KEY_NAME_UNITS {
+            let slice: [u16] = buf[0..n]
+            out.push(decode_units(slice))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn reg_qword(subkey: str, name: str) -> Option<u64> needs { Indicators } {
+    let sub = wide_z(subkey)
+    let val = wide_z(name)
+    let buf: Vec<u8> = Vec.filled(8u64, 0u8)
+    let kind: u32 = 0u32
+    let size: u32 = 8u32
+    let status = Indicators.reg_get_value(HKEY_CURRENT_USER, sub.view_of(), val.view_of(), RRF_RT_ANY, mut kind, mut buf[..], mut size)
+    if status != 0u32 { return .None }
+    qword_le(buf.view_of(), size.to_u64())
+}
+
+priv fn active_entry(path: str, boot_time: u64) -> bool needs { Indicators } {
+    let start = reg_qword(path, START_VALUE)
+    let stop = reg_qword(path, STOP_VALUE)
+    open(start, stop, boot_time)
+}
+
+/// Active entries under ConsentStore `what`: packaged subkeys and NonPackaged executable paths.
+priv fn using(what: str, boot_time: u64) -> Vec<str> needs { Indicators } {
+    let base = "${CONSENT_STORE}\\${what}"
+    let out: Vec<str> = Vec.new()
+    for c in children(base) {
+        if c != "NonPackaged" && active_entry("${base}\\${c}", boot_time) {
+            out.push(c.clone())
+        }
+    }
+    let desktop = "${base}\\NonPackaged"
+    for c in children(desktop) {
+        if active_entry("${desktop}\\${c}", boot_time) {
+            out.push(nonpackaged_path(c))
+        }
+    }
+    out
+}
+
+/// Windows startup time as a FILETIME value.
+priv fn boot() -> u64 needs { Indicators } {
+    let ft: Vec<u32> = Vec.filled(2u64, 0u32)
+    Indicators.system_file_time(mut ft[..])
+    let now = (ft[1].to_u64() << 32u32) | ft[0].to_u64()
+    boot_from(now, Indicators.tick_ms())
+}
+
+priv fn presenting() -> bool needs { Indicators } {
+    let state: u32 = 0u32
+    let hr = Indicators.query_user_notification_state(mut state)
+    is_presentation(hr, state)
+}
+
+priv fn duplicated() -> bool needs { Indicators } {
+    let np: u32 = 0u32
+    let nm: u32 = 0u32
+    if Indicators.config_sizes(QDC_ONLY_ACTIVE_PATHS, mut np, mut nm) != 0i32 { return false }
+    if np == 0u32 || np.to_u64() > MAX_PATHS { return false }
+
+    let attempt: u64 = 0
+    while attempt < 2u64 {
+        let npaths: u32 = np
+        let nmodes: u32 = nm
+        let path_bytes = npaths.to_u64() * PATH_INFO_BYTES
+        let mode_count = if nmodes > 0u32 { nmodes.to_u64() } else { 1u64 }
+        let paths_buf: Vec<u8> = Vec.filled(path_bytes, 0u8)
+        let modes_buf: Vec<u8> = Vec.filled(mode_count * MODE_INFO_BYTES, 0u8)
+        let rc = Indicators.query_config(QDC_ONLY_ACTIVE_PATHS, mut npaths, mut paths_buf[..], mut nmodes, mut modes_buf[..], 0u64)
+        if rc == 0i32 {
+            let count = npaths.to_u64()
+            if count > np.to_u64() { return false }
+            return source_duplicated(path_sources(paths_buf.view_of(), count))
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER { return false }
+        // Retry once with refreshed sizes when a display mode changed mid-query.
+        if Indicators.config_sizes(QDC_ONLY_ACTIVE_PATHS, mut np, mut nm) != 0i32 { return false }
+        if np == 0u32 || np.to_u64() > MAX_PATHS { return false }
+        attempt += 1u64
+    }
+    false
+}
+
+/// Whether others can see the screen: presentation mode, cloned display source, or active
+/// `graphicsCaptureProgrammatic` capture. Direct-from-GPU capture is invisible to Windows.
+pub fn shared() -> bool needs { Indicators, std.Unsafe } {
+    presenting() || duplicated() || !using("graphicsCaptureProgrammatic", boot()).is_empty()
+}
+
+/// On-demand snapshot of programs using the microphone or camera, and whether the screen is shared.
+/// Read-only: queries ConsentStore usage timestamps and shell/display state without touching devices.
+pub fn read() -> InUse needs { Indicators, std.Unsafe } {
+    let boot_time = boot()
+    let cam_raw = using("webcam", boot_time)
+    let mic_raw = using("microphone", boot_time)
+    InUse {
+        camera: clean_names(mut cam_raw),
+        microphone: clean_names(mut mic_raw),
+        shared: shared(),
+    }
+}

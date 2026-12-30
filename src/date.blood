@@ -1,0 +1,286 @@
+namespace tidebar.date
+
+// Ported in full from Smooth `crates/core/src/date.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+//
+// Port conventions:
+// - Civil times are "local seconds": seconds since 1970-01-01 on the user's own clock.
+// - Rust `usize` (`weekday`) maps to `u64`; `String` maps to `str`; `Option` stays `Option`.
+// - `Part` matches Rust's `date::Part` (`Whole`, `From(minutes)`, `Until(minutes)`).
+// - `clock`/`clock_seconds` use the default English `half_days` markers (`{} AM` / `{} PM`)
+//   from `crates/core/src/i18n.rs` (locale-specific `half_days` belong to i18n, not ported here).
+
+/// Seconds in a day.
+pub const DAY: i64 = 86_400
+
+/// A civil date (`year`, `month` 1..=12, `day` 1..=month_len). As in Rust, `new` does not validate.
+@derive(Copy, Eq)
+pub struct Date {
+    pub y: i32 = 0
+    pub m: u8 = 0
+    pub d: u8 = 0
+}
+
+// Euclidean division/remainder for a positive divisor (Rust `div_euclid`/`rem_euclid`).
+priv fn div_euclid(a: i64, b: i64) -> i64 {
+    (a - rem_euclid(a, b)) / b
+}
+
+priv fn rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+// Zero-padded decimal integer of at least `width` characters (Rust `{:0width$}`, sign included).
+priv fn pad_zero(v: i64, width: u64) -> str {
+    if v >= 0 {
+        let digits = "${v}"
+        if digits.len() >= width {
+            return digits
+        }
+        let zeros = std.text.repeat("0", width - digits.len())
+        return "${zeros}${digits}"
+    }
+    let digits = "${-v}"
+    if digits.len() + 1 >= width {
+        return "-${digits}"
+    }
+    let zeros = std.text.repeat("0", width - digits.len() - 1)
+    return "-${zeros}${digits}"
+}
+
+priv fn pad2(v: i64) -> str {
+    if v >= 0 && v < 10 {
+        return "0${v}"
+    }
+    "${v}"
+}
+
+/// `Date.new(y, m, d) -> Date`
+pub fn Date.new(y: i32, m: u8, d: u8) -> Date {
+    Date { y: y, m: m, d: d }
+}
+
+/// `Date.days(d) -> i64`: days since 1970-01-01.
+pub fn Date.days(d: Date) -> i64 {
+    let y = d.y.to_i64() - (if d.m <= 2 { 1 } else { 0 })
+    let era = div_euclid(y, 400)
+    let yoe = y - era * 400
+    let mp = (d.m.to_i64() + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d.d.to_i64() - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// `Date.from_days(z) -> Date`: inverse of `Date.days`, from days since 1970-01-01.
+pub fn Date.from_days(z: i64) -> Date {
+    let z2 = z + 719_468
+    let era = div_euclid(z2, 146_097)
+    let doe = z2 - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = (doy - (153 * mp + 2) / 5 + 1).to_u8()
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u8()
+    Date { y: (yoe + era * 400 + (if m <= 2 { 1 } else { 0 })).to_i32(), m: m, d: day }
+}
+
+/// `Date.add(d, days) -> Date`: `days` days later (negative goes back).
+pub fn Date.add(d: Date, days: i64) -> Date {
+    Date.from_days(d.days() + days)
+}
+
+/// `Date.weekday(d) -> u64`: 0 = Monday … 6 = Sunday.
+pub fn Date.weekday(d: Date) -> u64 {
+    rem_euclid(d.days() + 3, 7).to_u64()
+}
+
+/// `Date.month_len(d) -> u8`: number of days in this date's month.
+pub fn Date.month_len(d: Date) -> u8 {
+    match d.m {
+        2 => {
+            let leap: u8 = if (d.y % 4 == 0 && d.y % 100 != 0) || d.y % 400 == 0 { 1 } else { 0 }
+            28 + leap
+        }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// `Date.add_months(d, n) -> Date`: same day `n` months away, clamped to the target month's length.
+pub fn Date.add_months(d: Date, n: i32) -> Date {
+    let t = d.y.to_i64() * 12 + d.m.to_i64() - 1 + n.to_i64()
+    let r = Date { y: div_euclid(t, 12).to_i32(), m: (rem_euclid(t, 12) + 1).to_u8(), d: 1 }
+    r.d = std.num.min(d.d, r.month_len())
+    r
+}
+
+/// `Date.week_start(d, monday) -> Date`: start of the week containing `d` (Monday when `monday`, else Sunday).
+pub fn Date.week_start(d: Date, monday: bool) -> Date {
+    let off: u64 = if monday { d.weekday() } else { (d.weekday() + 1) % 7 }
+    d.add(-off.to_i64())
+}
+
+/// `Date.at(d, minutes) -> i64`: local seconds of `minutes` after midnight on this date.
+pub fn Date.at(d: Date, minutes: i64) -> i64 {
+    d.days() * DAY + minutes * 60
+}
+
+/// `Date.of(secs) -> Date`: the local date containing local seconds `secs`.
+pub fn Date.of(secs: i64) -> Date {
+    Date.from_days(div_euclid(secs, DAY))
+}
+
+/// `Date.key(d) -> str`: `YYYY-MM-DD` (`{:04}-{:02}-{:02}`).
+pub fn Date.key(d: Date) -> str {
+    "${pad_zero(d.y.to_i64(), 4)}-${pad2(d.m.to_i64())}-${pad2(d.d.to_i64())}"
+}
+
+/// `Date.parse(s) -> Option<Date>`: parses Rust's `YYYY-M-D` `splitn(3, '-')` form
+/// (`y` as i32, `m` as u8, first two chars of the third field as u8 day), checked against `month_len`.
+pub fn Date.parse(s: str) -> Option<Date> {
+    let n = s.len()
+    let i0: u64 = 0
+    while i0 < n {
+        if s.byte(i0) == '-' { break }
+        i0 += 1
+    }
+    if i0 == n {
+        return .None
+    }
+    let i1: u64 = i0 + 1
+    while i1 < n {
+        if s.byte(i1) == '-' { break }
+        i1 += 1
+    }
+    if i1 == n {
+        return .None
+    }
+    let rest = s[i1 + 1..]
+    if rest.len() < 2 || !std.text.is_char_boundary(rest, 2) {
+        return .None
+    }
+    let y = std.num.parse_i32(s[0..i0]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let m = std.num.parse_u8(s[i0 + 1..i1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let d = std.num.parse_u8(rest[0..2]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let date = Date { y: y, m: m, d: d }
+    if m >= 1 && m <= 12 && d >= 1 && d <= date.month_len() {
+        return .Some(date)
+    }
+    .None
+}
+
+/// Minutes after midnight (`secs.rem_euclid(DAY) / 60`).
+pub fn minutes(secs: i64) -> i64 {
+    rem_euclid(secs, DAY) / 60
+}
+
+/// Which part of a day something takes, with minutes after midnight.
+@derive(Copy, Eq)
+pub enum Part {
+    Whole
+    From(i64)
+    /// It began on a day before.
+    Until(i64)
+}
+
+/// `start` and `end` are local seconds of something that touches this day.
+pub fn part(start: i64, end: i64, day: Date) -> Part {
+    let a = day.at(0)
+    let b = day.add(1).at(0)
+    if start <= a && end >= b {
+        Part.Whole
+    } else if start < a {
+        Part.Until(minutes(end))
+    } else {
+        Part.From(minutes(start))
+    }
+}
+
+/// `2026-12-25 140322`, for the names of files.
+pub fn stamp(secs: i64) -> str {
+    let s = rem_euclid(secs, DAY)
+    "${Date.of(secs).key()} ${pad2(s / 3600)}${pad2(s / 60 % 60)}${pad2(s % 60)}"
+}
+
+/// `HH:MM` or `h:MM AM/PM` for minutes after midnight (default English half-day markers).
+pub fn clock(minutes: i64, h24: bool) -> str {
+    time(minutes, h24, "")
+}
+
+/// The same down to the second.
+pub fn clock_seconds(secs: i64, h24: bool) -> str {
+    time(minutes(secs), h24, ":${pad2(rem_euclid(secs, 60))}")
+}
+
+priv fn time(minutes: i64, h24: bool, seconds: str) -> str {
+    let h = minutes / 60 % 24
+    let m = minutes % 60
+    if h24 {
+        return "${h}:${pad2(m)}${seconds}"
+    }
+    let hh = if h % 12 == 0 { 12 } else { h % 12 }
+    if h >= 12 {
+        "${hh}:${pad2(m)}${seconds} PM"
+    } else {
+        "${hh}:${pad2(m)}${seconds} AM"
+    }
+}
+
+/// `1:05`, `1:02:03`. Negative seconds are clamped to zero, as in Rust `secs.max(0)`.
+pub fn countdown(secs: i64) -> str {
+    let s = std.num.max(secs, 0)
+    if s >= 3600 {
+        "${s / 3600}:${pad2(s / 60 % 60)}:${pad2(s % 60)}"
+    } else {
+        "${s / 60}:${pad2(s % 60)}"
+    }
+}
+
+/// Whether to tell now, so many seconds before, that something starts. `last`: when that was asked before.
+/// A computer that slept through that moment is only told what has not begun, or just has.
+pub fn soon(start: i64, before: i64, last: i64, now: i64) -> bool {
+    let target = start - before
+    target >= last + 1 && target <= now && start > now - 300
+}
+
+/// `4h 13m`, `8m`, `20s`.
+pub fn span(secs: i64) -> str {
+    if secs >= 1 && secs < 60 {
+        return "${secs}s"
+    }
+    let m = (std.num.max(secs, 0) + 30) / 60
+    if m >= 1440 {
+        "${m / 1440}d ${m / 60 % 24}h"
+    } else if m >= 60 {
+        "${m / 60}h ${m % 60}m"
+    } else {
+        "${m}m"
+    }
+}
+
+/// The same without rounding, for what somebody has asked for: `1m 30s`.
+pub fn exact(secs: i64) -> str {
+    let h = secs / 3600
+    let m = secs / 60 % 60
+    let s = secs % 60
+    if secs <= 60 || s == 0 {
+        return span(secs)
+    }
+    if h == 0 {
+        return "${m}m ${s}s"
+    }
+    if m == 0 {
+        return "${h}h ${s}s"
+    }
+    "${h}h ${m}m ${s}s"
+}

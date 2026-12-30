@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell/input.rs: moving past a neighbour's centre gives it the slot.
+namespace tidebar.main
+
+@derive(Copy)
+priv struct Press {
+    kind: i32 = 0
+    start: f32 = 0.0
+    top: f32 = 0.0
+    dragging: bool = false
+    action: Act = .None
+}
+
+priv fn clip_source(act: Act) -> Option<u64> {
+    match act {
+        .CopyClip(i) | .SelectClip(i) => .Some(i)
+        _ => .None
+    }
+}
+
+priv struct Transfer { files: Vec<str>, text: str }
+
+priv fn transfer(st: State, i: u64) -> Option<Transfer> {
+    if !st.prefs.stash || i >= st.shelf.items.len() { return .None }
+    let item = st.shelf.items[i]
+    match item.kind {
+        .Text => .Some(Transfer { files: [], text: item.text.clone() })
+        .Files => .Some(Transfer { files: item.files.clone(), text: "" })
+        .Image => .None
+    }
+}
+
+// Drag and drop runs an OLE message loop on its own STA.
+priv fn drag_worker(hwnd: u64, ui: u32, stop: std.sync.Atomic<bool>, jobs: std.sync.Channel<Transfer>, results: std.sync.Channel<ResultMsg>) needs { Dispatch, tidebar.take.Drag, std.Unsafe } {
+    while !stop.load(.Relaxed) {
+        let item = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if stop.load(.Relaxed) { break }
+        let copied = tidebar.take.drag(item.files, item.text, ui)
+        let _ = results.try_send(.Dropped(copied))
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+    }
+}
+
+priv fn client_coord(n: u32) -> f32 {
+    let value = (n & 65535).to_i32()
+    (if value >= 32768 { value - 65536 } else { value }).to_f32()
+}
+
+priv fn pressed_tile(scene: Scene, x: f32, y: f32, action: Act) -> Press {
+    if scene.active != .Closed {
+        if clip_source(action).is_some() { return Press { action, start: x, top: y } }
+        if action == .Volume || action is .Session(_) || action == .Brightness || action == .Seek { return Press { action, start: x } }
+        return Press {}
+    }
+    let start = if scene.upright { y } else { x }
+    for tile in scene.tiles {
+        if !bar_tile_draggable(tile.kind) { continue }
+        let r = tile.rect
+        if tile.visible && x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h {
+            return Press { kind: tile.kind, start, action }
+        }
+    }
+    Press {}
+}
+
+priv fn bar_tile_draggable(kind: i32) -> bool {
+    (kind >= DISK && kind <= APPS) || bar_island_kind(kind)
+}
+
+// Pure slot permutation shared by live drag and tests. Hidden tiles keep their order slots;
+// visible tiles exchange only the slots they currently occupy, as Smooth shell/input.rs.
+priv fn bar_reorder_order(order: [i32; 9], visible: [i32], centres: [f32], kind: i32, x: f32) -> (bool, [i32; 9]) {
+    let out = order
+    if visible.is_empty() || visible.len() != centres.len() || visible.len() > 9 { return (false, out) }
+    let slots: Vec<u64> = []
+    let from = 0u64
+    let found = false
+    for v in visible {
+        let slot = out.len()
+        for i in 0..out.len() {
+            if order[i] == v { slot = i; break }
+        }
+        if slot >= out.len() { return (false, out) }
+        if v == kind { from = slots.len(); found = true }
+        slots.push(slot)
+    }
+    if !found { return (false, out) }
+    let to = tidebar.layout.drop_index(centres, from, x)
+    if to == from { return (false, out) }
+    if to > from {
+        for i in from..to { out[slots[i]] = order[slots[i + 1]] }
+    } else {
+        for i in to..from { out[slots[i + 1]] = order[slots[i]] }
+    }
+    out[slots[to]] = kind
+    (true, out)
+}
+
+priv fn reorder(mut st: State, scene: Scene, kind: i32, x: f32) -> bool {
+    if !bar_tile_draggable(kind) { return false }
+    let visible: Vec<i32> = []
+    let centres: Vec<f32> = []
+    let full = st.prefs.full_order()
+    for i in 0..full.len() {
+        for tile in scene.tiles {
+            if !tile.visible || tile.kind != full[i] { continue }
+            visible.push(tile.kind)
+            centres.push(if scene.upright { tile.rect.y + 0.5 * tile.rect.h } else { tile.rect.x + 0.5 * tile.rect.w })
+            break
+        }
+    }
+    let (changed, next) = bar_reorder_order(full, visible.view_of(), centres.view_of(), kind, x)
+    if !changed { return false }
+    st.prefs = st.prefs.set_full_order(next)
+    true
+}
+
+priv fn slider(scene: Scene, action: Act, x: f32) -> f32 {
+    for tile in scene.tiles {
+        if !tile.visible { continue }
+        for spot in tile.spots {
+            if spot.act == action {
+                let dx = (x - tile.rect.x) / scene.window.scale
+                return std.f32.clamp((dx - spot.r.x) / spot.r.w, 0.0, 1.0)
+            }
+        }
+    }
+    0.0
+}

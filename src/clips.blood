@@ -1,0 +1,1035 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/clips.rs (sort segments, field, footer hints,
+// pinned/recent groups, rows, grid, closer, link card and squares),
+// crates/core/src/stash.rs (`line`, `link`, `color`, `words`, `is` sort filter,
+// pinned-first `find`) and crates/shell/src/views/home.rs (`ago` tiers).
+// Ported from Smooth commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only;
+// original authors fursonek and contributors, see LICENSE-Smooth-MIT and LICENSE).
+// Shelf (`tidebar.stash`) holds text, files (CF_HDROP) and pictures (CF_DIB/CF_DIBV5).
+// `st.chosen` is an original shelf index; `st.scroll` is the first visible ordinal.
+namespace tidebar.main
+
+priv const CLIP_PAD: f32 = 18.0
+priv const CLIP_TOP: f32 = 44.0
+priv const CLIP_HEAD: f32 = 28.0
+priv const CLIP_ROW: f32 = 56.0
+priv const CLIP_GAP: f32 = 12.0
+priv const CLIP_FOOT: f32 = 20.0
+priv const CLIP_CELL: f32 = 138.0
+priv const CLIP_COLS: u64 = 4
+priv const CLIP_PAGE: u64 = 6
+priv const CLIP_ACTIONS: f32 = 102.0
+/// Characters in the one-line preview (Smooth `StashItem::line` takes 400).
+priv const CLIP_LINE_CHARS: u64 = 400
+/// Characters of text scanned by search (Smooth `StashItem::words` FAR = 20_000).
+priv const CLIP_SEARCH_CHARS: u64 = 20000
+priv fn clip_view_rows(height: f32) -> u64 {
+    let body = height - CLIP_PAD * 2.0 - CLIP_TOP - CLIP_GAP * 2.0 - CLIP_FOOT
+    return std.num.max(1u64, clip_rows(body))
+}
+
+/// How many 56-DIP rows fully fit inside a list viewport of `height` DIPs.
+priv fn clip_rows(height: f32) -> u64 {
+    if height < CLIP_ROW { return 0 }
+    std.f32.floor(height / CLIP_ROW).to_u64()
+}
+
+priv fn clip_sort(st: State) -> i32 {
+    std.num.clamp(st.clip_sort, 0, 3)
+}
+
+/// Query text belonging to the Clips search field, never the Home tab's draft.
+priv fn clip_query(st: State) -> str {
+    if st.panel == .Clips || st.field == .Clips { return st.draft.clone() }
+    ""
+}
+
+priv fn clip_chosen_pos(indices: Vec<u64>, chosen: Option<u64>) -> u64 {
+    if chosen is .Some(want) {
+        for n in 0..indices.len() {
+            if indices[n] == want { return n }
+        }
+    }
+    0
+}
+
+priv fn clip_find_ordinal(indices: Vec<u64>, shelf_index: u64) -> Option<u64> {
+    for n in 0..indices.len() {
+        if indices[n] == shelf_index { return .Some(n) }
+    }
+    .None
+}
+
+/// Leading pinned entries of the already pinned-first `clip_results` list.
+priv fn clip_pins(st: State) -> u64 {
+    let n: u64 = 0
+    for index in st.clip_results {
+        if index >= st.shelf.items.len() || !st.shelf.items[index].pinned { break }
+        n += 1
+    }
+    n
+}
+
+/// Virtual y of ordinal `ord` inside the scrolling body (Smooth `views/clips.rs` `body` headers).
+priv fn clip_row_y(ord: u64, pins: u64) -> f32 {
+    if pins == 0 { return ord.to_f32() * CLIP_ROW }
+    if ord < pins { return CLIP_HEAD + ord.to_f32() * CLIP_ROW }
+    2.0 * CLIP_HEAD + (pins + (ord - pins)).to_f32() * CLIP_ROW
+}
+
+/// Virtual scroll offset for a window starting at ordinal `first`. At a group boundary
+/// (`first == pins`) the 28-DIP group header stays visible above the row.
+priv fn clip_top_offset(first: u64, pins: u64) -> f32 {
+    if first == 0 { return 0.0 }
+    if pins > 0 && first == pins { return clip_row_y(first, pins) - CLIP_HEAD }
+    clip_row_y(first, pins)
+}
+
+/// Keeps `st.chosen` fully inside the 440-DIP viewport without cutting group headers or rows,
+/// and within the 7-ordinal window that `start.scroll(st, 0, room)` expects.
+priv fn clip_reveal(mut st: State) {
+    let count = st.clip_results.len()
+    if count == 0 {
+        st.chosen = .None
+        st.scroll = 0
+        return
+    }
+    let pos = clip_chosen_pos(st.clip_results, st.chosen)
+    st.chosen = .Some(st.clip_results[pos])
+    let rows = clip_view_rows(564.0)
+    let max_first = if count > rows { count - rows } else { 0u64 }
+    let lo = if pos + 1 > rows { pos + 1 - rows } else { 0u64 }
+    let hi = std.num.min(pos, max_first)
+    let want = std.num.clamp(st.scroll, lo, hi)
+    let pins = clip_pins(st)
+    let row_y = clip_row_y(pos, pins)
+    let best = lo
+    let best_dist = std.u64.MAX
+    for cand in lo..(hi + 1) {
+        let off = clip_top_offset(cand, pins)
+        if row_y + 0.01 < off || row_y + CLIP_ROW > off + 440.0 + 0.01 { continue }
+        let d = if cand > want { cand - want } else { want - cand }
+        if d < best_dist {
+            best = cand
+            best_dist = d
+        }
+    }
+    st.scroll = best
+}
+
+priv fn clip_prefix_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let b = text.byte(i)
+        let p = prefix.byte(i)
+        let x = if b >= 65 && b <= 90 { b + 32 } else { b }
+        let y = if p >= 65 && p <= 90 { p + 32 } else { p }
+        if x != y { return false }
+    }
+    true
+}
+
+/// Smooth `StashItem::link`: trimmed `http://`/`https://` (case-insensitive), byte length > 10, no whitespace.
+priv fn clip_is_link(text: str) -> bool {
+    let t = text.trim()
+    if t.len() <= 10 { return false }
+    if !clip_prefix_ci(t, "http://") && !clip_prefix_ci(t, "https://") { return false }
+    for c in t.chars() {
+        if std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+/// Smooth `StashItem::line`: `trim_start().chars().take(400)` then `split_whitespace().join(" ")`.
+priv fn clip_line(text: str) -> str {
+    let t = text.trim_start()
+    let head = ""
+    let n: u64 = 0
+    for c in t.chars() {
+        if n >= CLIP_LINE_CHARS { break }
+        head.push_scalar(c)
+        n += 1
+    }
+    std.text.join(head.split_whitespace(), " ")
+}
+
+priv fn clip_title(text: str) -> str {
+    if !clip_is_link(text) { return clip_line(text) }
+    let t = text.trim()
+    let scheme = if clip_prefix_ci(t, "https://") { 8u64 } else { 7u64 }
+    let start_pos = scheme
+    // Byte-wise match: `start_pos` stays on a UTF-8 boundary and never cuts a multibyte scalar.
+    while start_pos + 4 <= t.len()
+        && t.byte(start_pos) == 119
+        && t.byte(start_pos + 1) == 119
+        && t.byte(start_pos + 2) == 119
+        && t.byte(start_pos + 3) == 46
+    {
+        start_pos += 4
+    }
+    let stop = t.len()
+    while stop > start_pos && t.byte(stop - 1) == 47 { stop -= 1 }
+    let end = std.text.floor_char_boundary(t, std.num.min(stop, 480))
+    let from = std.num.min(start_pos, end)
+    t[from..end].clone()
+}
+
+/// Host part of a link title (before `/`, `?` or `#`) for the closer heading.
+priv fn clip_site(title: str) -> str {
+    let n = title.len()
+    for i in 0..n {
+        let b = title.byte(i)
+        if b == 47 || b == 63 || b == 35 { return title[0..i].clone() }
+    }
+    title.clone()
+}
+
+/// Non-link text with more than 60 non-whitespace characters reports its character count.
+priv fn clip_about(text: str) -> str {
+    if clip_is_link(text) { return "" }
+    let non_space: u64 = 0
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { non_space += 1 }
+    }
+    if non_space > 60 { "${non_space} 个字符" } else { "" }
+}
+
+priv fn clip_base(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == 92 || path.byte(end - 1) == 47) { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 92 && path.byte(start - 1) != 47 { start -= 1 }
+    path[start..end].clone()
+}
+
+/// Smooth `f.rsplit_once(['\\', '/'])` -> `base(dir)`.
+priv fn clip_parent_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            if i == 0 { return "" }
+            return clip_base(path[0..i])
+        }
+    }
+    ""
+}
+
+priv fn clip_char_count(s: str, limit: u64) -> u64 {
+    let n = 0u64
+    for c in s.chars() {
+        let _ = c
+        if n >= limit { break }
+        n += 1
+    }
+    n
+}
+
+priv fn clip_spaced_code(text: str) -> str {
+    let n = clip_char_count(text, 100000)
+    if n < 5 || text.contains("-") || text.contains(" ") { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i == n / 2 { out.push(" ") }
+        out.push_scalar(c)
+        i += 1
+    }
+    out
+}
+
+priv fn clip_item_title(item: tidebar.stash.Item) -> str {
+    match item.kind {
+        .Image => {
+            if item.shot { return "截图" }
+            return "图片"
+        }
+        .Files => {
+            if item.files.is_empty() { return "" }
+            let first = clip_base(item.files[0])
+            if item.files.len() > 1 { return "${first} +${item.files.len() - 1}" }
+            return first
+        }
+        .Text => {
+            if !item.code_from.is_empty() { return clip_spaced_code(item.text) }
+            return clip_title(item.text)
+        }
+    }
+    ""
+}
+
+priv fn clip_item_about(item: tidebar.stash.Item) -> str {
+    match item.kind {
+        .Image => {
+            if item.width > 0 && item.height > 0 { return "${item.width} × ${item.height}" }
+            return ""
+        }
+        .Files => {
+            if item.files.is_empty() { return "" }
+            return clip_parent_name(item.files[0])
+        }
+        .Text => {
+            if !item.code_from.is_empty() { return "验证码来源 ${item.code_from}" }
+            return clip_about(item.text)
+        }
+    }
+    ""
+}
+
+priv fn clip_is_picture(path: str) -> bool {
+    let end = path.len()
+    let base_start = 0u64
+    let dot = 0u64
+    let has_dot = false
+    for i in 0..end {
+        let b = path.byte(i)
+        if b == 92 || b == 47 {
+            base_start = i + 1
+            has_dot = false
+        } else if b == 46 {
+            dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || dot <= base_start { return false }
+    let ext = path[(dot + 1)..end].lower()
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "bmp"
+        || ext == "tif" || ext == "tiff" || ext == "heic" || ext == "avif" || ext == "ico"
+}
+
+/// Smooth `StashItem::face`: an image itself, or the first picture path among copied files.
+priv fn clip_face_file(item: tidebar.stash.Item) -> str {
+    if item.kind != .Files { return "" }
+    for f in item.files {
+        if clip_is_picture(f) { return f.clone() }
+    }
+    ""
+}
+
+priv fn clip_has_face(item: tidebar.stash.Item) -> bool {
+    item.kind == .Image || !clip_face_file(item).is_empty()
+}
+
+/// Smooth `StashItem::is(Sort)`: 0 All, 1 Pictures, 2 Texts (incl. codes), 3 Files.
+priv fn clip_is(item: tidebar.stash.Item, sort: i32) -> bool {
+    match sort {
+        1 => clip_has_face(item)
+        2 => item.kind == .Text
+        3 => item.kind == .Files
+        _ => true
+    }
+}
+
+/// Raw words searched for an item, mirroring Smooth `StashItem::words` (`FAR = 20_000`).
+priv fn clip_item_words(item: tidebar.stash.Item) -> str {
+    let out = ""
+    match item.kind {
+        .Text => {
+            if !item.code_from.is_empty() {
+                out.push(item.text[0..std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), 60000))].clone())
+                out.push("\n")
+                out.push(item.code_from)
+                out.push("\ncode\n验证码")
+            } else {
+                let n = 0u64
+                for c in item.text.chars() {
+                    if n >= CLIP_SEARCH_CHARS { break }
+                    out.push_scalar(c)
+                    n += 1
+                }
+            }
+        }
+        .Files => {
+            for f in item.files {
+                if out.len() >= 120000 { break }
+                out.push(f)
+                out.push("\n")
+            }
+        }
+        .Image => {}
+    }
+    if clip_has_face(item) { out.push("\npicture\n图片") }
+    if item.shot { out.push("\nscreenshot\n截图") }
+    if item.kind == .Text && clip_is_link(item.text) { out.push("\nlink") }
+    if item.kind == .Text && clip_hex_color(item.text) is .Some(_) { out.push("\ncolor\n颜色\nColours") }
+    out
+}
+
+/// Original `st.shelf.items` indices matching `clip_sort` and the Clips query words, pinned first.
+priv fn clip_indices(st: State) -> Vec<u64> {
+    let words: Vec<str> = []
+    for w in clip_query(st).split_whitespace() {
+        let folded = tidebar.search.plain(w)
+        if !folded.is_empty() { words.push(folded) }
+    }
+    let out: Vec<u64> = []
+    let sort = clip_sort(st)
+    let n = st.shelf.items.len()
+    for pinned in [true, false] {
+        for i in 0..n {
+            let item = st.shelf.items[i]
+            if item.pinned != pinned || !clip_is(item, sort) { continue }
+            if !words.is_empty() {
+                let hay = tidebar.search.plain(clip_item_words(item))
+                let ok = true
+                for w in words {
+                    if !hay.contains(w) { ok = false; break }
+                }
+                if !ok { continue }
+            }
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Rebuilds `clip_results` after shelf, query or sort changes, keeping the chosen item when possible.
+priv fn filter_clips(mut st: State) {
+    let had_old = !st.clip_results.is_empty()
+    let old_chosen = st.chosen
+    let old_pos = clip_chosen_pos(st.clip_results, old_chosen)
+    st.clip_results = clip_indices(st)
+    let count = st.clip_results.len()
+    if count == 0 {
+        st.chosen = .None
+        st.scroll = 0
+        st.whole = false
+        return
+    }
+    if old_chosen is .Some(want) {
+        if clip_find_ordinal(st.clip_results, want) is .Some(pos) {
+            st.chosen = .Some(want)
+            let _ = pos
+            clip_reveal(mut st)
+            return
+        }
+    }
+    let pins = clip_pins(st)
+    let next = if had_old {
+        std.num.min(old_pos, count - 1)
+    } else if clip_query(st).trim().is_empty() && pins < count {
+        pins
+    } else {
+        0u64
+    }
+    st.chosen = .Some(st.clip_results[next])
+    let rows = clip_view_rows(564.0)
+    st.scroll = if next >= rows { next + 1 - rows } else { 0u64 }
+    clip_reveal(mut st)
+}
+
+/// Search box text, selection and caret with Smooth `Ui.edit` metrics (`caret` at `cy - 15*0.7`, `21` tall).
+priv fn clip_search_text(p: Canvas, st: State, a: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    let c = p.c
+    let on = st.field == .Clips
+    let size = 15.0f32
+    if st.draft.is_empty() {
+        clip_text(p, "搜索剪贴板历史记录", a.x, a.y, a.w, a.h, size, 400, LEFT, c.faint)
+        if on { p.fill(a.x, a.cy() - size * 0.7, 1.6, size * 1.4, 0.8, c.accent) }
+        return
+    }
+    let n = st.draft.len()
+    let sa = std.num.min(st.selection.0, n)
+    let sb = std.num.min(st.selection.1, n)
+    let start = std.text.floor_char_boundary(st.draft, std.num.min(sa, sb))
+    let end = std.text.floor_char_boundary(st.draft, std.num.max(sa, sb))
+    let caret_w = clip_measure(p, st.draft[0..end], size, 400)
+    let shift = std.f32.max(caret_w - a.w + 4.0, 0.0)
+    clip_push_clip(p, a.inset(-1.0, 0.0))
+    if end > start && on {
+        let left = a.x + clip_measure(p, st.draft[0..start], size, 400) - shift
+        let right = a.x + caret_w - shift
+        p.fill(left, a.cy() - size * 0.75, std.f32.max(0.0, right - left), size * 1.5, 4.0, c.accent.alpha(0.35))
+    }
+    clip_text(p, st.draft, a.x - shift, a.y, a.w + shift + 1000.0, a.h, size, 400, LEFT, c.text)
+    clip_pop_clip(p)
+    if on { p.fill(a.x + caret_w - shift, a.cy() - size * 0.7, 1.6, size * 1.4, 0.8, c.accent) }
+}
+
+/// QR modules dark-on-white with a 4-module quiet zone (Smooth `squares`).
+priv fn clip_squares(p: Canvas, matrix: tidebar.qr.Matrix, a: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    let k = a.w / (matrix.size + 8).to_f32()
+    p.fill(a.x, a.y, a.w, a.h, 14.0, tidebar.shapes.Color.WHITE)
+    for y in 0..matrix.size {
+        let x = 0u64
+        while x < matrix.size {
+            let run = 0u64
+            while x + run < matrix.size && matrix.dark(x + run, y) { run += 1 }
+            if run > 0 {
+                p.fill(a.x + (x + 4).to_f32() * k, a.y + (y + 4).to_f32() * k, run.to_f32() * k + 0.2, k + 0.2, 0.0, tidebar.shapes.Color.BLACK)
+            }
+            x += run + 1
+        }
+    }
+}
+
+/// Small square tile: preview picture, file icon, link, colour swatch or glyph on `c.track` (Smooth `tile`).
+priv fn clip_tile(mut ui: Ui, st: State, item: tidebar.stash.Item, r: tidebar.shapes.Rect, radius: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    if item.kind == .Files && clip_face_file(item).is_empty() {
+        if !item.files.is_empty() {
+            let want = item.files[0].lower()
+            for k in 0..st.catalog.len() {
+                if k >= st.icons.len() { break }
+                if st.catalog[k].path.lower() == want && st.icons[k] != 0 {
+                    if p.icon(st.icons[k], r.cx(), r.cy(), std.f32.min(r.h * 0.74, 34.0)) { return }
+                    break
+                }
+            }
+        }
+        p.fill(r.x, r.y, r.w, r.h, radius, c.track)
+        p.glyph("\u{e8a5}", r.cx(), r.cy(), std.f32.min(r.h * 0.4, 22.0), c.dim)
+        return
+    }
+    if item.kind == .Image && clip_draw_tile_image(p, item, r, radius) { return }
+    if clip_has_face(item) {
+        p.fill(r.x, r.y, r.w, r.h, radius, c.track)
+        p.glyph("\u{e8b9}", r.cx(), r.cy(), std.f32.min(r.h * 0.4, 22.0), c.dim)
+        return
+    }
+    if item.kind == .Text {
+        if !item.code_from.is_empty() {
+            p.fill(r.x, r.y, r.w, r.h, radius, c.track)
+            p.glyph("\u{e8d7}", r.cx(), r.cy(), std.f32.min(r.h * 0.4, 22.0), c.dim)
+            return
+        }
+        if clip_hex_color(item.text) is .Some(col) {
+            p.fill(r.x, r.y, r.w, r.h, radius, col)
+            p.stroke_round(r, radius, 1.0, c.line)
+            return
+        }
+        let sign = if clip_is_link(item.text) { "\u{e71b}" } else { "\u{e8d2}" }
+        p.fill(r.x, r.y, r.w, r.h, radius, c.track)
+        p.glyph(sign, r.cx(), r.cy(), std.f32.min(r.h * 0.4, 22.0), c.dim)
+        return
+    }
+    p.fill(r.x, r.y, r.w, r.h, radius, c.track)
+    p.glyph("\u{e8d2}", r.cx(), r.cy(), std.f32.min(r.h * 0.4, 22.0), c.dim)
+}
+
+/// Aspect-fit DIB bitmap in `(x, y, w, h)`; also used by `home.blood` clipboard shelf tiles.
+priv fn clip_draw_image(p: Canvas, item: tidebar.stash.Item, x: f32, y: f32, w: f32, h: f32) -> bool needs { Win, std.Unsafe } {
+    clip_draw_tile_image(p, item, tidebar.shapes.rect(x, y, w, h), std.f32.min(w, h) * 0.2)
+}
+
+priv fn clip_row_view(mut ui: Ui, st: State, item: tidebar.stash.Item, r: tidebar.shapes.Rect, on: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let q = r.inset(2.0, 1.5)
+    let row = q.inset(5.0, 0.0)
+    let tr = row.cut_left(44.0).center(43.0, 43.0)
+    clip_tile(mut ui, st, item, tr, 10.0)
+    let _ = row.cut_left(12.0)
+    let _ = row.cut_right(5.0)
+    if on {
+        let _ = row.cut_right(CLIP_ACTIONS)
+    } else if item.pinned {
+        let pr = row.cut_right(18.0)
+        p.glyph("\u{e718}", pr.cx(), pr.cy(), 12.0, c.accent)
+    }
+    let weight = if item.kind == .Text && item.code_from.is_empty() { 400u32 } else { 600u32 }
+    clip_text(p, clip_item_title(item), row.x, row.y + 8.0, row.w, 20.0, 13.0, weight, LEFT, c.text)
+    let parts: Vec<str> = []
+    let age = clip_ago(st.now, item.when)
+    let extra = clip_item_about(item)
+    if !age.is_empty() { parts.push(age) }
+    if !extra.is_empty() { parts.push(extra) }
+    clip_text(p, std.text.join(parts, " · "), row.x, row.y + 28.0, row.w, 17.0, 11.5, 400, LEFT, c.dim)
+}
+
+/// Draws the three action icons on the chosen row (after all rows, so ring/icons sit on top).
+priv fn clip_row_actions(mut ui: Ui, item: tidebar.stash.Item, q: tidebar.shapes.Rect, shelf_index: u64, live: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let ar = q.inset(10.0, 0.0)
+    let b1 = ar.cut_right(32.0).center(30.0, 30.0)
+    p.glyph("\u{e74d}", b1.cx(), b1.cy(), 15.0, p.c.dim)
+    if live { ui.spot(b1.x, b1.y, b1.w, b1.h, .DeleteClip(shelf_index)) }
+    let b2 = ar.cut_right(32.0).center(30.0, 30.0)
+    p.glyph(if item.pinned { "\u{e77a}" } else { "\u{e718}" }, b2.cx(), b2.cy(), 15.0, p.c.dim)
+    if live { ui.spot(b2.x, b2.y, b2.w, b2.h, .PinClip(shelf_index)) }
+    let b3 = ar.cut_right(32.0).center(30.0, 30.0)
+    p.glyph("\u{e8c8}", b3.cx(), b3.cy(), 15.0, p.c.dim)
+    if live { ui.spot(b3.x, b3.y, b3.w, b3.h, .CopyClip(shelf_index)) }
+}
+
+priv fn clip_cell(mut ui: Ui, st: State, item: tidebar.stash.Item, r: tidebar.shapes.Rect, shelf_index: u64, on: bool, live: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let q = tidebar.shapes.rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0)
+    if live { ui.spot(q.x, q.y, q.w, q.h, .SelectClip(shelf_index)) }
+    let a = q.inset(5.0, 5.0)
+    let line = a.cut_bottom(20.0)
+    clip_tile(mut ui, st, item, a, 11.0)
+    if item.pinned {
+        let b = tidebar.shapes.rect(a.right() - 25.0, a.y + 5.0, 20.0, 20.0)
+        p.fill(b.x, b.y, b.w, b.h, 10.0, c.accent)
+        p.glyph("\u{e718}", b.cx(), b.cy(), 10.0, c.on_accent)
+    }
+    let when = clip_ago(st.now, item.when)
+    let ww = clip_measure(p, when, 11.0, 400) + 3.0
+    let li = line.inset(4.0, 0.0)
+    let wr = li.cut_right(ww)
+    clip_text(p, when, wr.x, wr.y, wr.w, wr.h, 11.0, 400, RIGHT, c.faint)
+    clip_text(p, clip_item_title(item), li.x, li.y, li.w, li.h, 11.5, 400, LEFT, c.dim)
+    if on { p.stroke_round(q, 15.0, 2.0, c.accent) }
+}
+
+/// Right-hand detail card (Smooth `closer`). Its spots belong to Smooth's `draw` layer, so they are
+/// emitted on both live and offscreen/layer canvases (13 chrome/closer spots on the URL fixture).
+priv fn clip_closer(mut ui: Ui, st: State, shelf_index: u64, card: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    if shelf_index >= st.shelf.items.len() { return }
+    let p = ui.p
+    let c = p.c
+    let item = st.shelf.items[shelf_index]
+    p.fill(card.x, card.y, card.w, card.h, 16.0, c.card)
+    let a = card.inset(12.0, 12.0)
+    let row = a.cut_bottom(36.0)
+    let more: Vec<(str, Act)> = []
+    more.push(("\u{e8c8}", .CopyClip(shelf_index)))
+    if item.kind == .Image && !st.whole {
+        more.push(("\u{e8d2}", .Ocr(shelf_index)))
+    }
+    if item.kind == .Text && item.code_from.is_empty() && clip_is_link(item.text) {
+        more.push(("\u{e774}", .ClipOpenLink(shelf_index)))
+        if !st.whole {
+            more.push(("\u{ed14}", .ClipPeek))
+        }
+    }
+    more.push((if item.pinned { "\u{e77a}" } else { "\u{e718}" }, .PinClip(shelf_index)))
+    more.push(("\u{e74d}", .DeleteClip(shelf_index)))
+    for i in 0..more.len() {
+        let pair_item = more[more.len() - 1 - i]
+        let br = row.cut_right(36.0).center(34.0, 34.0)
+        p.glyph(pair_item.0, br.cx(), br.cy(), 15.0, c.dim)
+        ui.spot(br.x, br.y, br.w, br.h, pair_item.1)
+    }
+    let _ = row.cut_right(6.0)
+    p.fill(row.x, row.y, row.w, row.h, std.f32.min(row.h * 0.5, 14.0), c.accent)
+    clip_text(p, "粘贴", row.x + 8.0, row.y, std.f32.max(0.0, row.w - 16.0), row.h, 13.0, 600, CENTER, c.on_accent)
+    ui.spot(row.x, row.y, row.w, row.h, .ClipPaste(shelf_index))
+    let _ = a.cut_bottom(10.0)
+
+    let parts: Vec<str> = []
+    let age = clip_ago(st.now, item.when)
+    let extra = clip_item_about(item)
+    if !age.is_empty() { parts.push(age) }
+    if !extra.is_empty() { parts.push(extra) }
+    let fa = a.cut_bottom(18.0)
+    clip_text(p, std.text.join(parts, " · "), fa.x, fa.y, fa.w, fa.h, 11.5, 400, CENTER, c.dim)
+    if item.kind != .Text || !item.code_from.is_empty() {
+        let ta = a.cut_bottom(22.0)
+        clip_text(p, clip_item_title(item), ta.x, ta.y, ta.w, ta.h, 14.0, 600, CENTER, c.text)
+    }
+    let _ = a.cut_bottom(8.0)
+
+    ui.spot(a.x, a.y, a.w, a.h, .ClipPeek)
+    if item.kind == .Image {
+        if !clip_draw_framed_image(p, item, a) {
+            p.glyph("\u{e8b9}", a.cx(), a.cy(), 34.0, c.faint)
+        }
+        return
+    }
+    if item.kind == .Files {
+        if item.files.len() > 1 {
+            for f in item.files {
+                if a.h < 30.0 { break }
+                let r = a.cut_top(30.0)
+                let ir = r.cut_left(24.0).center(22.0, 22.0)
+                p.glyph("\u{e8a5}", ir.cx(), ir.cy(), 14.0, c.dim)
+                let _ = r.cut_left(9.0)
+                clip_text(p, clip_base(f), r.x, r.y, r.w, r.h, 12.5, 400, LEFT, c.text)
+            }
+        } else {
+            clip_tile(mut ui, st, item, a.center(96.0, 96.0), 22.0)
+        }
+        return
+    }
+    if !item.code_from.is_empty() {
+        clip_tile(mut ui, st, item, a.center(96.0, 96.0), 22.0)
+        return
+    }
+    if clip_hex_color(item.text) is .Some(col) {
+        p.fill(a.x, a.y, a.w, a.h, 12.0, col)
+        let ink = if col.luminance() > 0.4 { tidebar.shapes.Color.BLACK } else { tidebar.shapes.Color.WHITE }
+        clip_text(p, item.text.trim(), a.x, a.y, a.w, a.h, 22.0, 600, CENTER, ink)
+        return
+    }
+    if clip_is_link(item.text) {
+        let raw_t = item.text.trim()
+        let t = raw_t[0..std.text.floor_char_boundary(raw_t, std.num.min(raw_t.len(), 1600))]
+        let w = a.w - 24.0
+        let has_qr = st.whole && item.text.len() <= 858 && st.qr_text == raw_t && st.qr_matrix.is_some()
+        let h = std.f32.min(clip_wrap_height(p, t, 12.5, 400, w), if has_qr { 36.0 } else { 120.0 })
+        let mark = if has_qr { std.f32.clamp(a.h - 44.0 - h, 72.0, 300.0) } else { 72.0 }
+        let b = a.center(w, mark + 44.0 + h)
+        let at = b.cut_top(mark).center(mark, mark)
+        if has_qr {
+            if st.qr_matrix is .Some(matrix) {
+                clip_squares(p, matrix, at)
+            } else {
+                clip_tile(mut ui, st, item, at, 20.0)
+            }
+        } else {
+            clip_tile(mut ui, st, item, at, 20.0)
+        }
+        let _ = b.cut_top(16.0)
+        let sb = b.cut_top(24.0)
+        clip_text(p, clip_site(clip_title(t)), sb.x, sb.y, sb.w, sb.h, 17.0, 600, CENTER, c.text)
+        let _ = b.cut_top(4.0)
+        clip_wrap_text(p, t, b, 12.5, 400, CENTER, c.accent)
+        return
+    }
+    let trimmed = item.text.trim()
+    if clip_char_count(trimmed, 91) <= 90 && trimmed.lines().len() <= 3 && !trimmed.is_empty() {
+        let w = a.w - 24.0
+        let size = if st.whole { 26.0 } else { 19.0 }
+        let h = std.f32.min(clip_wrap_height(p, trimmed, size, 400, w), a.h)
+        clip_wrap_text(p, trimmed, a.center(w, h + 2.0), size, 400, CENTER, c.text)
+        return
+    }
+    let b = a.inset(3.0, 2.0)
+    let n = item.text.len()
+    let bs = 0u64
+    while bs < n && (item.text.byte(bs) == 13 || item.text.byte(bs) == 10) { bs += 1 }
+    let be = n
+    while be > bs && (item.text.byte(be - 1) == 13 || item.text.byte(be - 1) == 10) { be -= 1 }
+    let limit = if st.whole { 5000u64 } else { 1600u64 }
+    let body = ""
+    let cn = 0u64
+    for ch in item.text[bs..be].chars() {
+        if cn >= limit { break }
+        if ch == 9u32 { body.push("    ") } else { body.push_scalar(ch) }
+        cn += 1
+    }
+    clip_wrap_text(p, body, b, 13.0, 400, LEFT, c.text)
+}
+
+priv fn clip_empty_box(p: Canvas, r: tidebar.shapes.Rect, glyph: str, title: str, sub: str) needs { Win, std.Unsafe } {
+    let c = p.c
+    let b = r.center(std.f32.max(0.0, r.w - 40.0), 78.0)
+    p.glyph(glyph, b.cx(), b.y + 13.0, 22.0, c.faint)
+    clip_text(p, title, b.x, b.y + 32.0, b.w, 20.0, 13.0, 600, CENTER, c.dim)
+    clip_text(p, sub, b.x, b.y + 52.0, b.w, 18.0, 12.0, 400, CENTER, c.faint)
+}
+
+/// Clips panel (800x564 DIPs nominal, Smooth `views/clips.rs` `size`). Renders chrome, detail card
+/// and body through production drawing. Offscreen/layer canvases emit only Smooth's `draw` spots
+/// (the 13 chrome/closer spots); the live `ID2D1DeviceContext` also emits row/grid action spots.
+priv fn clips_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let live = clip_live_canvas(p)
+    let a = tidebar.shapes.rect(0.0, 0.0, p.w, p.h).inset(CLIP_PAD, CLIP_PAD)
+    let top = a.cut_top(CLIP_TOP)
+
+    let labels = ["全部", "图片", "文本", "文件"]
+    let mw = 0.0f32
+    for label in labels {
+        mw = std.f32.max(mw, clip_measure(p, label, 12.5, 600) + 26.0)
+    }
+    let seg_w = std.f32.min(mw * 4.0, top.w * 0.55)
+    let sr = top.cut_right(seg_w)
+    p.fill(sr.x, sr.y, sr.w, sr.h, 12.0, c.well)
+    let cells = sr.inset(3.0, 3.0).columns(4, 3.0)
+    for n in 0..labels.len() {
+        if n >= cells.len() { break }
+        let cell = cells[n]
+        let on_seg = clip_sort(st) == n.to_i32()
+        if on_seg { p.fill(cell.x, cell.y, cell.w, cell.h, 9.5, c.raised) }
+        let inner = cell.inset(4.0, 0.0)
+        clip_text(p, labels[n], inner.x, inner.y, inner.w, inner.h, 12.5, if on_seg { 600u32 } else { 400u32 }, CENTER, if on_seg { c.text } else { c.dim })
+        ui.spot(cell.x, cell.y, cell.w, cell.h, .ClipSort(n.to_i32()))
+    }
+    let _ = top.cut_right(10.0)
+
+    let has_unpinned = false
+    for index in st.clip_results {
+        if index < st.shelf.items.len() && !st.shelf.items[index].pinned { has_unpinned = true; break }
+    }
+    if has_unpinned {
+        let b = top.cut_left(44.0)
+        let _ = top.cut_left(10.0)
+        p.fill(b.x, b.y, b.w, b.h, 14.0, c.well)
+        p.glyph("\u{e74d}", b.cx(), b.cy(), 16.0, c.dim)
+        ui.spot(b.x, b.y, b.w, b.h, .ClipClear)
+    }
+
+    let on_field = st.field == .Clips
+    p.fill(top.x, top.y, top.w, top.h, std.f32.min(top.h * 0.5, 14.0), if on_field { c.raised } else { c.well })
+    let r2 = top.inset(14.0, 0.0)
+    let ic = r2.cut_left(18.0)
+    p.glyph("\u{e721}", ic.cx(), ic.cy(), 15.0, c.dim)
+    let _ = r2.cut_left(8.0)
+    ui.spot(top.x, top.y, top.w, top.h, .Field(.Clips))
+    clip_search_text(p, st, r2)
+    let _ = a.cut_top(12.0)
+
+    let foot = a.cut_bottom(CLIP_FOOT)
+    let _ = a.cut_bottom(CLIP_GAP)
+    let n_text = "${st.clip_results.len()} 项"
+    let nw = clip_measure(p, n_text, 11.5, 400) + 4.0
+    let fr = foot.cut_right(nw)
+    clip_text(p, n_text, fr.x, fr.y, fr.w, fr.h, 11.5, 400, RIGHT, c.faint)
+    let hints: Vec<(str, str)> = [("Enter", "粘贴"), ("Ctrl + Enter", "仅复制")]
+    if !st.whole && st.draft.is_empty() { hints.push(("空格", "放大")) }
+    hints.push(("Ctrl + P", "固定"))
+    hints.push(("Del", "删除"))
+    hints.push(("Esc", if st.whole { "返回" } else { "关闭" }))
+    for hint in hints {
+        let kw = clip_measure(p, hint.0, 11.0, 600)
+        let ww = clip_measure(p, hint.1, 11.5, 400)
+        if foot.w < kw + ww + 19.0 { break }
+        let k = foot.cut_left(kw + 12.0)
+        p.fill(k.x, k.y, k.w, k.h, 6.0, c.track)
+        clip_text(p, hint.0, k.x, k.y, k.w, k.h, 11.0, 600, CENTER, c.dim)
+        let _ = foot.cut_left(7.0)
+        let wr = foot.cut_left(ww + 18.0)
+        clip_text(p, hint.1, wr.x, wr.y, wr.w, wr.h, 11.5, 400, LEFT, c.faint)
+    }
+
+    let count = st.clip_results.len()
+    if count == 0 {
+        if !st.draft.trim().is_empty() {
+            clip_empty_box(p, a, "\u{e721}", "未找到结果", st.draft)
+            return
+        }
+        if !st.prefs.stash {
+            clip_empty_box(p, tidebar.shapes.rect(a.x, a.y, a.w, std.f32.max(0.0, a.h - 40.0)), "\u{f0e3}", "剪贴板历史记录已关闭", "开启后，复制的内容仅保留在本次会话内存中")
+            let b = tidebar.shapes.rect(a.cx() - 80.0, a.cy() + 26.0, 160.0, 32.0)
+            p.fill(b.x, b.y, b.w, b.h, 14.0, c.track)
+            clip_text(p, "开启剪贴板历史", b.x, b.y, b.w, b.h, 13.0, 600, CENTER, c.text)
+            ui.spot(b.x, b.y, b.w, b.h, .Stash)
+            return
+        }
+        clip_empty_box(p, a, "\u{f0e3}", "暂无内容", "复制的内容会显示在这里")
+        return
+    }
+
+    let chosen_pos = clip_chosen_pos(st.clip_results, st.chosen)
+    let chosen_shelf = st.clip_results[chosen_pos]
+    if st.whole {
+        clip_closer(mut ui, st, chosen_shelf, a)
+        return
+    }
+
+    if clip_sort(st) == 1 {
+        let first_row = (st.scroll / CLIP_COLS) * CLIP_COLS
+        clip_push_clip(p, a)
+        let ord = first_row
+        let sel_ring = tidebar.shapes.rect(0.0, 0.0, 0.0, 0.0)
+        let has_sel = false
+        while ord < count {
+            let actual_r = tidebar.shapes.rect(a.x, a.y + ((ord - first_row) / CLIP_COLS).to_f32() * CLIP_CELL, a.w, CLIP_CELL)
+            if actual_r.y >= a.bottom() { break }
+            let row_cells = actual_r.columns(CLIP_COLS, 10.0)
+            for col in 0..row_cells.len() {
+                let idx = ord + col
+                if idx >= count { break }
+                let shelf_index = st.clip_results[idx]
+                if idx == chosen_pos {
+                    has_sel = true
+                    let q0 = row_cells[col]
+                    sel_ring = tidebar.shapes.rect(q0.x + 2.0, q0.y + 2.0, q0.w - 4.0, q0.h - 6.0)
+                }
+                if actual_r.y + actual_r.h > a.y {
+                    clip_cell(mut ui, st, st.shelf.items[shelf_index], row_cells[col], shelf_index, idx == chosen_pos, live)
+                }
+            }
+            ord += CLIP_COLS
+        }
+        clip_pop_clip(p)
+        if has_sel { p.stroke_round(sel_ring, 15.0, 2.0, c.accent) }
+        return
+    }
+
+    let side_w = a.w * 0.42
+    let side = a.cut_right(side_w)
+    let _ = a.cut_right(14.0)
+    let v = a
+    clip_closer(mut ui, st, chosen_shelf, side)
+
+    let pins = clip_pins(st)
+    let vy = v.y - clip_top_offset(st.scroll, pins)
+    clip_push_clip(p, v)
+    for ord in 0..count {
+        if pins > 0 && (ord == 0 || (ord == pins && ord < count)) {
+            let hy = vy + clip_row_y(ord, pins) - CLIP_HEAD
+            if hy + CLIP_HEAD > v.y && hy < v.bottom() {
+                clip_text(p, if ord == 0 { "已固定" } else { "最近使用" }, v.x + 6.0, hy, std.f32.max(0.0, v.w - 12.0), CLIP_HEAD, 12.0, 600, LEFT, c.faint)
+            }
+        }
+        let r = tidebar.shapes.rect(v.x, vy + clip_row_y(ord, pins), v.w, CLIP_ROW)
+        if r.bottom() <= v.y || r.y >= v.bottom() { continue }
+        let shelf_index = st.clip_results[ord]
+        let on = ord == chosen_pos
+        clip_row_view(mut ui, st, st.shelf.items[shelf_index], r, on)
+        if live {
+            let q = r.inset(2.0, 1.5)
+            let sw = if on { q.w - CLIP_ACTIONS - 8.0 } else { q.w - 4.0 }
+            ui.spot(q.x, q.y, std.f32.max(0.0, sw), q.h, .SelectClip(shelf_index))
+        }
+    }
+    let chosen_q = tidebar.shapes.rect(v.x, vy + clip_row_y(chosen_pos, pins), v.w, CLIP_ROW).inset(2.0, 1.5)
+    if chosen_q.bottom() > v.y && chosen_q.y < v.bottom() {
+        p.stroke_round(chosen_q, 14.0, 2.0, c.accent)
+        clip_row_actions(mut ui, st.shelf.items[chosen_shelf], chosen_q, chosen_shelf, live)
+    }
+    clip_pop_clip(p)
+}
+
+priv fn clip_hex_color(text: str) -> Option<tidebar.shapes.Color> {
+    let t = text.trim()
+    if t.len() != 7 || t.byte(0) != 35 { return .None }
+    let hex = 0u32
+    for k in 1..7 {
+        let b = t.byte(k).to_u32()
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { 256u32 }
+        if d > 15 { return .None }
+        hex = hex * 16 + d
+    }
+    .Some(tidebar.shapes.rgb(hex))
+}
+
+priv fn clip_ago(now: i64, when: i64) -> str {
+    let age = std.num.max(0i64, now - when)
+    let s = age / 1000
+    if s < 60 { return "现在" }
+    if s < 3600 { return "${s / 60} 分钟" }
+    if s < 86400 { return "${s / 3600} 小时" }
+    "${s / 86400} 天"
+}
+
+/// Pure URL validation for `ShellExecuteW` open (never used by tests on tag 7).
+priv fn clip_safe_link(url: str) -> bool {
+    if url.len() < 11 || url.len() > 2000 || !clip_is_link(url) { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 32 || b == 127 || b == 34 || b == 92 { return false }
+    }
+    let start = if clip_prefix_ci(url, "https://") { 8u64 } else { 7u64 }
+    let host_end = start
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == 47 || b == 63 || b == 35 { break }
+        host_end = i + 1
+    }
+    host_end > start
+}
+
+/// Validated http/https link for a specific shelf index, or `""` (Smooth `Act::Url`).
+priv fn clip_item_url(st: State, index: u64) -> str {
+    if index >= st.shelf.items.len() { return "" }
+    let item = st.shelf.items[index]
+    if item.kind != .Text { return "" }
+    let url = item.text.trim()
+    if !clip_safe_link(url) { return "" }
+    url.clone()
+}
+
+/// Pure `Act::Sort` (`sort_clips` + `first_clip`): independent of Home's `st.tab`,
+/// keeps the Clips draft, clears peek and selects the newest item.
+priv fn clip_set_sort(mut st: State, sort: i32) {
+    st.clip_sort = std.num.clamp(sort, 0, 3)
+    st.whole = false
+    st.clip_results = clip_indices(st)
+    let count = st.clip_results.len()
+    if count == 0 {
+        st.chosen = .None
+        st.scroll = 0
+        return
+    }
+    let pins = clip_pins(st)
+    let pos = if clip_query(st).trim().is_empty() && pins < count { pins } else { 0u64 }
+    st.chosen = .Some(st.clip_results[pos])
+    let rows = clip_view_rows(564.0)
+    st.scroll = if pos >= rows { pos + 1 - rows } else { 0u64 }
+    clip_reveal(mut st)
+}
+
+/// Pure `Act::StashClear`: removes only local unpinned items and keeps pinned order.
+priv fn clip_clear_unpinned(mut st: State) {
+    let old_pos = clip_chosen_pos(st.clip_results, st.chosen)
+    tidebar.stash.clear(mut st.shelf)
+    st.clip_results = clip_indices(st)
+    let count = st.clip_results.len()
+    if count == 0 {
+        st.chosen = .None
+        st.scroll = 0
+        st.whole = false
+        return
+    }
+    st.chosen = .Some(st.clip_results[std.num.min(old_pos, count - 1)])
+    clip_reveal(mut st)
+}
+
+/// Pure `Act::StashPin` / `Act::StashDelete` on a shelf index. Works on Home's shelf
+/// icons too, and refreshes Clips ordinals only while the Clips context is active.
+priv fn clip_pin_or_remove(mut st: State, index: u64, remove: bool) {
+    if index >= st.shelf.items.len() { return }
+    let old_chosen = st.chosen
+    let sel_pos = clip_chosen_pos(st.clip_results, st.chosen)
+    if remove { tidebar.stash.remove(mut st.shelf, index) }
+    else { tidebar.stash.pin(mut st.shelf, index) }
+    if st.panel != .Clips && st.field != .Clips { return }
+    st.clip_results = clip_indices(st)
+    let count = st.clip_results.len()
+    if count == 0 {
+        st.chosen = .None
+        st.scroll = 0
+        st.whole = false
+        return
+    }
+    if old_chosen is .Some(want) && st.clip_results.contains(want) {
+        st.chosen = .Some(want)
+    } else if !remove && st.clip_results.contains(index) {
+        st.chosen = .Some(index)
+    } else {
+        st.chosen = .Some(st.clip_results[std.num.min(sel_pos, count - 1)])
+    }
+    clip_reveal(mut st)
+}
+
+/// Pure `Act::Peek` toggle (Smooth `clips.rs` `peek`).
+priv fn clip_toggle_peek(mut st: State) {
+    st.whole = !st.whole && !st.clip_results.is_empty()
+    refresh_qr(mut st)
+}
+
+/// Esc in Clips leaves peek first; returns `true` when it consumed the key.
+priv fn clip_escape(mut st: State) -> bool {
+    if st.panel != .Clips || !st.whole { return false }
+    st.whole = false
+    clip_reveal(mut st)
+    refresh_qr(mut st)
+    true
+}
+
+/// Del deletes the chosen record only when the query has no selection and its caret is at the end,
+/// otherwise the key belongs to the search edit control (Smooth `clips.rs` `VK_DELETE`).
+priv fn clip_del_key_allowed(st: State) -> bool {
+    st.panel == .Clips && st.selection.0 == st.selection.1 && st.selection.1 >= st.draft.len()
+}
+
+/// Ordinal step for Clips navigation virtual keys (VK_UP/DOWN/LEFT/RIGHT/PRIOR/NEXT).
+priv fn clip_nav_step(sort: i32, wp: u64) -> i64 {
+    let row = if sort == 1 { CLIP_COLS.to_i64() } else { 1i64 }
+    if wp == 38 || wp == 37 { return -1 }
+    if wp == 40 || wp == 39 { return 1 }
+    if wp == 33 { return -(row * CLIP_PAGE.to_i64()) }
+    if wp == 34 { return row * CLIP_PAGE.to_i64() }
+    0
+}
+
+/// Opens a Clips link icon only after pure validation; never called with a magic index.
+priv fn clip_open_link(mut st: State, index: u64) needs { Win, Desktop, std.Unsafe } {
+    let url = clip_item_url(st, index)
+    if !clip_safe_link(url) { return }
+    let buf = Win.alloc(4096)
+    if buf != 0 {
+        defer { Win.free(buf) }
+        let _ = wide(buf, 2000, url)
+        if Desktop.open_url(0, 0, buf, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+    }
+}

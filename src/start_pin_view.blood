@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/start.rs and input.rs pinned-grid interactions adapted to
+// Tidebar's Start panel: 6-column grid, 92-DIP pitch, 40-DIP icons, APP_DRAG = 5 DIP and
+// GROUP_DELAY = 220 ms, Ctrl+arrow reorder, inline context menu and Esc/back navigation.
+// Smooth by fursonek and contributors and Tidebar: GPL-3.0-only.
+namespace tidebar.main
+
+priv const PIN_COLS: u64 = 6
+priv const PIN_TOP: f32 = 115.0
+priv const PIN_STEP_Y: f32 = 92.0
+priv const PIN_GROUP_DELAY: i64 = 220
+priv const PIN_DRAG_THRESHOLD: f32 = 5.0
+
+priv fn pin_root_count(st: State) -> u64 {
+    if st.start_pins.items.is_empty() { return st.pinned.len() }
+    (st.start_pins.tiles(.None) ?? []).len()
+}
+
+// Root pinned grid visible row budget: at most 3 rows, leaving room for Recent, one All
+// apps row and the footer (Recent rows already shrink against `pin_height`).
+priv fn pin_root_rows_cap(h: f32) -> u64 {
+    std.num.clamp(std.f32.floor((h - 392.0) / PIN_STEP_Y).to_i64(), 1, 3).to_u64()
+}
+
+priv fn pin_rows_cap(st: State, h: f32) -> u64 {
+    if st.start_pin_folder.is_some() {
+        return std.num.max(1u64, std.f32.floor((h - 200.0) / PIN_STEP_Y).to_u64())
+    }
+    pin_root_rows_cap(h)
+}
+
+priv fn pin_view_tiles(st: State) -> Vec<tidebar.startpins.Tile> {
+    st.start_pins.tiles(st.start_pin_folder) ?? []
+}
+
+priv fn pin_max_scroll(st: State, h: f32) -> u64 {
+    let count = if st.start_pin_folder.is_some() { pin_view_tiles(st).len() } else { pin_root_count(st) }
+    let rows = (count + 5) / 6
+    let cap = pin_rows_cap(st, h)
+    if rows > cap { rows - cap } else { 0 }
+}
+
+priv fn pin_scroll_cur(st: State, h: f32) -> u64 {
+    std.num.min(st.pin_scroll, pin_max_scroll(st, h))
+}
+
+priv fn pin_path_slot(paths: [str], path: str) -> Option<u64> {
+    for i in 0..paths.len() {
+        if std.text.eq_fold(paths[i], path) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pin_is_tile_act(act: Act) -> bool {
+    act is .PinApp(_) || act is .PinFolder(_)
+}
+
+priv fn pin_slot_act(st: State, slot: u64) -> Act {
+    let tiles = pin_view_tiles(st)
+    if slot >= tiles.len() { return .None }
+    match tiles[slot] {
+        .App(path) => match pin_path_slot(st.favorites.paths, path) {
+            .Some(ps) => .PinApp(ps)
+            .None => .None
+        }
+        .Folder(id) => .PinFolder(id)
+    }
+}
+
+priv fn pin_act_tile(st: State, act: Act) -> Option<tidebar.startpins.Tile> {
+    match act {
+        .PinApp(ps) => {
+            if ps >= st.favorites.paths.len() { return .None }
+            let path = st.favorites.paths[ps].clone()
+            if st.start_pins.contains(path) { .Some(tidebar.startpins.Tile.App(path)) } else { .None }
+        }
+        .PinFolder(id) => {
+            if st.start_pins.folder(id).is_some() { .Some(tidebar.startpins.Tile.Folder(id)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn pin_act_slot(st: State, act: Act) -> Option<u64> {
+    let .Some(tile) = pin_act_tile(st, act) else { return .None }
+    let tiles = pin_view_tiles(st)
+    for i in 0..tiles.len() {
+        if tidebar.startpins.Tile.same(tiles[i], tile) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pin_cell_rect(w: f32, slot: u64, scroll_rows: u64) -> (f32, f32, f32, f32) {
+    let cw = (w - 36.0) / 6.0
+    let col = slot % 6
+    let row = (slot / 6).to_i64() - scroll_rows.to_i64()
+    (18.0 + col.to_f32() * cw, PIN_TOP + row.to_f32() * PIN_STEP_Y, cw, 88.0)
+}
+
+priv fn pin_slot_visible(st: State, h: f32, slot: u64) -> bool {
+    let first = pin_scroll_cur(st, h) * 6
+    slot >= first && slot < first + pin_rows_cap(st, h) * 6
+}
+
+/// Zone under a panel-local logical point, plus whether it is outside the folder grid.
+/// `None` zone outside the grid leaves root drags untouched (`Cancel`) or moves folder
+/// children out (`Out` via `outside_folder`).
+priv fn pin_zone_at(st: State, w: f32, h: f32, lx: f32, ly: f32) -> (Option<tidebar.startpins.Zone>, bool) {
+    let tiles = pin_view_tiles(st)
+    if tiles.is_empty() { return (.None, st.start_pin_folder.is_some()) }
+    let rows = std.num.min((tiles.len() + 5) / 6, pin_rows_cap(st, h))
+    let bottom = PIN_TOP + rows.to_f32() * PIN_STEP_Y
+    if lx < 14.0 || lx > w - 14.0 || ly < PIN_TOP - 3.0 || ly > bottom {
+        return (.None, st.start_pin_folder.is_some())
+    }
+    let cw = (w - 36.0) / 6.0
+    let col_f = std.f32.clamp((lx - 18.0) / cw, 0.0, 5.999)
+    let col = col_f.to_u64()
+    let fx = std.f32.clamp((lx - (18.0 + col.to_f32() * cw)) / cw, 0.0, 1.0)
+    let row = std.f32.floor((ly - PIN_TOP) / PIN_STEP_Y).to_u64()
+    let fy = std.f32.clamp((ly - (PIN_TOP + row.to_f32() * PIN_STEP_Y)) / PIN_STEP_Y, 0.0, 1.0)
+    let slot = pin_scroll_cur(st, h) * 6 + row * 6 + col
+    (.Some(tidebar.startpins.Zone.at(slot, fx, fy)), false)
+}
+
+/// Applies an already-validated pin layout to memory without touching disk.
+priv fn apply_pins(mut st: State, move next: tidebar.startpins.StartPins) {
+    let clean = next
+    clean.repair()
+    let paths = clean.all_paths()
+    st.start_pins = clean
+    st.favorites = tidebar.favorites.Favorites { paths }
+    st.pinned = st.favorites.indices(st.catalog)
+    if st.start_pin_folder is .Some(id) {
+        if st.start_pins.folder(id).is_none() { st.start_pin_folder = .None }
+    }
+    let tiles = pin_view_tiles(st)
+    if tiles.is_empty() { st.pin_focus = .None }
+    else if st.pin_focus is .Some(f) && f >= tiles.len() { st.pin_focus = .Some(tiles.len() - 1) }
+    if st.pin_menu is .Some(m) {
+        let valid = if m.is_folder { st.start_pins.folder(m.folder).is_some() } else { m.app < st.favorites.paths.len() }
+        if !valid { st.pin_menu = .None }
+    }
+}
+
+/// Persists first, then updates in-memory pins. A failed save leaves state unchanged.
+priv fn save_pins(mut st: State, move next: tidebar.startpins.StartPins) -> bool needs { std.sys.Fs } {
+    let clean = next
+    clean.repair()
+    if !tidebar.favorites.save_start(clean, st.favorite_path) {
+        st.error = "固定应用保存失败"
+        return false
+    }
+    apply_pins(mut st, move clean)
+    st.error = ""
+    true
+}
+
+/// Shared by mouse and menu/keyboard actions. Returns true when `act` was a pin-grid action.
+priv fn run_pin_act(mut st: State, act: Act, room: f32) -> bool needs { std.sys.Fs, tidebar.launcher.Launcher } {
+    let h = panel_size(st, room).1
+    match act {
+        .PinApp(slot) => {
+            if slot >= st.favorites.paths.len() { return true }
+            let path = st.favorites.paths[slot]
+            for i in 0..st.catalog.len() {
+                if std.text.eq_fold(st.catalog[i].path, path) { launch(mut st, i); return true }
+            }
+            st.error = "未找到此应用，可能已卸载"
+            return true
+        }
+        .PinFolder(id) => {
+            if st.start_pins.folder(id).is_none() { return true }
+            st.start_pin_folder = .Some(id)
+            st.pin_scroll = 0
+            st.pin_menu = .None
+            st.pin_drag = .None
+            st.chosen = .None
+            st.pin_focus = if pin_view_tiles(st).is_empty() { .None } else { .Some(0u64) }
+            return true
+        }
+        .PinBack => {
+            st.start_pin_folder = .None
+            st.pin_scroll = 0
+            st.pin_menu = .None
+            st.pin_focus = .None
+            return true
+        }
+        .PinUngroup(id) => {
+            let next = st.start_pins.clone()
+            next.ungroup(id)
+            if st.start_pin_folder == .Some(id) { st.start_pin_folder = .None; st.pin_scroll = 0 }
+            let _ = save_pins(mut st, move next)
+            st.pin_menu = .None
+            return true
+        }
+        .PinMoveOut(folder, slot) => {
+            if slot < st.favorites.paths.len() {
+                let next = st.start_pins.clone()
+                if next.move_out(folder, st.favorites.paths[slot]) { let _ = save_pins(mut st, move next) }
+            }
+            st.pin_menu = .None
+            return true
+        }
+        .PinUnpin(slot) => {
+            if slot < st.favorites.paths.len() {
+                let next = st.start_pins.clone()
+                next.set_pin(st.favorites.paths[slot], false)
+                let _ = save_pins(mut st, move next)
+            }
+            st.pin_menu = .None
+            return true
+        }
+        .PinGroupTo(slot, folder) => {
+            if slot < st.favorites.paths.len() {
+                let next = st.start_pins.clone()
+                if next.group_into(st.favorites.paths[slot], folder) { let _ = save_pins(mut st, move next) }
+            }
+            st.pin_menu = .None
+            return true
+        }
+        .PinPairNew(slot) => {
+            if slot < st.favorites.paths.len() && st.start_pins.folder_of(st.favorites.paths[slot]).is_none() {
+                let path = st.favorites.paths[slot].clone()
+                if st.start_pins.neighbour(path) is .Some(other) {
+                    let next = st.start_pins.clone()
+                    if next.group(.App(path), .App(other), "文件夹") { let _ = save_pins(mut st, move next) }
+                }
+            }
+            st.pin_menu = .None
+            return true
+        }
+        .PinAppMenu(slot) => {
+            if slot >= st.favorites.paths.len() { st.pin_menu = .None; return true }
+            if st.pin_menu is .Some(m) && !m.is_folder && m.app == slot { st.pin_menu = .None; return true }
+            let folder = st.start_pins.folder_of(st.favorites.paths[slot]) ?? 0u32
+            st.pin_menu = .Some(PinMenu { folder, app: slot, is_folder: false })
+            st.pin_menu_sel = 0
+            pin_anchor_menu(mut st, .PinApp(slot), h)
+            return true
+        }
+        .PinFolderMenu(id) => {
+            if st.pin_menu is .Some(m) && m.is_folder && m.folder == id { st.pin_menu = .None; return true }
+            st.pin_menu = .Some(PinMenu { folder: id, app: 0, is_folder: true })
+            st.pin_menu_sel = 0
+            pin_anchor_menu(mut st, .PinFolder(id), h)
+            return true
+        }
+        .PinMenuClose => { st.pin_menu = .None; return true }
+        .PinScroll(by) => {
+            let max = pin_max_scroll(st, h).to_i64()
+            st.pin_scroll = std.num.clamp(st.pin_scroll.to_i64() + by.to_i64(), 0, max).to_u64()
+            return true
+        }
+        _ => false
+    }
+}
+
+priv fn pin_menu_items(st: State) -> Vec<(str, Act)> {
+    let out: Vec<(str, Act)> = []
+    let .Some(m) = st.pin_menu else { return out }
+    if m.is_folder {
+        if st.start_pins.folder(m.folder).is_none() { return out }
+        out.push(("打开文件夹", .PinFolder(m.folder)))
+        out.push(("解散文件夹", .PinUngroup(m.folder)))
+        out.push(("关闭菜单", .PinMenuClose))
+        return out
+    }
+    if m.app >= st.favorites.paths.len() { return out }
+    if m.folder != 0 {
+        out.push(("移出文件夹", .PinMoveOut(m.folder, m.app)))
+    } else {
+        let ids = st.start_pins.folder_ids()
+        let limit = std.num.min(3u64, ids.len())
+        for i in 0..limit {
+            if st.start_pins.folder(ids[i]) is .Some(f) {
+                out.push(("移入 ${f.name}", .PinGroupTo(m.app, f.id)))
+            }
+        }
+        if st.start_pins.neighbour(st.favorites.paths[m.app]).is_some() {
+            out.push(("与相邻应用新建文件夹", .PinPairNew(m.app)))
+        }
+    }
+    out.push(("取消固定", .PinUnpin(m.app)))
+    out.push(("关闭菜单", .PinMenuClose))
+    out
+}
+
+priv fn pin_menu_box(st: State, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let count = pin_menu_items(st).len()
+    let mw = 252.0f32
+    let mh = 14.0 + count.to_f32() * 38.0
+    let x = std.f32.clamp(st.pin_menu_x, 8.0, std.f32.max(8.0, w - mw - 8.0))
+    let y = std.f32.clamp(st.pin_menu_y, 72.0, std.f32.max(72.0, h - mh - 50.0))
+    (x, y, mw, mh)
+}
+
+priv fn pin_anchor_menu(mut st: State, act: Act, h: f32) {
+    if pin_act_slot(st, act) is .Some(slot) {
+        let (x, y, cw, _) = pin_cell_rect(640.0, slot, pin_scroll_cur(st, h))
+        st.pin_menu_x = x + cw / 4.0
+        st.pin_menu_y = y + 64.0
+    }
+}
+
+// --- Keyboard navigation and reorder ---
+
+priv fn pin_focus_active(st: State) -> bool {
+    st.panel == .Start && st.draft.trim().is_empty() && !st.show_letters && !st.folders_mode && st.open_folder.is_empty() && (st.start_pin_folder.is_some() || st.pin_focus.is_some())
+}
+
+priv fn pin_keep_focus_visible(mut st: State, h: f32) {
+    if st.pin_focus is .Some(f) {
+        let row = f / 6
+        let rows = pin_rows_cap(st, h)
+        let scroll = pin_scroll_cur(st, h)
+        if row < scroll { st.pin_scroll = row }
+        else if row >= scroll + rows { st.pin_scroll = row + 1 - rows }
+        st.pin_scroll = std.num.min(st.pin_scroll, pin_max_scroll(st, h))
+    }
+}
+
+priv fn pin_move_focus(mut st: State, key: u64, room: f32) {
+    let tiles = pin_view_tiles(st)
+    if tiles.is_empty() { st.pin_focus = .None; return }
+    let h = panel_size(st, room).1
+    let cur = st.pin_focus
+    // Moving below the last root pinned row returns to the All apps grid.
+    if st.start_pin_folder.is_none() && key == 40 && cur is .Some(i) {
+        if (i / 6 + 1) * 6 >= tiles.len() && !st.matches.is_empty() {
+            st.pin_focus = .None
+            let col = i % 6
+            st.chosen = .Some(std.num.min(st.scroll * 6 + col, st.matches.len() - 1))
+            return
+        }
+    }
+    let step: i64 = match key { 37 => -1, 38 => -6, 39 => 1, _ => 6 }
+    let base = if cur is .Some(i) { i.to_i64() } else { if key == 38 { (tiles.len() - 1).to_i64() } else { 0i64 } }
+    let next = std.num.clamp(base + step, 0, tiles.len().to_i64() - 1).to_u64()
+    st.pin_focus = .Some(next)
+    st.chosen = .None
+    pin_keep_focus_visible(mut st, h)
+}
+
+// Pure Tab/Shift+Tab focus step across search box (`pin_focus` and `chosen` both None),
+// pinned tiles (`pin_focus` Some) and All apps (`pin_focus` None, `chosen` Some) on root.
+// Inside a pinned folder or without All apps rows the cycle is search box <-> pinned grid.
+priv fn pin_tab_move(mut st: State, room: f32, backwards: bool) -> bool {
+    if st.panel != .Start || st.pin_menu.is_some() || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    let tiles = pin_view_tiles(st)
+    if tiles.is_empty() { st.pin_focus = .None; return false }
+    let n = tiles.len()
+    let h = panel_size(st, room).1
+    let all_apps = st.start_pin_folder.is_none() && !st.matches.is_empty()
+
+    if st.pin_focus is .Some(raw) {
+        let i = std.num.min(raw, n - 1)
+        if backwards {
+            if i > 0 { st.pin_focus = .Some(i - 1) } else {
+                st.pin_focus = .None
+                st.chosen = .None
+            }
+        } else if i + 1 < n {
+            st.pin_focus = .Some(i + 1)
+        } else if all_apps {
+            st.pin_focus = .None
+            st.chosen = .Some(std.num.min(st.scroll * 6, st.matches.len() - 1))
+        } else {
+            st.pin_focus = .None
+            st.chosen = .None
+        }
+    } else if backwards {
+        if all_apps && st.chosen.is_none() {
+            st.chosen = .Some(std.num.min(st.scroll * 6, st.matches.len() - 1))
+        } else {
+            st.pin_focus = .Some(n - 1)
+        }
+    } else if st.chosen.is_none() {
+        st.pin_focus = .Some(0u64)
+    } else if all_apps {
+        st.chosen = .None
+    } else {
+        st.pin_focus = .Some(0u64)
+    }
+
+    if st.pin_focus is .Some(_) {
+        st.chosen = .None
+        pin_keep_focus_visible(mut st, h)
+    }
+    true
+}
+
+priv fn pin_tab_focus(mut st: State, room: f32) -> bool needs { Desktop } {
+    pin_tab_move(mut st, room, Desktop.key_state(16) < 0)
+}
+
+priv fn pin_tab_available(st: State) -> bool {
+    if st.panel != .Start || st.pin_menu.is_some() || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    !pin_view_tiles(st).is_empty()
+}
+
+priv fn pin_ctrl_arrow_focus(st: State, wp: u64) -> bool {
+    if wp != 37 && wp != 38 && wp != 39 && wp != 40 { return false }
+    if st.panel != .Start || st.pin_menu.is_some() || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    st.pin_focus.is_some()
+}
+
+priv fn pin_context_key_available(st: State) -> bool {
+    if st.panel != .Start || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    !pin_view_tiles(st).is_empty()
+}
+
+/// Ctrl+Arrow reorder; consumes the key only when a pinned tile has keyboard focus.
+priv fn pin_shift_focused(mut st: State, key: u64, room: f32) -> bool needs { std.sys.Fs } {
+    if st.panel != .Start || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    let .Some(focus) = st.pin_focus else { return false }
+    let tiles = pin_view_tiles(st)
+    if focus >= tiles.len() { return false }
+    let by: i64 = match key { 37 => -1, 39 => 1, 38 => -6, _ => 6 }
+    let tile = tiles[focus]
+    let next = st.start_pins.clone()
+    if !next.shift(st.start_pin_folder, tile, by) { return true }
+    if !save_pins(mut st, move next) { return true }
+    let after = pin_view_tiles(st)
+    for i in 0..after.len() {
+        if tidebar.startpins.Tile.same(after[i], tile) { st.pin_focus = .Some(i); break }
+    }
+    pin_keep_focus_visible(mut st, panel_size(st, room).1)
+    true
+}
+
+priv fn pin_menu_for_focus(mut st: State, room: f32) -> bool needs { std.sys.Fs, tidebar.launcher.Launcher } {
+    if st.panel != .Start || !st.draft.trim().is_empty() || st.show_letters || st.folders_mode || !st.open_folder.is_empty() { return false }
+    if st.pin_focus.is_none() && !pin_view_tiles(st).is_empty() { st.pin_focus = .Some(0u64) }
+    let .Some(focus) = st.pin_focus else { return false }
+    let act = pin_slot_act(st, focus)
+    if act == .None { return false }
+    match act {
+        .PinApp(s) => { let _ = run_pin_act(mut st, .PinAppMenu(s), room) }
+        .PinFolder(id) => { let _ = run_pin_act(mut st, .PinFolderMenu(id), room) }
+        _ => {}
+    }
+    true
+}
+
+/// Up/Down (or Tab) cycle inline menu rows and Enter activates the highlighted row.
+priv fn pin_menu_key(mut st: State, key: u64, room: f32) -> bool needs { std.sys.Fs, tidebar.launcher.Launcher } {
+    let items = pin_menu_items(st)
+    if items.is_empty() { st.pin_menu = .None; return false }
+    let n = items.len()
+    if st.pin_menu_sel >= n { st.pin_menu_sel = 0 }
+    if key == 38 { st.pin_menu_sel = (st.pin_menu_sel + n - 1) % n; return true }
+    if key == 40 || key == 9 { st.pin_menu_sel = (st.pin_menu_sel + 1) % n; return true }
+    if key == 13 {
+        let act = items[st.pin_menu_sel].1
+        if act == .PinMenuClose { st.pin_menu = .None }
+        else { let _ = run_pin_act(mut st, act, room) }
+        return true
+    }
+    false
+}
+
+// --- Pointer drag lifecycle ---
+
+/// Maps client physical point to Start-panel logical point and whether it is inside Start.
+priv fn start_local_point(scene: Scene, x: f32, y: f32) -> (bool, f32, f32) {
+    for tile in scene.tiles {
+        if tile.visible && tile.kind == APPS {
+            let k = if scene.window.scale > 0.0 { scene.window.scale } else { 1.0 }
+            let r = tile.rect
+            let inside_rect = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+            return (inside_rect, (x - r.x) / k, (y - r.y) / k)
+        }
+    }
+    (false, 0.0, 0.0)
+}
+
+priv fn pin_drag_begin(mut st: State, act: Act) -> bool {
+    let .Some(tile) = pin_act_tile(st, act) else { return false }
+    let .Some(d) = tidebar.startpins.Drag.new(st.start_pins, st.start_pin_folder, tile) else { return false }
+    d.since = st.now
+    st.pin_drag = .Some(d)
+    st.pin_menu = .None
+    true
+}
+
+priv fn pin_drag_point(mut st: State, lx: f32, ly: f32, panel_w: f32, panel_h: f32, in_panel: bool) {
+    if st.pin_drag is .Some(d) {
+        let drag = d.clone()
+        let old_target = drag.target
+        if in_panel {
+            let (zone, outside) = pin_zone_at(st, panel_w, panel_h, lx, ly)
+            drag.aim(zone, outside)
+        } else {
+            drag.aim(.None, true)
+        }
+        if drag.target != old_target { drag.since = st.now }
+        st.pin_drag_x = lx
+        st.pin_drag_y = ly
+        st.pin_drag = .Some(drag)
+    }
+}
+
+priv fn tick_pin_group(mut st: State) -> bool {
+    if st.pin_drag is .Some(d) {
+        let drag = d.clone()
+        if drag.target is .Wait(_) && st.now - drag.since >= PIN_GROUP_DELAY {
+            drag.arm()
+            st.pin_drag = .Some(drag)
+            return true
+        }
+    }
+    false
+}
+
+priv fn pin_drag_drop(mut st: State) -> bool needs { std.sys.Fs } {
+    let .Some(d) = st.pin_drag.clone() else { return false }
+    let candidate = st.start_pins.clone()
+    st.pin_drag = .None
+    if d.finish(mut candidate, "文件夹") { return save_pins(mut st, move candidate) }
+    false
+}
+
+// --- Painting ---
+
+priv fn pin_catalog_id(st: State, path: str) -> Option<u64> {
+    for i in 0..st.catalog.len() {
+        if std.text.eq_fold(st.catalog[i].path, path) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pin_path_title(st: State, path: str) -> str {
+    if pin_catalog_id(st, path) is .Some(id) { return st.catalog[id].name.clone() }
+    let parts = path.split("\\")
+    let name = if parts.is_empty() { path } else { parts[parts.len() - 1] }
+    if name.len() > 4 && name.ends_with(".lnk") {
+        let last = name.len() - 4
+        return name[0..last].clone()
+    }
+    name.clone()
+}
+
+priv fn pin_draw_icon(mut ui: Ui, st: State, path: str, cx: f32, cy: f32, size: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    if pin_catalog_id(st, path) is .Some(id) {
+        if id < st.icons.len() && p.icon(st.icons[id], cx, cy, size) { return }
+    }
+    let x = cx - size / 2.0
+    let y = cy - size / 2.0
+    p.fill(x, y, size, size, size * 0.27, p.c.raised)
+    p.text(tidebar.launcher.initial(pin_path_title(st, path)), x, y, size, size, size * 0.4, 600, CENTER, p.c.text)
+}
+
+// Upstream `miniature` 2x2 preview positions inside a 44-DIP folder plate.
+priv fn pin_draw_plate(mut ui: Ui, st: State, apps: [str], cx: f32, cy: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    p.fill(cx - 22.0, cy - 22.0, 44.0, 44.0, 11.0, p.c.raised)
+    let count = std.num.min(4u64, apps.len())
+    for i in 0..count {
+        let size = if count <= 2 { 16.0 } else { 14.0 }
+        let ox: f32 = match (count, i) {
+            (1, _) | (3, 2) => 0.0
+            (_, 0) | (_, 2) => -8.0
+            _ => 8.0
+        }
+        let oy: f32 = if count <= 2 { 0.0 } else if i < 2 { -8.0 } else { 8.0 }
+        pin_draw_icon(mut ui, st, apps[i], cx + ox, cy + oy, size)
+    }
+}
+
+priv fn pin_draw_visual(mut ui: Ui, st: State, tile: tidebar.startpins.Tile, x: f32, y: f32, cw: f32, label_override: Option<str>) needs { Win, std.Unsafe } {
+    let p = ui.p
+    match tile {
+        .App(path) => {
+            pin_draw_icon(mut ui, st, path, x + cw / 2.0, y + 31.0, 40.0)
+            p.text(pin_path_title(st, path), x + 4.0, y + 56.0, cw - 8.0, 22.0, 12.0, 400, CENTER, p.c.text)
+        }
+        .Folder(id) => {
+            if st.start_pins.folder(id) is .Some(f) {
+                pin_draw_plate(mut ui, st, f.apps, x + cw / 2.0, y + 31.0)
+                p.text(f.name, x + 4.0, y + 56.0, cw - 8.0, 22.0, 12.0, 400, CENTER, p.c.text)
+            }
+        }
+    }
+    if label_override is .Some(text) {
+        p.text(text, x + 2.0, y + 56.0, cw - 4.0, 22.0, 11.5, 600, CENTER, p.c.accent)
+    }
+}
+
+priv fn pin_menu_register(mut ui: Ui, st: State) {
+    if pin_menu_items(st).is_empty() { return }
+    let (x, y, mw, mh) = pin_menu_box(st, ui.p.w, ui.p.h)
+    let items = pin_menu_items(st)
+    for i in 0..items.len() {
+        ui.spot(x + 6.0, y + 7.0 + i.to_f32() * 38.0, mw - 12.0, 38.0, items[i].1)
+    }
+    ui.spot(0.0, 0.0, ui.p.w, ui.p.h, .PinMenuClose)
+}
+
+priv fn pin_menu_paint(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let items = pin_menu_items(st)
+    if items.is_empty() { return }
+    let p = ui.p
+    let (x, y, mw, mh) = pin_menu_box(st, p.w, p.h)
+    p.fill(x - 1.5, y - 1.5, mw + 3.0, mh + 3.0, 15.0, p.c.accent.alpha(0.35))
+    p.fill(x, y, mw, mh, 14.0, p.c.card)
+    for i in 0..items.len() {
+        let ry = y + 7.0 + i.to_f32() * 38.0
+        if ui.hot == items[i].1 || i == st.pin_menu_sel { p.fill(x + 6.0, ry, mw - 12.0, 38.0, 10.0, p.c.glow) }
+        p.text(items[i].0, x + 18.0, ry, mw - 32.0, 38.0, 12.5, 500, LEFT, p.c.text)
+    }
+}
+
+priv fn pin_drag_in_view(st: State) -> bool {
+    if st.pin_drag is .Some(d) { return d.folder == st.start_pin_folder }
+    false
+}
+
+priv fn pin_drawn_pos(st: State, i: u64) -> u64 {
+    if st.pin_drag is .Some(d) {
+        if d.folder == st.start_pin_folder { return d.position(i) }
+    }
+    i
+}
+
+priv fn pin_is_held(st: State, i: u64) -> bool {
+    if st.pin_drag is .Some(d) { return d.folder == st.start_pin_folder && d.from == i }
+    false
+}
+
+priv fn pin_is_group_target(st: State, i: u64) -> bool {
+    if st.pin_drag is .Some(d) {
+        if d.folder == st.start_pin_folder && d.target is .Group(g) && g == i { return true }
+    }
+    false
+}
+
+priv fn pin_draw_focus_ring(ui: Ui, x: f32, y: f32, w: f32, h: f32) needs { Win, std.Unsafe } {
+    ui.p.fill(x + 2.0, y, w - 4.0, h, 15.0, ui.p.c.accent)
+    ui.p.fill(x + 4.5, y + 2.5, w - 9.0, h - 5.0, 12.5, ui.p.c.raised)
+}
+
+/// Group target preview matching upstream `Drag.preview`: hovered shortcut first in a new
+/// folder, or appended into the hovered folder's miniature. `index` is the target tile index.
+priv fn pin_draw_target(mut ui: Ui, st: State, i: u64, x: f32, y: f32, cw: f32) needs { Win, std.Unsafe } {
+    if st.pin_drag is .Some(d) && i < d.tiles.len() {
+        if d.preview(i) is .Some(held) {
+            pin_draw_focus_ring(ui, x, y, cw, 88.0)
+            match d.tiles[i] {
+                .Folder(id) => {
+                    if st.start_pins.folder(id) is .Some(f) {
+                        let apps = f.apps.clone()
+                        apps.push(held)
+                        pin_draw_plate(mut ui, st, apps, x + cw / 2.0, y + 31.0)
+                        ui.p.text(f.name, x + 4.0, y + 56.0, cw - 8.0, 22.0, 12.0, 600, CENTER, ui.p.c.text)
+                    }
+                }
+                .App(other) => {
+                    let pair: Vec<str> = [other.clone(), held]
+                    pin_draw_plate(mut ui, st, pair, x + cw / 2.0, y + 31.0)
+                    ui.p.text(st.start_pins.folder_name("文件夹"), x + 4.0, y + 56.0, cw - 8.0, 22.0, 12.0, 600, CENTER, ui.p.c.text)
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn pin_draw_held(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    if !pin_drag_in_view(st) { return }
+    let .Some(d) = st.pin_drag else { return }
+    if d.from >= d.tiles.len() { return }
+    let lx = st.pin_drag_x
+    let ly = st.pin_drag_y
+    ui.p.fill(lx - 30.0, ly - 48.0, 60.0, 56.0, 14.0, ui.p.c.card)
+    match d.tiles[d.from] {
+        .App(path) => pin_draw_icon(mut ui, st, path, lx, ly - 20.0, 36.0)
+        .Folder(id) => {
+            if st.start_pins.folder(id) is .Some(f) { pin_draw_plate(mut ui, st, f.apps, lx, ly - 20.0) }
+        }
+    }
+}
+
+/// Root "已固定" section below the search field. Falls back to legacy `st.pinned` cells only
+/// when rich `start_pins` is empty (offline fixtures / pre-migration state).
+priv fn start_pins_section(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    p.text("已固定", 24.0, 78.0, 200.0, 32.0, 13.0, 600, LEFT, c.dim)
+    if st.start_pins.items.is_empty() {
+        for i in 0..std.num.min(6u64, st.pinned.len()) {
+            app_cell(mut ui, st, st.pinned[i], i, PIN_TOP, false)
+        }
+        return
+    }
+    let tiles = pin_view_tiles(st)
+    let scroll = pin_scroll_cur(st, p.h)
+    if pin_max_scroll(st, p.h) > 0 {
+        ui.key(p.w - 76.0, 94.0, "\u{e70e}", .PinScroll(-1))
+        ui.key(p.w - 39.0, 94.0, "\u{e70d}", .PinScroll(1))
+    }
+    for i in 0..tiles.len() {
+        let pos = pin_drawn_pos(st, i)
+        if !pin_slot_visible(st, p.h, pos) { continue }
+        let (x, y, cw, ch) = pin_cell_rect(p.w, pos, scroll)
+        let act = pin_slot_act(st, i)
+        ui.spot(x + 2.0, y, cw - 4.0, ch, act)
+        if pin_is_held(st, i) {
+            p.fill(x + 2.0, y, cw - 4.0, ch, 16.0, c.card)
+            continue
+        }
+        if pin_is_group_target(st, i) {
+            pin_draw_target(mut ui, st, i, x, y, cw)
+        } else {
+            if st.pin_focus == .Some(i) && pin_focus_active(st) { pin_draw_focus_ring(ui, x, y, cw, ch) }
+            else if ui.hot == act { p.fill(x + 2.0, y, cw - 4.0, ch, 16.0, c.glow) }
+            pin_draw_visual(mut ui, st, tiles[i], x, y, cw, .None)
+        }
+    }
+    if pin_drag_in_view(st) {
+        if st.pin_drag is .Some(d) && d.target == .Insert {
+            let gslot = std.num.min(d.gap, tiles.len() - 1)
+            let (gx, gy, _, _) = pin_cell_rect(p.w, gslot, scroll)
+            p.fill(gx + 2.0, gy + 8.0, 3.0, 72.0, 1.5, c.accent)
+        }
+        pin_draw_held(mut ui, st)
+    }
+}
+
+/// Pinned folder subview inside the existing Start panel (returns `start_pin_folder` child
+/// grid instead of All apps/Recent until Back or Esc). Returns false when none is open.
+priv fn start_pin_folder_panel(mut ui: Ui, st: State) -> bool needs { Win, std.Unsafe } {
+    let .Some(fid) = st.start_pin_folder else { return false }
+    if st.start_pins.folder(fid).is_none() { return false }
+    let p = ui.p
+    let c = p.c
+    let .Some(f) = st.start_pins.folder(fid) else { return false }
+    ui.key(36.0, 94.0, "\u{e72b}", .PinBack)
+    p.text(f.name, 64.0, 78.0, p.w - 330.0, 32.0, 13.0, 600, LEFT, c.text)
+    ui.button(p.w - 242.0, 86.0, 104.0, 28.0, 9.0, .PinUngroup(fid))
+    p.text("解散文件夹", p.w - 242.0, 86.0, 104.0, 28.0, 12.0, 500, CENTER, c.text)
+    ui.key(p.w - 118.0, 94.0, "\u{e8b7}", .FoldersToggle)
+    if pin_max_scroll(st, p.h) > 0 {
+        ui.key(p.w - 76.0, 94.0, "\u{e70e}", .PinScroll(-1))
+        ui.key(p.w - 39.0, 94.0, "\u{e70d}", .PinScroll(1))
+    }
+    let tiles = pin_view_tiles(st)
+    let scroll = pin_scroll_cur(st, p.h)
+    if tiles.is_empty() {
+        p.text("此文件夹为空", 20.0, 160.0, p.w - 40.0, 36.0, 14.0, 400, CENTER, c.dim)
+    }
+    for i in 0..tiles.len() {
+        let pos = pin_drawn_pos(st, i)
+        if !pin_slot_visible(st, p.h, pos) { continue }
+        let (x, y, cw, ch) = pin_cell_rect(p.w, pos, scroll)
+        let act = pin_slot_act(st, i)
+        ui.spot(x + 2.0, y, cw - 4.0, ch, act)
+        if pin_is_held(st, i) {
+            p.fill(x + 2.0, y, cw - 4.0, ch, 16.0, c.card)
+            continue
+        }
+        if pin_is_group_target(st, i) {
+            pin_draw_target(mut ui, st, i, x, y, cw)
+        } else {
+            if st.pin_focus == .Some(i) && pin_focus_active(st) { pin_draw_focus_ring(ui, x, y, cw, ch) }
+            else if ui.hot == act { p.fill(x + 2.0, y, cw - 4.0, ch, 16.0, c.glow) }
+            pin_draw_visual(mut ui, st, tiles[i], x, y, cw, .None)
+        }
+    }
+    let dragging = pin_drag_in_view(st)
+    if dragging && st.pin_drag is .Some(d) {
+        if d.target == .Insert && !tiles.is_empty() {
+            let (gx, gy, _, _) = pin_cell_rect(p.w, std.num.min(d.gap, tiles.len() - 1), scroll)
+            p.fill(gx + 2.0, gy + 8.0, 3.0, 72.0, 1.5, c.accent)
+        }
+        pin_draw_held(mut ui, st)
+    }
+    let hint = if dragging && st.pin_drag is .Some(d) && d.target == .Out { "松开移出文件夹" } else { "拖到网格外移出 · Ctrl+方向键重排" }
+    p.text(hint, 24.0, p.h - 72.0, p.w - 48.0, 24.0, 11.5, 400, CENTER, if d_target_out(st) { c.accent } else { c.faint })
+    true
+}
+
+priv fn d_target_out(st: State) -> bool {
+    if st.pin_drag is .Some(d) { return d.target == .Out }
+    false
+}
+
+priv fn queue_pin_app_icon(st: State, path: str, mut queued: Set<u64>, mut batch: Vec<(u64, tidebar.launcher.Entry)>) {
+    if pin_catalog_id(st, path) is .Some(id) { queue_icon(st, id, mut queued, mut batch) }
+}

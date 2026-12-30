@@ -1,0 +1,560 @@
+/// Native user application list, grouping, icons and task switching for the Tidebar bar, in pure Blood.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only (smooth/Cargo.toml):
+/// - crates/platform/src/wins.rs: `on_taskbar`, `shown`/`Aside`, `shell_overlay`, `is_start_host`, `click_through`, `icon`
+///   (`WM_GETICON` / class icons), `owner_of` (inner CoreWindow pid for `ApplicationFrameWindow`), `root_owner`, `activate`, `front`, `minimize`.
+/// - crates/platform/src/apps.rs: `has_icon` (`ExtractIconExW`) and `in_file` (`SHDefExtractIconW` at requested pixel size), `process_aumid`.
+/// - crates/platform/src/util.rs: `process_path`, `foreground` (`SetForegroundWindow` then `SwitchToThisWindow` fallback).
+/// - crates/core/src/tasks.rs (`to_show`, `arrange`: keep user's group order, new apps at the end; `Task.windows` front-to-back
+///   Z-order) and crates/shell/src/acts.rs (`turn_to`: front-to-back windows; active single-window button calls `minimize`;
+///   active multi-window button brings forward `w.last()`, the back of Z-order, so repeated clicks cycle through all windows).
+/// - crates/shell/src/icons.rs: icon pixel size follows screen DPI.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.apps
+
+pub shareable extern service Apps {
+    priv fn top(h: u64) -> u64 = "GetTopWindow";
+    priv fn relative(h: u64, how: u32) -> u64 = "GetWindow";
+    priv fn is_window(h: u64) -> i32 = "IsWindow";
+    priv fn visible(h: u64) -> i32 = "IsWindowVisible";
+    priv fn iconic(h: u64) -> i32 = "IsIconic";
+    priv fn long(h: u64, n: i32) -> i64 = "GetWindowLongPtrW";
+    priv fn class_long(h: u64, n: i32) -> i64 = "GetClassLongPtrW";
+    priv fn title(h: u64, @ptr mut to: [u16], room: i32) -> i32 = "GetWindowTextW";
+    priv fn class_of(h: u64, @ptr mut to: [u16], room: i32) -> i32 = "GetClassNameW";
+    priv fn pid_of(h: u64, @ptr mut pid: [u32]) -> u32 = "GetWindowThreadProcessId";
+    priv fn self_pid() -> u32 = "GetCurrentProcessId";
+    priv fn foreground() -> u64 = "GetForegroundWindow";
+    priv fn ancestor(h: u64, kind: u32) -> u64 = "GetAncestor";
+    priv fn last_popup(h: u64) -> u64 = "GetLastActivePopup";
+    priv fn attribute(h: u64, n: u32, @ptr mut out: [u32], size: u32) -> i32 = "DwmGetWindowAttribute";
+    priv fn prop(h: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    priv fn find_child(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    priv fn process_open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn handle_close(h: u64) -> i32 = "CloseHandle";
+    priv fn process_path(p: u64, how: u32, @ptr mut to: [u16], @ptr mut n: [u32]) -> i32 = "QueryFullProcessImageNameW";
+    priv fn app_id(p: u64, @ptr mut n: [u32], @ptr mut to: [u16]) -> i32 = "GetApplicationUserModelId";
+    priv fn icon_count(@ptr path: [u16], index: i32, large: u64, small: u64, n: u32) -> u32 = "ExtractIconExW";
+    priv fn extract_icon(@ptr path: [u16], index: i32, flags: u32, @ptr mut large: [u64], small: u64, size: u32) -> i32 = "SHDefExtractIconW";
+    priv fn pass(h: u64, m: u32, w: u64, l: i64, how: u32, ms: u32, @ptr mut out: [u64]) -> i64 = "SendMessageTimeoutW";
+    priv fn copy_image(h: u64, kind: u32, w: i32, ht: i32, flags: u32) -> u64 = "CopyImage";
+    priv fn copy_icon(h: u64) -> u64 = "CopyIcon";
+    priv fn icon_free(h: u64) -> i32 = "DestroyIcon";
+    priv fn window_dpi(h: u64) -> u32 = "GetDpiForWindow";
+    priv fn system_dpi() -> u32 = "GetDpiForSystem";
+    priv fn show_later(h: u64, how: i32) -> i32 = "ShowWindowAsync";
+    priv fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    priv fn to_front(h: u64) -> i32 = "SetForegroundWindow";
+    priv fn switch_to(h: u64, alt: i32) = "SwitchToThisWindow";
+}
+
+/// One app button on the bar. `icon` is an owned HICON (0 when none) released by `dispose`; `count` is how many windows it groups.
+/// `key` is the stable group identity (`group_key`) that survives representative `hwnd` changes; `refresh` updates it in place.
+/// `icon_wait` counts refreshes since the last icon fetch for an icon-less entry (internal retry throttle).
+/// `handles` and `titles` are the member windows front-to-back in Z-order (`handles[0]`/`titles[0]` match `hwnd`/`title`).
+pub struct App {
+    pub hwnd: u64,
+    pub title: str,
+    pub icon: u64,
+    pub active: bool,
+    pub count: i32,
+    pub key: str = "",
+    pub icon_wait: u32 = 0u32,
+    pub handles: Vec<u64> = [],
+    pub titles: Vec<str> = [],
+}
+
+priv const WS_EX_TRANSPARENT: i64 = 0x20i64
+priv const WS_EX_TOOLWINDOW: i64 = 0x80i64
+priv const WS_EX_APPWINDOW: i64 = 0x40000i64
+priv const WS_EX_LAYERED: i64 = 0x80000i64
+priv const WS_EX_NOACTIVATE: i64 = 0x08000000i64
+
+priv const GW_HWNDNEXT: u32 = 2u32
+priv const GW_OWNER: u32 = 4u32
+priv const GWL_EXSTYLE: i32 = -20i32
+priv const GCLP_HICON: i32 = -14i32
+priv const GCLP_HICONSM: i32 = -34i32
+priv const DWMWA_CLOAKED: u32 = 14u32
+priv const WM_GETICON: u32 = 0x7Fu32
+priv const SMTO_ABORTIFHUNG: u32 = 2u32
+priv const WM_SYSCOMMAND: u32 = 0x112u32
+priv const SC_RESTORE: u64 = 0xF120u64
+priv const SW_RESTORE: i32 = 9i32
+priv const SW_MINIMIZE: i32 = 6i32
+priv const SC_MINIMIZE: u64 = 0xF020u64
+priv const GA_ROOTOWNER: u32 = 3u32
+priv const IMAGE_ICON: u32 = 1u32
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+/// Bound on the top-level walk in case Z-order mutates while reading (Smooth/blood-bar use 4000).
+priv const MAX_STEPS: u64 = 4096u64
+/// How many `refresh` calls an icon-less group waits between icon fetch retries (avoids icon stalls on every poll).
+priv const ICON_RETRY_CALLS: u32 = 8u32
+
+/// Null-terminated UTF-16 for passing to Win32 `LPCWSTR` slice parameters. Pure.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 { out.push(c.to_u16()) }
+        else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// `n` UTF-16 units as UTF-8 text: unpaired surrogates become U+FFFD, C0 controls spaces (no newlines/tabs to upset bar layout). Pure.
+priv fn utf16_text(buf: [u16], n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    let limit = if n < buf.len() { n } else { buf.len() }
+    while i < limit {
+        let c = buf[i].to_u32()
+        i = i + 1u64
+        if c == 0u32 { break }
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < limit {
+            let low = buf[i].to_u32()
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                i = i + 1u64
+                c = 0x10000u32 + ((c - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+            } else { c = 0xFFFDu32 }
+        } else if c >= 0xD800u32 && c < 0xE000u32 { c = 0xFFFDu32 }
+        s.push_scalar(if c < 32u32 { 32u32 } else { c })
+    }
+    s
+}
+
+/// Pure rule from Smooth wins.rs `click_through`.
+priv fn click_through(ex: i64) -> bool { ex & WS_EX_TRANSPARENT != 0i64 && ex & WS_EX_LAYERED != 0i64 }
+
+/// Pure rule from Smooth wins.rs `on_taskbar` desktop/taskbar class exclusions.
+priv fn is_shell_class(class: str) -> bool {
+    class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" || class == "Shell_SystemDialogProxy"
+}
+
+priv fn file_stem(path: str) -> str {
+    let parts = path.split("\\")
+    let name = parts[parts.len() - 1].clone()
+    let lower = name.lower()
+    if lower.ends_with(".exe") { return name[0u64..name.len() - 4u64].clone() }
+    name
+}
+
+/// Pure rule from Smooth wins.rs `is_shell_overlay` / `is_start_host` (Start, Search, Task View, widgets overlays).
+priv fn is_shell_overlay(class: str, exe: str) -> bool {
+    if class == "MultitaskingViewFrame" || class == "XamlExplorerHostIslandWindow" || class == "ForegroundStaging" { return true }
+    let stem = file_stem(exe).lower()
+    stem == "startmenuexperiencehost" || stem == "searchhost" || stem == "searchapp" || stem == "searchui" || stem == "shellexperiencehost"
+}
+
+/// Pure taskbar visibility rule: Smooth wins.rs `on_taskbar` + `shown` (no Aside) + `shell_overlay`, skipping own process and empty titles.
+/// Minimized (`IsIconic`) windows stay listed; `cloak != 0` (cloaked / other virtual desktop) is excluded.
+priv fn taskbar_window(visible_flag: bool, ex: i64, owner_hwnd: u64, cloak: u32, deleted: bool, class: str, title_text: str, exe: str, pid: u32, self_pid: u32) -> bool {
+    if !visible_flag || pid == 0u32 || pid == self_pid { return false }
+    let forced = ex & WS_EX_APPWINDOW != 0i64
+    if !forced && (ex & WS_EX_TOOLWINDOW != 0i64 || ex & WS_EX_NOACTIVATE != 0i64 || owner_hwnd != 0u64) { return false }
+    if click_through(ex) { return false }
+    if cloak != 0u32 || deleted { return false }
+    if is_shell_class(class) || is_shell_overlay(class, exe) { return false }
+    if title_text.is_empty() { return false }
+    true
+}
+
+/// Icon pixel size from monitor/window DPI (logical 32px, clamped to [16, 256]). Pure.
+priv fn icon_px(dpi: u32) -> u32 {
+    let d = if dpi == 0u32 { 96u32 } else { dpi }
+    let px = d * 32u32 / 96u32
+    if px < 16u32 { 16u32 } else if px > 256u32 { 256u32 } else { px }
+}
+
+/// Group key: AppUserModelID when present (case-insensitive), else lowercased exe path, else pid. Pure.
+priv fn group_key(aumid: str, exe: str, pid: u32) -> str {
+    if !aumid.is_empty() { return "aumid:${aumid.lower()}" }
+    if !exe.is_empty() { return "exe:${exe.lower()}" }
+    "pid:${pid}"
+}
+
+priv struct WinRow {
+    hwnd: u64,
+    title: str,
+    aumid: str,
+    exe: str,
+    pid: u32,
+    active: bool,
+}
+
+priv struct Group {
+    key: str,
+    hwnd: u64,
+    title: str,
+    exe: str,
+    active: bool,
+    count: i32,
+    handles: Vec<u64> = [],
+    titles: Vec<str> = [],
+}
+
+/// Group rows (already in front-to-back Z-order) by `group_key`; representative is the group's first row, `count` its window total,
+/// `handles`/`titles` its member handles/titles in Z-order, `active` true if any member is active.
+/// Order of groups follows first appearance in Z-order. Pure.
+priv fn group_rows(rows: Vec<WinRow>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for r in rows {
+        let key = group_key(r.aumid, r.exe, r.pid)
+        let i: u64 = 0
+        while i < out.len() && out[i].key != key { i = i + 1u64 }
+        if i == out.len() {
+            out.push(Group { key: key, hwnd: r.hwnd, title: r.title.clone(), exe: r.exe.clone(), active: r.active, count: 1i32, handles: [r.hwnd], titles: [r.title.clone()] })
+        } else {
+            out[i].count += 1i32
+            out[i].handles.push(r.hwnd)
+            out[i].titles.push(r.title.clone())
+            if r.active { out[i].active = true }
+            if out[i].exe.is_empty() && !r.exe.is_empty() { out[i].exe = r.exe.clone() }
+        }
+    }
+    out
+}
+
+priv fn handles_equal(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn titles_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Window pid; for a Store `ApplicationFrameWindow` frame, the pid of its inner `CoreWindow` (Smooth wins.rs `owner_of`).
+priv fn window_pid(h: u64, cls: str, core_name: [u16]) -> u32 needs { Apps } {
+    let pv: Vec<u32> = [0u32]
+    let _ = Apps.pid_of(h, mut pv)
+    if cls == "ApplicationFrameWindow" {
+        let core = Apps.find_child(h, 0u64, core_name, 0u64)
+        if core != 0u64 {
+            let cp: Vec<u32> = [0u32]
+            let _ = Apps.pid_of(core, mut cp)
+            if cp[0] != 0u32 { return cp[0] }
+        }
+    }
+    pv[0]
+}
+
+priv struct OwnerInfo {
+    aumid: str,
+    exe: str,
+}
+
+/// Exe path and process AppUserModelID sharing one limited-query process handle (Smooth `owner_of` / `process_aumid` / `process_path`).
+priv fn owner_info(pid: u32) -> OwnerInfo needs { Apps } {
+    let exe = ""
+    let aumid = ""
+    let p = Apps.process_open(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    if p != 0u64 {
+        let buf = Vec.filled<u16>(1024, 0u16)
+        let n: Vec<u32> = [1024u32]
+        if Apps.process_path(p, 0u32, mut buf, mut n) != 0i32 { exe = utf16_text(buf, n[0].to_u64()) }
+        let an: Vec<u32> = [256u32]
+        let abuf = Vec.filled<u16>(256, 0u16)
+        if Apps.app_id(p, mut an, mut abuf) == 0i32 { aumid = utf16_text(abuf, an[0].to_u64()) }
+        let _ = Apps.handle_close(p)
+    }
+    OwnerInfo { aumid: aumid, exe: exe }
+}
+
+/// Owned HICON copy of a borrowed HICON at target pixel size. Never returns `src` itself, so borrowed handles are never destroyed.
+priv fn copy_hicon(src: u64, px: u32) -> u64 needs { Apps } {
+    if src == 0u64 { return 0u64 }
+    let c = Apps.copy_image(src, IMAGE_ICON, px.to_i32(), px.to_i32(), 0u32)
+    if c != 0u64 { return c }
+    Apps.copy_icon(src)
+}
+
+/// Window icon from `WM_GETICON` (ICON_SMALL2, ICON_BIG, ICON_SMALL), else class small/big icon, as owned copies. Smooth wins.rs `icon`.
+priv fn window_hicon(h: u64, px: u32) -> u64 needs { Apps } {
+    for kind in [2u64, 1u64, 0u64] {
+        let res: Vec<u64> = [0u64]
+        let _ = Apps.pass(h, WM_GETICON, kind, 0i64, SMTO_ABORTIFHUNG, 120u32, mut res)
+        let c = copy_hicon(res[0], px)
+        if c != 0u64 { return c }
+    }
+    for slot in [GCLP_HICONSM, GCLP_HICON] {
+        let raw = Apps.class_long(h, slot)
+        if raw != 0i64 {
+            let c = copy_hicon(raw.to_u64(), px)
+            if c != 0u64 { return c }
+        }
+    }
+    0u64
+}
+
+/// Owned HICON at window DPI: exe icon via `SHDefExtractIconW` when the exe contains icons (`ExtractIconExW`), else window icon. 0 when none.
+priv fn group_hicon(hwnd: u64, exe: str) -> u64 needs { Apps } {
+    let dpi = Apps.window_dpi(hwnd)
+    let px = icon_px(if dpi != 0u32 { dpi } else { Apps.system_dpi() })
+    if !exe.is_empty() {
+        let path = to_wide(exe)
+        if Apps.icon_count(path, -1i32, 0u64, 0u64, 0u32) > 0u32 {
+            let large: Vec<u64> = [0u64]
+            let hr = Apps.extract_icon(path, 0i32, 0u32, mut large, 0u64, px)
+            if hr >= 0i32 && large[0] != 0u64 { return large[0] }
+            if large[0] != 0u64 { let _ = Apps.icon_free(large[0]) }
+        }
+    }
+    window_hicon(hwnd, px)
+}
+
+/// Visible root user app windows grouped per app (AUMID, else exe path), ordered by each group's first window in Z-order.
+/// `active` marks the group containing the real foreground window (or its root owner). Never changes focus, visibility or window state.
+/// Shares one process query per distinct pid for this pass (rather than one OpenProcess/query/CloseHandle round trip per window).
+priv fn collect_groups() -> Vec<Group> needs { Apps } {
+    let core_name = to_wide("Windows.UI.Core.CoreWindow")
+    let del_name = to_wide("ITaskList_Deleted")
+    let self_pid = Apps.self_pid()
+    let fg = Apps.foreground()
+    let fg_root = if fg != 0u64 { Apps.ancestor(fg, GA_ROOTOWNER) } else { 0u64 }
+
+    let rows: Vec<WinRow> = []
+    let pids: Vec<u32> = []
+    let infos: Vec<OwnerInfo> = []
+    let h = Apps.top(0u64)
+    let steps: u64 = 0
+    while h != 0u64 && steps < MAX_STEPS {
+        let w = h
+        h = Apps.relative(w, GW_HWNDNEXT)
+        steps = steps + 1u64
+        if Apps.is_window(w) == 0i32 { continue }
+        let visible_flag = Apps.visible(w) != 0i32
+        if !visible_flag { continue }
+        let ex = Apps.long(w, GWL_EXSTYLE)
+        let owner_hwnd = Apps.relative(w, GW_OWNER)
+        let forced = ex & WS_EX_APPWINDOW != 0i64
+        if !forced && (ex & WS_EX_TOOLWINDOW != 0i64 || ex & WS_EX_NOACTIVATE != 0i64 || owner_hwnd != 0u64) { continue }
+        if click_through(ex) { continue }
+
+        let cv: Vec<u32> = [0u32]
+        let _ = Apps.attribute(w, DWMWA_CLOAKED, mut cv, 4u32)
+        let cloak = cv[0]
+        if cloak != 0u32 || Apps.prop(w, del_name) != 0u64 { continue }
+
+        let cbuf = Vec.filled<u16>(256, 0u16)
+        let cn = Apps.class_of(w, mut cbuf, 256i32)
+        let cls = utf16_text(cbuf, if cn > 0i32 { cn.to_u64() } else { 0u64 })
+        if is_shell_class(cls) || is_shell_overlay(cls, "") { continue }
+
+        let pid = window_pid(w, cls, core_name)
+        if pid == 0u32 || pid == self_pid { continue }
+
+        let tbuf = Vec.filled<u16>(512, 0u16)
+        let tn = Apps.title(w, mut tbuf, 512i32)
+        if tn <= 0i32 { continue }
+        let text = utf16_text(tbuf, tn.to_u64())
+        if !taskbar_window(visible_flag, ex, owner_hwnd, cloak, false, cls, text, "", pid, self_pid) { continue }
+
+        let pi: u64 = 0
+        while pi < pids.len() && pids[pi] != pid { pi = pi + 1u64 }
+        if pi == pids.len() {
+            pids.push(pid)
+            infos.push(owner_info(pid))
+        }
+        if is_shell_overlay(cls, infos[pi].exe) { continue }
+        rows.push(WinRow { hwnd: w, title: text, aumid: infos[pi].aumid.clone(), exe: infos[pi].exe.clone(), pid: pid, active: w == fg || (fg_root != 0u64 && w == fg_root) })
+    }
+    group_rows(rows)
+}
+
+/// Visible root user app windows grouped per app (AUMID, else exe path), ordered by each group's first window in Z-order.
+/// `active` marks the group containing the real foreground window (or its root owner). Never changes focus, visibility or window state.
+/// Every non-zero `App.icon` is an owned HICON at window DPI; release them once via `dispose` and do not use them afterwards.
+/// Result carries `key` so it can be passed straight to `refresh(mut apps)` for stable-order, icon-reusing updates.
+pub fn list() -> Vec<App> needs { Apps } {
+    let groups = collect_groups()
+    let out: Vec<App> = []
+    for g in move groups {
+        out.push(App { hwnd: g.hwnd, title: g.title, icon: group_hicon(g.hwnd, g.exe), active: g.active, count: g.count, key: g.key, icon_wait: 0u32, handles: g.handles, titles: g.titles })
+    }
+    out
+}
+
+/// Deterministic non-zero stand-in HICON value for pure tests (`system_icons == false`); never passed to Win32 as a live icon.
+priv fn synthetic_hicon(hwnd: u64) -> u64 {
+    0x4000000000000000u64 + hwnd
+}
+
+priv fn fetch_hicon(hwnd: u64, exe: str, system_icons: bool) -> u64 needs { Apps } {
+    if system_icons { group_hicon(hwnd, exe) } else { synthetic_hicon(hwnd) }
+}
+
+/// Applies current `groups` to `apps` in place, keeping the previous order of surviving groups (matched by `key`, or `hwnd` when
+/// `key` is empty) and appending new groups. Surviving icons are reused; only new groups and icon-less groups every
+/// `ICON_RETRY_CALLS` calls fetch icons. Removed groups' icons are destroyed once. Returns whether membership, any member handle
+/// or title, representative `hwnd`, or a visual field (title, `active`, `count`, icon) changed.
+priv fn reconcile(mut apps: Vec<App>, groups: Vec<Group>, system_icons: bool) -> bool needs { Apps } {
+    let used = Vec.filled<bool>(groups.len(), false)
+    let changed = false
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < apps.len() {
+        let gidx: u64 = 0
+        while gidx < groups.len() {
+            if !used[gidx] {
+                if (!apps[i].key.is_empty() && groups[gidx].key == apps[i].key) || (apps[i].key.is_empty() && groups[gidx].hwnd == apps[i].hwnd) {
+                    break
+                }
+            }
+            gidx = gidx + 1u64
+        }
+        if gidx == groups.len() {
+            i = i + 1u64
+            continue
+        }
+        used[gidx] = true
+        if kept != i { apps.swap(kept, i) }
+
+        if apps[kept].title != groups[gidx].title {
+            apps[kept].title = groups[gidx].title.clone()
+            changed = true
+        }
+        if apps[kept].active != groups[gidx].active {
+            apps[kept].active = groups[gidx].active
+            changed = true
+        }
+        if apps[kept].count != groups[gidx].count {
+            apps[kept].count = groups[gidx].count
+            changed = true
+        }
+        if !handles_equal(apps[kept].handles, groups[gidx].handles) {
+            apps[kept].handles = groups[gidx].handles.clone()
+            changed = true
+        }
+        if !titles_equal(apps[kept].titles, groups[gidx].titles) {
+            apps[kept].titles = groups[gidx].titles.clone()
+            changed = true
+        }
+        if apps[kept].key != groups[gidx].key { apps[kept].key = groups[gidx].key.clone() }
+        if apps[kept].hwnd != groups[gidx].hwnd {
+            apps[kept].hwnd = groups[gidx].hwnd
+            changed = true
+        }
+
+        if apps[kept].icon == 0u64 {
+            if apps[kept].icon_wait + 1u32 >= ICON_RETRY_CALLS {
+                let ic = fetch_hicon(groups[gidx].hwnd, groups[gidx].exe, system_icons)
+                apps[kept].icon_wait = 0u32
+                if ic != 0u64 {
+                    apps[kept].icon = ic
+                    changed = true
+                }
+            } else {
+                apps[kept].icon_wait += 1u32
+            }
+        } else {
+            apps[kept].icon_wait = 0u32
+        }
+
+        kept = kept + 1u64
+        i = i + 1u64
+    }
+
+    let old_len = apps.len()
+    for k in kept..old_len {
+        if apps[k].icon != 0u64 {
+            let _ = Apps.icon_free(apps[k].icon)
+            apps[k].icon = 0u64
+        }
+    }
+    apps.truncate(kept)
+    if kept < old_len { changed = true }
+
+    for gi in 0..groups.len() {
+        if !used[gi] {
+            apps.push(App {
+                hwnd: groups[gi].hwnd,
+                title: groups[gi].title.clone(),
+                icon: fetch_hicon(groups[gi].hwnd, groups[gi].exe, system_icons),
+                active: groups[gi].active,
+                count: groups[gi].count,
+                key: groups[gi].key.clone(),
+                icon_wait: 0u32,
+                handles: groups[gi].handles.clone(),
+                titles: groups[gi].titles.clone(),
+            })
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Updates `apps` in place from the current desktop, keeping surviving groups in their existing order by group key (even when the
+/// group's representative `hwnd` changes), appending new groups, destroying removed groups' HICONs once, and reusing surviving HICONs
+/// (icons are fetched only for new groups or retried for missing icons every `ICON_RETRY_CALLS` refreshes).
+/// Returns true when membership, `handles`, `titles`, representative `hwnd`, icon, title, `active` or `count` changed.
+/// Ported stable-order intent from Smooth crates/core/src/tasks.rs `arrange` (`order` survives; new apps go to its end).
+/// Ownership: `apps` keeps ownership of every non-zero `icon` (freed via `dispose` at teardown or by `refresh` on removal). Do not
+/// clone `App` values and dispose both copies. Never changes focus, visibility or window state.
+pub fn refresh(mut apps: Vec<App>) -> bool needs { Apps } {
+    let groups = collect_groups()
+    reconcile(mut apps, groups, true)
+}
+
+/// Chooses the member window handle a left click on `app` should bring forward, without touching any window (no focus, visibility or
+/// state side effects; caller decides whether to call `activate`, or `minimize` for a single already-active window).
+/// Returns 0 only when `app` has no member handles and `hwnd == 0`.
+/// `handles` are front-to-back in Z-order (Smooth `crates/core/src/tasks.rs` `arrange` `Task.windows`, `to_show`).
+/// Following Smooth `crates/shell/src/acts.rs` `turn_to` for the default `Several::Next` click: an active group with more than one
+/// window chooses the window at the very back of Z-order (`handles[len - 1]`) — activating it brings it to the front of Z-order,
+/// so repeated clicks cycle through all member windows. Otherwise (group not active, or a single window) chooses the frontmost
+/// member `handles[0]` (`to_show` / `turn_to` non-active branch). Falls back to `app.hwnd` when `handles` is empty.
+pub fn next_window(app: App) -> u64 {
+    if app.handles.is_empty() { return app.hwnd }
+    if app.active && app.handles.len() > 1u64 { return app.handles[app.handles.len() - 1u64] }
+    app.handles[0]
+}
+
+/// Brings window `hwnd` to the foreground, restoring it if minimized (and bringing its open popup dialog forward). No-op on 0 or dead handles.
+/// Ported from Smooth wins.rs `activate` / `front` and util.rs `foreground` (without synthetic `SendInput`).
+pub fn activate(hwnd: u64) needs { Apps } {
+    if hwnd == 0u64 || Apps.is_window(hwnd) == 0i32 { return }
+    if Apps.iconic(hwnd) != 0i32 {
+        if Apps.show_later(hwnd, SW_RESTORE) == 0i32 {
+            let _ = Apps.post(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0i64)
+        }
+    }
+    let target = Apps.last_popup(hwnd)
+    let dest = if target != 0u64 && Apps.is_window(target) != 0i32 { target } else { hwnd }
+    let ok = Apps.to_front(dest)
+    if ok == 0i32 || Apps.iconic(hwnd) != 0i32 { Apps.switch_to(hwnd, 1i32) }
+}
+
+/// Minimizes window `hwnd` for a user-initiated click on its already-active app button (`ShowWindowAsync(SW_MINIMIZE)` with
+/// `WM_SYSCOMMAND`/`SC_MINIMIZE` fallback for elevated windows that do not take `ShowWindowAsync`). No-op on 0 or dead handles.
+/// Ported from Smooth wins.rs `minimize` (active-button choice in shell/src/acts.rs `turn_to` belongs to the caller).
+pub fn request_close(hwnd: u64) needs { Apps } {
+    if hwnd != 0 { let _ = Apps.post(hwnd, 0x0112, 0xF060, 0) }
+}
+
+pub fn minimize(hwnd: u64) needs { Apps } {
+    if hwnd == 0u64 || Apps.is_window(hwnd) == 0i32 { return }
+    if Apps.show_later(hwnd, SW_MINIMIZE) == 0i32 {
+        let _ = Apps.post(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0i64)
+    }
+}
+
+/// Destroys the owned HICONs of every entry in `apps` (`DestroyIcon`). Call once on the final `list()`/`refresh()` result and
+/// discard entries afterwards (each non-zero `icon` handle is released exactly once).
+pub fn dispose(apps: Vec<App>) needs { Apps } {
+    for a in apps { if a.icon != 0u64 { let _ = Apps.icon_free(a.icon) } }
+}

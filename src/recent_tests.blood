@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure synthetic tests for tidebar.launcher recent-document rules and `initial`.
+// No real Recent folder enumeration, no document reads and no filesystem mutations.
+namespace tidebar.launcher
+
+test "recent: initial trims and uppercases first Unicode scalar with ? fallback" {
+    assert initial("") == "?"
+    assert initial(" \t\n\r ") == "?"
+    assert initial("alice") == "A"
+    assert initial("  alice cooper ") == "A"
+    assert initial("éclair") == "É"
+    assert initial("\u{2003}βeta") == "Β"
+    assert initial("中文标题") == "中"
+    assert initial("🦀 crab") == "🦀"
+    assert initial("9lives") == "9"
+}
+
+priv fn sample_links() -> Vec<(u64, str)> {
+    [
+        (100u64, "C:\\r\\old.lnk"),
+        (500u64, "C:\\r\\newest.lnk"),
+        (300u64, "C:\\r\\mid.lnk"),
+        (300u64, "C:\\r\\tie-a.lnk"),
+        (400u64, "C:\\r\\fourth.lnk"),
+        (200u64, "C:\\r\\sixth.lnk"),
+        (250u64, "C:\\r\\b.lnk"),
+        (260u64, "C:\\r\\a.lnk"),
+        (270u64, "C:\\r\\c.lnk"),
+        (280u64, "C:\\r\\d.lnk"),
+    ]
+}
+
+test "recent: candidate window orders last-write DESC and bounds to max*4" {
+    let all = recent_window(sample_links(), 3u64)
+    assert all.len() == 10u64 // max * 4 = 12 > 10
+    assert all[0].1 == "C:\\r\\newest.lnk"
+    assert all[1].1 == "C:\\r\\fourth.lnk"
+    assert all[2].1 == "C:\\r\\mid.lnk"
+    assert all[3].1 == "C:\\r\\tie-a.lnk"
+
+    let two = recent_window(sample_links(), 2u64)
+    assert two.len() == 8u64 // only 2 * 4 = 8 candidates survive the window
+    assert two[7].0 == 250u64
+    for item in two { assert item.0 != 200u64 } // max*4 window excludes older links
+    assert recent_window(sample_links(), 0u64).is_empty()
+    // Huge max never overflows max * 4.
+    assert recent_window(sample_links(), std.u64.MAX).len() == 10u64
+}
+
+priv fn put_u32_words(mut units: Vec<u16>, at: u64, value: u64) {
+    units[at] = (value & 0xffffu64).to_u16()
+    units[at + 1u64] = ((value >> 16u32) & 0xffffu64).to_u16()
+    units[at + 2u64] = ((value >> 32u32) & 0xffffu64).to_u16()
+    units[at + 3u64] = ((value >> 48u32) & 0xffffu64).to_u16()
+}
+
+test "recent: WIN32_FIND_DATAW reads ftLastWriteTime at byte 20 (u16[10..14])" {
+    let data = Vec.filled<u16>(600u64, 0u16)
+    put_u32_words(mut data, 2u64, 0x1111111122222222u64) // ftCreationTime decoy
+    put_u32_words(mut data, 6u64, 0x3333333344444444u64) // ftLastAccessTime decoy
+    let expected = 0x01dc123489abcdefu64
+    put_u32_words(mut data, 10u64, expected)
+    // Byte 28 = u16[14] is nFileSizeHigh (often 0 for .lnk), byte 32 = u16[16] is nFileSizeLow.
+    put_u32_words(mut data, 14u64, 0x000005ddu64)
+    put_u32_words(mut data, 16u64, 0x77778888u64)
+    assert find_write_time(data.view_of()) == expected
+    assert find_write_time(data.slice(0u64, 12u64)) == 0u64
+
+    // Low DWORD rollover-like layout with nonzero high DWORD and adjacent few-second FILETIME deltas.
+    let older = Vec.filled<u16>(600u64, 0u16)
+    let newer = Vec.filled<u16>(600u64, 0u16)
+    let base: u64 = 0x01dc0000ffffff00u64
+    put_u32_words(mut older, 10u64, base)
+    put_u32_words(mut newer, 10u64, base + 30000000u64) // 3 seconds in 100ns units
+    put_u32_words(mut older, 14u64, 0xdeadu64) // garbage in nFileSizeHigh must not pollute high DWORD
+    put_u32_words(mut newer, 14u64, 0x0u64)
+
+    let items: Vec<(u64, str)> = [
+        (find_write_time(older.view_of()), "C:\\r\\a-z-old.lnk"),
+        (find_write_time(newer.view_of()), "C:\\r\\z-a-new.lnk"),
+    ]
+    let sorted = recent_window(move items, 1u64)
+    assert sorted.len() == 2u64
+    assert sorted[0].1 == "C:\\r\\z-a-new.lnk"
+    assert sorted[1].1 == "C:\\r\\a-z-old.lnk"
+}
+
+test "recent: pure path filters skip UNC, malformed paths and non-leaf paths" {
+    assert local_drive_root("C:\\Users\\me\\Plan.docx") == "C:\\"
+    assert local_drive_root("d:\\notes.txt") == "d:\\"
+    assert local_drive_root("E:/docs/a.txt") == "E:/"
+    for bad in [
+        "", "a", "C:", "C:\\", "foo.txt", "dir\\foo.txt", ":\\bad.txt", "1:\\bad.txt",
+        "C:foo.txt", "C:\\folder\\", "C:\\folder\\.", "C:\\folder\\..",
+        "\\\\server\\share\\doc.txt", "\\\\?\\C:\\doc.txt", "//server/share/doc.txt",
+        "C:\\bad\0name.txt",
+    ] {
+        assert local_drive_root(bad) == ""
+    }
+    assert leaf_name("C:\\a\\Plan.txt") == "Plan.txt"
+    assert leaf_name("C:\\a\\中文.md") == "中文.md"
+    assert leaf_name("plain.txt") == "plain.txt"
+    assert leaf_name("C:\\a\\").is_empty()
+}
+
+test "recent: drive type and file attribute filters reject remote and non-files" {
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK allowed.
+    for ok_dt in [2u32, 3u32, 5u32, 6u32] { assert drive_type_ok(ok_dt) }
+    // DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE and junk rejected.
+    for bad_dt in [0u32, 1u32, 4u32, 7u32, 99u32, 0xFFFFFFFFu32] { assert !drive_type_ok(bad_dt) }
+    assert file_attrs_ok(0u32)
+    assert file_attrs_ok(0x80u32) // FILE_ATTRIBUTE_NORMAL
+    assert !file_attrs_ok(0x10u32) // FILE_ATTRIBUTE_DIRECTORY
+    assert !file_attrs_ok(0x30u32) // directory | archive
+    assert !file_attrs_ok(0xFFFFFFFFu32) // INVALID_FILE_ATTRIBUTES (missing/unavailable)
+}
+
+test "recent: hit assembly dedups case-insensitively and caps at max" {
+    let out: Vec<tidebar.filehits.Hit> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    push_recent(mut out, mut seen, "C:\\Docs\\Plan.txt", 3u64)
+    push_recent(mut out, mut seen, "C:\\Docs\\plan.TXT", 3u64) // duplicate target
+    push_recent(mut out, mut seen, "C:\\Docs\\Other.md", 3u64)
+    assert out.len() == 2u64
+    assert out[0].name == "Plan.txt" && out[0].path == "C:\\Docs\\Plan.txt" && !out[0].folder
+    assert out[1].name == "Other.md" && !out[1].folder
+    push_recent(mut out, mut seen, "D:\\third.pdf", 3u64)
+    push_recent(mut out, mut seen, "D:\\fourth.pdf", 3u64) // over limit ignored
+    assert out.len() == 3u64
+    assert out[2].name == "third.pdf"
+}
+
+test "recent: max = 0 returns empty without touching Recent folder or disk" {
+    provide { std.Unsafe } {
+        provide { Launcher, RecentFiles } {
+            assert recent(0u64).is_empty()
+        }
+    }
+}

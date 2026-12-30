@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure tests and a read-only probe for `tidebar.desks` virtual desktops port.
+/// NEVER call `add`, `close`, `task_view`, or `go` with non-zero `by` (no `SendInput` in tests).
+/// Never print desktop names or any other user data.
+namespace tidebar.desks
+
+test "workspaces: desktops sort_out and guid match Smooth desks.rs vectors" {
+    let one: Vec<u8> = [0xE9, 0x7D, 0xC4, 0x1E, 0xD0, 0x7F, 0x08, 0x49, 0xBB, 0x01, 0x0D, 0x64, 0xAB, 0x0A, 0xFC, 0x7A]
+    let two: Vec<u8> = [0x40, 0x21, 0x34, 0xC8, 0xF0, 0x4C, 0xD0, 0x47, 0xA2, 0xB2, 0x6C, 0xA1, 0x17, 0x0E, 0xB8, 0x86]
+
+    let raw: Vec<u8> = []
+    for b in one { raw.push(b) }
+    for b in two { raw.push(b) }
+    raw.push(0xAA)
+    raw.push(0xBB) // half-written tail does no harm
+
+    let guids = desk_guids(raw)
+    assert guids.len() == 2u64
+    assert guids[0] == "{1EC47DE9-7FD0-4908-BB01-0D64AB0AFC7A}"
+    assert guids[1] == "{C8342140-4CF0-47D0-A2B2-6CA1170EB886}"
+
+    let names: Vec<str> = ["", "Work"]
+    let d = build_desks(raw, two, names)
+    assert d.len() == 2u64
+    assert d[0].name == "" && !d[0].active
+    assert d[1].name == "Work" && d[1].active
+
+    // `shown` not among ids (or wrong size) falls back to index 0.
+    assert active_desk_index(one, two) == 0u64
+    assert active_desk_index(one, []) == 0u64
+    let d2 = build_desks(one, [], names)
+    assert d2.len() == 1u64 && d2[0].active
+
+    // Nobody has made a second one yet -> Desks::default() with one active desktop.
+    let empty = build_desks([], two, names)
+    assert empty.len() == 1u64
+    assert empty[0].name == "" && empty[0].active
+}
+
+test "workspaces: desks stroke sequences and INPUT records match Smooth keys.rs" {
+    // Ctrl+Win+D -> 6 strokes: LC down, LWin down, D down, D up, LWin up, LC up.
+    let expected_add_vk: Vec<u32> = [VK_LCONTROL, VK_LWIN, VK_D, VK_D, VK_LWIN, VK_LCONTROL]
+    let expected_add_up: Vec<bool> = [false, false, false, true, true, true]
+    let j: u32 = 0u32
+    while j < 6u32 {
+        let s = stroke_at(j, 2u32, VK_LCONTROL, VK_LWIN, VK_D)
+        assert s.0 == expected_add_vk[j.to_u64()]
+        assert s.1 == expected_add_up[j.to_u64()]
+        j += 1u32
+    }
+
+    // Win+Tab -> 4 strokes: LWin down, Tab down, Tab up, LWin up.
+    let expected_tv_vk: Vec<u32> = [VK_LWIN, VK_TAB, VK_TAB, VK_LWIN]
+    let expected_tv_up: Vec<bool> = [false, false, true, true]
+    let k: u32 = 0u32
+    while k < 4u32 {
+        let s2 = stroke_at(k, 1u32, VK_LWIN, 0u32, VK_TAB)
+        assert s2.0 == expected_tv_vk[k.to_u64()]
+        assert s2.1 == expected_tv_up[k.to_u64()]
+        k += 1u32
+    }
+
+    assert is_extended_key(VK_LEFT) && is_extended_key(VK_RIGHT) && is_extended_key(VK_LWIN)
+    assert !is_extended_key(VK_D) && !is_extended_key(VK_LCONTROL) && !is_extended_key(VK_TAB)
+
+    // Build raw INPUT records in pure memory only; never pass them to SendInput.
+    provide { std.Unsafe } {
+        provide { Workspaces } {
+            let buf = Workspaces.alloc(256u64)
+            assert buf != 0u64
+            defer Workspaces.free(buf)
+
+            fill_inputs(buf, 2u32, VK_LCONTROL, VK_LWIN, VK_D)
+            let i: u32 = 0u32
+            while i < 6u32 {
+                let rec = buf + i.to_u64() * 40u64
+                assert d_load32(rec) == INPUT_KEYBOARD
+                assert d_load16(rec + 8u64) == expected_add_vk[i.to_u64()].to_u16()
+                assert d_load16(rec + 10u64) == 0u16
+                let want_flags = (if expected_add_up[i.to_u64()] { KEYEVENTF_KEYUP } else { 0u32 }) |
+                    (if is_extended_key(expected_add_vk[i.to_u64()]) { KEYEVENTF_EXTENDEDKEY } else { 0u32 })
+                assert d_load32(rec + 12u64) == want_flags
+                assert d_load32(rec + 16u64) == 0u32
+                assert d_load64(rec + 24u64) == SMOOTH_INPUT_EXTRA
+                i += 1u32
+            }
+
+            // Left arrow (VK_LEFT) carries EXTENDEDKEY and KEYUP on release.
+            fill_inputs(buf, 2u32, VK_LCONTROL, VK_LWIN, VK_LEFT)
+            assert d_load32(buf + 2u64 * 40u64 + 12u64) == (KEYEVENTF_EXTENDEDKEY)
+            assert d_load32(buf + 3u64 * 40u64 + 12u64) == (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
+        }
+    }
+}
+
+priv fn d_load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+
+test "workspaces: desktops utf16_bytes pure decoding" {
+    // "N" (0x4E 0x00) "a" ... with trailing half-written byte ignored and NUL terminator.
+    let bytes: Vec<u8> = [0x4Eu8, 0x00u8, 0x61u8, 0x00u8, 0x6Du8, 0x00u8, 0x65u8, 0x00u8, 0x00u8, 0x00u8, 0x58u8, 0x00u8, 0xFFu8]
+    assert utf16_bytes(bytes) == "Name"
+    assert utf16_bytes([]) == ""
+
+    // Surrogate pair for U+1F600: D83D DE00 in LE bytes.
+    let emoji: Vec<u8> = [0x3Du8, 0xD8u8, 0x00u8, 0xDEu8]
+    let want = ""
+    want.push_scalar(0x1F600u32)
+    assert utf16_bytes(emoji) == want
+}
+
+test "workspaces: go(0) is a pure no-op returning true" {
+    provide { std.Unsafe } {
+        provide { Workspaces } {
+            assert go(0i32)
+        }
+    }
+}
+
+test "workspaces: read-only virtual desktop list probe has exactly one active desktop" {
+    provide { std.Unsafe } {
+        provide { Workspaces } {
+            let ds = list()
+            assert ds.len() >= 1u64
+            let actives: u64 = 0u64
+            for d in ds {
+                if d.active { actives += 1u64 }
+            }
+            assert actives == 1u64
+        }
+    }
+}

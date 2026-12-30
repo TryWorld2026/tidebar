@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/core/src/applist.rs: All apps under letters, Start program folders, and homes.
+// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth).
+// Smooth and this port are distributed under GPL-3.0-only.
+namespace tidebar.applist
+
+pub const ROW_LETTER: i32 = 0
+pub const ROW_FOLDER: i32 = 1
+pub const ROW_APP: i32 = 2
+
+/// One row of the folders-aware app list: a letter header, a folder summary, or an app
+/// (`at` is its index in the input `apps` slice; `inside` marks apps shown within a folder).
+pub struct Row {
+    pub kind: i32,
+    pub label: str = "",
+    pub count: u64 = 0,
+    pub open: bool = false,
+    pub at: u64 = 0,
+    pub inside: bool = false,
+}
+
+priv struct Group {
+    folder_name: str,
+    indices: Vec<u64>,
+}
+
+priv struct TopItem {
+    name: str,
+    indices: Vec<u64>,
+    folder: bool,
+    first: u64,
+}
+
+fn key(name: str) -> str { tidebar.search.plain(name.trim_start()) }
+
+/// `#` (order 0) for digits and signs, letters (order 1, uppercase) for Latin/Cyrillic/etc.,
+/// and `…` (order 2) for alphabetic scripts without A-Z letters of their own, such as CJK.
+pub fn letter_group(name: str) -> (u64, str) {
+    let folded = tidebar.search.plain(name.trim_start())
+    for c in folded.chars() {
+        if std.text.is_alphabetic(c) {
+            let cu: u32 = c
+            if cu < 0x2E80u32 {
+                let s = ""
+                s.push_char(std.text.upper_char(c))
+                return (1u64, s)
+            }
+            return (2u64, "…")
+        }
+        break
+    }
+    (0u64, "#")
+}
+
+fn top_cmp(a: TopItem, b: TopItem) -> std.Ordering {
+    let la = letter_group(a.name)
+    let lb = letter_group(b.name)
+    let g = la.0.cmp(lb.0)
+    if g != .Equal { return g }
+    let k = key(a.name).cmp(key(b.name))
+    if k != .Equal { return k }
+    a.first.cmp(b.first)
+}
+
+fn app_cmp(apps: [str], a: u64, b: u64) -> std.Ordering {
+    let ka = key(apps[a])
+    let kb = key(apps[b])
+    let c = ka.cmp(kb)
+    if c != .Equal { c } else { a.cmp(b) }
+}
+
+/// `apps` are `(name, folder)` pairs with `folder == ""` for apps outside a Start folder.
+/// `open` holds the exact folder display names currently expanded inline. Folders with only
+/// one app are shown as that app directly, so no app appears twice or hides behind a singleton.
+pub fn rows(apps: [(str, str)], open: [str]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if apps.is_empty() { return out }
+    let group_of: Map<str, u64> = Map.new<str, u64>()
+    let groups: Vec<Group> = []
+    for i in 0u64..apps.len() {
+        let folder = apps[i].1.clone()
+        if folder.is_empty() { continue }
+        let k = key(folder)
+        if group_of.lookup(k) is .Some(gi) {
+            groups[gi].indices.push(i)
+        } else {
+            group_of.insert(k, groups.len())
+            groups.push(Group { folder_name: folder, indices: [i] })
+        }
+    }
+    let in_folder = Vec.filled<bool>(apps.len(), false)
+    for g in groups {
+        if g.indices.len() <= 1u64 { continue }
+        for i in g.indices { in_folder[i] = true }
+    }
+    let top: Vec<TopItem> = []
+    for i in 0u64..apps.len() {
+        if !in_folder[i] {
+            top.push(TopItem { name: apps[i].0.clone(), indices: [i], folder: false, first: i })
+        }
+    }
+    for g in groups {
+        if g.indices.len() <= 1u64 { continue }
+        top.push(TopItem { name: g.folder_name.clone(), indices: g.indices.clone(), folder: true, first: g.indices[0] })
+    }
+    top.sort_by(top_cmp)
+    let names: Vec<str> = []
+    for a in apps { names.push(a.0.clone()) }
+    let last_label = ""
+    let has_last = false
+    for item in top {
+        let l = letter_group(item.name).1
+        if !has_last || l != last_label {
+            out.push(Row { kind: ROW_LETTER, label: l.clone() })
+            last_label = l
+            has_last = true
+        }
+        if item.folder {
+            let is_open = has_str(open, item.name)
+            out.push(Row { kind: ROW_FOLDER, label: item.name.clone(), count: item.indices.len(), open: is_open })
+            if !is_open { continue }
+            let v = item.indices.clone()
+            // Sort indices by (folded app name, original index).
+            sort_indices(mut v, names)
+            for at in v {
+                out.push(Row { kind: ROW_APP, label: apps[at].0.clone(), at: at, inside: true })
+            }
+            continue
+        }
+        for at in item.indices {
+            out.push(Row { kind: ROW_APP, label: apps[at].0.clone(), at: at, inside: false })
+        }
+    }
+    out
+}
+
+fn has_str(items: [str], want: str) -> bool {
+    for s in items { if s == want { return true } }
+    false
+}
+
+priv fn sort_indices(mut v: Vec<u64>, names: [str]) {
+    // Insertion sort is deterministic and avoids capturing closures.
+    for i in 1u64..v.len() {
+        let cur = v[i]
+        let j = i
+        while j > 0u64 {
+            let prev = v[j - 1u64]
+            if app_cmp(names, prev, cur) != .Greater { break }
+            v[j] = prev
+            j -= 1u64
+        }
+        v[j] = cur
+    }
+}
+
+/// Indices of apps belonging to `folder` (matched by folded folder name). Pure.
+pub fn folder_apps(apps: [(str, str)], folder: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if folder.is_empty() { return out }
+    let k = key(folder)
+    for i in 0u64..apps.len() {
+        if !apps[i].1.is_empty() && key(apps[i].1) == k { out.push(i) }
+    }
+    out
+}
+
+/// The letters names begin with, each once and with the position of its first name.
+pub fn letters(names: [str]) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0u64..names.len() {
+        let l = letter_group(names[i]).1
+        let seen = false
+        for prev in out { if prev.0 == l { seen = true; break } }
+        if !seen { out.push((l, i)) }
+    }
+    out
+}
+
+/// Which folder an app is in, from shortcuts `(name, folder)` in the Start menu where
+/// `folder == ""` means directly in Programs (no folder). A name found in more than one
+/// place (or both at the root and in a folder) belongs to none of them. Keys are lowercase.
+pub fn homes(shortcuts: [(str, str)]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let disqualified: Map<str, bool> = Map.new<str, bool>()
+    for s in shortcuts {
+        let name = s.0.lower()
+        let folder = s.1
+        if folder.is_empty() {
+            let _ = out.remove(name.clone())
+            disqualified.insert(name, true)
+        } else if !disqualified.contains(name) {
+            if out.lookup(name) is .Some(existing) {
+                if existing != folder {
+                    let _ = out.remove(name.clone())
+                    disqualified.insert(name, true)
+                }
+            } else {
+                out.insert(name, folder.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Pure core of `apps.rs` `sort_into_folders`: given app `names`, their `ids` (or paths)
+/// and collected `(shortcut_display_name, top_folder)` pairs, returns each app's folder
+/// (`""` for apps outside a folder, ambiguous names, and packaged apps whose id contains `!`).
+pub fn assign_folders(names: [str], ids: [str], shortcuts: [(str, str)]) -> Vec<str> {
+    let map = homes(shortcuts)
+    let out: Vec<str> = []
+    for i in 0u64..names.len() {
+        let id = if i < ids.len() { ids[i] } else { names[i] }
+        if id.contains("!") {
+            out.push("")
+        } else {
+            out.push(map.lookup(names[i].lower()) ?? "")
+        }
+    }
+    out
+}

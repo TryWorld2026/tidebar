@@ -1,0 +1,220 @@
+namespace tidebar.favorites
+
+// Tests for persisted Start favorites. Pure logic runs without effects; persistence tests
+// use MemFs and a real-filesystem atomic roundtrip under the ignored `build/` folder.
+// Following Smooth store conventions (GPL-3.0-only, fursonek and contributors).
+
+test "favorites: defaults and toggle add/remove, 6-item cap, case-insensitive matching" {
+    let f = Favorites {}
+    assert f.paths.len() == 0
+
+    assert f.toggle("C:\\Apps\\A.lnk")
+    assert f.toggle("C:\\Apps\\B.lnk")
+    assert f.paths.len() == 2
+    assert f.paths[0] == "C:\\Apps\\A.lnk"
+    assert f.paths[1] == "C:\\Apps\\B.lnk"
+
+    // Re-toggling removes existing path case-insensitively, keeping remaining order.
+    assert f.toggle("c:\\apps\\a.LNK")
+    assert f.paths.len() == 1
+    assert f.paths[0] == "C:\\Apps\\B.lnk"
+
+    assert f.toggle("C:\\Apps\\C.lnk")
+    assert f.toggle("C:\\Apps\\D.lnk")
+    assert f.toggle("C:\\Apps\\E.lnk")
+    assert f.toggle("C:\\Apps\\F.lnk")
+    assert f.toggle("C:\\Apps\\G.lnk")
+    assert f.paths.len() == 6
+
+    // Full at 6: adding a new path fails without mutating, removing still succeeds.
+    assert !f.toggle("C:\\Apps\\H.lnk")
+    assert f.paths.len() == 6
+    assert f.toggle("C:\\APPS\\c.lnk")
+    assert f.paths.len() == 5
+    assert !f.paths.contains("C:\\Apps\\C.lnk")
+    assert f.toggle("C:\\Apps\\H.lnk")
+    assert f.paths.len() == 6
+
+    // Empty path is rejected and never added or removed accidentally.
+    assert !f.toggle("")
+    assert f.paths.len() == 6
+}
+
+test "favorites: MemFs atomic JSON roundtrip, unicode/escapes, unknown fields, recovery" {
+    provide { std.sys.MemFs } {
+        let path = "nested/favs/favorites.json"
+        assert Favorites.load(path) == Favorites {}
+        assert !std.sys.Fs.exists(path)?
+
+        let f = Favorites { paths: ["C:\\工具\\🚀 \"test\".lnk", "shell:AppsFolder\\Contoso.App!App"] }
+        assert Favorites.save(f, path)
+        assert std.sys.Fs.exists(path)?
+        assert Favorites.load(path) == f
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("\"version\": 1")
+        assert raw.contains("\"tidebar.favorites\"")
+
+        // Replacing with fewer entries removes old ones atomically.
+        let smaller = Favorites { paths: ["C:\\Only.lnk"] }
+        assert Favorites.save(smaller, path)
+        assert Favorites.load(path) == smaller
+
+        // Unknown fields ignored; missing paths defaults to empty list.
+        std.sys.write_text(path, "{\"version\":1,\"extra\":[1,2],\"paths\":[\"a\",\"b\"]}")?
+        assert Favorites.load(path).paths == ["a", "b"]
+        std.sys.write_text(path, "{\"version\":1,\"note\":\"hi\"}")?
+        assert Favorites.load(path) == Favorites {}
+
+        // Orphan temp files beside target are ignored; valid file still loads.
+        std.sys.Fs.write("nested/favs/favorites.json.1.0.tmp", std.bytes.of_str("{truncated"))?
+        assert Favorites.load(path) == Favorites {}
+
+        // Invalid save inputs and IO errors leave existing file intact.
+        assert Favorites.save(smaller, path)
+        assert !Favorites.save(smaller, "")
+        assert !Favorites.save(smaller, "   \n")
+        std.sys.Fs.make_dir_all("data/adir")?
+        assert !Favorites.save(smaller, "data/adir")
+        std.sys.write_text("data/plain.txt", "hello")?
+        assert !Favorites.save(smaller, "data/plain.txt/child.json")
+        assert std.sys.Fs.read_text("data/plain.txt")? == "hello"
+        assert Favorites.load(path) == smaller
+    }
+}
+
+test "favorites: MemFs malformed JSON and unsupported versions yield empty without touching file" {
+    provide { std.sys.MemFs } {
+        let path = "store/favorites.json"
+        std.sys.Fs.make_dir_all("store")?
+        for doc in [
+            "{oops",
+            "[]",
+            "null",
+            "{\"paths\":[]}",
+            "{\"version\":0,\"paths\":[\"a\"]}",
+            "{\"version\":2,\"paths\":[\"a\"]}",
+            "{\"version\":\"1\",\"paths\":[\"a\"]}",
+            "{\"version\":1,\"format\":\"other\",\"paths\":[\"a\"]}",
+            "{\"version\":1,\"paths\":\"a\"}",
+            "{\"version\":1,\"paths\":[1,2]}",
+            "{\"version\":1,\"paths\":[null]}"
+        ] {
+            std.sys.write_text(path, doc)?
+            assert Favorites.load(path) == Favorites {}
+            assert std.sys.Fs.read_text(path)? == doc
+        }
+
+        // Invalid UTF-8 bytes are rejected cleanly.
+        let bad: Vec<u8> = [0x7B, 0xFF, 0xFE]
+        std.sys.Fs.write(path, bad)?
+        assert Favorites.load(path) == Favorites {}
+
+        // Blank path loads empty without touching filesystem.
+        assert Favorites.load("") == Favorites {}
+        assert Favorites.load("  ") == Favorites {}
+    }
+}
+
+test "favorites: indices match catalog paths case-insensitively in saved order, skipping uninstalled" {
+    let catalog = [
+        tidebar.launcher.Entry { name: "Alpha", path: "C:\\Apps\\Alpha.lnk" },
+        tidebar.launcher.Entry { name: "Beta", path: "C:\\Apps\\Beta.lnk" },
+        tidebar.launcher.Entry { name: "Store Calc", path: "shell:AppsFolder\\Calc!App" },
+        tidebar.launcher.Entry { name: "工具", path: "C:\\工具\\App.lnk" },
+        tidebar.launcher.Entry { name: "Gamma", path: "C:\\Apps\\Gamma.lnk" }
+    ]
+    let f = Favorites { paths: [
+        "c:\\apps\\GAMMA.lnk",
+        "C:\\Uninstalled\\Gone.lnk",
+        "SHELL:appsfolder\\calc!app",
+        "C:\\APPS\\alpha.lnk"
+    ] }
+    let idx = Favorites.indices(f, catalog)
+    assert idx == [4u64, 2u64, 0u64]
+
+    // Same catalog order does not change saved order; duplicate saved paths don't duplicate index.
+    let f2 = Favorites { paths: ["C:\\Apps\\Beta.lnk", "C:\\Apps\\Beta.lnk", "C:\\工具\\App.lnk"] }
+    assert Favorites.indices(f2, catalog) == [1u64, 3u64]
+    assert Favorites.indices(Favorites {}, catalog).is_empty()
+    assert Favorites.indices(f2, []).is_empty()
+
+    // Roundtrip preserves indices order.
+    provide { std.sys.MemFs } {
+        assert Favorites.save(f, "pins.json")
+        assert Favorites.indices(Favorites.load("pins.json"), catalog) == [4u64, 2u64, 0u64]
+    }
+}
+
+test "favorites: real filesystem atomic roundtrip in ignored build folder" {
+    provide { std.sys.Host } {
+        let dedicated = "build/tidebar-favorites-dedicated"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "favorites")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let path = tmp.join("sub/favorites.json")?
+        let mut_f = Favorites {}
+        assert mut_f.toggle("C:\\Apps\\One.lnk")
+        assert mut_f.toggle("C:\\Apps\\Two.lnk")
+        assert Favorites.save(mut_f, path)
+        assert Favorites.load(path) == mut_f
+
+        assert mut_f.toggle("c:\\apps\\one.lnk")
+        assert Favorites.save(mut_f, path)
+        assert Favorites.load(path) == mut_f
+        assert std.sys.Fs.list(tmp.join("sub")?)?.len() == 1
+    }
+}
+
+test "startpins store: legacy paths load, rich folder roundtrip and flat paths fallback" {
+    provide { std.sys.MemFs } {
+        let path = "store/favorites.json"
+        std.sys.Fs.make_dir_all("store")?
+        std.sys.Fs.write(path, std.bytes.of_str("{\"format\":\"tidebar.favorites\",\"version\":1,\"paths\":[\"C:\\\\A.lnk\",\"C:\\\\B.lnk\",\"C:\\\\C.lnk\"]}"))?
+        let legacy = load_start(path)
+        assert legacy.items.len() == 3
+        assert legacy.all_paths() == ["C:\\A.lnk", "C:\\B.lnk", "C:\\C.lnk"]
+
+        let rich = legacy
+        assert rich.group(.App("C:\\A.lnk"), .App("C:\\C.lnk"), "工具 \"组\"") // target slot 2 replaced by [C, A], slot 0 removed -> [B, Folder(1)]
+        assert save_start(rich, path)
+        let raw = std.text.from_utf8(std.sys.Fs.read(path)?)?
+        assert raw.contains("\"paths\"") && raw.contains("\"pins\"")
+        assert load_start(path) == rich
+
+        // Legacy readers and taskbar Favorites still read flat `paths` and ignore `pins`.
+        let flat = Favorites.load(path)
+        assert flat.paths == ["C:\\B.lnk", "C:\\C.lnk", "C:\\A.lnk"]
+
+        // BOM and unknown fields tolerated; Favorites.save leaves version 1 and no pins.
+        assert Favorites.save(Favorites { paths: ["C:\\Taskbar.lnk"] }, "store/taskbar.json")
+        assert !load_start("store/taskbar.json").items.is_empty()
+        assert Favorites.load("store/taskbar.json").paths == ["C:\\Taskbar.lnk"]
+    }
+}
+
+test "startpins store: malformed rich pins, repair and missing file conventions" {
+    provide { std.sys.MemFs } {
+        let path = "favorites.json"
+        assert load_start(path).items.is_empty()
+        assert load_start("").items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":2,\"paths\":[\"a\"]}"))?
+        assert load_start(path).items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":[42]}"))?
+        assert load_start(path).items.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":\"bad\"}"))?
+        assert load_start(path).items.is_empty()
+
+        // Duplicate ids and duplicate case-insensitive paths are repaired; 1-item folders dissolve.
+        std.sys.Fs.write(path, std.bytes.of_str("{\"version\":1,\"pins\":[\"A\",{\"id\":3,\"name\":\"甲\",\"apps\":[\"a\",\"B\",\"D\"]},{\"id\":3,\"name\":\"乙\",\"apps\":[\"C\"]}],\"extra\":1}"))?
+        let repaired = load_start(path)
+        assert repaired.folder_ids().len() == 1
+        assert repaired.folder_ids()[0] == 3u32 // first keeps id 3, duplicate moved off 3 dissolves as singleton C
+        assert repaired.folder(3) == .Some(tidebar.startpins.Folder { id: 3u32, name: "甲", apps: ["B", "D"] })
+        assert repaired.all_paths() == ["A", "B", "D", "C"]
+    }
+}
+
+priv fn var_layout_check(mut p: tidebar.startpins.StartPins) {
+}

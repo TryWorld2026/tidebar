@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell input/acts: a focused Win32 EDIT provides text, clipboard
+// shortcuts, undo and IME composition. Only the compositor paints the field.
+namespace tidebar.main
+
+priv fn allow_focus(hwnd: u64, enabled: bool) needs { Desktop } {
+    let style = Desktop.style(hwnd, -20)
+    let _ = Desktop.set_style(hwnd, -20, if enabled { style & -134217729 } else { style | 0x08000000 })
+}
+
+priv fn editor(m: u64, scene: Scene, field: Field) -> u64 needs { Desktop, std.Unsafe } fails { NativeError } {
+    let x = 0i32
+    let y = 0i32
+    for tile in scene.tiles {
+        if !tile.visible { continue }
+        for spot in tile.spots {
+            if spot.act == .Field(field) {
+                x = (tile.rect.x + (spot.r.x + 36.0) * scene.window.scale).to_i32()
+                y = (tile.rect.y + spot.r.cy() * scene.window.scale).to_i32()
+            }
+        }
+    }
+    let _ = wide(m + 512, 64, "EDIT")
+    let parent = scene.window.input
+    let h = Desktop.create(0, m + 512, 0, 0x50000080, x, y, 1, 1, parent, 1, Desktop.instance(0), 0)
+    if h == 0 { fail system_error("CreateWindowExW(EDIT)") }
+    let _ = Desktop.send(h, 0xc5, 1023, 0)
+    allow_focus(parent, true)
+    let _ = Desktop.activate(parent)
+    let _ = Desktop.focus(h)
+    h
+}
+
+// EM_GETSEL counts UTF-16 units. Only slice the Blood string at UTF-8 boundaries.
+priv fn cursor_byte(text: str, units: u64) -> u64 {
+    let left = units
+    let offset = 0u64
+    for ch in text.chars() {
+        if left == 0 { break }
+        let n = if ch > 65535 { 2u64 } else { 1u64 }
+        if n > left { break }
+        left -= n
+        offset += if ch < 128 { 1 } else if ch < 2048 { 2 } else if ch < 65536 { 3 } else { 4 }
+    }
+    offset
+}
+
+priv fn selection(hwnd: u64, text: str) -> (u64, u64) needs { Desktop } {
+    let range = Desktop.send(hwnd, 0xb0, 0, 0).to_u64()
+    (cursor_byte(text, range & 65535), cursor_byte(text, (range >> 16) & 65535))
+}
+
+priv fn input_text(p: Canvas, st: State, field: Field, hint: str, x: f32, y: f32, w: f32, h: f32, size: f32) needs { Win, std.Unsafe } {
+    let on = st.field == field
+    if !on || st.draft.is_empty() {
+        p.text(hint, x, y, w, h, size, 400, LEFT, p.c.faint)
+        if on { p.fill(x-2.0, y+h/2.0-9.0, 1.5, 18.0, 0.75, p.c.accent) }
+        return
+    }
+    let (start, end) = st.selection
+    let first = 0u64
+    let high = end
+    // Keep the caret in view for long queries without truncating the editor.
+    while first < high {
+        let mid = std.text.floor_char_boundary(st.draft, (first+high)/2)
+        if measure(p.m, p.writer, st.draft[mid..end], size, 400) > w-4.0 {
+            first = mid + 1
+            while first < end && !st.draft.is_char_boundary(first) { first += 1 }
+        } else { high = mid }
+    }
+    let left = x + measure(p.m, p.writer, st.draft[first..std.num.max(first,start)], size, 400)
+    let right = x + measure(p.m, p.writer, st.draft[first..end], size, 400)
+    if end > start { p.fill(left, y+h/2.0-10.0, right-left, 20.0, 2.0, p.c.accent.alpha(0.42)) }
+    p.text(st.draft[first..], x, y, w, h, size, 400, LEFT, p.c.text)
+    p.fill(right, y+h/2.0-9.0, 1.5, 18.0, 0.75, p.c.accent)
+}
+
+priv fn read_editor(hwnd: u64) -> str needs { Desktop } {
+    let buf = Vec.filled<u16>(1024, 0)
+    let n = Desktop.edit_text(hwnd, mut buf, 1024)
+    let text = ""
+    let i = 0u64
+    while i < n.to_u64() {
+        let c = buf[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c <= 0xdbff && i < n.to_u64() && buf[i] >= 0xdc00 && buf[i] <= 0xdfff {
+            c = 65536 + (c - 0xd800) * 1024 + buf[i].to_u32() - 0xdc00
+            i += 1
+        } else if c >= 0xd800 && c <= 0xdfff { c = 0xfffd }
+        text.push_scalar(c)
+    }
+    text
+}
+
+priv fn save(mut st: State, move book: tidebar.agenda.Book) -> bool needs { std.sys.Fs } {
+    if !book.save(st.path) {
+        st.error = "保存失败，请检查数据目录"
+        return false
+    }
+    st.book = book
+    st.error = ""
+    true
+}
+
+priv fn answer(mut st: State, hwnd: u64) needs { tidebar.stash.Clipboard, std.Unsafe } {
+    if st.duration > 0 {
+        st.timers.start_timer(st.duration, st.now)
+    } else if !tidebar.stash.copy(hwnd, st.answer) {
+        st.error = "复制失败，剪贴板正忙"
+        return
+    }
+    navigate(mut st, .Closed)
+}
+
+priv fn launch(mut st: State, i: u64) needs { tidebar.launcher.Launcher, std.sys.Fs } {
+    if i >= st.catalog.len() { return }
+    if tidebar.launcher.open(st.catalog[i]) {
+        if st.prefs.habits && st.panel == .Start && !st.draft.trim().is_empty() {
+            st.habits.record(st.catalog[i].path, st.wall)
+            let _ = st.habits.save("${st.folder}/habits.json")
+        }
+        navigate(mut st, .Closed)
+    }
+    else { st.error = "无法打开 ${st.catalog[i].name}" }
+}
+
+priv fn choose_clip(mut st: State, step: i64) {
+    if st.clip_results.is_empty() { return }
+    let at = clip_chosen_pos(st.clip_results, st.chosen)
+    let next = std.num.clamp(at.to_i64() + step, 0, st.clip_results.len().to_i64()-1).to_u64()
+    st.chosen = .Some(st.clip_results[next])
+    clip_reveal(mut st)
+}
+
+priv fn copy_item(mut st: State, hwnd: u64, i: u64) needs { tidebar.stash.Clipboard, std.Unsafe } {
+    if i < st.shelf.items.len() && tidebar.stash.copy_item(hwnd, st.shelf.items[i]) {
+        navigate(mut st, .Closed)
+    } else { st.error = "复制失败，剪贴板正忙" }
+}
+
+// The same selection that Start paints after `scroll(0)` syncs it, so Enter never acts on a stale,
+// off-viewport or invisible grid index (including the A–Z view and folder rows).
+priv fn start_enter_action(mut st: State, room: f32) -> Act {
+    if st.panel != .Start || st.show_letters { return .None }
+    if st.draft.trim().is_empty() && !st.folders_mode && st.open_folder.is_empty() && (st.start_pin_folder.is_some() || st.pin_focus.is_some()) {
+        let tiles = pin_view_tiles(st)
+        if tiles.is_empty() { return .None }
+        return pin_slot_act(st, std.num.min(st.pin_focus ?? 0u64, tiles.len() - 1))
+    }
+    sync_start_choice(mut st, panel_size(st, room).1, false)
+    if !st.draft.trim().is_empty() {
+        let count = result_count(st)
+        if count == 0 { return .None }
+        return result_action(st, st.chosen ?? std.num.min(st.scroll, count - 1))
+    }
+    if st.folders_mode || !st.open_folder.is_empty() { return folder_enter_action(st) }
+    if st.chosen is .Some(at) && at < st.matches.len() { return .Launch(st.matches[at]) }
+    .None
+}
+
+// Esc from the A–Z view returns to all apps; an open Start folder goes up one level.
+priv fn back_start_view(mut st: State) -> bool {
+    if st.panel != .Start { return false }
+    if st.pin_drag.is_some() { st.pin_drag = .None; return true }
+    if st.pin_menu.is_some() { st.pin_menu = .None; return true }
+    if st.show_letters { st.show_letters = false; return true }
+    if st.start_pin_folder.is_some() && st.draft.trim().is_empty() {
+        st.start_pin_folder = .None
+        st.pin_focus = .None
+        st.pin_scroll = 0
+        return true
+    }
+    if st.start_pin_folder.is_none() && st.pin_focus.is_some() { st.pin_focus = .None; return true }
+    if st.draft.is_empty() && !st.open_folder.is_empty() { folder_back(mut st); return true }
+    false
+}
+
+priv fn submit(mut st: State, hwnd: u64, room: f32) needs { std.sys.Fs, tidebar.launcher.Launcher, tidebar.stash.Clipboard, std.Unsafe } {
+    let text = st.draft.trim()
+    if st.field == .City || st.field == .Github || st.field == .Calendar {
+        change_source(mut st, text)
+        return
+    }
+    if text.is_empty() && st.chosen.is_none() && st.field != .Filter && st.field != .Clips && (st.field != .Search || st.panel != .Start) { return }
+    match st.field {
+        .None | .City | .Github | .Calendar => return
+        .Filter => {
+            let windows = switch_handles(st)
+            if !windows.is_empty() {
+                st.activate_after_close = windows[std.num.min(st.chosen ?? 0, windows.len()-1)]
+                navigate(mut st, .Closed)
+            }
+            return
+        }
+        .Clips => {
+            let ids = st.clip_results
+            if !ids.is_empty() { copy_item(mut st, hwnd, ids[clip_chosen_pos(ids, st.chosen)]) }
+            return
+        }
+        .Search => {
+            if !st.answer.is_empty() { answer(mut st, hwnd); return }
+            if st.panel == .Start {
+                let action = start_enter_action(mut st, room)
+                if action == .None { return }
+                if action is .OpenFolder(r) { let _ = folder_open_row(mut st, r) }
+                else if action is .Launch(id) { launch(mut st, id) }
+                else if !run_pin_act(mut st, action, room) { launch_result(mut st, action) }
+                return
+            }
+            let at = st.chosen ?? if st.draft.is_empty() { st.scroll*6 } else { st.scroll }
+            let action = result_action(st, at)
+            if action is .Launch(id) { launch(mut st, id) }
+            else { launch_result(mut st, action) }
+            return
+        }
+        .Timer => {
+            let .Some(seconds) = tidebar.agenda.duration(text) else {
+                st.error = "请填写计时时长，例如 5 分钟"
+                return
+            }
+            st.timers.start_timer(seconds, st.now)
+        }
+        .Todo | .Agenda => {
+            let book = st.book.clone()
+            let parsed = tidebar.eventparse.parse(text, st.today, st.day)
+            let todo = st.field == .Todo && parsed.is_none()
+            let day = st.day
+            let added = if parsed is .Some(e) {
+                day = e.day
+                book.add_event_at_opt(day.days(), e.minutes, e.title)
+            } else if todo { book.add_todo(text) } else { book.add_event(day.days(), text) }
+            if !added || !save(mut st, move book) { return }
+            st.day = day
+            if todo { st.scroll = st.book.todos.len() }
+            else {
+                let rows = appointments(st, day)
+                for i in 0..rows.len() {
+                    if rows[i].local == .Some(st.book.events.len()-1) { st.first_event = i; break }
+                }
+            }
+        }
+    }
+    st.field = .None
+    st.draft = ""
+    st.error = ""
+}

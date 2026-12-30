@@ -1,0 +1,486 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/core/src/start.rs (`StartPins`, `Pin`, `Folder`, `Tile`, `Zone`, `Target`, `Drag`)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, ported to Blood for Tidebar.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+// An app pin is its shortcut/app path (a plain string in JSON), compared case-insensitively
+// for Windows path semantics. Folder ids survive moves and shortcut changes.
+namespace tidebar.startpins
+
+@derive(Eq)
+pub struct Folder {
+    pub id: u32 = 1
+    pub name: str = ""
+    pub apps: Vec<str> = []
+}
+
+/// An app is still a string, so legacy string arrays read as app pins unchanged.
+@derive(Eq)
+pub enum Pin {
+    App(str)
+    Folder(Folder)
+}
+
+@derive(Eq)
+pub struct StartPins {
+    pub items: Vec<Pin> = []
+}
+
+/// A shortcut (`App`) or a folder tile (`Folder(id)`).
+@derive(Eq)
+pub enum Tile {
+    App(str)
+    Folder(u32)
+}
+
+/// A boundary before the given slot, or the tile at that slot in the displayed grid.
+@derive(Copy, Eq)
+pub enum Zone {
+    Between(u64)
+    Over(u64)
+}
+
+/// Fractions of the cell width and height. Gutters stay insertion points.
+pub fn Zone.at(slot: u64, x: f32, y: f32) -> Zone {
+    if x >= 0.25 && x <= 0.75 && y >= 0.1 && y <= 0.9 { return .Over(slot) }
+    .Between(slot + (if x > 0.5 { 1u64 } else { 0u64 }))
+}
+
+/// Indices in a target refer to the unmodified grid, even while neighbours slide.
+@derive(Copy, Eq)
+pub enum Target {
+    Cancel
+    Insert
+    Wait(u64)
+    Group(u64)
+    Out
+}
+
+pub fn Tile.same(a: Tile, b: Tile) -> bool {
+    match a {
+        .App(x) => match b { .App(y) => std.text.eq_fold(x, y), _ => false }
+        .Folder(x) => match b { .Folder(y) => x == y, _ => false }
+    }
+}
+
+priv fn tiles_same(a: [Tile], b: [Tile]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !Tile.same(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn path_in(apps: [str], app: str) -> bool {
+    for a in apps {
+        if std.text.eq_fold(a, app) { return true }
+    }
+    false
+}
+
+priv fn path_pos(apps: [str], app: str) -> Option<u64> {
+    for i in 0..apps.len() {
+        if std.text.eq_fold(apps[i], app) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tile_pos(tiles: [Tile], tile: Tile) -> Option<u64> {
+    for i in 0..tiles.len() {
+        if Tile.same(tiles[i], tile) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn folder_slot(items: [Pin], id: u32) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] is .Folder(f) && f.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn item_matches(item: Pin, tile: Tile) -> bool {
+    match item {
+        .App(a) => match tile { .App(b) => std.text.eq_fold(a, b), _ => false }
+        .Folder(f) => match tile { .Folder(id) => f.id == id, _ => false }
+    }
+}
+
+priv fn item_pos(items: [Pin], tile: Tile) -> Option<u64> {
+    for i in 0..items.len() {
+        if item_matches(items[i], tile) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn copy_folder(f: Folder) -> Folder {
+    Folder { id: f.id, name: f.name.clone(), apps: f.apps.clone() }
+}
+
+priv fn move_items<T>(mut v: Vec<T>, from: u64, to: u64) {
+    if from != to && from < v.len() && to < v.len() {
+        let _ = try tidebar.layout.move_item(mut v, from, to)
+    }
+}
+
+priv fn insert_item<T>(mut v: Vec<T>, at: u64, move x: T) {
+    let idx = std.num.min(at, v.len())
+    try {
+        v.insert(idx, move x)?
+    } catch {
+        std.NotFound { .. } => {}
+    }
+}
+
+pub fn StartPins.of_paths(paths: [str]) -> StartPins {
+    let p = StartPins {}
+    for path in paths {
+        if !path.trim().is_empty() { p.items.push(.App(path.clone())) }
+    }
+    p.repair()
+    p
+}
+
+pub fn StartPins.folder(p: StartPins, id: u32) -> Option<Folder> {
+    if folder_slot(p.items, id) is .Some(i) {
+        if p.items[i] is .Folder(f) { return .Some(copy_folder(f)) }
+    }
+    .None
+}
+
+pub fn StartPins.contains(p: StartPins, app: str) -> bool {
+    for item in p.items {
+        match item {
+            .App(a) => { if std.text.eq_fold(a, app) { return true } }
+            .Folder(f) => { if path_in(f.apps, app) { return true } }
+        }
+    }
+    false
+}
+
+/// All pinned app paths in root display order, expanding folders in place.
+pub fn StartPins.all_paths(p: StartPins) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in p.items {
+        match item {
+            .App(a) => out.push(a.clone())
+            .Folder(f) => { for a in f.apps { out.push(a.clone()) } }
+        }
+    }
+    out
+}
+
+pub fn StartPins.folder_ids(p: StartPins) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in p.items {
+        if item is .Folder(f) { out.push(f.id) }
+    }
+    out
+}
+
+/// Root folder containing `app`, or `.None` for a root app or unpinned path.
+pub fn StartPins.folder_of(p: StartPins, app: str) -> Option<u32> {
+    for item in p.items {
+        if item is .Folder(f) && path_in(f.apps, app) { return .Some(f.id) }
+    }
+    .None
+}
+
+pub fn StartPins.set_pin(mut p: StartPins, app: str, on: bool) {
+    if app.trim().is_empty() { return }
+    if on {
+        if !p.contains(app) { p.items.push(.App(app.clone())) }
+        return
+    }
+    let next: Vec<Pin> = []
+    for item in p.items {
+        match item {
+            .App(a) => { if !std.text.eq_fold(a, app) { next.push(.App(a.clone())) } }
+            .Folder(f) => {
+                let apps: Vec<str> = []
+                for a in f.apps {
+                    if !std.text.eq_fold(a, app) { apps.push(a.clone()) }
+                }
+                next.push(.Folder(Folder { id: f.id, name: f.name.clone(), apps }))
+            }
+        }
+    }
+    p.items = next
+    p.dissolve()
+}
+
+pub fn StartPins.tiles(p: StartPins, folder: Option<u32>) -> Option<Vec<Tile>> {
+    let out: Vec<Tile> = []
+    if folder is .Some(id) {
+        let .Some(f) = p.folder(id) else { return .None }
+        for a in f.apps { out.push(.App(a.clone())) }
+        return .Some(out)
+    }
+    for item in p.items {
+        match item {
+            .App(a) => out.push(.App(a.clone()))
+            .Folder(f) => out.push(.Folder(f.id))
+        }
+    }
+    .Some(out)
+}
+
+pub fn StartPins.shift(mut p: StartPins, folder: Option<u32>, tile: Tile, by: i64) -> bool {
+    let .Some(ts) = p.tiles(folder) else { return false }
+    if ts.is_empty() { return false }
+    let .Some(from) = tile_pos(ts, tile) else { return false }
+    let to = std.num.clamp(from.to_i64() + by, 0, ts.len().to_i64() - 1).to_u64()
+    if folder is .Some(id) {
+        let .Some(slot) = folder_slot(p.items, id) else { return false }
+        if p.items[slot] is .Folder(f) {
+            let apps = f.apps.clone()
+            move_items(mut apps, from, to)
+            p.items[slot] = .Folder(Folder { id: f.id, name: f.name.clone(), apps: move apps })
+        } else { return false }
+    } else {
+        move_items(mut p.items, from, to)
+    }
+    from != to
+}
+
+/// Adjacent root app used as the default partner for a new folder.
+pub fn StartPins.neighbour(p: StartPins, app: str) -> Option<str> {
+    let .Some(at) = item_pos(p.items, .App(app.clone())) else { return .None }
+    if at + 1 < p.items.len() {
+        if p.items[at + 1] is .App(a) { return .Some(a.clone()) }
+    }
+    if at > 0 {
+        if p.items[at - 1] is .App(a) { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn StartPins.dissolve(mut p: StartPins) {
+    let next: Vec<Pin> = []
+    for item in p.items {
+        match item {
+            .App(a) => next.push(.App(a.clone()))
+            .Folder(f) => {
+                if f.apps.len() == 1 { next.push(.App(f.apps[0].clone())) }
+                else if f.apps.len() > 1 { next.push(.Folder(copy_folder(f))) }
+            }
+        }
+    }
+    p.items = next
+}
+
+priv fn free_folder_id(p: StartPins) -> u32 {
+    let used: Set<u32> = Set.new<u32>()
+    for id in p.folder_ids() { let _ = used.insert(id) }
+    let id: u32 = 1
+    while used.contains(id) && id < std.u32.MAX { id += 1 }
+    id
+}
+
+pub fn StartPins.folder_name(p: StartPins, base: str) -> str {
+    let fallback = base.trim()
+    let title: str = if fallback.is_empty() { "文件夹" } else { fallback }
+    let suffix: u64 = 2
+    let taken = true
+    while taken {
+        taken = false
+        for item in p.items {
+            if item is .Folder(f) && f.name == title { taken = true; break }
+        }
+        if taken {
+            title = "${title_base(base)} (${suffix})"
+            suffix += 1
+        }
+    }
+    title
+}
+
+priv fn title_base(base: str) -> str {
+    let t = base.trim()
+    if t.is_empty() { "文件夹" } else { t }
+}
+
+/// Keep the destination's place. The hovered app is the first child of a new folder.
+pub fn StartPins.group(mut p: StartPins, from: Tile, to: Tile, name: str) -> bool {
+    let .App(app) = from else { return false }
+    let .Some(i) = item_pos(p.items, from) else { return false }
+    let .Some(j) = item_pos(p.items, to) else { return false }
+    if i == j { return false }
+    if p.items[j] is .Folder(f) {
+        let apps = f.apps.clone()
+        if !path_in(apps, app) { apps.push(app.clone()) }
+        p.items[j] = .Folder(Folder { id: f.id, name: f.name.clone(), apps: move apps })
+    } else if p.items[j] is .App(other) {
+        let apps: Vec<str> = [other.clone(), app.clone()]
+        let id = free_folder_id(p)
+        let folder_name = p.folder_name(name)
+        p.items[j] = .Folder(Folder { id, name: folder_name, apps })
+    } else { return false }
+    let _ = p.items.try_remove(i)
+    true
+}
+
+/// Move a root app into an existing folder without nesting folders.
+pub fn StartPins.group_into(mut p: StartPins, app: str, folder_id: u32) -> bool {
+    let .Some(i) = item_pos(p.items, .App(app.clone())) else { return false }
+    let .Some(j) = folder_slot(p.items, folder_id) else { return false }
+    if i == j { return false }
+    if p.items[j] is .Folder(f) {
+        if path_in(f.apps, app) { return false }
+        let apps = f.apps.clone()
+        apps.push(app.clone())
+        p.items[j] = .Folder(Folder { id: f.id, name: f.name.clone(), apps: move apps })
+        let _ = p.items.try_remove(i)
+        return true
+    }
+    false
+}
+
+pub fn StartPins.ungroup(mut p: StartPins, id: u32) {
+    let .Some(i) = folder_slot(p.items, id) else { return }
+    let .Folder(f) = p.items[i] else { return }
+    let next: Vec<Pin> = []
+    for k in 0..p.items.len() {
+        if k == i {
+            for a in f.apps { next.push(.App(a.clone())) }
+        } else {
+            next.push(p.items[k].clone())
+        }
+    }
+    p.items = next
+}
+
+pub fn StartPins.move_out(mut p: StartPins, folder: u32, app: str) -> bool {
+    let .Some(i) = folder_slot(p.items, folder) else { return false }
+    let .Folder(f) = p.items[i] else { return false }
+    let .Some(j) = path_pos(f.apps, app) else { return false }
+    let apps = f.apps.clone()
+    let moved = apps.try_remove(j) ?? app.clone()
+    p.items[i] = .Folder(Folder { id: f.id, name: f.name.clone(), apps: move apps })
+    insert_item(mut p.items, i + 1, .App(moved))
+    p.dissolve()
+    true
+}
+
+pub fn StartPins.rename(mut p: StartPins, id: u32, name: str) {
+    if name.trim().is_empty() { return }
+    if folder_slot(p.items, id) is .Some(slot) {
+        if p.items[slot] is .Folder(f) {
+            p.items[slot] = .Folder(Folder { id: f.id, name: name.trim(), apps: f.apps.clone() })
+        }
+    }
+}
+
+/// Drop duplicate apps (case-insensitive), give duplicate folder ids a fresh id, dissolve tiny folders.
+pub fn StartPins.repair(mut p: StartPins) {
+    let seen_apps: Set<str> = Set.new<str>()
+    let seen_ids: Set<u32> = Set.new<u32>()
+    let next: Vec<Pin> = []
+    for item in p.items {
+        match item {
+            .App(a) => {
+                if !a.trim().is_empty() && seen_apps.insert(a.lower()) { next.push(.App(a.clone())) }
+            }
+            .Folder(f) => {
+                let id = f.id
+                if id == 0 || seen_ids.contains(id) {
+                    id = 1
+                    while seen_ids.contains(id) && id < std.u32.MAX { id += 1 }
+                }
+                let _ = seen_ids.insert(id)
+                let apps: Vec<str> = []
+                for a in f.apps {
+                    if !a.trim().is_empty() && seen_apps.insert(a.lower()) { apps.push(a.clone()) }
+                }
+                next.push(.Folder(Folder { id, name: f.name.clone(), apps }))
+            }
+        }
+    }
+    p.items = next
+    p.dissolve()
+}
+
+/// A drag refers to a tile, never to its position in a list that may change under the pointer.
+@derive(Eq)
+pub struct Drag {
+    pub folder: Option<u32> = .None
+    pub tiles: Vec<Tile> = []
+    pub from: u64 = 0
+    pub gap: u64 = 0
+    pub target: Target = .Cancel
+    pub since: i64 = 0
+}
+
+pub fn Drag.new(pins: StartPins, folder: Option<u32>, tile: Tile) -> Option<Drag> {
+    let .Some(ts) = pins.tiles(folder) else { return .None }
+    let .Some(from) = tile_pos(ts, tile) else { return .None }
+    .Some(Drag { folder, tiles: ts, from, gap: from, target: .Cancel, since: 0 })
+}
+
+/// The held tile leaves a hole. Intervening tiles move one place towards its old position.
+pub fn Drag.position(d: Drag, i: u64) -> u64 {
+    if i == d.from { return d.gap }
+    let compact = i - (if i > d.from { 1u64 } else { 0u64 })
+    compact + (if compact >= d.gap { 1u64 } else { 0u64 })
+}
+
+pub fn Drag.aim(mut d: Drag, zone: Option<Zone>, outside_folder: bool) {
+    if d.tiles.is_empty() || d.from >= d.tiles.len() {
+        d.target = .Cancel
+        return
+    }
+    let n = d.tiles.len()
+    let slot: u64 = match zone {
+        .None => {
+            d.target = if d.folder.is_some() && outside_folder { .Out } else { .Cancel }
+            d.gap = d.from
+            return
+        }
+        .Some(.Between(edge)) => {
+            let e = std.num.min(edge, n)
+            e - (if e > d.gap { 1u64 } else { 0u64 })
+        }
+        .Some(.Over(slot)) => {
+            if slot != d.gap && slot < n && d.folder.is_none() && d.tiles[d.from] is .App(_) {
+                let compact = slot - (if slot > d.gap { 1u64 } else { 0u64 })
+                let i = compact + (if compact >= d.from { 1u64 } else { 0u64 })
+                if i < n {
+                    let is_folder = d.tiles[i] is .Folder(_)
+                    d.target = if is_folder || d.target == .Group(i) { .Group(i) } else { .Wait(i) }
+                    return
+                }
+            }
+            slot
+        }
+    }
+    d.gap = std.num.min(slot, n - 1)
+    d.target = .Insert
+}
+
+pub fn Drag.preview(d: Drag, i: u64) -> Option<str> {
+    if d.from < d.tiles.len() && d.target == .Group(i) {
+        if d.tiles[d.from] is .App(id) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+pub fn Drag.arm(mut d: Drag) {
+    if d.target is .Wait(i) { d.target = .Group(i) }
+}
+
+pub fn Drag.finish(d: Drag, mut pins: StartPins, name: str) -> bool {
+    // The catalog or pin list may have refreshed while the button was down.
+    let .Some(now) = pins.tiles(d.folder) else { return false }
+    if !tiles_same(now, d.tiles) { return false }
+    if d.from >= d.tiles.len() { return false }
+    match d.target {
+        .Cancel => false
+        .Out => match d.folder {
+            .Some(id) => if d.tiles[d.from] is .App(app) { pins.move_out(id, app) } else { false }
+            .None => false
+        }
+        .Group(i) | .Wait(i) => {
+            if i >= d.tiles.len() { false } else { pins.group(d.tiles[d.from], d.tiles[i], name) }
+        }
+        .Insert => pins.shift(d.folder, d.tiles[d.from], d.gap.to_i64() - d.from.to_i64())
+    }
+}

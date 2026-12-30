@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/compose/src/painter.rs (`format` wrap=true, `measure` widthIncludingTrailingWhitespace,
+// `height`) and crates/shell/src/views/clips.rs (`tile`, `squares`, `framed` image presentation).
+// Ported from Smooth commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only;
+// original authors fursonek and contributors, see LICENSE-Smooth-MIT and LICENSE).
+namespace tidebar.main
+
+// Scratch offsets on Canvas.m (8192-byte Scope buffer; 512..8192 is UTF-16 text, 64..100 metrics):
+// 256..272 GUID/props, 288..296 COM out, 304..336 D2D rects, 352..360 origin, 368..384 clip rect.
+priv const CLIP_GUID_AT: u64 = 256
+priv const CLIP_PROPS_AT: u64 = 256
+priv const CLIP_BMP_OUT: u64 = 288
+priv const CLIP_DEST_AT: u64 = 304
+priv const CLIP_SRC_AT: u64 = 320
+priv const CLIP_ORIGIN_AT: u64 = 352
+priv const CLIP_CLIP_AT: u64 = 368
+
+/// Smooth `Shared.tabular`: `IDWriteFactory::CreateTypography` (slot 16) and
+/// `IDWriteTypography::AddFontFeature` (slot 3, `DWRITE_FONT_FEATURE` by value = packed u64).
+/// Feature tag `DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES` = `'tnum'` = 0x6d756e74, parameter = 1.
+priv fn clip_typography(p: Canvas) -> u64 needs { Win, std.Unsafe } {
+    put(p.m + CLIP_BMP_OUT, 0)
+    if Win.call1(slot(p.writer, 16), p.writer, p.m + CLIP_BMP_OUT) < 0 { return 0 }
+    let t = load(p.m + CLIP_BMP_OUT)
+    if t == 0 { return 0 }
+    if Win.call1(slot(t, 3), t, 0x000000016d756e74) < 0 {
+        release(t)
+        return 0
+    }
+    t
+}
+
+/// `IDWriteTextLayout::SetTypography` (slot 40): `DWRITE_TEXT_RANGE` by value = packed u64.
+priv fn clip_tabular(layout: u64, t: u64, len: u32) needs { Win, std.Unsafe } {
+    if t == 0 || layout == 0 { return }
+    let range = len.to_u64() << 32
+    let _ = Win.call2(slot(layout, 40), layout, t, range)
+}
+
+/// Smooth `measure`: `DWRITE_TEXT_METRICS.widthIncludingTrailingWhitespace` (not ceil(width)+1).
+/// Segment and key-hint spacing depends on exact advance widths (e.g. two CJK at 12.5 DIP = 25.0).
+priv fn clip_measure(p: Canvas, label: str, size: f32, weight: u32) -> f32 needs { Win, std.Unsafe } {
+    if label.is_empty() { return 0.0 }
+    let m = p.m
+    let writer = p.writer
+    let f = font(m, writer, size, weight, LEFT)
+    if f == 0 { return 0.0 }
+    defer { release(f) }
+    let n = wide(m + 512, 3840, label)
+    if Win.layout(slot(writer, 18), writer, m + 512, n, f, 100000.0, 100000.0, m + 32) < 0 { return 0.0 }
+    let layout = load(m + 32)
+    if layout == 0 { return 0.0 }
+    defer { release(layout) }
+    let t = clip_typography(p)
+    defer { if t != 0 { release(t) } }
+    clip_tabular(layout, t, 0xffffffffu32)
+    if Win.call1(slot(layout, 60), layout, m + 64) < 0 { return 0.0 }
+    std.ffi.Ptr.from_raw<f32>(m + 76).read()
+}
+
+priv fn clip_push_clip(p: Canvas, r: tidebar.shapes.Rect) needs { Win, std.Unsafe } {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        let _ = rect_arg(p.m + CLIP_CLIP_AT, r.x, r.y, 0.0, 0.0)
+    } else {
+        let _ = rect_arg(p.m + CLIP_CLIP_AT, r.x, r.y, r.w, r.h)
+    }
+    let _ = Win.call2(slot(p.dc, 45), p.dc, p.m + CLIP_CLIP_AT, 0)
+}
+
+priv fn clip_pop_clip(p: Canvas) needs { Win, std.Unsafe } {
+    let _ = Win.call(slot(p.dc, 46), p.dc)
+}
+
+/// True only on the live Composition `ID2D1DeviceContext` canvas (`Layer.begin`), where
+/// `scene.blood` keeps `ui.spots` for hit testing. Offscreen/layer exports draw into a WIC
+/// `ID2D1RenderTarget` (which also answers `ID2D1DeviceContext` QI on Windows 11) and export only
+/// Smooth's `draw` (chrome + closer) spots, just like upstream `layers()`.
+/// Verified against d2d1_1.h: `ID2D1DeviceContext::GetTarget` is slot 75 (`void GetTarget(ID2D1Image**)`).
+/// A live composition target is DXGI-surface backed; a WIC bitmap target is not.
+priv const CLIP_DC_OUT: u64 = 384
+priv const CLIP_TARGET_OUT: u64 = 392
+priv const CLIP_SURF_OUT: u64 = 400
+
+priv fn clip_live_canvas(p: Canvas) -> bool needs { Win, std.Unsafe } {
+    let _ = guid(p.m + CLIP_GUID_AT, IID_ID2D1DeviceContext)
+    put(p.m + CLIP_DC_OUT, 0)
+    if Win.call2(slot(p.dc, 0), p.dc, p.m + CLIP_GUID_AT, p.m + CLIP_DC_OUT) < 0 { return false }
+    let dc = load(p.m + CLIP_DC_OUT)
+    if dc == 0 { return false }
+    defer { release(dc) }
+    put(p.m + CLIP_TARGET_OUT, 0)
+    let _ = Win.call1(slot(dc, 75), dc, p.m + CLIP_TARGET_OUT)
+    let target = load(p.m + CLIP_TARGET_OUT)
+    if target == 0 { return false }
+    defer { release(target) }
+    let _ = guid(p.m + CLIP_GUID_AT, (0x48896ac3cafcb56c, 0xec60d2bb239e47bf))
+    put(p.m + CLIP_SURF_OUT, 0)
+    if Win.call2(slot(target, 0), target, p.m + CLIP_GUID_AT, p.m + CLIP_SURF_OUT) < 0 { return false }
+    let surf = load(p.m + CLIP_SURF_OUT)
+    if surf != 0 { release(surf) }
+    surf != 0
+}
+
+priv fn clip_wrap_format(p: Canvas, size: f32, weight: u32, align: u64) -> u64 needs { Win, std.Unsafe } {
+    let f = font(p.m, p.writer, size, weight, align)
+    if f == 0 { return 0 }
+    // DWRITE_WORD_WRAPPING_WRAP = 0, DWRITE_PARAGRAPH_ALIGNMENT_NEAR = 0 (Smooth wrap=true).
+    let _ = Win.call1(slot(f, 4), f, 0)
+    let _ = Win.call1(slot(f, 5), f, 0)
+    f
+}
+
+/// Smooth `ui.p.height(s, size, weight, w)`: wrapped text layout height.
+priv fn clip_wrap_height(p: Canvas, text: str, size: f32, weight: u32, w: f32) -> f32 needs { Win, std.Unsafe } {
+    if text.is_empty() || w <= 0.0 { return 0.0 }
+    let f = clip_wrap_format(p, size, weight, LEFT)
+    if f == 0 { return 0.0 }
+    defer { release(f) }
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), 6000))
+    let n = wide(p.m + 512, 3840, text[0..end])
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, w, 100000.0, p.m + 32) < 0 { return 0.0 }
+    let layout = load(p.m + 32)
+    if layout == 0 { return 0.0 }
+    defer { release(layout) }
+    let t = clip_typography(p)
+    defer { if t != 0 { release(t) } }
+    clip_tabular(layout, t, 0xffffffffu32)
+    if Win.call1(slot(layout, 60), layout, p.m + 64) < 0 { return 0.0 }
+    std.ffi.Ptr.from_raw<f32>(p.m + 80).read()
+}
+
+/// Smooth `Painter.text` (wrap=false): `CreateTextLayout` + `SetTypography` tabular figures +
+/// `DrawTextLayout` at `(x, y)` with `CLIP | ENABLE_COLOR_FONT` (6). Kept local to Clips so
+/// `painter.blood` stays shared and unchanged.
+priv fn clip_text(p: Canvas, label: str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: u32, align: u64, col: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if label.is_empty() || w <= 0.0 || h <= 0.0 { return }
+    let f = font(p.m, p.writer, size, weight, align)
+    if f == 0 { return }
+    defer { release(f) }
+    let n = wide(p.m + 512, 3840, label)
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, w, h, p.m + 32) < 0 { return }
+    let layout = load(p.m + 32)
+    if layout == 0 { return }
+    defer { release(layout) }
+    let t = clip_typography(p)
+    defer { if t != 0 { release(t) } }
+    clip_tabular(layout, t, n)
+    color(p, col)
+    let origin = pair(p.m + CLIP_ORIGIN_AT, x, y)
+    let _ = Win.call4(slot(p.dc, 28), p.dc, origin, layout, p.ink, 6)
+}
+
+/// Smooth `Painter.text` with `wrap: true`: `PARA_NEAR`, character ellipsis, `DrawTextLayout` clipped to `(x, y, w, h)`.
+priv fn clip_wrap_text(p: Canvas, text: str, r: tidebar.shapes.Rect, size: f32, weight: u32, align: u64, col: tidebar.shapes.Color) needs { Win, std.Unsafe } {
+    if text.is_empty() || r.w <= 0.0 || r.h <= 0.0 { return }
+    let f = clip_wrap_format(p, size, weight, align)
+    if f == 0 { return }
+    defer { release(f) }
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), 14000))
+    let n = wide(p.m + 512, 3840, text[0..end])
+    if Win.layout(slot(p.writer, 18), p.writer, p.m + 512, n, f, r.w, r.h, p.m + 32) < 0 { return }
+    let layout = load(p.m + 32)
+    if layout == 0 { return }
+    defer { release(layout) }
+    let t = clip_typography(p)
+    defer { if t != 0 { release(t) } }
+    clip_tabular(layout, t, n)
+    clip_push_clip(p, r)
+    defer { clip_pop_clip(p) }
+    color(p, col)
+    let origin = pair(p.m + CLIP_ORIGIN_AT, r.x, r.y)
+    let _ = Win.call4(slot(p.dc, 28), p.dc, origin, layout, p.ink, 6)
+}
+
+/// Resamples a source window `(ox, oy, vw, vh)` of a premultiplied BGRA buffer into a rounded-rect
+/// premultiplied bitmap covering `r` (corner radius `radius` DIPs). No external image handles needed.
+priv fn clip_paint_round_bgra(p: Canvas, src: [u8], pw: u64, ph: u64, r: tidebar.shapes.Rect, radius: f32, ox: f32, oy: f32, vw: f32, vh: f32) -> bool needs { Win, std.Unsafe } {
+    if r.w <= 1.0 || r.h <= 1.0 || pw == 0 || ph == 0 { return false }
+    let tw = std.num.clamp(std.f32.ceil(r.w * 2.0).to_u64(), 1u64, 768u64)
+    let th = std.num.clamp(std.f32.ceil(r.h * 2.0).to_u64(), 1u64, 768u64)
+    let twf = tw.to_f32()
+    let thf = th.to_f32()
+    let k = twf / r.w
+    let rr = std.f32.min(radius * k, std.f32.min(twf, thf) * 0.5)
+
+    let bytes = tw * th * 4
+    let buf = Win.alloc(bytes)
+    if buf == 0 { return false }
+    defer { Win.free(buf) }
+    let dst = std.ffi.MutPtr<u8>.from_raw(buf)
+    for y in 0..th {
+        for x in 0..tw {
+            let fx = std.f32.max(0.0, ox + (x.to_f32() + 0.5) * vw / twf - 0.5)
+            let fy = std.f32.max(0.0, oy + (y.to_f32() + 0.5) * vh / thf - 0.5)
+            let x0f = std.f32.floor(fx)
+            let y0f = std.f32.floor(fy)
+            let tx = std.f32.min(1.0, std.f32.max(0.0, fx - x0f))
+            let ty = std.f32.min(1.0, std.f32.max(0.0, fy - y0f))
+            let x0 = std.num.clamp(x0f.to_u64(), 0u64, pw - 1)
+            let y0 = std.num.clamp(y0f.to_u64(), 0u64, ph - 1)
+            let x1 = std.num.min(x0 + 1, pw - 1)
+            let y1 = std.num.min(y0 + 1, ph - 1)
+            let s00 = (y0 * pw + x0) * 4
+            let s10 = (y0 * pw + x1) * 4
+            let s01 = (y1 * pw + x0) * 4
+            let s11 = (y1 * pw + x1) * 4
+            // 2x2 supersampled rounded-rect coverage.
+            let hits = 0u32
+            for sub in 0..4 {
+                let qx = x.to_f32() + (if sub % 2 == 0 { 0.25 } else { 0.75 })
+                let qy = y.to_f32() + (if sub < 2 { 0.25 } else { 0.75 })
+                let cx = std.f32.max(std.f32.abs(qx - twf * 0.5) - (twf * 0.5 - rr), 0.0)
+                let cy = std.f32.max(std.f32.abs(qy - thf * 0.5) - (thf * 0.5 - rr), 0.0)
+                if cx * cx + cy * cy <= rr * rr { hits += 1 }
+            }
+            let at = (y * tw + x) * 4
+            let cover = hits.to_f32() * 0.25
+            for ch in 0..4u64 {
+                let top = src[s00 + ch].to_f32() * (1.0 - tx) + src[s10 + ch].to_f32() * tx
+                let bot = src[s01 + ch].to_f32() * (1.0 - tx) + src[s11 + ch].to_f32() * tx
+                let v = (top * (1.0 - ty) + bot * ty) * cover
+                dst.write_at(at + ch, std.f32.min(255.0, std.f32.max(0.0, v)).to_u8())
+            }
+        }
+    }
+    set32(p.m + CLIP_PROPS_AT, 87)
+    set32(p.m + CLIP_PROPS_AT + 4, 1)
+    let _ = pair(p.m + CLIP_PROPS_AT + 8, 96.0, 96.0)
+    let packed = tw | (th << 32)
+    if Win.pixels(slot(p.dc, 4), p.dc, packed, buf, (tw * 4).to_u32(), p.m + CLIP_PROPS_AT, p.m + CLIP_BMP_OUT) < 0 { return false }
+    let bmp = load(p.m + CLIP_BMP_OUT)
+    if bmp == 0 { return false }
+    defer { release(bmp) }
+    let dest = rect_arg(p.m + CLIP_DEST_AT, r.x, r.y, r.w, r.h)
+    Win.bitmap(slot(p.dc, 26), p.dc, bmp, dest, 1.0, 1, 0)
+    true
+}
+
+/// Aspect-cover image in tile `r` with rounded corners (Smooth `Painter.image(..., cover)` + stroke).
+priv fn clip_draw_tile_image(p: Canvas, item: tidebar.stash.Item, r: tidebar.shapes.Rect, radius: f32) -> bool needs { Win, std.Unsafe } {
+    if item.image.is_empty() { return false }
+    let .Some(pv) = tidebar.stash.dib_preview(item.image.view_of(), 512) else { return false }
+    if pv.width == 0 || pv.height == 0 { return false }
+    let pwf = pv.width.to_f32()
+    let phf = pv.height.to_f32()
+    let scale = std.f32.max(r.w / pwf, r.h / phf)
+    let vw = r.w / scale
+    let vh = r.h / scale
+    let ox = (pwf - vw) * 0.5
+    let oy = (phf - vh) * 0.5
+    if !clip_paint_round_bgra(p, pv.bgra.view_of(), pv.width, pv.height, r, radius, ox, oy, vw, vh) { return false }
+    p.stroke_round(r, radius, 1.0, p.c.line)
+    true
+}
+
+/// Smooth `framed`: a picture as large as fits, small pictures not blown up more than 2x.
+priv fn clip_draw_framed_image(p: Canvas, item: tidebar.stash.Item, a: tidebar.shapes.Rect) -> bool needs { Win, std.Unsafe } {
+    if item.image.is_empty() || a.w <= 1.0 || a.h <= 1.0 { return false }
+    let .Some(pv) = tidebar.stash.dib_preview(item.image.view_of(), 1024) else { return false }
+    if pv.width == 0 || pv.height == 0 { return false }
+    let pwf = pv.width.to_f32()
+    let phf = pv.height.to_f32()
+    let k = std.f32.max(0.01, std.f32.min(std.f32.min(a.w / pwf, a.h / phf), 2.0))
+    let dw = std.f32.round(pwf * k)
+    let dh = std.f32.round(phf * k)
+    let r = tidebar.shapes.rect(a.x + (a.w - dw) * 0.5, a.y + (a.h - dh) * 0.5, dw, dh)
+    let q = std.f32.min(12.0, std.f32.min(r.w, r.h) / 4.0)
+    if !clip_paint_round_bgra(p, pv.bgra.view_of(), pv.width, pv.height, r, q, 0.0, 0.0, pwf, phf) { return false }
+    p.stroke_round(r, q, 1.0, p.c.line)
+    true
+}

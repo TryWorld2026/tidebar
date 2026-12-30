@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Safe parsers for Windows performance-counter answers and native process snapshots.
+/// Ported from Smooth `smooth/crates/core/src/counters.rs` and `smooth/crates/core/src/stats.rs`
+/// (`entries`) at commit 1f8b2cc (https://github.com/fursonek/smooth), GPL-3.0-only.
+namespace tidebar.perf
+
+priv fn u16_at(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 2u64 { return .None }
+    .Some(b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32))
+}
+
+priv fn u32_at(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4u64 { return .None }
+    .Some(b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32))
+}
+
+priv fn u64_at(b: [u8], at: u64) -> Option<u64> {
+    let .Some(lo) = u32_at(b, at) else { return .None }
+    let .Some(hi) = u32_at(b, at + 4u64) else { return .None }
+    .Some((hi.to_u64() << 32u32) | lo.to_u64())
+}
+
+/// Lossy UTF-16 code-unit decoding matching Rust `String::from_utf16_lossy` / Smooth `text`.
+priv fn utf16_units_to_str(units: [u16]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1
+        if u == 0u32 { break }
+        if u >= 0xd800u32 && u <= 0xdbffu32 {
+            if i < units.len() {
+                let lo = units[i].to_u32()
+                if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                    i += 1
+                    let _ = bytes.push_scalar(0x10000u32 + ((u - 0xd800u32) << 10u32) + (lo - 0xdc00u32))
+                    continue
+                }
+            }
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        if u >= 0xdc00u32 && u <= 0xdfffu32 {
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        let _ = bytes.push_scalar(u)
+    }
+    bytes.into_str_lossy()
+}
+
+priv fn utf16le_bytes(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1u64 < bytes.len() {
+        let u = bytes[i].to_u32() | (bytes[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        if u == 0u32 { break }
+        units.push(u.to_u16())
+    }
+    utf16_units_to_str(units.view_of())
+}
+
+priv struct PerfRow {
+    name: str = "",
+    values: Vec<u64> = [],
+}
+
+priv struct PerfData {
+    at: u64 = 0,
+    rows: Vec<PerfRow> = [],
+}
+
+/// Parse `PerfQueryCounterData` output for requested counter `ids`, missing counters reported as 0.
+/// Returns `None` (never traps or loops unboundedly) if the answer is truncated or lengths lie.
+priv fn read_perf(b: [u8], ids: [u64]) -> Option<PerfData> {
+    let .Some(nblocks) = u32_at(b, 4u64) else { return .None }
+    let .Some(at) = u64_at(b, 16u64) else { return .None }
+    let rows: Vec<PerfRow> = []
+    let from: u64 = 48u64
+    for _ in 0..nblocks {
+        if from > b.len() || b.len() - from < 16u64 { return .None }
+        let .Some(kind) = u32_at(b, from + 4u64) else { return .None }
+        let .Some(raw_size) = u32_at(b, from + 8u64) else { return .None }
+        let size = if raw_size > 16u32 { raw_size.to_u64() } else { 16u64 }
+        if size > b.len() - from { return .None }
+        let blk = b[from..from + size]
+        from += size
+        // Smooth accepts PERF_MULTIPLE_COUNTERS (2) and PERF_COUNTERSET (6).
+        if kind != 2u32 && kind != 6u32 { continue }
+        let .Some(head) = u32_at(blk, 16u64) else { return .None }
+        let .Some(n) = u32_at(blk, 20u64) else { return .None }
+        let p = 16u64 + head.to_u64()
+        // Read header count for multi-instance blocks.
+        let things: u64 = 0
+        let next_p: u64 = 0
+        if kind == 6u32 {
+            let .Some(t) = u32_at(blk, p + 4u64) else { return .None }
+            if p > blk.len() || blk.len() - p < 8u64 { return .None }
+            things = t.to_u64()
+            next_p = p + 8u64
+        } else {
+            things = 1u64
+            next_p = p
+        }
+        p = next_p
+        // Bound loop count by remaining bytes so hostile counts cannot spin.
+        if things > blk.len() / 8u64 + 1u64 { return .None }
+        for _ in 0..things {
+            if p > blk.len() || blk.len() - p < 8u64 { return .None }
+            let name = ""
+            if kind == 6u32 {
+                let .Some(sz) = u32_at(blk, p) else { return .None }
+                let sz64 = sz.to_u64()
+                if sz64 < 8u64 || sz64 > blk.len() - p { return .None }
+                name = utf16le_bytes(blk[p + 8u64..p + sz64])
+                p += sz64
+            }
+            let values = Vec.filled<u64>(ids.len(), 0u64)
+            let k: u32 = 0
+            while k < n {
+                if p > blk.len() || blk.len() - p < 8u64 { return .None }
+                let .Some(dsz) = u32_at(blk, p) else { return .None }
+                let .Some(ssz) = u32_at(blk, p + 4u64) else { return .None }
+                let step = if ssz > 8u32 { ssz.to_u64() } else { 8u64 }
+                if step > blk.len() - p { return .None }
+                let cid = u32_at(blk, 24u64 + k.to_u64() * 4u64) ?? 0xffffffffu32
+                let idx = ids.len()
+                let j: u64 = 0
+                while j < ids.len() {
+                    if ids[j] == cid.to_u64() {
+                        idx = j
+                        break
+                    }
+                    j += 1
+                }
+                let dlen = if dsz > 8u32 { 8u64 } else { dsz.to_u64() }
+                if idx < ids.len() && dlen <= step - 8u64 {
+                    let val: u64 = 0
+                    let z = dlen
+                    while z > 0u64 {
+                        z -= 1u64
+                        val = (val << 8u64) | blk[p + 8u64 + z].to_u64()
+                    }
+                    values[idx] = val
+                }
+                p += step
+                k += 1
+            }
+            rows.push(PerfRow { name, values })
+        }
+    }
+    .Some(PerfData { at, rows })
+}
+
+priv struct RawProc {
+    pid: u64 = 0,
+    started: u64 = 0,
+    used: u64 = 0,
+    memory: u64 = 0,
+    name: str = "",
+}
+
+/// Parse `SystemProcessInformation` (`NtQuerySystemInformation(5)`) entries. `base` is the buffer's
+/// in-memory address corresponding to `b[0]`; names are resolved relative to it with full bounds checks.
+priv fn parse_nt_procs(b: [u8], base: u64) -> Vec<RawProc> {
+    let out: Vec<RawProc> = []
+    let at: u64 = 0
+    while at <= b.len() && b.len() - at >= 96u64 {
+        let next = u32_at(b, at) ?? 0u32
+        let pid = (u64_at(b, at + 80u64) ?? 0u64)
+        let started = u64_at(b, at + 32u64) ?? 0u64
+        let kernel = u64_at(b, at + 40u64) ?? 0u64
+        let user = u64_at(b, at + 48u64) ?? 0u64
+        let memory = u64_at(b, at + 8u64) ?? 0u64
+        let name_bytes = (u16_at(b, at + 56u64) ?? 0u32).to_u64() & 0xffffu64
+        let ptr = u64_at(b, at + 64u64) ?? 0u64
+        let name_out = ""
+        if ptr >= base && name_bytes > 0u64 {
+            let off = ptr - base
+            if off <= b.len() && name_bytes <= b.len() - off {
+                let units: Vec<u16> = []
+                let k: u64 = 0
+                while k + 1u64 < name_bytes {
+                    let u = b[off + k].to_u32() | (b[off + k + 1u64].to_u32() << 8u32)
+                    units.push(u.to_u16())
+                    k += 2u64
+                }
+                name_out = utf16_units_to_str(units.view_of())
+            }
+        }
+        out.push(RawProc { pid, started, used: kernel + user, memory, name: name_out })
+        if next == 0u32 || next < 96u32 || next.to_u64() > b.len() - at { break }
+        at += next.to_u64()
+    }
+    out
+}

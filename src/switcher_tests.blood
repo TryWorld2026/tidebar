@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Unit tests for switcher.blood (ported grid/cell rules from Smooth
+// crates/shell/src/views/switcher.rs GPL-3.0-only and fitting from
+// crates/compose/src/thumbs.rs MIT, commit 1f8b2cc). No live windows or screen capture.
+namespace tidebar.main
+
+priv fn st_app(hwnd: u64, title: str, handles: Vec<u64>, titles: Vec<str>) -> tidebar.apps.App {
+    tidebar.apps.App {
+        hwnd: hwnd, title: title.clone(), icon: hwnd + 100, active: false,
+        count: handles.len().to_i32(), handles: handles.clone(), titles: titles.clone()
+    }
+}
+
+priv fn st_tile(spots: Vec<Spot>) -> Tile {
+    Tile {
+        kind: APPS,
+        glass: Glass { root: 0, content: 0, props: 0, values: [] },
+        visual: 0,
+        layer: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        outgoing: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        rect: bounds(100.0, 200.0, 800.0, 500.0, 28.0),
+        spots: spots.clone()
+    }
+}
+
+priv fn close_f32(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 1e-4
+}
+
+test "switch grid and cell placement match upstream centering and fit rules" {
+    // Upstream `a_short_last_row_stands_in_the_middle`.
+    assert switch_cell(0, 5, 3) == (0.0, 0.0)
+    assert switch_cell(4, 5, 3) == (1.5, 1.0)
+    assert switch_cell(3, 5, 3) == (0.5, 1.0)
+    assert switch_cell(2, 4, 2) == (0.0, 1.0)
+    assert switch_cell(0, 1, 1) == (0.0, 0.0)
+
+    let screens: Vec<(f32, f32)> = [(1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0), (2560.0, 1440.0)]
+    for (w, h) in screens {
+        for n in 1..60 {
+            let g = switch_grid(n, w * 0.86 - 32.0, h * 0.74 - 32.0)
+            assert g.cols >= 1 && g.cols <= 9
+            assert g.cols.to_f32() * g.w <= w
+            assert g.rows.to_f32() * g.h <= h * 0.74 + 1.0
+            assert g.w > 1.0
+        }
+    }
+}
+
+test "switch_size handles zero one large counts and draft filter height" {
+    let empty = test_state([], "")
+    let (w0, h0) = switch_size(empty, 1920.0, 1000.0)
+    assert close_f32(w0, 380.0) && close_f32(h0, 130.0)
+
+    let one = test_state([st_app(11, "Files", [11], ["Files"])], "")
+    let (w1, h1) = switch_size(one, 1920.0, 1000.0)
+    assert close_f32(w1, 1.0 * switch_tile_w(1, 1, 1920.0 * 0.86 - 32.0, 1000.0 - 32.0) + 32.0)
+    assert w1 >= 260.0 && h1 > 130.0 && h1 <= 1000.0
+
+    let filtered = test_state([st_app(11, "Files", [11], ["Files"])], "fil")
+    let (wf, hf) = switch_size(filtered, 1920.0, 1000.0)
+    assert close_f32(hf - h1, 40.0) && close_f32(wf, w1)
+
+    let many_apps: Vec<tidebar.apps.App> = []
+    for i in 1..=120 {
+        many_apps.push(st_app(i * 10, "Window ${i}", [], []))
+    }
+    let many = test_state(many_apps, "")
+    let budgets: Vec<(f32, f32)> = [(1920.0, 1000.0), (1366.0, 700.0), (1080.0, 1800.0)]
+    for (sw, sr) in budgets {
+        let (mw, mh) = switch_size(many, sw, sr)
+        assert mw >= 260.0 && mw <= sw + 1.0
+        assert mh > 0.0 && mh <= sr + 1.0
+    }
+}
+
+test "switch_handles filters by draft and member titles with stable Z order" {
+    let apps: Vec<tidebar.apps.App> = [
+        st_app(10, "Alpha Editor", [10, 11, 0, 12], ["Alpha one", "beta doc", "zero", "Alpha three"]),
+        st_app(20, "Browser", [20, 21], ["Home", "Docs - Alpha"]),
+        st_app(30, "SoloTerm", [], [])
+    ]
+    let st = test_state(apps, "")
+    let all = switch_handles(st)
+    assert all == [10u64, 11u64, 12u64, 20u64, 21u64, 30u64]
+
+    let filtered = test_state(apps, "  ALPHA ")
+    assert switch_handles(filtered) == [10u64, 12u64, 21u64]
+
+    let only_doc = test_state(apps, "beta")
+    assert switch_handles(only_doc) == [11u64]
+
+    let none = test_state(apps, "nothing-here")
+    assert switch_handles(none).is_empty()
+    let (nw, _) = switch_size(none, 1920.0, 1000.0)
+    assert close_f32(nw, 380.0)
+
+    // Owner Enter mapping: st.chosen indexes into switch_handles(st).
+    let chosen_st = test_state(apps, "alpha")
+    let ids = switch_handles(chosen_st)
+    assert ids[1] == 12u64 && ids[2] == 21u64
+}
+
+test "switcher selection follows its HWND and clamps after the last window closes" {
+    let previous: Vec<u64> = [11, 22, 33]
+    assert switch_selection(previous, [22, 11, 33], .Some(1)) == .Some(0)
+    assert switch_selection(previous, [11, 22], .Some(2)) == .Some(1)
+    assert switch_selection(previous, [11, 33], .Some(1)) == .Some(1)
+    assert switch_selection(previous, [], .Some(2)).is_none()
+}
+
+test "switcher ring and close rect geometry match upstream" {
+    // Reference tile i=1 rect (350,20,322,230.25) -> ring and close [644,24,24,24].
+    let r = tidebar.shapes.rect(350.0, 20.0, 322.0, 230.25)
+    let cr = switch_close_rect(r)
+    assert close_f32(cr.x, 644.0) && close_f32(cr.y, 24.0) && close_f32(cr.w, 24.0) && close_f32(cr.h, 24.0)
+
+    // Close spot precedes its window spot for Tidebar's forward first-match target().
+    let spots: Vec<Spot> = [
+        Spot { r: tidebar.shapes.rect(20.0, 20.0, 322.0, 230.25), act: .Window(1) },
+        Spot { r: cr, act: .CloseWindow(21) },
+        Spot { r, act: .Window(21) },
+    ]
+    let st = test_state([st_app(1, "Pictures", [1], ["Pictures"]), st_app(21, "Calculator", [21], ["Calculator"])], "")
+    assert switcher_ring(st, spots).is_none()
+    st.panel = .Switcher
+    st.chosen = .Some(1)
+    assert switcher_selected_hwnd(st) == 21
+    if switcher_ring(st, spots) is .Some(sr) {
+        assert close_f32(sr.x, 350.0) && close_f32(sr.w, 322.0)
+    } else {
+        assert false
+    }
+    st.chosen = .Some(5)
+    assert switcher_selected_hwnd(st) == 21
+}
+
+priv fn switch_hit_scene(spots: Vec<Spot>, w: f32, h: f32, scale: f32, panel: Panel) -> Scene {
+    let tile = st_tile(spots)
+    tile.visible = true
+    tile.opened = panel
+    tile.rect = bounds(100.0, 200.0, w * scale, h * scale, 28.0)
+    let window = Pair { show: 1, input: 2, width: (w * scale).to_i32(), top: 0, bottom: (h * scale).to_i32(), scale: scale }
+    Scene { tiles: [tile], window: window, palette: tidebar.shapes.Palette.new(true, tidebar.shapes.rgb(0x7aa2f7), 0.62), start: 0, active: panel }
+}
+
+/// Runs the production `scene.target` at a panel-local DIP point (scale and tile origin applied).
+priv fn switch_hit_local(scene: Scene, lx: f32, ly: f32) -> Act {
+    let r = scene.tiles[0].rect
+    target(scene, r.x + lx * scene.window.scale, r.y + ly * scene.window.scale).0
+}
+
+/// Mirrors `switch_panel`'s `ui.spots`: filter anchor/field spot first, then card spots.
+priv fn switch_full_spots(st: State, cards: [SwitchCard], w: f32) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    if st.draft.is_empty() {
+        out.push(Spot { r: tidebar.shapes.rect(SWITCH_PAD, SWITCH_PAD, 0.0, 34.0), act: .Field(.Filter) })
+    } else {
+        out.push(Spot { r: tidebar.shapes.rect(SWITCH_PAD, SWITCH_PAD, w - 2.0 * SWITCH_PAD, 34.0), act: .Field(.Filter) })
+    }
+    for s in switch_card_spots(cards) { out.push(s) }
+    out
+}
+
+test "switcher close wins real target hit order across scales and draft filter" {
+    let apps: Vec<tidebar.apps.App> = [
+        st_app(11, "Alpha Editor", [11], ["Alpha Editor"]),
+        st_app(21, "Beta Docs", [21, 22], ["Beta one", "Beta two"])
+    ]
+    let scales: Vec<f32> = [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+    for draft in ["", "beta"] {
+        let st = test_state(apps, draft)
+        st.panel = .Switcher
+        st.chosen = .Some(2)
+        let (w, h) = switch_size(st, 1920.0, 1000.0)
+        let handles = switch_handles(st)
+        let cards = switch_cards(st, w, h)
+        let spots = switch_full_spots(st, cards, w)
+        assert cards.len() == handles.len()
+
+        // Exactly one close spot, and window spots keep switch_handles order for DWM.
+        let close_count = 0u64
+        let win_order: Vec<u64> = []
+        for s in spots {
+            if s.act is .CloseWindow(_) { close_count += 1 }
+            if s.act is .Window(hw) { win_order.push(hw) }
+        }
+        assert close_count == 1u64 && win_order == handles
+
+        for scale in scales {
+            let scene = switch_hit_scene(spots, w, h, scale, .Switcher)
+            for card in cards {
+                if !card.close { continue }
+                let cr = switch_close_rect(card.r)
+                for (px, py) in [(cr.cx(), cr.cy()), (cr.x + 1.0, cr.y + 1.0), (cr.right() - 1.0, cr.y + 1.0), (cr.x + 1.0, cr.bottom() - 1.0), (cr.right() - 1.0, cr.bottom() - 1.0)] {
+                    assert switch_hit_local(scene, px, py) == .CloseWindow(card.hwnd)
+                }
+                // Clicking just outside the close box on the same card activates its window.
+                assert switch_hit_local(scene, cr.x - 2.0, cr.cy()) == .Window(card.hwnd)
+                assert switch_hit_local(scene, cr.right() + 1.0, cr.cy()) == .Window(card.hwnd)
+            }
+            // Thumbnail area of a non-close card still targets its window, not another card.
+            for card in cards {
+                if card.close { continue }
+                assert switch_hit_local(scene, card.r.cx(), card.r.y + SHOT_Y + 10.0) == .Window(card.hwnd)
+            }
+        }
+        if !st.draft.is_empty() {
+            let scene = switch_hit_scene(spots, w, h, 1.5, .Switcher)
+            assert switch_hit_local(scene, w * 0.5, 30.0) == .Field(.Filter)
+        }
+    }
+}
+
+test "switcher hover moves close target, stays stable on close glyph and ring keeps selection" {
+    let apps: Vec<tidebar.apps.App> = [
+        st_app(1, "Pictures", [1], ["Pictures"]),
+        st_app(21, "Calculator", [21], ["Calculator"]),
+        st_app(41, "Terminal", [41, 42], ["cargo build", "shell"])
+    ]
+    let st = test_state(apps, "")
+    st.panel = .Switcher
+    st.chosen = .Some(1)
+    let (w, h) = switch_size(st, 1920.0, 1000.0)
+    assert switcher_pointed_hwnd(st) == 21u64
+
+    // Hover the third card (hwnd 41): close follows pointer while ring stays on selected hwnd 21.
+    let base_cards = switch_cards(st, w, h)
+    let hovered_card = base_cards[2]
+    let base_scene = switch_hit_scene(switch_full_spots(st, base_cards, w), w, h, 1.5, .Switcher)
+    let hover_act = switch_hit_local(base_scene, hovered_card.r.cx(), hovered_card.r.y + 12.0)
+    assert hover_act == .Window(41u64)
+    st.hot = hover_act
+    assert switcher_pointed_hwnd(st) == 41u64
+
+    let cards_b = switch_cards(st, w, h)
+    assert cards_b[0].close == false && cards_b[1].close == false && cards_b[2].close == true
+    let spots_b = switch_full_spots(st, cards_b, w)
+    let scene_b = switch_hit_scene(spots_b, w, h, 1.5, .Switcher)
+    let cr_b = switch_close_rect(cards_b[2].r)
+    assert switch_hit_local(scene_b, cr_b.cx(), cr_b.cy()) == .CloseWindow(41u64)
+    if switcher_ring(st, spots_b) is .Some(sr) {
+        assert close_f32(sr.x, cards_b[1].r.x) && close_f32(sr.y, cards_b[1].r.y)
+    } else {
+        assert false
+    }
+
+    // Moving from the tile onto the close glyph must keep the same close target (no flicker).
+    st.hot = .CloseWindow(41u64)
+    let cards_c = switch_cards(st, w, h)
+    assert cards_c[2].close == true && cards_c[0].close == false && cards_c[1].close == false
+    let scene_c = switch_hit_scene(switch_full_spots(st, cards_c, w), w, h, 1.5, .Switcher)
+    assert switch_hit_local(scene_c, cr_b.cx(), cr_b.cy()) == .CloseWindow(41u64)
+
+    // Pointer leaves window spots: close returns to keyboard-selected tile.
+    st.hot = .None
+    assert switcher_pointed_hwnd(st) == 21u64
+
+    // Stale hot handle filtered out of switch_handles is ignored, never closing an invisible window.
+    let filtered = test_state(apps, "Pictures")
+    filtered.panel = .Switcher
+    filtered.chosen = .Some(0)
+    filtered.hot = .Window(41u64)
+    assert switcher_pointed_hwnd(filtered) == 1u64
+    let (fw, fh) = switch_size(filtered, 1920.0, 1000.0)
+    let fcards = switch_cards(filtered, fw, fh)
+    let fscene = switch_hit_scene(switch_full_spots(filtered, fcards, fw), fw, fh, 1.0, .Switcher)
+    assert switch_hit_local(fscene, switch_close_rect(fcards[0].r).cx(), switch_close_rect(fcards[0].r).cy()) == .CloseWindow(1u64)
+}
+
+test "switcher selection ring and close band stay clear of native DWM thumbnail targets" {
+    let apps: Vec<tidebar.apps.App> = [
+        st_app(41, "Terminal", [41, 42], ["cargo build", "shell"]),
+        st_app(61, "Notes", [61], ["Packing list"])
+    ]
+    let st = test_state(apps, "")
+    st.panel = .Switcher
+    st.chosen = .Some(2)
+    let scale = 1.5f32
+    let (w, h) = switch_size(st, 1920.0, 1000.0)
+    let cards = switch_cards(st, w, h)
+    let spots = switch_full_spots(st, cards, w)
+    let tile = st_tile(spots)
+    tile.visible = true
+    tile.rect = bounds(200.0, 300.0, w * scale, h * scale, 28.0)
+
+    let handles = switch_handles(st)
+    let targets = preview_targets(handles, tile.spots, tile.rect, scale)
+    assert targets.len() == handles.len()
+    for i in 0..targets.len() {
+        assert targets[i].0 == handles[i]
+    }
+
+    if switcher_ring(st, spots) is .Some(sr) {
+        let shot_x = sr.x + SHOT_X
+        let shot_y = sr.y + SHOT_Y
+        let shot_w = sr.w - SHOT_DX
+        let shot_h = sr.h - SHOT_DY
+        // Ring stroke (2px, inset inside sr) leaves the whole thumbnail destination uncovered.
+        assert shot_x >= sr.x + 2.0 && shot_y >= sr.y + 2.0
+        assert shot_x + shot_w <= sr.right() - 2.0 && shot_y + shot_h <= sr.bottom() - 2.0
+        let expected_shot = tidebar.shapes.rect(tile.rect.x + shot_x * scale, tile.rect.y + shot_y * scale, shot_w * scale, shot_h * scale)
+        assert close_f32(targets[2].1.x, expected_shot.x) && close_f32(targets[2].1.y, expected_shot.y)
+        assert close_f32(targets[2].1.w, expected_shot.w) && close_f32(targets[2].1.h, expected_shot.h)
+    } else {
+        assert false
+    }
+
+    // Close glyph box sits in the title strip and never overlaps its own DWM destination.
+    for close_card in cards {
+        if !close_card.close { continue }
+        let cr = switch_close_rect(close_card.r)
+        let close_only: Vec<Spot> = [Spot { r: close_card.r, act: .Window(close_card.hwnd) }]
+        let card_targets = preview_targets([close_card.hwnd], close_only, tile.rect, scale)
+        assert card_targets.len() == 1
+        let cr_bottom_phys = tile.rect.y + cr.bottom() * scale
+        assert cr_bottom_phys <= card_targets[0].1.y
+    }
+}
+
+test "previews destination rects derive from Window spots tile.rect and scale k" {
+    let spots: Vec<Spot> = [
+        Spot { r: tidebar.shapes.rect(16.0, 40.0, 200.0, 160.0), act: .Field(.Filter) },
+        Spot { r: tidebar.shapes.rect(16.0, 40.0, 200.0, 160.0), act: .Window(11) },
+        Spot { r: tidebar.shapes.rect(232.0, 40.0, 200.0, 160.0), act: .Window(22) },
+        Spot { r: tidebar.shapes.rect(448.0, 40.0, 200.0, 160.0), act: .Window(33) }
+    ]
+    let tile = st_tile(spots)
+    // Only requested ids are placed; order follows spot order.
+    let targets = preview_targets([33u64, 11u64], tile.spots, tile.rect, 1.5)
+    assert targets.len() == 2
+    assert targets[0].0 == 11u64 && targets[1].0 == 33u64
+    // shot = spot inset (x+7, y+30, w-14, h-37) = (23, 70, 186, 123); physical = tile.rect + shot * 1.5.
+    assert close_f32(targets[0].1.x, 100.0 + 23.0 * 1.5)
+    assert close_f32(targets[0].1.y, 200.0 + 70.0 * 1.5)
+    assert close_f32(targets[0].1.w, 186.0 * 1.5)
+    assert close_f32(targets[0].1.h, 123.0 * 1.5)
+
+    assert preview_targets([], tile.spots, tile.rect, 1.0).is_empty()
+    assert preview_targets([11u64], tile.spots, tile.rect, 0.0).is_empty()
+}
+
+test "fit_thumb scales source to fit inside destination without upscaling" {
+    let at = tidebar.shapes.rect(100.0, 200.0, 300.0, 200.0)
+    // Wide source 1200x400 -> k = 300/1200 = 0.25 -> 300x100 centered.
+    let wide = fit_thumb(at, 1200.0, 400.0)
+    assert close_f32(wide.w, 300.0) && close_f32(wide.h, 100.0)
+    assert close_f32(wide.x, 100.0) && close_f32(wide.y, 250.0)
+
+    // Small source 80x40 is never upscaled beyond 1.0.
+    let small = fit_thumb(at, 80.0, 40.0)
+    assert close_f32(small.w, 80.0) && close_f32(small.h, 40.0)
+    assert close_f32(small.x, 210.0) && close_f32(small.y, 280.0)
+
+    // Degenerate source size returns destination box unchanged.
+    assert fit_thumb(at, 0.0, 40.0) == at
+}
+
+test "previews and clear_previews guard empty/invalid destinations safely" {
+    provide { std.Unsafe } {
+        provide { Thumbnails } {
+            let tile = st_tile([])
+            let ids: Vec<u64> = [111u64, 222u64]
+            // hwnd == 0 performs no DWM registration and clears output list.
+            previews(mut ids, 0u64, tile, 1.0)
+            assert ids.is_empty()
+            clear_previews(mut ids)
+            assert ids.is_empty()
+        }
+    }
+}

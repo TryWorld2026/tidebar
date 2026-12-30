@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Audio output devices, default output switching, per-application volume/mute and microphone mute
+/// (pure Blood FFI and raw COM vtables, no shell/Rust/C bridge).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/audio.rs: `Device`, `Session`, `devices()` (eRender/DEVICE_STATE_ACTIVE endpoints,
+///   `DEVPKEY_Device_FriendlyName` and `PKEY_AudioEndpoint_FormFactor` 3 Headphones / 5 Headset), `controls_of` /
+///   `sessions()` (IAudioSessionManager2 -> IAudioSessionEnumerator -> IAudioSessionControl2 + ISimpleAudioVolume,
+///   skip AudioSessionStateExpired, system sounds have `IsSystemSoundsSession() == S_OK` and empty `exe`, non-system
+///   sessions with unknown process path skipped, per-exe merge `playing |= playing` and sort by
+///   `(exe.is_empty(), !playing, exe.to_lowercase())`), `Cmd::Device` (IPolicyConfig `SetDefaultEndpoint` slot 13
+///   for eConsole/eMultimedia/eCommunications via CLSID_CPolicyConfigClient), `Cmd::Session` (`SetMasterVolume` +
+///   `SetMute(false)`), `Cmd::SessionMute` (`SetMute`), `microphones` / `Cmd::MuteMicrophones` and `quiet` from
+///   `hush::out` (None when no active capture endpoints, Some(all muted) otherwise).
+/// - Volume percentages are rounded scalars clamped to 0..100. `volume` unmutes matching sessions like Smooth's
+///   `Cmd::Session`. `microphones(muted)` switches only capture endpoints whose current mute state differs from
+///   `muted` (Smooth `Hush` target selection with an empty history), returning true when at least one active
+///   microphone exists and every needed call succeeded.
+/// - Callers should run on an MTA thread. Every public function calls `CoInitializeEx(COINIT_MULTITHREADED)` and
+///   balances successful `S_OK`/`S_FALSE` returns with `CoUninitialize`; an already-initialized apartment
+///   (`RPC_E_CHANGED_MODE`) is used as-is. All owned COM references, `PWSTR` strings (`CoTaskMemFree`) and
+///   `PROPVARIANT`s (`PropVariantClear`) are released on every path. Mutating functions are never called by tests.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.mixer
+
+pub shareable extern service Audio {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn co_init(mode: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninit() = "CoUninitialize";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn prop_clear(pv: u64) -> i32 = "PropVariantClear";
+    priv fn open_process(access: u32, inherit: u32, pid: u32) -> u64 = "OpenProcess";
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle";
+    priv fn query_image(h: u64, name_type: u32, buf: u64, size: u64) -> i32 = "QueryFullProcessImageNameW";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn set_vol_f32(f: u64, obj: u64, level: f32, ctx: u64) -> i32;
+}
+
+priv const CLSCTX_ALL: u32 = 0x17u32
+priv const CLSCTX_ALL_U64: u64 = 0x17u64
+priv const DEVICE_STATE_ACTIVE: u64 = 1u64
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const VT_LPWSTR: u16 = 31u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_I4: u16 = 3u16
+
+// GUID little-endian u64 pairs (verified against windows-rs 0.62.2 and Windows SDK headers).
+priv const CLSID_ENUM_LO: u64 = 0x467ce52fbcde0395u64
+priv const CLSID_ENUM_HI: u64 = 0x2e69919257c43d8eu64
+priv const IID_ENUM_LO: u64 = 0x4f359614a95664d2u64
+priv const IID_ENUM_HI: u64 = 0xe61736b68dde46a7u64
+priv const IID_SESSION_MGR_LO: u64 = 0x484f1bd677aa99a0u64
+priv const IID_SESSION_MGR_HI: u64 = 0x6f9b9a4c652cc78bu64
+priv const IID_SESSION_C2_LO: u64 = 0x4fc97239bfb7ff88u64
+priv const IID_SESSION_C2_HI: u64 = 0x6d9cbe50c907a28fu64
+priv const IID_SIMPLE_VOL_LO: u64 = 0x44e568d687ce5498u64
+priv const IID_SIMPLE_VOL_HI: u64 = 0xd883f87ea46d1592u64
+priv const IID_EP_VOL_LO: u64 = 0x4546841e5cdf2c82u64
+priv const IID_EP_VOL_HI: u64 = 0x9a227840f70c2297u64
+priv const CLSID_POLICY_LO: u64 = 0x4f9e171d870af99cu64
+priv const CLSID_POLICY_HI: u64 = 0xc92b0cf43de60dafu64
+priv const IID_POLICY_LO: u64 = 0x41cf850af8679f50u64
+priv const IID_POLICY_HI: u64 = 0xc89002290f43729cu64
+
+priv const FMTID_FRIENDLY_LO: u64 = 0x4efddf1ca45c254eu64
+priv const FMTID_FRIENDLY_HI: u64 = 0xe050a846d1672080u64
+priv const PID_FRIENDLY: u32 = 14u32
+priv const FMTID_FORM_LO: u64 = 0x4eddd4921da5d803u64
+priv const FMTID_FORM_HI: u64 = 0x0e7feeffc0e0238cu64
+priv const PID_FORM: u32 = 0u32
+
+pub struct Device {
+    pub id: str = "",
+    pub name: str = "",
+    pub headphones: bool = false,
+}
+
+pub struct Session {
+    pub exe: str = "",
+    pub name: str = "",
+    pub volume: i32 = 0,
+    pub muted: bool = false,
+    pub playing: bool = false,
+}
+
+pub struct Sound {
+    pub device: str = "",
+    pub devices: Vec<Device> = [],
+    pub sessions: Vec<Session> = [],
+    pub quiet: Option<bool> = .None,
+}
+
+priv struct SessionItem {
+    s: Session,
+    vol: u64,
+}
+
+// --- Pure helpers (unit-tested without touching system state) ---
+
+/// EndpointFormFactor 3 = Headphones, 5 = Headset (Smooth `matches!(form as i32, 3 | 5)`).
+priv fn headphones_form(form: u32) -> bool {
+    form == 3u32 || form == 5u32
+}
+
+/// Smooth scalar -> integer percent, always 0..100 (NaN becomes 0).
+priv fn percent_of(scalar: f32) -> i32 {
+    if scalar != scalar { return 0i32 }
+    let s = if scalar < 0.0 { 0.0 } else if scalar > 1.0 { 1.0 } else { scalar }
+    (s * 100.0 + 0.5).to_i32()
+}
+
+/// Smooth `hush::out`: `None` for no microphones, otherwise whether every microphone is muted.
+priv fn quiet_from(mutes: [bool]) -> Option<bool> {
+    if mutes.is_empty() { return .None }
+    let all = true
+    for m in mutes {
+        if !m { all = false }
+    }
+    .Some(all)
+}
+
+/// File stem of an executable path (handles `\` and `/`, strips a trailing `.exe` case-insensitively).
+priv fn file_stem(path: str) -> str {
+    let last: u64 = 0u64
+    let has_sep = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            last = i + 1u64
+            has_sep = true
+        }
+        i += 1u64
+    }
+    let name: str = if has_sep { path[last..path.len()].clone() } else { path.clone() }
+    let lower = name.lower()
+    if lower.ends_with(".exe") && name.len() > 4u64 { return name[0u64..name.len() - 4u64].clone() }
+    name
+}
+
+/// Session display label: session display name when non-blank, otherwise executable stem (or "System Sounds").
+priv fn session_name(display: str, exe: str, is_sys: bool) -> str {
+    let d = display.trim()
+    if !d.is_empty() { return d.clone() }
+    if is_sys { return "System Sounds" }
+    let stem = file_stem(exe)
+    if stem.is_empty() { return exe.clone() }
+    stem
+}
+
+/// Smooth session ordering: system sounds (`exe == ""`) last, playing first, then case-insensitive `exe`.
+priv fn session_cmp(a: Session, b: Session) -> std.Ordering {
+    if a.exe.is_empty() != b.exe.is_empty() {
+        return if a.exe.is_empty() { std.Ordering.Greater } else { std.Ordering.Less }
+    }
+    if a.playing != b.playing {
+        return if a.playing { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    a.exe.lower().cmp(b.exe.lower())
+}
+
+/// Smooth `sessions()` merge by `exe` (`o.playing |= s.playing`, first entry keeps volume/mute/name) and sort.
+priv fn merge_sessions(entries: [Session]) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for e in entries {
+        let found = false
+        for o in mut out {
+            if o.exe == e.exe {
+                o.playing = o.playing || e.playing
+                found = true
+            }
+        }
+        if !found {
+            out.push(Session { exe: e.exe.clone(), name: e.name.clone(), volume: e.volume, muted: e.muted, playing: e.playing })
+        }
+    }
+    out.sort_by(session_cmp)
+    out
+}
+
+// --- Unsafe memory helpers ---
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn load_f32(p: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f32>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Audio, std.Unsafe } {
+    if obj != 0u64 { let _ = Audio.call0(slot(obj, 2u64), obj) }
+}
+
+priv fn write_guid(p: u64, lo: u64, hi: u64) needs { std.Unsafe } {
+    store64(p, lo)
+    store64(p + 8u64, hi)
+}
+
+priv fn write_key(p: u64, lo: u64, hi: u64, pid: u32) needs { std.Unsafe } {
+    write_guid(p, lo, hi)
+    store32(p + 16u64, pid)
+}
+
+priv fn zero_bytes(p: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        store64(p + i, 0u64)
+        i += 8u64
+    }
+}
+
+/// Decode up to `max_units` UTF-16 code units from raw pointer `p` (stops at NUL, replaces lone surrogates).
+priv fn utf16_ptr(p: u64, max_units: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    if p == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < max_units {
+        let u = load16(p + i * 2u64).to_u32()
+        if u == 0u32 { break }
+        i += 1u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i < max_units {
+            let low = load16(p + i * 2u64).to_u32()
+            if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) * 1024u32) + (low - 0xDC00u32))
+                i += 1u64
+            } else {
+                out.push_scalar(0xFFFDu32)
+            }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+/// Copy a NUL-terminated `CoTaskMemAlloc` string into an owned `str` and always `CoTaskMemFree` it once.
+priv fn take_cotask_str(p: u64) -> str needs { Audio, std.Unsafe } {
+    if p == 0u64 { return "" }
+    defer Audio.free(p)
+    utf16_ptr(p, 65536u64)
+}
+
+/// Write NUL-terminated UTF-16 for `s` into `p` with room for at least `cap_units` code units.
+priv fn wide_into(p: u64, cap_units: u64, s: str) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if n + 1u64 >= cap_units { break }
+        if c < 65536u32 {
+            store16(p + n * 2u64, c.to_u16())
+            n += 1u64
+        } else {
+            if n + 2u64 >= cap_units { break }
+            let code = c - 65536u32
+            store16(p + n * 2u64, (0xD800u32 + (code >> 10u32)).to_u16())
+            n += 1u64
+            store16(p + n * 2u64, (0xDC00u32 + (code & 1023u32)).to_u16())
+            n += 1u64
+        }
+    }
+    store16(p + n * 2u64, 0u16)
+    n
+}
+
+priv fn alloc_wide(s: str) -> u64 needs { Audio, std.Unsafe } {
+    let units = s.len() + 2u64
+    let p = Audio.alloc(units * 2u64)
+    if p == 0u64 { return 0u64 }
+    wide_into(p, units, s)
+    p
+}
+
+// --- COM acquisition helpers ---
+
+/// Owned pointer or 0 from a QueryInterface (or partial out pointer) slot result.
+priv fn finish_get(hr: i32, scratch_out: u64) -> u64 needs { Audio, std.Unsafe } {
+    let out = load64(scratch_out)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    write_guid(scratch, lo, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Audio.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    finish_get(hr, scratch + 16u64)
+}
+
+priv fn new_enumerator(scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    write_guid(scratch + 64u64, CLSID_ENUM_LO, CLSID_ENUM_HI)
+    write_guid(scratch + 80u64, IID_ENUM_LO, IID_ENUM_HI)
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.co_create(scratch + 64u64, 0u64, CLSCTX_ALL, scratch + 80u64, scratch + 32u64)
+    finish_get(hr, scratch + 32u64)
+}
+
+/// `IMMDevice` for default eRender/eMultimedia (slot 4), owned or 0.
+priv fn default_render(e: u64, scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call3(slot(e, 4u64), e, 0u64, 1u64, scratch + 32u64)
+    finish_get(hr, scratch + 32u64)
+}
+
+/// `IMMDeviceCollection` (slot 3 EnumAudioEndpoints), owned or 0. `dataflow`: eRender=0, eCapture=1.
+priv fn endpoints(e: u64, dataflow: u64, scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call3(slot(e, 3u64), e, dataflow, DEVICE_STATE_ACTIVE, scratch + 32u64)
+    finish_get(hr, scratch + 32u64)
+}
+
+/// Activate an interface on an `IMMDevice` (slot 3) with CLSCTX_ALL and NULL activation params.
+priv fn activate_iid(d: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    if d == 0u64 { return 0u64 }
+    write_guid(scratch + 64u64, lo, hi)
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call4(slot(d, 3u64), d, scratch + 64u64, CLSCTX_ALL_U64, 0u64, scratch + 32u64)
+    finish_get(hr, scratch + 32u64)
+}
+
+priv fn device_id_of(d: u64, scratch: u64) -> str needs { Audio, std.Unsafe } {
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call1(slot(d, 5u64), d, scratch + 32u64)
+    let p = load64(scratch + 32u64)
+    if hr < 0i32 {
+        if p != 0u64 { Audio.free(p) }
+        return ""
+    }
+    take_cotask_str(p)
+}
+
+priv fn process_image(pid: u32) -> str needs { Audio, std.Unsafe } {
+    if pid == 0u32 { return "" }
+    let h = Audio.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0u32, pid)
+    if h == 0u64 { return "" }
+    defer Audio.close_handle(h)
+    let buf = Audio.alloc(2048u64)
+    if buf == 0u64 { return "" }
+    defer Audio.free(buf)
+    let szp = Audio.alloc(16u64)
+    if szp == 0u64 { return "" }
+    defer Audio.free(szp)
+    store32(szp, 1024u32)
+    if Audio.query_image(h, 0u32, buf, szp) == 0i32 { return "" }
+    let mut_n = load32(szp).to_u64()
+    let n = if mut_n < 1024u64 { mut_n } else { 1024u64 }
+    utf16_ptr(buf, n)
+}
+
+// --- Output device and session reading ---
+
+/// Owned `IPropertyStore*` (slot 4 OpenPropertyStore, STGM_READ = 0) or 0.
+priv fn property_store(d: u64, scratch: u64) -> u64 needs { Audio, std.Unsafe } {
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call2(slot(d, 4u64), d, 0u64, scratch + 32u64)
+    finish_get(hr, scratch + 32u64)
+}
+
+priv fn read_device(d: u64, scratch: u64) -> Device needs { Audio, std.Unsafe } {
+    let id = device_id_of(d, scratch)
+    let p = property_store(d, scratch)
+    if p == 0u64 { return Device { id: id, name: "", headphones: false } }
+    defer release_com(p)
+
+    zero_bytes(scratch + 64u64, 32u64)
+    write_key(scratch + 40u64, FMTID_FORM_LO, FMTID_FORM_HI, PID_FORM)
+    let hr_f = Audio.call2(slot(p, 5u64), p, scratch + 40u64, scratch + 64u64)
+    let vt_f = load16(scratch + 64u64)
+    let form = if hr_f >= 0i32 && vt_f == VT_UI4 {
+        load32(scratch + 72u64)
+    } else if hr_f >= 0i32 && vt_f == VT_I4 && load_i32(scratch + 72u64) >= 0i32 {
+        load32(scratch + 72u64)
+    } else {
+        1u32
+    }
+    if hr_f >= 0i32 { Audio.prop_clear(scratch + 64u64) }
+
+    zero_bytes(scratch + 64u64, 32u64)
+    write_key(scratch + 40u64, FMTID_FRIENDLY_LO, FMTID_FRIENDLY_HI, PID_FRIENDLY)
+    let hr_n = Audio.call2(slot(p, 5u64), p, scratch + 40u64, scratch + 64u64)
+    let name = if hr_n >= 0i32 && load16(scratch + 64u64) == VT_LPWSTR {
+        utf16_ptr(load64(scratch + 72u64), 65536u64)
+    } else {
+        ""
+    }
+    if hr_n >= 0i32 { Audio.prop_clear(scratch + 64u64) }
+
+    Device { id: id, name: name, headphones: headphones_form(form) }
+}
+
+priv fn output_devices(e: u64, scratch: u64) -> Vec<Device> needs { Audio, std.Unsafe } {
+    let out: Vec<Device> = []
+    let c = endpoints(e, 0u64, scratch)
+    if c == 0u64 { return out }
+    defer release_com(c)
+    store32(scratch + 48u64, 0u32)
+    if Audio.call1(slot(c, 3u64), c, scratch + 48u64) < 0i32 { return out }
+    let count = load32(scratch + 48u64).to_u64()
+    for i in 0..count {
+        store64(scratch + 32u64, 0u64)
+        let hr = Audio.call2(slot(c, 4u64), c, i, scratch + 32u64)
+        let d = load64(scratch + 32u64)
+        if hr >= 0i32 && d != 0u64 { out.push(read_device(d, scratch)) }
+        release_com(d)
+    }
+    out
+}
+
+priv fn session_display(c2: u64, scratch: u64) -> str needs { Audio, std.Unsafe } {
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.call1(slot(c2, 4u64), c2, scratch + 32u64)
+    let p = load64(scratch + 32u64)
+    if hr < 0i32 {
+        if p != 0u64 { Audio.free(p) }
+        return ""
+    }
+    take_cotask_str(p)
+}
+
+/// Inspect one session (`IAudioSessionControl*` borrowed); on success returns an owned `ISimpleAudioVolume*` in `vol`.
+priv fn open_session_item(c0: u64) -> SessionItem needs { Audio, std.Unsafe } {
+    let empty = SessionItem { s: Session {}, vol: 0u64 }
+    let scratch = Audio.alloc(128u64)
+    if scratch == 0u64 { return empty }
+    defer Audio.free(scratch)
+
+    let c2 = query_iid(c0, IID_SESSION_C2_LO, IID_SESSION_C2_HI, scratch)
+    if c2 == 0u64 { return empty }
+    defer release_com(c2)
+
+    store32(scratch + 40u64, 0u32)
+    if Audio.call1(slot(c2, 3u64), c2, scratch + 40u64) < 0i32 { return empty }
+    let state = load_i32(scratch + 40u64)
+    if state == 2i32 { return empty } // AudioSessionStateExpired
+
+    // IsSystemSoundsSession returns HRESULT S_OK (0) for the system sounds session.
+    let is_sys = Audio.call0(slot(c2, 15u64), c2) == 0i32
+    let exe = if is_sys {
+        ""
+    } else {
+        store32(scratch + 44u64, 0u32)
+        let hr_p = Audio.call1(slot(c2, 14u64), c2, scratch + 44u64)
+        if hr_p >= 0i32 { process_image(load32(scratch + 44u64)) } else { "" }
+    }
+    if exe.is_empty() && !is_sys { return empty }
+
+    let vol = query_iid(c2, IID_SIMPLE_VOL_LO, IID_SIMPLE_VOL_HI, scratch)
+    if vol == 0u64 { return empty }
+
+    store32(scratch + 40u64, 0u32)
+    let hr_v = Audio.call1(slot(vol, 4u64), vol, scratch + 40u64)
+    let pct = if hr_v >= 0i32 { percent_of(load_f32(scratch + 40u64)) } else { 100i32 }
+
+    store32(scratch + 40u64, 0u32)
+    let hr_m = Audio.call1(slot(vol, 6u64), vol, scratch + 40u64)
+    let is_muted = hr_m >= 0i32 && load32(scratch + 40u64) != 0u32
+    let playing = state == 1i32 // AudioSessionStateActive
+    let disp = session_display(c2, scratch)
+    let label = session_name(disp, exe, is_sys)
+    SessionItem { s: Session { exe: exe, name: label, volume: pct, muted: is_muted, playing: playing }, vol: vol }
+}
+
+/// Append every non-expired session's `Session` and its owned `ISimpleAudioVolume*` to parallel lists.
+priv fn session_entries(m: u64, mut list: Vec<Session>, mut vols: Vec<u64>) needs { Audio, std.Unsafe } {
+    let scratch = Audio.alloc(128u64)
+    if scratch == 0u64 { return }
+    defer Audio.free(scratch)
+
+    store64(scratch + 32u64, 0u64)
+    let hr_e = Audio.call1(slot(m, 5u64), m, scratch + 32u64) // IAudioSessionManager2::GetSessionEnumerator (5)
+    let l = load64(scratch + 32u64)
+    if hr_e < 0i32 || l == 0u64 {
+        release_com(l)
+        return
+    }
+    defer release_com(l)
+
+    store32(scratch + 48u64, 0u32)
+    if Audio.call1(slot(l, 3u64), l, scratch + 48u64) < 0i32 { return }
+    let count = load_i32(scratch + 48u64)
+    if count <= 0i32 { return }
+    for i in 0..count.to_u64() {
+        store64(scratch + 32u64, 0u64)
+        let hr = Audio.call2(slot(l, 4u64), l, i, scratch + 32u64) // IAudioSessionEnumerator::GetSession (4)
+        let c0 = load64(scratch + 32u64)
+        if hr >= 0i32 && c0 != 0u64 {
+            let item = open_session_item(c0)
+            let vp = item.vol
+            if vp != 0u64 {
+                vols.push(vp)
+                list.push(item.s)
+            }
+        }
+        release_com(c0)
+    }
+}
+
+priv fn release_ptrs(mut ptrs: Vec<u64>) needs { Audio, std.Unsafe } {
+    while !ptrs.is_empty() {
+        release_com(ptrs.pop() ?? 0u64)
+    }
+}
+
+/// All active capture endpoints' mute flags aggregated by Smooth `hush::out`.
+priv fn microphones_quiet(e: u64, scratch: u64) -> Option<bool> needs { Audio, std.Unsafe } {
+    let flags: Vec<bool> = []
+    let c = endpoints(e, 1u64, scratch)
+    if c == 0u64 { return .None }
+    defer release_com(c)
+    store32(scratch + 48u64, 0u32)
+    if Audio.call1(slot(c, 3u64), c, scratch + 48u64) < 0i32 { return .None }
+    let count = load32(scratch + 48u64).to_u64()
+    for i in 0..count {
+        store64(scratch + 32u64, 0u64)
+        let hr = Audio.call2(slot(c, 4u64), c, i, scratch + 32u64)
+        let d = load64(scratch + 32u64)
+        if hr >= 0i32 && d != 0u64 {
+            let v = activate_iid(d, IID_EP_VOL_LO, IID_EP_VOL_HI, scratch)
+            if v != 0u64 {
+                store32(scratch + 56u64, 0u32)
+                if Audio.call1(slot(v, 15u64), v, scratch + 56u64) >= 0i32 { // IAudioEndpointVolume::GetMute (15)
+                    flags.push(load32(scratch + 56u64) != 0u32)
+                }
+                release_com(v)
+            }
+        }
+        release_com(d)
+    }
+    quiet_from(flags)
+}
+
+// --- Public API ---
+
+/// Read active render outputs, current default output id, default endpoint app sessions and microphone mute state.
+pub fn read() -> Sound needs { Audio, std.Unsafe } {
+    let s = Sound {}
+    let entered = Audio.co_init(0u32) // COINIT_MULTITHREADED
+    defer { if entered >= 0i32 { Audio.co_uninit() } }
+    let scratch = Audio.alloc(256u64)
+    if scratch == 0u64 { return s }
+    defer Audio.free(scratch)
+    let e = new_enumerator(scratch)
+    if e == 0u64 { return s }
+    defer release_com(e)
+
+    let d = default_render(e, scratch)
+    if d != 0u64 {
+        s.device = device_id_of(d, scratch)
+        let mgr = activate_iid(d, IID_SESSION_MGR_LO, IID_SESSION_MGR_HI, scratch)
+        if mgr != 0u64 {
+            let raw: Vec<Session> = []
+            let vols: Vec<u64> = []
+            session_entries(mgr, mut raw, mut vols)
+            release_ptrs(mut vols)
+            release_com(mgr)
+            s.sessions = merge_sessions(raw)
+        }
+        release_com(d)
+    }
+    s.devices = output_devices(e, scratch)
+    s.quiet = microphones_quiet(e, scratch)
+    s
+}
+
+/// Switch the default render endpoint for `eConsole`, `eMultimedia` and `eCommunications` via `IPolicyConfig`.
+/// Returns true only when all three `SetDefaultEndpoint` (vtable slot 13) calls succeed. Never called in tests.
+pub fn choose(id: str) -> bool needs { Audio, std.Unsafe } {
+    if id.is_empty() { return false }
+    let entered = Audio.co_init(0u32)
+    defer { if entered >= 0i32 { Audio.co_uninit() } }
+    let scratch = Audio.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Audio.free(scratch)
+
+    write_guid(scratch + 64u64, CLSID_POLICY_LO, CLSID_POLICY_HI)
+    write_guid(scratch + 80u64, IID_POLICY_LO, IID_POLICY_HI)
+    store64(scratch + 32u64, 0u64)
+    let hr = Audio.co_create(scratch + 64u64, 0u64, CLSCTX_ALL, scratch + 80u64, scratch + 32u64)
+    let p = load64(scratch + 32u64)
+    if hr < 0i32 || p == 0u64 {
+        release_com(p)
+        return false
+    }
+    defer release_com(p)
+
+    let w = alloc_wide(id)
+    if w == 0u64 { return false }
+    defer Audio.free(w)
+
+    let ok = true
+    for role in [0u64, 1u64, 2u64] {
+        let r_hr = Audio.call2(slot(p, 13u64), p, w, role)
+        if r_hr < 0i32 { ok = false }
+    }
+    ok
+}
+
+/// Apply a per-session command on the default render endpoint (`kind`: 0 volume, 1 mute) to every non-expired
+/// session whose `exe` matches `exe` exactly. Returns true iff at least one matched and all calls succeeded.
+priv fn apply_session(exe: str, is_mute: bool, level: i32) -> bool needs { Audio, std.Unsafe } {
+    let clamped = if level < 0i32 { 0i32 } else if level > 100i32 { 100i32 } else { level }
+    let entered = Audio.co_init(0u32)
+    defer { if entered >= 0i32 { Audio.co_uninit() } }
+    let scratch = Audio.alloc(128u64)
+    if scratch == 0u64 { return false }
+    defer Audio.free(scratch)
+    let e = new_enumerator(scratch)
+    if e == 0u64 { return false }
+    defer release_com(e)
+    let d = default_render(e, scratch)
+    if d == 0u64 { return false }
+    defer release_com(d)
+    let mgr = activate_iid(d, IID_SESSION_MGR_LO, IID_SESSION_MGR_HI, scratch)
+    if mgr == 0u64 { return false }
+    defer release_com(mgr)
+
+    let list: Vec<Session> = []
+    let vols: Vec<u64> = []
+    session_entries(mgr, mut list, mut vols)
+    defer release_ptrs(mut vols)
+
+    let matched = false
+    let ok = true
+    for i in 0..list.len() {
+        let ex = list[i].exe.clone()
+        if ex == exe {
+            matched = true
+            let v = vols[i]
+            if is_mute {
+                let flag: u64 = if level != 0i32 { 1u64 } else { 0u64 }
+                if Audio.call2(slot(v, 5u64), v, flag, 0u64) < 0i32 { ok = false } // ISimpleAudioVolume::SetMute (5)
+            } else {
+                // Smooth `Cmd::Session`: SetMasterVolume(x) then SetMute(false).
+                let scalar = clamped.to_f32() / 100.0
+                if Audio.set_vol_f32(slot(v, 3u64), v, scalar, 0u64) < 0i32 { ok = false } // SetMasterVolume (3)
+                if Audio.call2(slot(v, 5u64), v, 0u64, 0u64) < 0i32 { ok = false }
+            }
+        }
+    }
+    matched && ok
+}
+
+/// Set per-application volume (0..100, clamped) for sessions with `exe`, unmuting them like Smooth `Cmd::Session`.
+/// `exe == ""` targets the system sounds session. Returns true iff a matching session existed and all sets succeeded.
+pub fn volume(exe: str, level: i32) -> bool needs { Audio, std.Unsafe } {
+    apply_session(exe, false, level)
+}
+
+/// Mute or unmute sessions with `exe` on the default output (Smooth `Cmd::SessionMute`).
+pub fn mute(exe: str, muted: bool) -> bool needs { Audio, std.Unsafe } {
+    apply_session(exe, true, if muted { 1i32 } else { 0i32 })
+}
+
+// Smooth core/hush.rs. Restore the devices silenced by us unless the
+// user is lifting a mute that came entirely from outside Tidebar.
+priv fn microphone_targets(changes: Vec<str>, ours: Vec<str>, muted: bool, complete: bool) -> Vec<str> {
+    let selected: Vec<str> = []
+    if !muted {
+        for id in changes { if ours.contains(id) { selected.push(id.clone()) } }
+    }
+    if selected.is_empty() && (muted || complete) { return changes.clone() }
+    selected
+}
+
+pub fn microphones(muted: bool, mut ours: Vec<str>) -> bool needs { Audio, std.Unsafe } {
+    let entered = Audio.co_init(0u32)
+    defer { if entered >= 0i32 { Audio.co_uninit() } }
+    let scratch = Audio.alloc(256u64)
+    if scratch == 0u64 { return false }
+    defer Audio.free(scratch)
+    let e = new_enumerator(scratch)
+    if e == 0u64 { return false }
+    defer release_com(e)
+
+    let c = endpoints(e, 1u64, scratch)
+    if c == 0u64 { return false }
+    defer release_com(c)
+    store32(scratch + 48u64, 0u32)
+    if Audio.call1(slot(c, 3u64), c, scratch + 48u64) < 0i32 { return false }
+    let count = load32(scratch + 48u64).to_u64()
+    if count == 0u64 { return false }
+
+    let volumes: Vec<u64> = []
+    defer release_ptrs(mut volumes)
+    let changes: Vec<str> = []
+    let ok = true
+    for i in 0..count {
+        store64(scratch + 32u64, 0u64)
+        let hr = Audio.call2(slot(c, 4u64), c, i, scratch + 32u64)
+        let d = load64(scratch + 32u64)
+        defer release_com(d)
+        if hr < 0 || d == 0 { ok = false; continue }
+        let id = device_id_of(d, scratch)
+        if id.is_empty() { ok = false; continue }
+        let v = activate_iid(d, IID_EP_VOL_LO, IID_EP_VOL_HI, scratch)
+        if v == 0 { ok = false; continue }
+        store32(scratch + 56u64, 0u32)
+        if Audio.call1(slot(v, 15u64), v, scratch + 56u64) < 0 {
+            release_com(v)
+            ok = false
+        } else if (load32(scratch + 56u64) != 0) == muted {
+            release_com(v)
+        } else {
+            volumes.push(v)
+            changes.push(id)
+        }
+    }
+    // Do not widen an unmute when some endpoints could not be queried.
+    let targets = microphone_targets(changes, ours, muted, ok)
+    if !muted {
+        let retry: Vec<str> = []
+        if !ok {
+            for id in ours { if !targets.contains(id) { retry.push(id.clone()) } }
+        }
+        ours = retry
+    }
+    for i in 0..changes.len() {
+        let id = changes[i]
+        if !targets.contains(id) { continue }
+        let v = volumes[i]
+        let flag = if muted { 1u64 } else { 0u64 }
+        let changed = Audio.call2(slot(v, 14u64), v, flag, 0u64) >= 0
+        if !changed { ok = false }
+        if changed == muted && !ours.contains(id) { ours.push(id.clone()) }
+    }
+    ok
+}
+
+test "microphones keep a pre-existing mute and restore only successful changes" {
+    assert microphone_targets(["desk", "camera"], ["desk", "offline"], false, false) == ["desk"]
+    assert microphone_targets(["camera"], ["offline"], false, false).is_empty()
+    assert microphone_targets(["desk"], [], true, true) == ["desk"]
+    assert microphone_targets(["desk", "camera", "usb"], ["desk", "usb"], false, true) == ["desk", "usb"]
+    assert microphone_targets(["all", "external"], [], false, true) == ["all", "external"]
+    assert microphone_targets(["desk"], ["unplugged"], false, true) == ["desk"]
+}

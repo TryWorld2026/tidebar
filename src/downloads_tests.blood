@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure fixture tests for `tidebar.downloads`. Never opens, reads or writes the real Downloads folder or any personal file;
+/// never arms `Watch` against the filesystem. `Watch.close`/`poll` are only exercised on a closed, never-opened instance
+/// where the `closed` guard returns before any Win32 call is made.
+namespace tidebar.downloads
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// UTF-16 code units for `s` (surrogate pairs for supplementary scalars).
+priv fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out
+}
+
+/// Build one raw `FILE_NOTIFY_INFORMATION` record from explicit UTF-16 code units (allows lone surrogates).
+priv fn raw_entry(next: u32, action: u32, units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, next)
+    push_u32(mut out, action)
+    push_u32(mut out, (units.len() * 2u64).to_u32())
+    for u in units {
+        let v = u.to_u32()
+        out.push((v & 0xFFu32).to_u8())
+        out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn entry(next: u32, action: u32, name: str) -> Vec<u8> {
+    raw_entry(next, action, utf16_units(name))
+}
+
+priv fn concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn prefix(bytes: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let limit = std.num.min(n, bytes.len())
+    for i in 0..limit { out.push(bytes[i]) }
+    out
+}
+
+priv fn rename_pair(from: str, to: str) -> Vec<u8> {
+    let e1 = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, from)
+    let next = e1.len().to_u32()
+    concat(entry(next, FILE_ACTION_RENAMED_OLD_NAME, from), entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, to))
+}
+
+test "unfinished and complete match Smooth core rules" {
+    for ext in [".crdownload", ".part", ".partial", ".opdownload", ".download", ".!ut", ".!qb", ".tmp"] {
+        assert unfinished("Report${ext}")
+        assert unfinished("Report${ext.upper()}")
+    }
+    assert !unfinished("part")
+    assert !unfinished("report.pdf")
+    assert !unfinished("archive.zip")
+    assert !unfinished("")
+
+    assert complete("Unconfirmed 482913.crdownload", "report.pdf")
+    assert complete("setup.x7Kd.exe.part", "setup.exe")
+    assert !complete("Unconfirmed 482913.crdownload", "report.pdf.crdownload")
+    assert !complete("report.pdf", "report (old).pdf")
+    assert !complete("~WRL0001.tmp", "~WRL0002.tmp")
+    assert !complete("a.part", "")
+}
+
+test "starts_something matches Smooth program extension list" {
+    for n in ["setup.exe", "photo.jpg.SCR", "tool.PS1", "game.url", "disk.iso", "a.msi", "b.lnk", "c.vhdx",
+        "d.library-ms", "e.settingcontent-ms", "f.search-ms", "g.hta", "h.chm", "i.jar", "j.jnlp", "k.pyw",
+        "l.appinstaller", "m.msixbundle", "n.exe "] {
+        assert starts_something(n)
+    }
+    for n in ["report.pdf", "exe", "notes.exe.txt", "archive.zip", "foo.", "", "plain"] {
+        assert !starts_something(n)
+    }
+}
+
+test "Windows notify records decode UTF16, skip padding and complete across polls" {
+    let a = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "ab.crdownload")
+    let b = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "ż.pdf")
+    let next_a = a.len().to_u32()
+    let buf = concat(entry(next_a, FILE_ACTION_RENAMED_OLD_NAME, "ab.crdownload"), b)
+    let r = parse_events(buf, "")
+    assert r.names.len() == 1u64
+    assert r.names[0] == "ż.pdf"
+    assert r.from.is_empty()
+
+    // Alignment padding after first record: NextEntryOffset jumps over padding, not just 12+FileNameLength.
+    let pad_first = entry(next_a + 4u32, FILE_ACTION_RENAMED_OLD_NAME, "ab.crdownload")
+    let padded = concat(concat(pad_first, [0u8, 0u8, 0u8, 0u8]), b)
+    let rp = parse_events(padded, "")
+    assert rp.names.len() == 1u64 && rp.names[0] == "ż.pdf"
+
+    // Rename split across two polls (OLD_NAME in first batch, NEW_NAME in second).
+    let only_old = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "Unconfirmed 7.crdownload")
+    let p1 = parse_events(only_old, "")
+    assert p1.names.is_empty()
+    assert p1.from == "Unconfirmed 7.crdownload"
+    let only_new = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "安装包 setup.exe")
+    let p2 = parse_events(only_new, p1.from)
+    assert p2.names.len() == 1u64 && p2.names[0] == "安装包 setup.exe"
+    assert p2.from.is_empty()
+}
+
+test "existing file renames, temp targets and lone NEW_NAME emit nothing" {
+    assert parse_events(rename_pair("report.pdf", "report (old).pdf"), "").names.is_empty()
+    assert parse_events(rename_pair("a.crdownload", "still.crdownload"), "").names.is_empty()
+    assert parse_events(rename_pair("a.part", "b.tmp"), "").names.is_empty()
+    assert parse_events(rename_pair("~WRL0001.tmp", "~WRL0002.tmp"), "").names.is_empty()
+
+    // A bare NEW_NAME without an observed OLD_NAME (pre-existing/unknown origin) must not emit.
+    let lone_new = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "existing.pdf")
+    assert parse_events(lone_new, "").names.is_empty()
+
+    // Path separators / traversal in crafted names are rejected (names only, never paths).
+    assert parse_events(rename_pair("a.crdownload", "sub\\leak.pdf"), "").names.is_empty()
+    assert parse_events(rename_pair("a.crdownload", "..\\leak.pdf"), "").names.is_empty()
+    assert parse_events(rename_pair("..", "ok.pdf"), "").names.is_empty()
+
+    // Trailing orphan OLD_NAME stays in `from` for the next poll, while the completed pair in the same batch emits.
+    let p1 = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "x.part")
+    let p2 = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "x.zip")
+    let chain1 = entry(p1.len().to_u32(), FILE_ACTION_RENAMED_OLD_NAME, "x.part")
+    let chain2 = entry(p2.len().to_u32(), FILE_ACTION_RENAMED_NEW_NAME, "x.zip")
+    let chain3 = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "next.crdownload")
+    let chained = concat(concat(chain1, chain2), chain3)
+    let r = parse_events(chained, "")
+    assert r.names.len() == 1u64 && r.names[0] == "x.zip"
+    assert r.from == "next.crdownload"
+}
+
+test "truncated and malformed notify buffers are safe and bounded" {
+    let keep = parse_events([], "stale.crdownload")
+    assert keep.names.is_empty() && keep.from == "stale.crdownload"
+
+    let pair = rename_pair("a.crdownload", "a.pdf")
+    assert parse_events(prefix(pair, 9u64), "").names.is_empty()
+
+    // Second record header cut after 9 bytes: first OLD_NAME processed, incomplete second header ignored.
+    let e1 = entry(40u32, FILE_ACTION_RENAMED_OLD_NAME, "cut.crdownload")
+    let e2 = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "cut.pdf")
+    let full = concat(e1, e2)
+    let cut_at = e1.len() + 9u64
+    let partial = parse_events(prefix(full, cut_at), "")
+    assert partial.names.is_empty()
+    assert partial.from == "cut.crdownload"
+
+    // Malformed NextEntryOffset (backwards/overlapping, or far past end) must terminate.
+    let bad_back = concat(entry(4u32, FILE_ACTION_RENAMED_OLD_NAME, "a.crdownload"), entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "b.pdf"))
+    assert parse_events(bad_back, "").names.is_empty()
+    let bad_far = concat(entry(0xFFFFFF00u32, FILE_ACTION_RENAMED_OLD_NAME, "a.crdownload"), entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, "b.pdf"))
+    assert parse_events(bad_far, "").names.is_empty()
+
+    // Absurd or odd FileNameLength cannot read past buffer end.
+    let bad_len: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 65u8, 0u8]
+    assert parse_events(bad_len, "").names.is_empty()
+    let odd_len: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 65u8, 0u8, 66u8, 0u8, 67u8, 0u8]
+    assert parse_events(odd_len, "").names.is_empty()
+}
+
+test "surrogate pairs, lone surrogates and flood caps behave safely" {
+    let smile_units: Vec<u16> = [0xD83Du16, 0xDE00u16]
+    let s_old = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "s.part")
+    let pair_bytes = concat(entry(s_old.len().to_u32(), FILE_ACTION_RENAMED_OLD_NAME, "s.part"), raw_entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, smile_units))
+    let sr = parse_events(pair_bytes, "")
+    assert sr.names.len() == 1u64 && sr.names[0] == "😀"
+
+    let lone_hi: Vec<u16> = [0xD83Du16, 0x2Eu16]
+    let u_old = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, "u.part")
+    let lone_bytes = concat(entry(u_old.len().to_u32(), FILE_ACTION_RENAMED_OLD_NAME, "u.part"), raw_entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, lone_hi))
+    let lr = parse_events(lone_bytes, "")
+    assert lr.names.len() == 1u64 && lr.names[0].contains("\u{FFFD}")
+
+    // Flood of 100 completed renames: NextEntryOffset = current record size (tight packing), output capped at MAX_RESULTS.
+    let stream: Vec<u8> = []
+    for i in 0..100u64 {
+        let old_name = "f${i}.crdownload"
+        let new_name = "f${i}.pdf"
+        let l1 = entry(0u32, FILE_ACTION_RENAMED_OLD_NAME, old_name).len().to_u32()
+        let l2 = entry(0u32, FILE_ACTION_RENAMED_NEW_NAME, new_name).len().to_u32()
+        let r1 = entry(l1, FILE_ACTION_RENAMED_OLD_NAME, old_name)
+        let r2 = entry(if i == 99u64 { 0u32 } else { l2 }, FILE_ACTION_RENAMED_NEW_NAME, new_name)
+        for b in r1 { stream.push(b) }
+        for b in r2 { stream.push(b) }
+    }
+    let fr = parse_events(stream, "")
+    assert fr.names.len() == MAX_RESULTS
+}
+
+test "unopened and closed Watch never touch Downloads and close is idempotent" {
+    let w = Watch.new()
+    assert !w.closed && w.dir == 0u64 && w.ev == 0u64
+    provide { std.Unsafe } {
+        provide { Downloads } {
+            w.close()
+            w.close()
+            assert w.closed && w.dir == 0u64 && !w.pending
+            // closed guard runs before any Win32 call: returns empty with zero filesystem access.
+            assert w.poll().is_empty()
+        }
+    }
+}

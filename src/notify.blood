@@ -1,650 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Live Windows notifications via WinRT `UserNotificationListener` (raw COM vtable ABI, pure Blood).
+/// Ported from Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786
+/// (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - `platform/src/notify.rs`: `UserNotificationListener::Current()`, `GetAccessStatus`,
+///   `RequestAccessAsync` (only when `request_access == true`), `GetNotificationsAsync` (Toast),
+///   `ask()` (`IUserNotification` Id / AppInfo / CreationTime / Notification -> Visual -> Bindings ->
+///   GetTextElements -> Text; first text line = title, remaining = body joined with `\n`),
+///   `RemoveNotification(id)` and `ClearNotifications()`, `CreationTime` 100-ns FILETIME ticks
+///   (`at = ticks / 10_000_000 - 11_644_473_600`).
+/// - Unlike Smooth's private `wpndatabase.db` reader (explicitly avoided here), this uses ONLY the official
+///   WinRT `UserNotificationListener` API; there is no database read, bypass, or background watcher.
+/// Vtable slots and GUIDs verified against `windows` crate 0.62.2 and `windows-future` 0.3.2:
+/// `IUserNotificationListener` (RequestAccessAsync 6, GetAccessStatus 7, GetNotificationsAsync 10,
+/// ClearNotifications 12, RemoveNotification 13), `IUserNotificationListenerStatics` (Current 6),
+/// `IAsyncInfo` (Status 7, Cancel 9, Close 10), `IAsyncOperation` (GetResults 8),
+/// `IVector`/`IVectorView` (GetAt 6, Size 7), `IUserNotification` (Notification 6, AppInfo 7, Id 8,
+/// CreationTime 9), `INotification` (Visual 8), `INotificationVisual` (Bindings 8),
+/// `INotificationBinding` (GetTextElements 11), `IAdaptiveNotificationText` (Text 6),
+/// `IAppInfo` (AppUserModelId 7, DisplayInfo 8), `IAppDisplayInfo` (DisplayName 6).
+/// Every `IAsyncOperation` poll is bounded by deadlines and calls `IAsyncInfo::Cancel`/`Close` on timeout.
+/// Caller should run on an MTA thread (this module calls `RoInitialize(RO_INIT_MULTITHREADED)` and balances
+/// `RoUninitialize` on structured exits, tolerating an already-initialized STA via `RPC_E_CHANGED_MODE`).
+/// This file is distributed under GPL-3.0-only (see LICENSE).
 namespace tidebar.notify
 
-// PRD-ID: C-04
-// Pure model for the notification center panel (tidebar.panel_notify draws it; records come
-// from win/notify_host.cpp `tb_notify_*` through tidebar.bridge_notify.Native):
-//   * NotifyItem { app, title, body, time_ms } value record (strings by value).
-//   * relative_time / relative_time_tz: 刚刚 / N 分钟前 / N 小时前 / 昨天 / M月D日.
-//   * newest_first: stable display order (newest first).
-//   * List windowing (LIST_ROWS rows): clamp_scroll / visible_rows / row_of / move_sel /
-//     scroll_for.
-//   * Self-contained text helpers: fit_text (CJK-aware, flatten + ellipsis), item_app /
-//     item_title / item_snippet fallbacks, app_monogram, app_color, int_str.
-//   * Access status constants + honest empty-state copy.
-
-pub const STATUS_UNSPECIFIED: i32 = 0
-pub const STATUS_ALLOWED: i32 = 1
-pub const STATUS_DENIED: i32 = 2
-pub const STATUS_UNAVAILABLE: i32 = -1
-
-pub const MAX_ITEMS: i32 = 32
-pub const LIST_ROWS: i32 = 6
-
-pub struct NotifyItem {
-    app: str
-    title: str
-    body: str
-    time_ms: i64
+pub shareable extern service Notifications {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn ro_init(mode: u32) -> i32 = "RoInitialize";
+    priv fn ro_uninit() = "RoUninitialize";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
 }
 
-fn floor_div64(a: i64, b: i64) -> i64 {
-    let q = a / b
-    if a % b != 0 && (a < 0) != (b < 0) { return q - 1 }
+priv const TICKS_PER_SEC: i64 = 10000000i64
+/// Seconds between 1601-01-01 and 1970-01-01 (11644473600 s).
+priv const UNIX_EPOCH_SECS: i64 = 11644473600i64
+/// `UserNotificationListenerAccessStatus::Allowed` = 1 (Unspecified = 0, Denied = 2).
+priv const ACCESS_ALLOWED: u32 = 1u32
+/// `NotificationKinds.Toast` = 1.
+priv const KIND_TOAST: u64 = 1u64
+priv const ASYNC_STARTED: u32 = 0u32
+priv const ASYNC_COMPLETED: u32 = 1u32
+/// `RPC_E_CHANGED_MODE` (0x80010106): thread already initialized in a different apartment model.
+priv const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+
+priv const LIST_TIMEOUT_MS: u64 = 1500u64
+priv const ACCESS_TIMEOUT_MS: u64 = 5000u64
+priv const POLL_INTERVAL_MS: u32 = 4u32
+priv const MAX_NOTIFICATIONS: u32 = 512u32
+priv const MAX_BINDINGS: u32 = 32u32
+priv const MAX_TEXTS: u32 = 64u32
+
+priv const CLASS_LISTENER: str = "Windows.UI.Notifications.Management.UserNotificationListener"
+
+priv const IID_LISTENER_STATICS_LO: u64 = 0x4aa34386ff6123cfu64
+priv const IID_LISTENER_STATICS_HI: u64 = 0x233bb6e504b83db7u64
+priv const IID_LISTENER_LO: u64 = 0x4cef8a0662553e41u64
+priv const IID_LISTENER_HI: u64 = 0x034bbea533601582u64
+priv const IID_USER_NOTIFICATION_LO: u64 = 0x42d54e53adf7e52fu64
+priv const IID_USER_NOTIFICATION_HI: u64 = 0x3eb215a55eeb339cu64
+priv const IID_NOTIFICATION_LO: u64 = 0x4f82eb76108037feu64
+priv const IID_NOTIFICATION_HI: u64 = 0x202e0a5307dabc97u64
+priv const IID_NOTIFICATION_VISUAL_LO: u64 = 0x4e11aa5668835b8eu64
+priv const IID_NOTIFICATION_VISUAL_HI: u64 = 0x5bbc57699a5fd386u64
+priv const IID_NOTIFICATION_BINDING_LO: u64 = 0x4ad30370f29e4b85u64
+priv const IID_NOTIFICATION_BINDING_HI: u64 = 0xbfeae7359edaeab4u64
+priv const IID_APP_INFO_LO: u64 = 0x4de86a09cf7f59b3u64
+priv const IID_APP_INFO_HI: u64 = 0xd18068d59257c0a6u64
+priv const IID_ADAPTIVE_TEXT_LO: u64 = 0x4326609a46d4a3beu64
+priv const IID_ADAPTIVE_TEXT_HI: u64 = 0xa3342087debf0ba4u64
+priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
+priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
+
+/// A Windows toast notification visible to this app (Smooth `notify::Note` core fields).
+pub struct Note {
+    pub id: u32,
+    pub title: str,
+    pub body: str,
+    pub app: str,
+    pub aumid: str,
+    /// Unix timestamp in whole seconds (UTC).
+    pub at: i64,
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load_i64(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Notifications, std.Unsafe } {
+    if obj != 0u64 { let _ = Notifications.call0(slot(obj, 2u64), obj) }
+}
+
+/// `(obj, &mut out)` COM getter into `scratch` (offset 0); returns owned pointer or 0 (never leaks partials).
+priv fn get_obj(obj: u64, index: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(obj, index), obj, scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Notifications.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    let out = load64(scratch + 16u64)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+/// Cast an owned `obj` pointer to a specific WinRT interface IID, releasing `obj`; returns owned result or 0.
+priv fn cast_owned(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let q = query_iid(obj, lo, hi, scratch)
+    release_com(obj)
     q
 }
 
-fn digit_ch(d: i32) -> str {
-    if d <= 0 { return "0" }
-    if d == 1 { return "1" }
-    if d == 2 { return "2" }
-    if d == 3 { return "3" }
-    if d == 4 { return "4" }
-    if d == 5 { return "5" }
-    if d == 6 { return "6" }
-    if d == 7 { return "7" }
-    if d == 8 { return "8" }
-    "9"
+priv fn wide_ascii(buf: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(s.byte(i).to_u16())
+        i += 1u64
+    }
+    std.ffi.MutPtr.from_raw<u16>(buf + n * 2u64).write(0u16)
+    n.to_u32()
 }
 
-// Decimal string for an i32 (e.g. counts, dates, minutes).
-pub fn int_str(n: i32) -> str {
-    if n == 0 { return "0" }
+/// Consume an owned WinRT HSTRING into an owned UTF-8 `str` (surrogate-safe) and always `WindowsDeleteString`.
+/// Uses `scratch + 128` for the temporary length; `scratch` must have at least 192 writable bytes.
+priv fn take_hstring(h: u64, scratch: u64) -> str needs { Notifications, std.Unsafe } {
+    if h == 0u64 { return "" }
+    defer Notifications.delete_string(h)
+    let lenp = scratch + 128u64
+    store32(lenp, 0u32)
+    let raw = Notifications.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    if raw == 0u64 || n == 0u64 { return "" }
+
     let out = ""
-    let v: i64 = n.to_i64()
-    let neg = v < 0
-    let x = if neg { 0 - v } else { v }
-    if neg { out.push("-") }
-    let div: i64 = 1
-    while x / div >= 10 { div *= 10 }
-    while div >= 1 {
-        let d = ((x / div) % 10).to_i32()
-        out.push(digit_ch(d))
-        div /= 10
-    }
-    out
-}
-
-// ---------- time ----------
-
-// UTC offset in minutes from the local time of day (0..1439) at Unix second `unix_s`,
-// clamped to [-720, 720]. Used to turn CreationTime (UTC) into local calendar days.
-pub fn tz_offset_min(local_minutes: i32, unix_s: i64) -> i32 {
-    let utc_min = (((unix_s / 60) % 1440) + 1440) % 1440
-    let lm = ((local_minutes % 1440) + 1440) % 1440
-    let d = lm - utc_min.to_i32()
-    if d > 720 { d -= 1440 }
-    if d < -720 { d += 1440 }
-    d
-}
-
-fn local_day(ms: i64, tz_min: i32) -> i64 {
-    floor_div64(ms + tz_min.to_i64() * 60000, 86400000)
-}
-
-// Relative time label for `time_ms` (Unix ms) at `now_ms` (Unix ms) in the given UTC offset:
-//   time_ms <= 0 -> ""            |  time in the future / < 60 s -> "刚刚"
-//   < 60 min -> "N 分钟前"         |  same local day -> "N 小时前"
-//   previous local day -> "昨天"   |  older -> "M月D日"
-pub fn relative_time_tz(now_ms: i64, time_ms: i64, tz_min: i32) -> str {
-    if time_ms <= 0 { return "" }
-    let diff = now_ms - time_ms
-    if diff < 0 || diff < 60000 { return "刚刚" }
-    if diff < 3600000 { return "${int_str((diff / 60000).to_i32())} 分钟前" }
-    let d = local_day(now_ms, tz_min) - local_day(time_ms, tz_min)
-    if d <= 0 { return "${int_str((diff / 3600000).to_i32())} 小时前" }
-    if d == 1 { return "昨天" }
-    let c = tidebar.calendar.civil_from_days(local_day(time_ms, tz_min).to_i32())
-    "${int_str(c.month)}月${int_str(c.day)}日"
-}
-
-// relative_time_tz at UTC (deterministic default for pure callers).
-pub fn relative_time(now_ms: i64, time_ms: i64) -> str {
-    relative_time_tz(now_ms, time_ms, 0)
-}
-
-// ---------- list order / windowing ----------
-
-// Display order: indices sorted by time_ms descending; equal times keep their input order
-// (stable insertion sort, n <= 64).
-pub fn newest_first(items: Vec<NotifyItem>) -> Vec<i32> {
-    let out = Vec.new<i32>()
-    let n = items.len()
-    let i: u64 = 0
-    while i < n && i < 64 {
-        let t = items[i].time_ms
-        out.push(i.to_i32())
-        let k = out.len() - 1
-        while k > 0 && items[out[k - 1].to_u64()].time_ms < t {
-            let tmp = out[k - 1]
-            out[k - 1] = out[k]
-            out[k] = tmp
-            k -= 1
-        }
-        i += 1
-    }
-    out
-}
-
-// Scroll clamped so that up to LIST_ROWS rows fill the list from `scroll`.
-pub fn clamp_scroll(scroll: i32, total: i32) -> i32 {
-    let maxs = if total > LIST_ROWS { total - LIST_ROWS } else { 0 }
-    if scroll < 0 { 0 } else if scroll > maxs { maxs } else { scroll }
-}
-
-// Rows shown for `total` items (0..LIST_ROWS).
-pub fn visible_rows(total: i32) -> i32 {
-    if total <= 0 { 0 } else if total > LIST_ROWS { LIST_ROWS } else { total }
-}
-
-// Screen row 0..<LIST_ROWS for absolute list index at `scroll`, else -1.
-pub fn row_of(index: i32, scroll: i32, total: i32) -> i32 {
-    if index < 0 || index >= total { return -1 }
-    let r = index - scroll
-    if r < 0 || r >= LIST_ROWS { return -1 }
-    r
-}
-
-// Move selection by delta, clamped to [0, total-1] (no wrap: a notification list has ends).
-pub fn move_sel(sel: i32, delta: i32, total: i32) -> i32 {
-    if total <= 0 { return 0 }
-    let s = if sel < 0 { 0 } else if sel >= total { total - 1 } else { sel }
-    let ns = s + delta
-    if ns < 0 { 0 } else if ns >= total { total - 1 } else { ns }
-}
-
-// Scroll offset that keeps `sel` inside the visible window.
-pub fn scroll_for(sel: i32, scroll: i32, total: i32) -> i32 {
-    let s = clamp_scroll(scroll, total)
-    let c = if total <= 0 { 0 } else if sel < 0 { 0 } else if sel >= total { total - 1 } else { sel }
-    let out = if c < s { c } else if c >= s + LIST_ROWS { c - LIST_ROWS + 1 } else { s }
-    clamp_scroll(out, total)
-}
-
-// Index of the item at screen row r (0..<LIST_ROWS) for the current scroll, else -1.
-pub fn index_at_row(r: i32, scroll: i32, total: i32) -> i32 {
-    if r < 0 || r >= LIST_ROWS { return -1 }
-    let idx = scroll + r
-    if idx < 0 || idx >= total { return -1 }
-    idx
-}
-
-// ---------- text helpers (self-contained) ----------
-
-// Approximate width of one scalar at `size` DIP: whitespace/control ~0.30 em, CJK/fullwidth
-// 1 em, general punctuation ~0.62 em, Latin/narrow ~0.56 em.
-fn glyph_w(c: i32, size: f32) -> f32 {
-    if c == 9 || c == 10 || c == 13 || c == 32 { return size * 0.30 }
-    if c >= 11896 { return size }
-    if c >= 8192 { return size * 0.62 }
-    size * 0.56
-}
-
-// Trims, flattens newlines/tabs/control runs into single spaces and truncates with "…" so
-// the text stays within `max_width` DIP at `size` (draw_text does not clip).
-pub fn fit_text(s: str, max_width: f32, size: f32) -> str {
-    let t = std.text.trim(s)
-    if std.text.len(t) == 0 || size <= 0.0 || max_width <= 0.0 { return "" }
-    let total: f32 = 0.0
-    for ch in std.text.chars(t) {
-        total += glyph_w(ch.to_i32(), size)
-    }
-    let trunc = total > max_width
-    let limit = max_width
-    if trunc {
-        limit = max_width - size * 0.62
-        if limit < 0.0 { limit = 0.0 }
-    }
-    let b = std.text.Builder.new()
-    let used: f32 = 0.0
-    let full = false
-    let last_space = false
-    for ch in std.text.chars(t) {
-        if !full {
-            let c = ch.to_i32()
-            let ws = c == 9 || c == 10 || c == 13 || c == 32
-            if ws && last_space { continue }
-            let w = glyph_w(c, size)
-            if used + w > limit {
-                full = true
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                std.text.push_scalar(mut out, 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32))
+                i += 2u64
             } else {
-                used += w
-                if ws {
-                    b.push_scalar(32)
-                    last_space = true
-                } else {
-                    b.push_scalar(ch)
-                    last_space = false
-                }
-            }
-        }
-    }
-    if trunc { b.push_scalar(0x2026) }
-    b.finish()
-}
-
-// Approximate rendered width of s at `size` DIP (same glyph_w used by fit_text).
-pub fn text_width(s: str, size: f32) -> f32 {
-    let w: f32 = 0.0
-    for ch in std.text.chars(s) {
-        w += glyph_w(ch.to_i32(), size)
-    }
-    w
-}
-
-// Shorten to at most `max_chars` Unicode scalars with a trailing "…" (0 when empty).
-pub fn truncate_chars(s: str, max_chars: i32) -> str {
-    if max_chars <= 0 { return "" }
-    let t = std.text.trim(s)
-    let n: i32 = 0
-    for ch in std.text.chars(t) {
-        let _ = ch
-        n += 1
-    }
-    if n <= max_chars { return t }
-    if max_chars == 1 { return "…" }
-    let b = std.text.Builder.new()
-    let i: i32 = 0
-    for ch in std.text.chars(t) {
-        if i < max_chars - 1 { b.push_scalar(ch) }
-        i += 1
-    }
-    b.push_scalar(0x2026)
-    b.finish()
-}
-
-// ---------- item accessors ----------
-
-// App display name for the row header; "通知" when the host could not read one.
-pub fn item_app(it: NotifyItem) -> str {
-    let t = std.text.trim(it.app)
-    if std.text.len(t) == 0 { return "通知" }
-    t
-}
-
-// Notification title; "（无标题）" when empty/whitespace.
-pub fn item_title(it: NotifyItem) -> str {
-    let t = std.text.trim(it.title)
-    if std.text.len(t) == 0 { return "（无标题）" }
-    t
-}
-
-// Flattened body snippet ("" when the toast carried no body text).
-pub fn item_snippet(it: NotifyItem) -> str {
-    let t = std.text.trim(it.body)
-    if std.text.len(t) == 0 { return "" }
-    let b = std.text.Builder.new()
-    let last_space = false
-    for ch in std.text.chars(t) {
-        let c = ch.to_i32()
-        let ws = c == 9 || c == 10 || c == 13 || c == 32
-        if ws {
-            if !last_space {
-                b.push_scalar(32)
-                last_space = true
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
             }
         } else {
-            b.push_scalar(ch)
-            last_space = false
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
         }
     }
-    std.text.trim(b.finish())
+    out
 }
 
-// Leading glyph for the app badge: ASCII a-z upper-cased, first CJK/other scalar as-is,
-// "?" when the name has no usable scalar.
-pub fn app_monogram(app: str) -> str {
-    let t = std.text.trim(app)
-    if std.text.len(t) == 0 { return "?" }
-    let b = std.text.Builder.new()
-    for ch in std.text.chars(t) {
-        let c = ch.to_i32()
-        if c == 9 || c == 10 || c == 13 || c == 32 { continue }
-        if c >= 97 && c <= 122 {
-            b.push_scalar((c - 32).to_u32())
-        } else {
-            b.push_scalar(ch)
+/// Call a WinRT string-returning method (`(this, out_HSTRING*)`) and take its HSTRING. 0/empty on failure.
+priv fn read_hstring(obj: u64, method_slot: u64, scratch: u64) -> str needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(obj, method_slot), obj, scratch)
+    let h = load64(scratch)
+    if hr < 0i32 { if h != 0u64 { Notifications.delete_string(h) }; return "" }
+    take_hstring(h, scratch)
+}
+
+/// Initialize MTA on this thread for the scope; `ro_done(did)` must run via `defer` after COM releases.
+priv fn ro_begin_ok() -> bool needs { Notifications, std.Unsafe } {
+    let hr = Notifications.ro_init(1u32)
+    if hr >= 0i32 || hr == RPC_E_CHANGED_MODE { return true }
+    false
+}
+
+priv fn ro_done(did_init: bool) needs { Notifications, std.Unsafe } {
+    if did_init { Notifications.ro_uninit() }
+}
+
+/// `UserNotificationListener` default interface pointer (owned) via `IUserNotificationListenerStatics.Current`,
+/// or 0 when unavailable.
+priv fn current_listener(scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let name_buf = Notifications.alloc(256u64)
+    if name_buf == 0u64 { return 0u64 }
+    defer Notifications.free(name_buf)
+    let chars = wide_ascii(name_buf, CLASS_LISTENER)
+
+    store64(scratch, 0u64)
+    let hr_str = Notifications.create_string(name_buf, chars, scratch)
+    let hname = load64(scratch)
+    if hr_str < 0i32 || hname == 0u64 {
+        if hname != 0u64 { Notifications.delete_string(hname) }
+        return 0u64
+    }
+
+    store64(scratch + 32u64, IID_LISTENER_STATICS_LO)
+    store64(scratch + 40u64, IID_LISTENER_STATICS_HI)
+    store64(scratch, 0u64)
+    let hr_fac = Notifications.activation_factory(hname, scratch + 32u64, scratch)
+    Notifications.delete_string(hname)
+    let fac = load64(scratch)
+    if hr_fac < 0i32 || fac == 0u64 {
+        release_com(fac)
+        return 0u64
+    }
+
+    // Statics::Current is slot 6 and returns IUserNotificationListener directly; QI for certainty.
+    let cur = get_obj(fac, 6u64, scratch + 16u64)
+    release_com(fac)
+    cast_owned(cur, IID_LISTENER_LO, IID_LISTENER_HI, scratch + 16u64)
+}
+
+/// Current `UserNotificationListenerAccessStatus` value (1 = Allowed, 0/2 = not allowed, -1 on COM error).
+priv fn access_status(listener: u64, scratch: u64) -> u32 needs { Notifications, std.Unsafe } {
+    store32(scratch + 64u64, 0u32)
+    let hr = Notifications.call1(slot(listener, 7u64), listener, scratch + 64u64)
+    if hr < 0i32 { return 0u32 }
+    load32(scratch + 64u64)
+}
+
+/// Bounded async wait for an `IAsyncOperation<T>`; writes `GetResults()` raw ABI bytes (up to 8B) into `res_out`.
+/// Consumes (releases) `async_op` in every case and always closes `IAsyncInfo` and cancels on timeout.
+priv fn await_op(async_op: u64, timeout_ms: u64, res_out: u64, scratch: u64) -> bool needs { Notifications, std.Unsafe } {
+    if async_op == 0u64 { return false }
+    store64(res_out, 0u64)
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch + 80u64)
+    if info == 0u64 {
+        release_com(async_op)
+        return false
+    }
+    let start = Notifications.tick_ms()
+    let state_code: u32 = ASYNC_STARTED
+    loop (round: u64 = 0u64) {
+        store32(scratch + 64u64, ASYNC_STARTED)
+        let hr = Notifications.call1(slot(info, 7u64), info, scratch + 64u64)
+        if hr < 0i32 { state_code = 2u32; break }
+        let status = load32(scratch + 64u64)
+        if status != ASYNC_STARTED { state_code = status; break }
+        let elapsed = Notifications.tick_ms() - start
+        if elapsed >= timeout_ms || round >= timeout_ms / 2u64 + 4u64 {
+            store32(scratch + 64u64, ASYNC_STARTED)
+            let hr2 = Notifications.call1(slot(info, 7u64), info, scratch + 64u64)
+            if hr2 >= 0i32 && load32(scratch + 64u64) == ASYNC_COMPLETED {
+                state_code = ASYNC_COMPLETED
+                break
+            }
+            state_code = 0u32
+            break
         }
-        return b.finish()
+        Notifications.sleep(POLL_INTERVAL_MS)
+        continue(round + 1u64)
     }
-    "?"
-}
-
-// Deterministic soft badge colour for an app name (ARGB, alpha 0xFF). The rolling hash stays
-// below 2^24 so checked 32-bit arithmetic never traps.
-pub fn app_color(app: str) -> u32 {
-    let n = std.text.len(app)
-    let h: u32 = 7u32
-    let i: u64 = 0
-    while i < n && i < 64 {
-        h = (h * 131u32 + std.text.byte(app, i).to_u32()) % 65521u32
-        i += 1
-    }
-    let k = (h % 6u32).to_i32()
-    if k == 0 { return 0xFF7AA2F7u32 }
-    if k == 1 { return 0xFFF6A96Bu32 }
-    if k == 2 { return 0xFF7FD08Cu32 }
-    if k == 3 { return 0xFFE788B8u32 }
-    if k == 4 { return 0xFFB49CFAu32 }
-    0xFF66C2D9u32
-}
-
-// ---------- status / empty-state copy ----------
-
-// 0 = list state (nothing to say), 1 = Allowed and empty, 2 = Unspecified (needs consent),
-// 3 = Denied, 4 = service unavailable.
-pub fn empty_state(status: i32, total: i32) -> i32 {
-    if status == STATUS_ALLOWED {
-        if total > 0 { 0 } else { 1 }
-    } else if status == STATUS_UNSPECIFIED {
-        2
-    } else if status == STATUS_DENIED {
-        3
+    let ok = if state_code == ASYNC_COMPLETED {
+        let hr_g = Notifications.call1(slot(async_op, 8u64), async_op, res_out)
+        hr_g >= 0i32
     } else {
-        4
+        false
     }
+    if state_code == ASYNC_STARTED { let _ = Notifications.call0(slot(info, 9u64), info) }
+    let _ = Notifications.call0(slot(info, 10u64), info)
+    release_com(info)
+    release_com(async_op)
+    ok
 }
 
-pub fn empty_title(status: i32) -> str {
-    if status == STATUS_ALLOWED { return "暂无通知" }
-    if status == STATUS_UNSPECIFIED { return "需要读取通知的权限" }
-    if status == STATUS_DENIED { return "通知读取已被系统拒绝" }
-    "通知服务暂不可用"
-}
-
-pub fn empty_hint(status: i32) -> str {
-    if status == STATUS_ALLOWED { return "新通知到达后会显示在这里" }
-    if status == STATUS_UNSPECIFIED { return "Tidebar 只读取通知用于展示，不会保存或上传" }
-    if status == STATUS_DENIED { return "请在 Windows 通知设置中允许桌面应用访问通知" }
-    "请确认资源管理器正在运行后重试"
-}
-
-// ---------- tests ----------
-
-fn mk(app: str, title: str, body: str, t: i64) -> NotifyItem {
-    NotifyItem { app: app.clone(), title: title.clone(), body: body.clone(), time_ms: t }
-}
-
-test "notify int_str formats counts and negatives" {
-    assert int_str(0) == "0"
-    assert int_str(7) == "7"
-    assert int_str(42) == "42"
-    assert int_str(999) == "999"
-    assert int_str(1000) == "1000"
-    assert int_str(-5) == "-5"
-    assert int_str(-2147483647) == "-2147483647"
-    assert int_str(2147483647) == "2147483647"
-}
-
-test "notify relative_time just now and minutes" {
-    let now: i64 = 1798560000000 // 2026-12-29-ish, exact date irrelevant
-    assert relative_time(now, 0) == ""
-    assert relative_time(now, -1000) == ""
-    assert relative_time(now, now) == "刚刚"
-    assert relative_time(now, now + 5000) == "刚刚" // future clock skew
-    assert relative_time(now, now - 999) == "刚刚"
-    assert relative_time(now, now - 59000) == "刚刚"
-    assert relative_time(now, now - 60000) == "1 分钟前"
-    assert relative_time(now, now - 119000) == "1 分钟前"
-    assert relative_time(now, now - 120000) == "2 分钟前"
-    assert relative_time(now, now - 59 * 60000) == "59 分钟前"
-    assert relative_time(now, now - 60 * 60000) == "1 小时前"
-}
-
-test "notify relative_time hours yesterday and month-day" {
-    // 2026-12-29 12:00:00 UTC
-    let now: i64 = 1798545600000
-    assert relative_time(now, now - 3600000) == "1 小时前" // 11:00 same day
-    assert relative_time(now, now - 5 * 3600000) == "5 小时前" // 07:00 same day
-    assert relative_time(now, now - 11 * 3600000) == "11 小时前" // 01:00 same day
-    assert relative_time(now, now - 12 * 3600000) == "12 小时前" // 00:00 same day
-    // 13 h earlier is 23:00 on the previous UTC day -> yesterday
-    assert relative_time(now, now - 13 * 3600000) == "昨天"
-    assert relative_time(now, now - 23 * 3600000) == "昨天" // 13:00 previous day
-    // 24 h and 36 h earlier are still the previous UTC day
-    assert relative_time(now, now - 24 * 3600000) == "昨天"
-    assert relative_time(now, now - 36 * 3600000) == "昨天"
-    // 48 h earlier is two days back -> 12月27日
-    assert relative_time(now, now - 48 * 3600000) == "12月27日"
-    assert relative_time(now, now - 72 * 3600000) == "12月26日"
-    // older date crossing a month/year boundary
-    let jan: i64 = 1799995200000 // 2027-01-15 06:40:00 UTC
-    assert relative_time(jan, jan - 30 * 86400000) == "12月16日"
-    assert relative_time(jan, jan - 15 * 86400000) == "12月31日"
-    // just under an hour is still minutes, not yesterday
-    assert relative_time(now, now - 30 * 60000) == "30 分钟前"
-}
-
-test "notify relative_time_tz respects the local offset" {
-    // 2026-12-29 12:00:00 UTC = 20:00 local at UTC+8 = 07:00 local at UTC-5.
-    let now: i64 = 1798545600000
-    // UTC+8: 10 h ago is 10:00 local, same local day -> 10 小时前.
-    assert relative_time_tz(now, now - 10 * 3600000, 480) == "10 小时前"
-    // UTC+8: 13 h ago is 07:00 local, still the same local day -> 13 小时前.
-    assert relative_time_tz(now, now - 13 * 3600000, 480) == "13 小时前"
-    // UTC+8: 20 h ago is 00:00 local (same day); 21 h ago is 23:00 the previous local day.
-    assert relative_time_tz(now, now - 20 * 3600000, 480) == "20 小时前"
-    assert relative_time_tz(now, now - 21 * 3600000, 480) == "昨天"
-    // UTC-5: 10 h ago is 21:00 the previous local day -> 昨天, while UTC says 10 小时前.
-    assert relative_time_tz(now, now - 10 * 3600000, -300) == "昨天"
-    assert relative_time(now, now - 10 * 3600000) == "10 小时前"
-    // Utc+8: 40 h ago is 04:00 two local days back? 20:00 - 40 h = 04:00 previous local day.
-    let old = now - 40 * 3600000 // 2026-12-27 20:00 UTC = 2026-12-28 04:00 at UTC+8
-    assert relative_time_tz(now, old, 480) == "昨天"
-    assert relative_time_tz(now, old, 0) == "12月27日"
-    // tz offset helper: local 20:00 at 12:00 UTC is +480; local 07:00 at 12:00 UTC is -300.
-    assert tz_offset_min(1200, 1798545600) == 480
-    assert tz_offset_min(420, 1798545600) == -300
-    assert tz_offset_min(720, 1798545600) == 0
-    // day helper boundary: 23:59 local vs 00:00 local
-    assert relative_time_tz(now, now - 24 * 3600000, 0) == "昨天" // previous UTC day 12:00
-    assert relative_time_tz(now, now - 44 * 3600000, 0) == "12月27日"
-}
-
-test "notify newest_first orders by time descending and is stable" {
-    let items = Vec.new<NotifyItem>()
-    items.push(mk("A", "old", "", 1000))
-    items.push(mk("B", "new", "", 3000))
-    items.push(mk("C", "mid", "", 2000))
-    items.push(mk("D", "tie-new", "", 3000))
-    items.push(mk("E", "tie-old", "", 1000))
-    let ord = newest_first(items)
-    assert ord.len().to_i32() == 5
-    // 3000 group keeps input order (1 before 3), then 2000 (2), then 1000 group (0 before 4).
-    assert ord[0] == 1 && ord[1] == 3 && ord[2] == 2 && ord[3] == 0 && ord[4] == 4
-    let empty = Vec.new<NotifyItem>()
-    assert newest_first(empty).len().to_i32() == 0
-    let one = Vec.new<NotifyItem>()
-    one.push(mk("A", "t", "", 5))
-    let o1 = newest_first(one)
-    assert o1.len().to_i32() == 1 && o1[0] == 0
-}
-
-test "notify list windowing scroll and visible rows" {
-    assert visible_rows(0) == 0
-    assert visible_rows(-3) == 0
-    assert visible_rows(1) == 1
-    assert visible_rows(6) == 6
-    assert visible_rows(7) == 6
-    assert visible_rows(32) == 6
-    assert clamp_scroll(-5, 10) == 0
-    assert clamp_scroll(0, 10) == 0
-    assert clamp_scroll(4, 10) == 4
-    assert clamp_scroll(5, 10) == 4
-    assert clamp_scroll(99, 10) == 4
-    assert clamp_scroll(3, 4) == 0
-    assert clamp_scroll(0, 0) == 0
-    // row_of maps absolute index -> screen row for the current scroll
-    assert row_of(0, 0, 10) == 0
-    assert row_of(5, 0, 10) == 5
-    assert row_of(6, 0, 10) == -1
-    assert row_of(6, 2, 10) == 4
-    assert row_of(7, 2, 10) == 5
-    assert row_of(8, 2, 10) == -1
-    assert row_of(0, 2, 10) == -1
-    assert row_of(9, 4, 10) == 5
-    assert row_of(10, 4, 10) == -1
-    assert row_of(-1, 0, 10) == -1
-    // index_at_row is the inverse for valid rows
-    assert index_at_row(0, 0, 10) == 0
-    assert index_at_row(5, 2, 10) == 7
-    assert index_at_row(5, 4, 10) == 9
-    assert index_at_row(2, 4, 10) == 6 // screen row 2 at scroll 4 -> absolute 6
-    assert index_at_row(2, 4, 6) == -1 // absolute 6 is past a 6-item list
-    assert index_at_row(6, 0, 10) == -1
-    assert index_at_row(-1, 0, 10) == -1
-    assert index_at_row(0, 0, 0) == -1
-}
-
-test "notify list move_sel clamps and scroll_for keeps selection visible" {
-    assert move_sel(0, 1, 10) == 1
-    assert move_sel(0, -1, 10) == 0
-    assert move_sel(9, 1, 10) == 9
-    assert move_sel(9, -1, 10) == 8
-    assert move_sel(5, 3, 10) == 8
-    assert move_sel(99, 0, 10) == 9
-    assert move_sel(-4, 2, 10) == 2
-    assert move_sel(0, 1, 0) == 0
-    assert move_sel(3, -1, 1) == 0
-    // inside the window keeps the scroll
-    assert scroll_for(2, 0, 10) == 0
-    assert scroll_for(5, 0, 10) == 0
-    // below the window scrolls down just enough
-    assert scroll_for(6, 0, 10) == 1
-    assert scroll_for(9, 0,10) == 4
-    // above the window scrolls up
-    assert scroll_for(0, 3, 10) == 0
-    assert scroll_for(2, 4, 10) == 2
-    // short lists never scroll; out-of-range selections are clamped first
-    assert scroll_for(2, 3, 4) == 0
-    assert scroll_for(99, 0, 10) == 4
-    assert scroll_for(-3, 2, 10) == 0
-    assert scroll_for(0, 0, 0) == 0
-    // walk down the whole list: the selection stays inside [scroll, scroll+5]
-    let sel: i32 = 0
-    let sc: i32 = 0
-    let step: i32 = 0
-    while step < 9 {
-        sel = move_sel(sel, 1, 10)
-        sc = scroll_for(sel, sc, 10)
-        assert sel >= sc && sel < sc + LIST_ROWS
-        step += 1
+/// Acquire a listener and ensure `Allowed` (only prompting user consent when `request_access == true`).
+/// Caller must handle `ro_begin`/`ro_done` on its own scope; this returns an owned `IUserNotificationListener*` or 0.
+priv fn allowed_listener(request_access: bool, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    let listener = current_listener(scratch)
+    if listener == 0u64 { return 0u64 }
+    let status = access_status(listener, scratch)
+    if status == ACCESS_ALLOWED { return listener }
+    if !request_access {
+        release_com(listener)
+        return 0u64
     }
-    assert sel == 9 && sc == 4
+    // RequestAccessAsync (slot 6, no args) -> IAsyncOperation<UserNotificationListenerAccessStatus>.
+    store64(scratch, 0u64)
+    let hr = Notifications.call1(slot(listener, 6u64), listener, scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        release_com(listener)
+        return 0u64
+    }
+    let ok = await_op(async_op, ACCESS_TIMEOUT_MS, scratch + 48u64, scratch)
+    let granted = ok && load32(scratch + 48u64) == ACCESS_ALLOWED
+    if !granted {
+        release_com(listener)
+        return 0u64
+    }
+    listener
 }
 
-test "notify fit_text flattens and truncates ascii and cjk" {
-    assert fit_text("  hello  ", 100.0, 10.0) == "hello"
-    assert fit_text("a\nb\tc", 100.0, 10.0) == "a b c"
-    assert fit_text("a\n\n\t  b", 100.0, 10.0) == "a b"
-    assert fit_text("", 100.0, 10.0) == ""
-    assert fit_text("hello", 0.0, 10.0) == ""
-    assert fit_text("hello", 100.0, 0.0) == ""
-    // 4 CJK glyphs fit in 45 DIP at size 10; the 5th does not -> 3 + ellipsis.
-    assert fit_text("中文字符测试", 45.0, 10.0) == "中文字…"
-    // ASCII at 0.56 em: 4 glyphs (22.4) + ellipsis (6.2) fits 30; the 5th would not.
-    assert fit_text("abcdefghij", 30.0, 10.0) == "abcd…"
-    // Fits exactly without truncation.
-    assert fit_text("abcd", 22.4, 10.0) == "abcd"
-    // A long multi-line body collapses to one line and truncates.
-    let long = fit_text("第一行内容\n第二行内容\n第三行", 80.0, 12.0)
-    assert std.text.contains(long, "…")
-    assert !std.text.contains(long, "\n")
+priv fn collection_size(vec: u64, scratch: u64) -> u32 needs { Notifications, std.Unsafe } {
+    store32(scratch + 64u64, 0u32)
+    let hr = Notifications.call1(slot(vec, 7u64), vec, scratch + 64u64)
+    if hr < 0i32 { return 0u32 }
+    load32(scratch + 64u64)
 }
 
-test "notify truncate_chars keeps code points intact" {
-    assert truncate_chars("hello", 10) == "hello"
-    assert truncate_chars("hello", 5) == "hello"
-    assert truncate_chars("hello", 4) == "hel…"
-    assert truncate_chars("hello", 1) == "…"
-    assert truncate_chars("hello", 0) == ""
-    assert truncate_chars("hello", -2) == ""
-    assert truncate_chars("  hello  ", 3) == "he…"
-    assert truncate_chars("设置窗口切换", 4) == "设置窗…"
-    assert truncate_chars("设置窗口切换", 6) == "设置窗口切换"
-    assert truncate_chars("设置", 1) == "…"
-    assert truncate_chars("", 5) == ""
+/// `GetAt` (slot 6) on `IVector`/`IVectorView`; returns owned COM item pointer or 0.
+priv fn collection_at(vec: u64, index: u32, scratch: u64) -> u64 needs { Notifications, std.Unsafe } {
+    store64(scratch, 0u64)
+    let hr = Notifications.call2(slot(vec, 6u64), vec, index.to_u64(), scratch)
+    let out = load64(scratch)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
 }
 
-test "notify item accessors fall back honestly" {
-    let full = mk(" magpie ", "OpenCode Go", "7 天窗口还剩 62%\n明天 08:00 重置", 5)
-    assert item_app(full) == "magpie"
-    assert item_title(full) == "OpenCode Go"
-    assert item_snippet(full) == "7 天窗口还剩 62% 明天 08:00 重置"
-    let empty = mk("", "", "", 0)
-    assert item_app(empty) == "通知"
-    assert item_title(empty) == "（无标题）"
-    assert item_snippet(empty) == ""
-    let ws = mk("   ", "   ", " \n\t ", 0)
-    assert item_app(ws) == "通知"
-    assert item_title(ws) == "（无标题）"
-    assert item_snippet(ws) == ""
-    let no_body = mk("Windows Hello", "帮助 Windows 认出你。", "", 9)
-    assert item_snippet(no_body) == ""
-    assert item_title(no_body) == "帮助 Windows 认出你。"
-}
+/// Collect non-empty text elements across all toast bindings (`Visual.Bindings` -> `GetTextElements` -> `Text`).
+priv fn toast_text_lines(user: u64, scratch: u64) -> Vec<str> needs { Notifications, std.Unsafe } {
+    let out: Vec<str> = []
+    let notif_raw = get_obj(user, 6u64, scratch + 16u64)
+    let notif = cast_owned(notif_raw, IID_NOTIFICATION_LO, IID_NOTIFICATION_HI, scratch + 16u64)
+    if notif == 0u64 { return out }
+    defer release_com(notif)
 
-test "notify app_monogram and app_color" {
-    assert app_monogram("magpie") == "M"
-    assert app_monogram("Orca") == "O"
-    assert app_monogram("  opencode") == "O"
-    assert app_monogram("zebra") == "Z"
-    assert app_monogram("微信") == "微"
-    assert app_monogram("腾讯视频") == "腾"
-    assert app_monogram("7-Zip") == "7"
-    assert app_monogram("") == "?"
-    assert app_monogram("   ") == "?"
-    // deterministic palette colour with full alpha
-    let c1 = app_color("magpie")
-    assert c1 == app_color("magpie")
-    assert (c1 >> 24) == 0xFF
-    let palette_ok = c1 == 0xFF7AA2F7u32 || c1 == 0xFFF6A96Bu32 || c1 == 0xFF7FD08Cu32 ||
-        c1 == 0xFFE788B8u32 || c1 == 0xFFB49CFAu32 || c1 == 0xFF66C2D9u32
-    assert palette_ok
-    // different names spread across more than one colour
-    let distinct: i32 = 0
-    let names = Vec.new<str>()
-    names.push("Orca")
-    names.push("magpie")
-    names.push("Windows Hello")
-    names.push("腾讯视频")
-    names.push("OpenCode Go")
-    names.push("Antigravity")
-    names.push("联想电脑管家")
-    names.push("Clash Verge")
-    let seen = Vec.new<u32>()
-    let i: u64 = 0
-    while i < names.len() {
-        let c = app_color(names[i])
-        let found = false
-        let k: u64 = 0
-        while k < seen.len() {
-            if seen[k] == c { found = true }
-            k += 1
+    let vis_raw = get_obj(notif, 8u64, scratch + 16u64)
+    let vis = cast_owned(vis_raw, IID_NOTIFICATION_VISUAL_LO, IID_NOTIFICATION_VISUAL_HI, scratch + 16u64)
+    if vis == 0u64 { return out }
+    defer release_com(vis)
+
+    let bindings = get_obj(vis, 8u64, scratch + 16u64)
+    if bindings == 0u64 { return out }
+    defer release_com(bindings)
+
+    let bcount = collection_size(bindings, scratch)
+    let bmax = if bcount < MAX_BINDINGS { bcount } else { MAX_BINDINGS }
+    for bi in 0u32..bmax {
+        let b_item = collection_at(bindings, bi, scratch + 16u64)
+        if b_item == 0u64 { continue }
+        let binding = cast_owned(b_item, IID_NOTIFICATION_BINDING_LO, IID_NOTIFICATION_BINDING_HI, scratch + 16u64)
+        if binding == 0u64 { continue }
+        let tv = get_obj(binding, 11u64, scratch + 16u64)
+        release_com(binding)
+        if tv == 0u64 { continue }
+        let tcount = collection_size(tv, scratch)
+        let tmax = if tcount < MAX_TEXTS { tcount } else { MAX_TEXTS }
+        for ti in 0u32..tmax {
+            let t_item = collection_at(tv, ti, scratch + 16u64)
+            if t_item == 0u64 { continue }
+            let text_obj = cast_owned(t_item, IID_ADAPTIVE_TEXT_LO, IID_ADAPTIVE_TEXT_HI, scratch + 16u64)
+            if text_obj == 0u64 { continue }
+            let t = read_hstring(text_obj, 6u64, scratch)
+            release_com(text_obj)
+            let trimmed = t.trim().clone().replace("\r\n", "\n")
+            if !trimmed.is_empty() { out.push(trimmed) }
         }
-        if !found {
-            seen.push(c)
-            distinct += 1
-        }
-        i += 1
+        release_com(tv)
     }
-    assert distinct >= 3
+    out
 }
 
-test "notify empty state branches and copy" {
-    assert empty_state(STATUS_ALLOWED, 0) == 1
-    assert empty_state(STATUS_ALLOWED, 3) == 0
-    assert empty_state(STATUS_UNSPECIFIED, 0) == 2
-    assert empty_state(STATUS_UNSPECIFIED, 3) == 2
-    assert empty_state(STATUS_DENIED, 0) == 3
-    assert empty_state(STATUS_DENIED, 3) == 3
-    assert empty_state(STATUS_UNAVAILABLE, 0) == 4
-    assert empty_state(7, 0) == 4
-    assert empty_title(STATUS_ALLOWED) == "暂无通知"
-    assert empty_title(STATUS_UNSPECIFIED) == "需要读取通知的权限"
-    assert empty_title(STATUS_DENIED) == "通知读取已被系统拒绝"
-    assert empty_title(STATUS_UNAVAILABLE) == "通知服务暂不可用"
-    assert std.text.len(empty_hint(STATUS_ALLOWED)) > 0
-    assert std.text.len(empty_hint(STATUS_UNSPECIFIED)) > 0
-    assert std.text.len(empty_hint(STATUS_DENIED)) > 0
-    assert std.text.len(empty_hint(STATUS_UNAVAILABLE)) > 0
+/// `(app_display_name, app_user_model_id)` from `IUserNotification.AppInfo`; unpackaged apps may lack AppInfo.
+priv fn app_names(user: u64, scratch: u64) -> (str, str) needs { Notifications, std.Unsafe } {
+    let info_raw = get_obj(user, 7u64, scratch + 16u64)
+    let info = cast_owned(info_raw, IID_APP_INFO_LO, IID_APP_INFO_HI, scratch + 16u64)
+    if info == 0u64 { return ("", "") }
+    defer release_com(info)
+    let aumid = read_hstring(info, 7u64, scratch)
+    let di = get_obj(info, 8u64, scratch + 16u64)
+    let name_out = if di != 0u64 {
+        let n = read_hstring(di, 6u64, scratch)
+        release_com(di)
+        n
+    } else {
+        ""
+    }
+    (name_out, aumid)
+}
+
+priv fn filetime_to_unix(ticks: i64) -> i64 {
+    ticks / TICKS_PER_SEC - UNIX_EPOCH_SECS
+}
+
+/// Best-effort sender label when WinRT `AppInfo.DisplayInfo.DisplayName` is unavailable or blank. Pure.
+priv fn fallback_app(aumid: str) -> str {
+    let bang = aumid.find("!") catch { std.NotFound { .. } => aumid.len() }
+    if bang > 0u64 { return aumid[0u64..bang].clone() }
+    aumid.clone()
+}
+
+priv fn read_one_note(item: u64, scratch: u64) -> Option<Note> needs { Notifications, std.Unsafe } {
+    let user = cast_owned(item, IID_USER_NOTIFICATION_LO, IID_USER_NOTIFICATION_HI, scratch + 16u64)
+    if user == 0u64 { return .None }
+    defer release_com(user)
+
+    store32(scratch + 64u64, 0u32)
+    let hr_id = Notifications.call1(slot(user, 8u64), user, scratch + 64u64)
+    if hr_id < 0i32 { return .None }
+    let id = load32(scratch + 64u64)
+
+    store64(scratch + 64u64, 0u64)
+    let hr_t = Notifications.call1(slot(user, 9u64), user, scratch + 64u64)
+    let at = if hr_t >= 0i32 { filetime_to_unix(load_i64(scratch + 64u64)) } else { 0i64 }
+
+    let app_pair = app_names(user, scratch)
+    let aumid = app_pair.1
+    let app = if app_pair.0.is_empty() { fallback_app(aumid) } else { app_pair.0 }
+
+    let ls = toast_text_lines(user, scratch)
+    let title = if ls.is_empty() { "" } else { ls[0u64].clone() }
+    let rest: Vec<str> = []
+    for i in 1u64..ls.len() { rest.push(ls[i].clone()) }
+    .Some(Note { id: id, title: title, body: std.text.join(rest, "\n"), app: app, aumid: aumid, at: at })
+}
+
+priv fn newest_first(a: Note, b: Note) -> std.Ordering {
+    if a.at > b.at { return std.Ordering.Less }
+    if a.at < b.at { return std.Ordering.Greater }
+    if a.id > b.id { return std.Ordering.Less }
+    if a.id < b.id { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// List current Windows toast notifications via the official WinRT `UserNotificationListener`.
+/// - `request_access == false`: never prompts for consent; returns `.None` immediately if access is not already `Allowed`
+///   (use this for background polling).
+/// - `request_access == true`: requests Windows notification-listener access once (bounded to 5 s) if not yet allowed.
+/// - Returns `.None` if WinRT access is unavailable/denied (e.g. unpackaged app policy) or enumeration times out (1.5 s).
+/// - Caller should be an MTA thread; all references are released and `RoInitialize` is balanced on every exit.
+pub fn list(request_access: bool) -> Option<Vec<Note>> needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return .None }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(request_access, scratch)
+    if listener == 0u64 { return .None }
+    defer release_com(listener)
+
+    // GetNotificationsAsync(NotificationKinds.Toast = 1) (slot 10).
+    store64(scratch, 0u64)
+    let hr = Notifications.call2(slot(listener, 10u64), listener, KIND_TOAST, scratch)
+    let async_op = load64(scratch)
+    if hr < 0i32 || async_op == 0u64 {
+        release_com(async_op)
+        return .None
+    }
+    if !await_op(async_op, LIST_TIMEOUT_MS, scratch + 48u64, scratch) { return .None }
+    let vec = load64(scratch + 48u64)
+    if vec == 0u64 { return .None }
+    defer release_com(vec)
+
+    let count = collection_size(vec, scratch)
+    let cap = if count < MAX_NOTIFICATIONS { count } else { MAX_NOTIFICATIONS }
+    let out: Vec<Note> = []
+    for i in 0u32..cap {
+        let item = collection_at(vec, i, scratch + 16u64)
+        if item == 0u64 { continue }
+        let note = read_one_note(item, scratch)
+        release_com(item)
+        if note is .Some(n) { out.push(n) }
+    }
+    out.sort_by(newest_first)
+    .Some(out)
+}
+
+/// Remove one toast notification by its Windows notification id via the listener.
+/// Never prompts for access; returns `false` when listener/access is unavailable or Windows rejects removal.
+pub fn remove(id: u32) -> bool needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return false }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(false, scratch)
+    if listener == 0u64 { return false }
+    defer release_com(listener)
+    let hr = Notifications.call1(slot(listener, 13u64), listener, id.to_u64())
+    hr >= 0i32
+}
+
+/// Clear all toast notifications via the listener. Never prompts for access; `false` if unavailable/rejected.
+pub fn clear() -> bool needs { Notifications, std.Unsafe } {
+    let scratch = Notifications.alloc(256u64)
+    if scratch == 0u64 { return false }
+    defer Notifications.free(scratch)
+    let ro_held = ro_begin_ok()
+    defer ro_done(ro_held)
+
+    let listener = allowed_listener(false, scratch)
+    if listener == 0u64 { return false }
+    defer release_com(listener)
+    let hr = Notifications.call0(slot(listener, 12u64), listener)
+    hr >= 0i32
+}
+
+/// Windows Settings URI where users can review notification settings (`ms-settings:` link safe for `ShellExecuteW`/protocol).
+pub fn settings_uri() -> str {
+    "ms-settings:notifications"
+}
+
+/// Human-readable explanation for the UI when `list` returns `.None` (denied or unsupported on unpackaged apps).
+pub fn access_help() -> str {
+    "Windows 通知访问不可用或被拒绝：WinRT UserNotificationListener 对无包标识（unpackaged）的桌面应用或受组策略/隐私设置限制的环境可能直接拒绝读取。后台轮询（request_access=false）不会弹出授权框；可在界面显式调用 list(true) 由用户授权一次，并引导用户打开 Windows 设置 > 系统 > 通知（${settings_uri()}）检查通知与访问权限。若解包身份不被 Windows 支持，请以 MSIX/sparse 包标识运行；返回 .None 时界面应显示此说明而非空白列表。"
 }

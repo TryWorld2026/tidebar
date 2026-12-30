@@ -1,0 +1,318 @@
+namespace tidebar.prefs
+
+// Tests for Smooth user preferences persistence and timer restoration port.
+// Ported/adapted from Smooth `crates/core/src/store.rs` (KeptTimer, load/save,
+// malformed `.bad` preservation) and `crates/shell/src/app.rs` (timer.json save +
+// `arrived` restore) at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+
+test "prefs: reject unrelated JSON, duplicate island ids and unsafe timestamps" {
+    assert decode_root("{\"format\":\"other\",\"version\":1}").is_none()
+    assert decode_root("{\"version\":1,\"order\":[1,2,2,4,5,6]}").is_none()
+    assert decode_root("{\"version\":1,\"timer\":{\"total\":60,\"at\":-9223372036854775807}}").is_none()
+}
+
+test "prefs: importing a profile keeps local choices and leaves malformed files alone" {
+    provide { std.sys.MemFs } {
+        let old = Prefs { notifications: true, habits: true, recent: true }
+        let other = Prefs { speed: 2, side: 1, takeover: true, shortcuts: true, stash: true }
+        assert other.save("other.json")
+        let .Some(p) = old.imported("other.json") else { assert false; return }
+        assert !p.takeover && !p.shortcuts && !p.stash && p.notifications && p.habits && p.recent
+        assert p.side == 1 && p.speed == 2 && !p.portable().notifications && !p.portable().recent
+        std.sys.Fs.write("broken.json", [123u8])?
+        assert old.imported("broken.json").is_none()
+        assert !std.sys.Fs.exists("broken.json.bad")?
+    }
+}
+
+test "prefs: defaults match spec including opt-in stash and no timer" {
+    let p = Prefs {}
+    assert p.dark
+    assert !p.reduced
+    assert p.speed == 1
+    assert !p.calm
+    assert p.accent == 0x7aa2f7
+    assert (p.opacity - 0.62).abs() < 1e-6
+    assert p.media
+    assert !p.stash
+    assert !p.recent
+    assert !p.top
+    assert p.timer.is_none()
+}
+
+test "prefs: MemFs atomic roundtrip of every field and unknown fields ignored" {
+    provide { std.sys.MemFs } {
+        let path = "nested/prefs/prefs.json"
+        assert Prefs.load(path) == Prefs {}
+        assert !std.sys.Fs.exists("${path}.bad")?
+
+        let expected = Prefs {
+            dark: false,
+            reduced: true,
+            speed: 2,
+            calm: true,
+            accent: 0xff7edb,
+            opacity: 0.85,
+            media: false,
+            stash: true,
+            all_screens: false, floating: true, shortcuts: true, takeover: true, show_desktop: true, paste: false, side: 2, hide: 2,
+            notifications: true,
+            peek: false, habits: true, files: false, recent: true,
+            system_theme: true,
+            seconds: true, twelve: true, indicators: true, language: true,
+            downloads: true,
+            bar_ai: true, bar_github: true, bar_wallpaper: false,
+            top: true, magnify: false, meters: 3, order: [3, 2, 1, 6, 5, 4], island_order: [11, 9, 10], island_slots: [3, 3, 6],
+            timer: .Some(tidebar.timer.KeptTimer { total: 600, left: 125_500, at: 1_700_000_000, paused: false, focus: true })
+        }
+        assert Prefs.save(expected, path)
+        assert std.sys.Fs.exists(path)?
+        let loaded = Prefs.load(path)
+        assert loaded == expected
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("\"version\": 1") && raw.contains("\"timer\"")
+
+        // All three speed values round-trip, and None timer encodes as null.
+        for s in 0..=2 {
+            expected.speed = s.to_i32()
+            expected.timer = .None
+            assert Prefs.save(expected, path)
+            assert Prefs.load(path) == expected
+        }
+        assert std.sys.Fs.read_text(path)?.contains("\"timer\": null")
+
+        // Unknown fields are ignored; missing known fields take defaults.
+        std.sys.write_text(path, "{\"version\":1,\"speed\":0,\"unknown_field\":[1,2,3],\"nested\":{\"x\":true}}")?
+        let partial = Prefs.load(path)
+        assert partial.speed == 0
+        assert partial.dark && partial.media && !partial.stash && partial.timer.is_none()
+        assert !std.sys.Fs.exists("${path}.bad")?
+
+        // Orphan temp files from an interrupted write are ignored.
+        std.sys.Fs.write("nested/prefs/prefs.json.99.0.tmp", std.bytes.of_str("{truncated"))?
+        assert Prefs.load(path) == partial
+    }
+}
+
+test "prefs: MemFs invalid save inputs and IO errors leave existing file intact" {
+    provide { std.sys.MemFs } {
+        let path = "data/prefs.json"
+        let p = Prefs {}
+        assert Prefs.save(p, path)
+
+        assert !Prefs.save(p, "")
+        assert !Prefs.save(p, "   \n")
+        assert !Prefs.save(Prefs { speed: -1, ..p }, path)
+        assert !Prefs.save(Prefs { speed: 3, ..p }, path)
+        assert !Prefs.save(Prefs { opacity: -0.01, ..p }, path)
+        assert !Prefs.save(Prefs { opacity: 1.5, ..p }, path)
+        assert Prefs.load(path) == p
+
+        std.sys.Fs.make_dir_all("data/adir")?
+        assert !Prefs.save(p, "data/adir")
+        std.sys.write_text("data/plain.txt", "hello")?
+        assert !Prefs.save(p, "data/plain.txt/child.json")
+        assert std.sys.Fs.read_text("data/plain.txt")? == "hello"
+    }
+}
+
+test "prefs: MemFs version parsing and malformed preservation into .bad" {
+    provide { std.sys.MemFs } {
+        let path = "store/prefs.json"
+        std.sys.Fs.make_dir_all("store")?
+
+        // Malformed cases: broken JSON, non-object, missing/bad/wrong version, bad field types/values.
+        let bad_docs = [
+            "{oops",
+            "[]",
+            "null",
+            "{\"dark\":false}",
+            "{\"version\":0}",
+            "{\"version\":2,\"dark\":false}",
+            "{\"version\":\"1\"}",
+            "{\"version\":1.5}",
+            "{\"version\":1,\"dark\":\"yes\"}",
+            "{\"version\":1,\"speed\":\"fast\"}",
+            "{\"version\":1,\"speed\":99}",
+            "{\"version\":1,\"accent\":-1}",
+            "{\"version\":1,\"accent\":5000000000}",
+            "{\"version\":1,\"opacity\":\"opaque\"}",
+            "{\"version\":1,\"opacity\":9.0}",
+            "{\"version\":1,\"timer\":42}",
+            "{\"version\":1,\"timer\":{\"total\":\"ten\"}}"
+        ]
+        for doc in bad_docs {
+            std.sys.write_text(path, doc)?
+            let got = Prefs.load(path)
+            assert got == Prefs {}
+            assert std.sys.Fs.exists("${path}.bad")?
+            assert std.sys.Fs.read_text("${path}.bad")? == doc
+            // Load never overwrites or deletes the user's original file.
+            assert std.sys.Fs.read_text(path)? == doc
+        }
+
+        // A later valid save recovers cleanly; timer partial fields default like Rust #[serde(default)].
+        assert Prefs.save(Prefs { dark: false, ..Prefs {} }, path)
+        assert !Prefs.load(path).dark
+        std.sys.write_text(path, "{\"version\":1,\"timer\":{\"left\":5000,\"paused\":true}}")?
+        let with_timer = Prefs.load(path)
+        let .Some(k) = with_timer.timer else {
+            assert false
+            return
+        }
+        assert k.total == 0 && k.left == 5000 && k.at == 0 && k.paused && !k.focus
+    }
+}
+
+test "prefs: MemFs BOM and invalid UTF-8 handling" {
+    provide { std.sys.MemFs } {
+        let json = "{\"version\":1,\"speed\":2,\"calm\":true}"
+        let u8bom: Vec<u8> = [0xEF, 0xBB, 0xBF]
+        for b in std.bytes.of_str(json) {
+            u8bom.push(b)
+        }
+        std.sys.Fs.write("bom8.json", u8bom)?
+        let a = Prefs.load("bom8.json")
+        assert a.speed == 2 && a.calm
+
+        let u16bom: Vec<u8> = [0xFF, 0xFE]
+        for b in std.bytes.of_str(json) {
+            u16bom.push(b)
+            u16bom.push(0)
+        }
+        std.sys.Fs.write("bom16.json", u16bom)?
+        let b16 = Prefs.load("bom16.json")
+        assert b16.speed == 2 && b16.calm
+
+        let raw: Vec<u8> = [0x7B, 0xFF, 0xFE]
+        std.sys.Fs.write("bad.bin", raw)?
+        assert Prefs.load("bad.bin") == Prefs {}
+        assert std.sys.Fs.exists("bad.bin.bad")?
+        let copied = std.sys.Fs.read("bad.bin.bad")?
+        assert copied == raw
+    }
+}
+
+test "prefs: timer restoration after restart in ms and Unix epoch seconds" {
+    provide { std.sys.MemFs } {
+        let path = "prefs.json"
+        // Start a 10-minute focus timer at monotonic 10_000ms, snapshot 10s later at Unix 1_700_000_010s.
+        let t0: i64 = 10_000
+        let live = tidebar.timer.Timer.new(600, true, t0)
+        let p = Prefs {}
+        p.timer = .Some(tidebar.timer.KeptTimer.of(live, t0 + 10_000, 1_700_000_010))
+        assert Prefs.save(p, path)
+
+        // 15 wall seconds after snapshot, restarted process monotonic clock is 50_000ms.
+        let loaded = Prefs.load(path)
+        let restored = loaded.restore_timer(1_700_000_025, 50_000)
+        let rt = restored.unwrap_or(tidebar.timer.Timer {})
+        assert restored.is_some()
+        assert rt.total == 600 && rt.focus && rt.paused.is_none()
+        assert rt.left_ms(50_000) == 575_000
+        assert rt.ends == 50_000 + 575_000
+
+        // Expired countdown is not restored, while prefs themselves still load.
+        assert loaded.restore_timer(1_700_000_700, 50_000) == .None
+
+        // Paused timer restores frozen at saved milliseconds.
+        p.timer = .Some(tidebar.timer.KeptTimer { total: 300, left: 42_000, at: 1_700_000_000, paused: true, focus: false })
+        assert Prefs.save(p, path)
+        let pr = Prefs.load(path).restore_timer(1_700_009_000, 77_000).unwrap_or(tidebar.timer.Timer {})
+        assert pr.paused == .Some(42_000) && pr.left_ms(999_999) == 42_000
+
+        // No stored timer -> None.
+        assert Prefs {}.restore_timer(100, 0) == .None
+    }
+}
+
+test "prefs: real filesystem atomic roundtrip in ignored build folder" {
+    provide { std.sys.Host } {
+        let dedicated = "build/tidebar-prefs-dedicated"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "prefs")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let path = tmp.join("sub/prefs.json")?
+        let p = Prefs {
+            dark: false,
+            speed: 0,
+            accent: 0xcba6f7,
+            opacity: 0.5,
+            timer: .Some(tidebar.timer.KeptTimer { total: 120, left: 90_000, at: 1_700_000_000, paused: false, focus: false })
+        }
+        assert Prefs.save(p, path)
+        assert Prefs.load(path) == p
+
+        // Replace atomically on real disk and verify no leftover temp files beside it.
+        let p2 = Prefs { dark: true, speed: 2, ..p }
+        assert Prefs.save(p2, path)
+        assert Prefs.load(path) == p2
+        assert std.sys.Fs.list(tmp.join("sub")?)?.len() == 1
+    }
+}
+
+test "prefs: island order interleaving is a bijection with full nine-item order" {
+    let base = Prefs {}
+    assert base.full_order() == [1, 2, 3, 4, 5, 6, 9, 10, 11]
+    let seq: [i32; 9] = [6, 9, 4, 2, 11, 10, 1, 3, 5]
+    let interleaved = base.set_full_order(seq)
+    assert interleaved.order == [6, 4, 2, 1, 3, 5]
+    assert interleaved.island_order == [9, 11, 10]
+    assert interleaved.island_slots == [1, 3, 3]
+    assert interleaved.full_order() == seq
+    assert base.set_full_order([1, 1, 1, 1, 1, 1, 9, 9, 9]) == base
+    assert base.set_full_order([7, 2, 3, 4, 5, 6, 9, 10, 11]) == base
+}
+
+test "prefs: legacy six-item order migrates in place and saves unified nine-item order" {
+    let .Some(legacy) = decode_root("{\"version\":1,\"order\":[6,4,2,1,5,3],\"bar_ai\":true,\"show_desktop\":true}") else { assert false; return }
+    assert legacy.bar_ai && !legacy.bar_github && !legacy.bar_wallpaper && legacy.show_desktop
+    assert legacy.order == [6, 4, 2, 1, 5, 3]
+    assert legacy.full_order() == [6, 4, 2, 1, 5, 3, 9, 10, 11]
+
+    let nine = "{\"version\":1,\"order\":[9,3,11,2,10,1,4,5,6],\"bar_ai\":true,\"bar_github\":true,\"bar_wallpaper\":true}"
+    let .Some(nine_prefs) = decode_root(nine) else { assert false; return }
+    assert nine_prefs.full_order() == [9, 3, 11, 2, 10, 1, 4, 5, 6]
+
+    for bad in [
+        "{\"version\":1,\"order\":[1,2,3,4,5]}",
+        "{\"version\":1,\"order\":[1,2,3,4,5,6,9,10]}",
+        "{\"version\":1,\"order\":[1,2,3,4,5,6,9,10,11,1]}",
+        "{\"version\":1,\"order\":[1,1,2,3,4,5]}",
+        "{\"version\":1,\"order\":[1,2,3,4,5,9]}",
+        "{\"version\":1,\"order\":[0,2,3,4,5,6,9,10,11]}",
+        "{\"version\":1,\"order\":[7,2,3,4,5,6,9,10,11]}",
+        "{\"version\":1,\"order\":[8,2,3,4,5,6,9,10,11]}",
+        "{\"version\":1,\"order\":[12,2,3,4,5,6,9,10,11]}",
+        "{\"version\":1,\"order\":[1,2,3,4,5,6,9,10,10]}",
+        "{\"version\":1,\"bar_ai\":\"yes\"}",
+        "{\"version\":1,\"bar_github\":1}"
+    ] {
+        assert decode_root(bad).is_none()
+    }
+
+    provide { std.sys.MemFs } {
+        let path = "prefs-migrate/prefs.json"
+        std.sys.Fs.make_dir_all("prefs-migrate")?
+        std.sys.write_text(path, "{\"version\":1,\"order\":[5,3,1,4,2,6],\"bar_wallpaper\":true,\"dark\":false}")?
+        let loaded = Prefs.load(path)
+        assert !std.sys.Fs.exists("${path}.bad")?
+        assert loaded.order == [5, 3, 1, 4, 2, 6] && loaded.bar_wallpaper && !loaded.dark
+        assert Prefs.save(loaded, path)
+        let saved_text = std.sys.Fs.read_text(path)?
+        assert saved_text.contains("5, 3, 1, 4, 2, 6, 9, 10, 11")
+        assert Prefs.load(path) == loaded
+
+        std.sys.write_text(path, "{\"version\":1,\"order\":[1,2,3,4,5,5,9,10,11]}")?
+        assert Prefs.load(path) == Prefs {}
+        assert std.sys.Fs.exists("${path}.bad")?
+
+        let before = std.sys.Fs.read_text(path)?
+        assert !Prefs.save(Prefs { order: [1, 2, 3, 4, 5, 5] }, path)
+        assert !Prefs.save(Prefs { island_slots: [3, 1, 6] }, path)
+        assert std.sys.Fs.read_text(path)? == before
+    }
+}

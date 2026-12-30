@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/start.rs. Six columns, 92-DIP app cells.
+namespace tidebar.main
+
+priv fn entry_order(a: tidebar.launcher.Entry, b: tidebar.launcher.Entry) -> std.Ordering {
+    a.name.lower().cmp(b.name.lower())
+}
+
+priv fn name_index_order(a: (str, u64), b: (str, u64)) -> std.Ordering {
+    let c = a.0.cmp(b.0)
+    if c != .Equal { c } else { a.1.cmp(b.1) }
+}
+
+priv fn sort_blank_matches(mut st: State) {
+    let pairs: Vec<(str, u64)> = []
+    for id in st.matches {
+        if id < st.catalog.len() { pairs.push((st.catalog[id].name.lower(), id)) }
+    }
+    pairs.sort_by(name_index_order)
+    st.matches.clear()
+    for p in pairs { st.matches.push(p.1) }
+}
+
+priv fn search(mut st: State) {
+    st.scroll = 0
+    st.chosen = .None
+    st.answer = ""
+    st.date_answer = .None
+    st.web_url = ""
+    st.web_name = ""
+    st.show_letters = false
+    st.file_results.clear()
+    st.file_at = 0
+    st.duration = 0
+    st.pin_menu = .None
+    if !st.draft.trim().is_empty() { st.pin_focus = .None }
+    if tidebar.agenda.timer(st.draft) is .Some(seconds) {
+        st.duration = seconds
+        st.answer = "开始计时  ${tidebar.date.exact(seconds)}"
+    } else if tidebar.eventparse.sum(st.draft, st.today) is .Some(total) {
+        st.date_answer = .Some(total)
+        st.answer = match total {
+            .Day(date) => date.key()
+            .Days(n) => "$n"
+        }
+    } else if tidebar.calc.eval(st.draft, false, false) is .Some(value) {
+        st.answer = tidebar.calc.show(value, false)
+    }
+    let query = st.draft.trim()
+    if st.answer.is_empty() && !query.is_empty() {
+        if tidebar.search.shortcut_in(query, "zh") is .Some((name, url)) {
+            st.web_name = name
+            st.web_url = url
+        } else if tidebar.search.as_url(query) is .Some(url) {
+            st.web_name = query.clone()
+            st.web_url = url
+        } else if st.prefs.files && query.len() >= 2 { st.file_at = st.now + 210 }
+    }
+    rank_apps(mut st)
+    if st.folders_mode && st.draft.trim().is_empty() { rebuild_folder_rows(mut st) }
+}
+
+priv fn rank_apps(mut st: State) {
+    st.tool_results.clear()
+    st.leading_tools = 0
+    if !st.answer.is_empty() || !st.web_url.is_empty() { st.matches.clear(); return }
+    // The taskbar's early pin batch is not the Start catalog.
+    st.matches.clear()
+    if st.loaded {
+        st.matches = tidebar.launcher.search(st.catalog, st.draft)
+        if st.draft.trim().is_empty() { sort_blank_matches(mut st) }
+        if st.matches.is_empty() && tidebar.search.other_layout(st.draft) is .Some(alt) {
+            st.matches = tidebar.launcher.search(st.catalog, alt)
+        }
+        if st.prefs.habits && !st.draft.trim().is_empty() { st.habits.rank(st.catalog, mut st.matches, st.draft, st.wall) }
+    }
+    if st.draft.trim().is_empty() { return }
+    for tool in tidebar.toolsearch.search(st.draft) {
+        let found = false
+        if !tool.target.contains(":") {
+            let suffix = "\\${tool.target.lower()}"
+            for i in st.matches {
+                if st.catalog[i].target.lower().ends_with(suffix) { found = true; break }
+            }
+        }
+        if !found { st.tool_results.push(tool.clone()) }
+    }
+    if st.matches.is_empty() { st.leading_tools = st.tool_results.len() }
+    else {
+        let first = st.catalog[st.matches[0]]
+        let best = tidebar.search.score(st.draft.trim(), first.name) ?? 0
+        for t in st.tool_results { if t.score > best { st.leading_tools += 1 } }
+    }
+}
+
+priv fn pin(mut st: State, i: u64) needs { std.sys.Fs } {
+    if i >= st.catalog.len() { return }
+    let next = st.start_pins.clone()
+    next.set_pin(st.catalog[i].path, !next.contains(st.catalog[i].path))
+    let _ = save_pins(mut st, move next)
+}
+
+priv fn pin_height(st: State, h: f32) -> f32 {
+    if st.folders_mode || !st.open_folder.is_empty() || !st.draft.trim().is_empty() || st.show_letters || h < 412.0 { return 0.0 }
+    let count = pin_root_count(st)
+    if count == 0 { return 0.0 }
+    let rows = std.num.min((count + 5) / 6, pin_root_rows_cap(h))
+    34.0 + rows.to_f32() * 92.0
+}
+
+priv fn grid_rows(st: State, h: f32) -> u64 {
+    std.f32.max(1.0, std.f32.floor((h - 186.0 - pin_height(st, h) - recent_offset(st, h)) / 92.0)).to_u64()
+}
+
+priv fn sync_start_choice(mut st: State, height: f32, reset: bool) {
+    if st.panel != .Start || st.show_letters { return }
+    if st.start_pin_folder.is_some() && st.draft.trim().is_empty() { st.chosen = .None; return }
+    if !st.draft.trim().is_empty() {
+        let count = result_count(st)
+        if count == 0 { st.chosen = .None; st.scroll = 0; return }
+        let rows = result_rows(height)
+        let lo = std.num.min(st.scroll, count - 1)
+        let hi = std.num.min(st.scroll + rows, count) - 1
+        let current = if reset { lo } else { st.chosen ?? lo }
+        st.chosen = .Some(std.num.clamp(current, lo, hi))
+        return
+    }
+    if st.folders_mode && st.open_folder.is_empty() {
+        let rows = folder_list_rows(height)
+        let lo = std.num.min(st.scroll, st.app_rows.len())
+        let hi = std.num.min(st.scroll + rows, st.app_rows.len())
+        if !reset {
+            if st.chosen is .Some(c) {
+                if c >= lo && c < hi && folder_row_selectable(st.app_rows[c]) { return }
+            }
+        }
+        let found: Option<u64> = .None
+        for at in lo..hi {
+            if folder_row_selectable(st.app_rows[at]) { found = .Some(at); break }
+        }
+        st.chosen = found
+        return
+    }
+    let total = if !st.open_folder.is_empty() { st.folder_matches.len() } else { st.matches.len() }
+    if total == 0 { st.chosen = .None; st.scroll = 0; return }
+    let rows = grid_rows(st, height)
+    let lo = std.num.min(st.scroll * 6, total - 1)
+    let hi = std.num.min((st.scroll + rows) * 6, total) - 1
+    let current = if reset { lo } else { st.chosen ?? lo }
+    st.chosen = .Some(std.num.clamp(current, lo, hi))
+}
+
+priv fn select_app(mut st: State, key: u64, room: f32) {
+    if st.panel == .Start && st.show_letters { return }
+    if !st.draft.trim().is_empty() { choose_result(mut st, key, room); return }
+    if st.folders_mode || !st.open_folder.is_empty() { folders_select_key(mut st, key, room); return }
+    if st.start_pin_folder.is_some() || st.pin_focus.is_some() {
+        pin_move_focus(mut st, key, room)
+        return
+    }
+    if key == 38 {
+        let h = panel_size(st, room).1
+        let cur = st.chosen ?? (st.scroll * 6)
+        if pin_height(st, h) > 0.0 && cur / 6 == st.scroll && !pin_view_tiles(st).is_empty() {
+            let tiles = pin_view_tiles(st)
+            let vis_rows = std.num.min((tiles.len() + 5) / 6, pin_rows_cap(st, h))
+            let row = pin_scroll_cur(st, h) + vis_rows - 1
+            st.pin_focus = .Some(std.num.min(row * 6 + cur % 6, tiles.len() - 1))
+            st.chosen = .None
+            pin_keep_focus_visible(mut st, h)
+            return
+        }
+    }
+    if st.matches.is_empty() { return }
+    let step: i64 = match key { 37 => -1, 38 => -6, 39 => 1, _ => 6 }
+    let next = if st.chosen is .Some(i) { i.to_i64() + step } else { (st.scroll * 6).to_i64() }
+    let i = std.num.clamp(next, 0, st.matches.len().to_i64() - 1).to_u64()
+    let rows = grid_rows(st, panel_size(st, room).1)
+    st.chosen = .Some(i)
+    if i / 6 < st.scroll { st.scroll = i / 6 }
+    if i / 6 >= st.scroll + rows { st.scroll = i / 6 + 1 - rows }
+}
+
+priv fn scroll(mut st: State, by: i32, room: f32) {
+    if st.panel == .Start && st.show_letters {
+        st.scroll = 0
+        st.chosen = .None
+        return
+    }
+    let max: u64 = match st.panel {
+        .Start if !st.draft.trim().is_empty() => {
+            let count = result_count(st)
+            let rows = result_rows(panel_size(st, room).1)
+            if count > rows { count-rows } else { 0 }
+        }
+        .Start if st.folders_mode && st.open_folder.is_empty() => {
+            let rows = folder_list_rows(panel_size(st, room).1)
+            let count = st.app_rows.len()
+            if count > rows { count - rows } else { 0 }
+        }
+        .Start if !st.open_folder.is_empty() => {
+            let rows = (st.folder_matches.len() + 5) / 6
+            let count = grid_rows(st, panel_size(st, room).1)
+            if count >= rows { 0 } else { rows - count }
+        }
+        .Start => {
+            let rows = (st.matches.len() + 5) / 6
+            let count = grid_rows(st, panel_size(st, room).1)
+            if count >= rows { 0 } else { rows - count }
+        }
+        .Clips => {
+            let total = st.clip_results.len()
+            let rows = clip_view_rows(panel_size(st, room).1)
+            if total > rows { total - rows } else { 0 }
+        }
+        .Audio | .Tray | .Power | .Network | .Bluetooth | .Players | .Desks | .Layouts | .Privacy | .Usage => {
+            let count = control_count(st)
+            let rows = control_rows(panel_size(st, room).1)
+            if rows >= count { 0 } else { count - rows }
+        }
+        .More | .Group => {
+            let rows = std.f32.max(1.0, (room - 72.0) / 44.0).to_u64()
+            let count = task_count(st)
+            if rows >= count { 0 } else { count - rows }
+        }
+        .Home => {
+            let h = parts(st, room).list
+            let (count, usable) = match st.tab {
+                0 => (st.shelf.items.len(), h / 46.0)
+                1 => (st.book.todos.len(), (h - 42.0) / 42.0)
+                _ => (st.alerts.len() + st.notes.len(), h / 46.0)
+            }
+            let rows = std.f32.max(1.0, usable).to_u64()
+            if rows >= count { 0 } else { count - rows }
+        }
+        _ => 0
+    }
+    if st.panel == .Home {
+        let count = event_count(st, st.day)
+        let rows = parts(st, room).events
+        st.first_event = std.num.min(st.first_event, count - std.num.min(count, rows))
+    }
+    let next = std.num.clamp(st.scroll.to_i64() + by.to_i64(), 0, max.to_i64()).to_u64()
+    if by != 0 && next == st.scroll { return }
+    st.scroll = next
+    if st.panel == .Clips && !st.clip_results.is_empty() {
+        if by != 0 { st.chosen = .Some(st.clip_results[st.scroll]); return }
+        let pos = clip_chosen_pos(st.clip_results, st.chosen)
+        let rows = clip_view_rows(panel_size(st, room).1)
+        if pos < st.scroll { st.scroll = pos }
+        if pos >= st.scroll + rows { st.scroll = pos + 1 - rows }
+    }
+    if st.panel == .Start { sync_start_choice(mut st, panel_size(st, room).1, by != 0) }
+}
+
+priv fn queue_icon(st: State, id: u64, mut queued: Set<u64>, mut batch: Vec<(u64, tidebar.launcher.Entry)>) {
+    if id >= st.fetched.len() || id >= st.catalog.len() || st.fetched[id] { return }
+    if queued.insert(id) { batch.push((id, st.catalog[id].clone())) }
+}
+
+priv fn icon_batch(st: State, room: f32) -> Vec<(u64, tidebar.launcher.Entry)> {
+    let batch: Vec<(u64, tidebar.launcher.Entry)> = []
+    let queued: Set<u64> = Set.new<u64>()
+    for id in st.bar_pins { queue_icon(st, id, mut queued, mut batch) }
+    if st.panel != .Start { return batch }
+    let height = panel_size(st, room).1
+    if st.draft.trim().is_empty() && st.show_letters { return batch }
+    if st.draft.trim().is_empty() && st.start_pin_folder.is_some() {
+        let tiles = pin_view_tiles(st)
+        let first = pin_scroll_cur(st, height) * 6
+        let end = std.num.min(first + 6 * pin_rows_cap(st, height), tiles.len())
+        for at in first..end {
+            if tiles[at] is .App(path) { queue_pin_app_icon(st, path, mut queued, mut batch) }
+        }
+        return batch
+    }
+    if st.draft.trim().is_empty() && (st.folders_mode || !st.open_folder.is_empty()) {
+        if st.open_folder.is_empty() {
+            let rows = folder_list_rows(height)
+            let end = std.num.min(st.scroll + rows, st.app_rows.len())
+            for at in st.scroll..end {
+                let r = st.app_rows[at]
+                if r.kind == tidebar.applist.ROW_APP { queue_icon(st, r.at, mut queued, mut batch) }
+            }
+        } else {
+            let first = st.scroll * 6
+            let end = std.num.min(first + 6 * grid_rows(st, height), st.folder_matches.len())
+            for at in first..end {
+                queue_icon(st, st.folder_matches[at], mut queued, mut batch)
+            }
+        }
+        return batch
+    }
+    if !st.draft.trim().is_empty() {
+        let end = std.num.min(st.scroll + result_rows(height), result_count(st))
+        for at in st.scroll..end {
+            let act = result_action(st, at)
+            if act is .Launch(id) { queue_icon(st, id, mut queued, mut batch) }
+        }
+        return batch
+    }
+    if pin_height(st, height) > 0.0 {
+        for id in st.pinned { queue_icon(st, id, mut queued, mut batch) }
+        let root_tiles = st.start_pins.tiles(.None) ?? []
+        let first_pin = pin_scroll_cur(st, height) * 6
+        let end_pin = std.num.min(first_pin + 6 * pin_rows_cap(st, height), root_tiles.len())
+        for at in first_pin..end_pin {
+            match root_tiles[at] {
+                .App(path) => queue_pin_app_icon(st, path, mut queued, mut batch)
+                .Folder(id) => {
+                    if st.start_pins.folder(id) is .Some(f) {
+                        for a in f.apps { queue_pin_app_icon(st, a, mut queued, mut batch) }
+                    }
+                }
+            }
+        }
+    }
+    let first = st.scroll * 6
+    let end = std.num.min(first + 6 * grid_rows(st, height), st.matches.len())
+    for at in first..end {
+        if st.matches[at] < st.catalog.len() { queue_icon(st, st.matches[at], mut queued, mut batch) }
+    }
+    batch
+}
+
+// Request only the current viewport. One batch can be outstanding.
+priv fn visible_icons(mut st: State, k: f32, room: f32, loads: std.sync.Channel<CatalogJob>) {
+    if !st.loaded || st.loading_icons { return }
+    let batch = icon_batch(st, room)
+    if batch.is_empty() { return }
+    let size = std.f32.ceil(58.0 * k).to_u32()
+    if !batch.is_empty() { st.loading_icons = loads.try_send(.Icons(batch, size)) is .Ok(_) }
+}
+
+priv fn app_cell(mut ui: Ui, st: State, index: u64, col: u64, y: f32, selected: bool) needs { Win, std.Unsafe } {
+    if index >= st.catalog.len() { return }
+    let p = ui.p
+    let width = (p.w - 36.0) / 6.0
+    let x = 18.0 + col.to_f32() * width
+    let mid = x + width / 2.0
+    if selected { p.fill(x+2.0, y, width-4.0, 88.0, 16.0, p.c.raised) }
+    ui.button(x+2.0, y, width-4.0, 88.0, 16.0, .Launch(index))
+    if !(index < st.icons.len() && p.icon(st.icons[index], mid, y + 31.0, 40.0)) {
+        p.fill(mid-20.0, y+11.0, 40.0, 40.0, 11.0, p.c.raised)
+        p.text(tidebar.launcher.initial(st.catalog[index].name), mid-20.0, y+11.0, 40.0, 40.0, 16.0, 600, CENTER, p.c.text)
+    }
+    p.text(st.catalog[index].name, x+4.0, y+56.0, width-8.0, 22.0, 12.0, 400, CENTER, p.c.text)
+}
+
+priv fn folder_list_row(mut ui: Ui, st: State, at: u64, y: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let row = st.app_rows[at]
+    if row.kind == tidebar.applist.ROW_LETTER {
+        p.text(row.label, 26.0, y, 60.0, 40.0, 12.0, 700, LEFT, c.accent)
+        p.fill(58.0, y+20.0, p.w-106.0, 1.0, 0.5, c.track)
+        return
+    }
+    if st.chosen == .Some(at) { p.fill(18.0, y, p.w-44.0, 42.0, 12.0, c.raised) }
+    if row.kind == tidebar.applist.ROW_FOLDER {
+        ui.button(18.0, y, p.w-44.0, 42.0, 12.0, .OpenFolder(at))
+        p.glyph("", 44.0, y+21.0, 22.0, c.accent)
+        p.text(row.label, 74.0, y, p.w-220.0, 42.0, 13.5, 600, LEFT, c.text)
+        p.text("${row.count}", p.w-132.0, y, 56.0, 42.0, 12.0, 400, RIGHT, c.dim)
+        p.glyph("", p.w-48.0, y+21.0, 12.0, c.dim)
+        return
+    }
+    ui.button(18.0, y, p.w-44.0, 42.0, 12.0, .Launch(row.at))
+    let drawn = row.at < st.icons.len() && p.icon(st.icons[row.at], 44.0, y+21.0, 26.0)
+    if !drawn {
+        p.fill(31.0, y+8.0, 26.0, 26.0, 7.0, c.raised)
+        p.text(tidebar.launcher.initial(row.label), 31.0, y+8.0, 26.0, 26.0, 13.0, 600, CENTER, c.text)
+    }
+    p.text(row.label, 74.0, y, p.w-140.0, 42.0, 13.5, 400, LEFT, c.text)
+}
+
+priv fn folders_list_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    if !st.open_folder.is_empty() {
+        ui.key(36.0, 94.0, "", .FolderBack)
+        p.text(st.open_folder, 64.0, 78.0, p.w-270.0, 32.0, 13.0, 600, LEFT, c.dim)
+        ui.key(p.w-118.0, 94.0, "", .FoldersToggle)
+        let rows = grid_rows(st, p.h)
+        let count = (st.folder_matches.len() + 5) / 6
+        if count > rows {
+            ui.key(p.w-76.0, 94.0, "", .Scroll(-1))
+            ui.key(p.w-39.0, 94.0, "", .Scroll(1))
+            let track = 92.0 * rows.to_f32()
+            let unit = track / count.to_f32()
+            p.fill(p.w-11.0, 114.0+unit*st.scroll.to_f32(), 3.0, unit*rows.to_f32(), 1.5, c.track)
+        }
+        if st.folder_matches.is_empty() { p.text("此文件夹为空", 20.0, 160.0, p.w-40.0, 36.0, 14.0, 400, CENTER, c.dim) }
+        for i in 0..(rows*6) {
+            let at = st.scroll * 6 + i
+            if at >= st.folder_matches.len() { break }
+            app_cell(mut ui, st, st.folder_matches[at], i % 6, 115.0+(i/6).to_f32()*92.0, st.chosen == .Some(at))
+        }
+        return
+    }
+    p.text("文件夹", 24.0, 78.0, 160.0, 32.0, 13.0, 600, LEFT, c.dim)
+    ui.key(p.w-118.0, 94.0, "", .FoldersToggle)
+    let rows = folder_list_rows(p.h)
+    if st.app_rows.len() > rows {
+        let track = rows.to_f32() * 46.0
+        let unit = track / st.app_rows.len().to_f32()
+        let thumb = std.f32.max(24.0, unit * rows.to_f32())
+        let max_scroll = (st.app_rows.len() - rows).to_f32()
+        let frac = if max_scroll > 0.0 { st.scroll.to_f32() / max_scroll } else { 0.0 }
+        p.fill(p.w-11.0, 115.0+(track-thumb)*frac, 3.0, thumb, 1.5, c.track)
+    }
+    if st.app_rows.is_empty() {
+        p.text(if st.loaded { "未找到应用" } else { "正在读取应用…" }, 20.0, 160.0, p.w-40.0, 36.0, 14.0, 400, CENTER, c.dim)
+    }
+    for i in 0..rows {
+        let at = st.scroll + i
+        if at >= st.app_rows.len() { break }
+        folder_list_row(mut ui, st, at, 115.0 + i.to_f32()*46.0)
+    }
+}
+
+priv fn start_footer(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let y = p.h - 38.0
+    p.dot(33.0, y, 15.0, c.accent)
+    let name = if st.name.trim().is_empty() { "Tidebar" } else { st.name }
+    p.text(tidebar.launcher.initial(name), 18.0, y - 15.0, 30.0, 30.0, 13.5, 600, CENTER, c.on_accent)
+    p.text(name, 60.0, y - 18.0, p.w - 236.0, 36.0, 13.0, 600, LEFT, c.text)
+    let buttons = footer_buttons(p.w, y)
+    for b in buttons { ui.key(b.0, b.1, b.2, b.3) }
+}
+
+priv fn footer_buttons(w: f32, y: f32) -> [(f32, f32, str, Act); 3] {
+    [(w - 118.0, y, "\u{e713}", .Settings(10)), (w - 78.0, y, "\u{e72e}", .Lock), (w - 38.0, y, "\u{e7e8}", .Shutdown)]
+}
+
+priv fn start_panel(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    field(mut ui, st, .Search, "搜索应用、文件和网页", 18.0, 18.0, p.w-36.0, 48.0)
+    if !st.draft.trim().is_empty() { search_results(mut ui, st); return }
+    if st.show_letters { letters(mut ui, st); return }
+    if st.folders_mode || !st.open_folder.is_empty() {
+        folders_list_panel(mut ui, st)
+        start_footer(mut ui, st)
+        return
+    }
+    if st.start_pin_folder.is_some() {
+        pin_menu_register(mut ui, st)
+        let _ = start_pin_folder_panel(mut ui, st)
+        start_footer(mut ui, st)
+        pin_menu_paint(mut ui, st)
+        return
+    }
+    let extra = pin_height(st, p.h)
+    if extra > 0.0 { pin_menu_register(mut ui, st) }
+    if extra > 0.0 {
+        start_pins_section(mut ui, st)
+    }
+    let rec_rows = recent_row_count(st, p.h)
+    if rec_rows > 0 { recent_section(mut ui, st, rec_rows) }
+    let shift = extra + recent_offset(st, p.h)
+    let label = "所有应用"
+    p.text(label, 24.0, 78.0+shift, 200.0, 32.0, 13.0, 600, LEFT, c.dim)
+    ui.button(p.w-172.0, 80.0+shift, 32.0, 28.0, 9.0, .Letters)
+    p.text("A–Z", p.w-172.0, 80.0+shift, 32.0, 28.0, 12.0, 600, CENTER, c.dim)
+    ui.key(p.w-118.0, 94.0+shift, "\u{e8b7}", .FoldersToggle)
+    let rows = grid_rows(st, p.h)
+    let count = (st.matches.len() + 5) / 6
+    if count > rows {
+        ui.key(p.w-76.0, 94.0+shift, "\u{e70e}", .Scroll(-1))
+        ui.key(p.w-39.0, 94.0+shift, "\u{e70d}", .Scroll(1))
+        let track = 92.0 * rows.to_f32()
+        let unit = track / count.to_f32()
+        p.fill(p.w-11.0, 114.0+shift+unit*st.scroll.to_f32(), 3.0, unit*rows.to_f32(), 1.5, c.track)
+    }
+    if st.matches.is_empty() {
+        p.text(if st.loaded { "未找到结果" } else { "正在读取应用…" }, 20.0, 160.0, p.w-40.0, 36.0, 14.0, 400, CENTER, c.dim)
+    }
+    for i in 0..(rows*6) {
+        let at = st.scroll * 6 + i
+        if at >= st.matches.len() { break }
+        app_cell(mut ui, st, st.matches[at], i % 6, 115.0+shift+(i/6).to_f32()*92.0, st.chosen == .Some(at))
+    }
+    start_footer(mut ui, st)
+    if extra > 0.0 { pin_menu_paint(mut ui, st) }
+}

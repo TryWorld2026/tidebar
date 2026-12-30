@@ -1,0 +1,385 @@
+namespace tidebar.stash
+
+// Synthetic tests for the local opt-in text stash model and UTF-16 conversion.
+// Purely in-memory: no test opens, reads, or writes the real Windows clipboard, disk, or network.
+// Ported/adapted from Smooth `crates/platform/src/clipboard.rs` and `crates/core/src/stash.rs`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only,
+// fursonek and contributors).
+
+test "stash: insert puts newest first, dedups to front, preserves pinned on re-copy" {
+    let s = Shelf {}
+    assert s.items.len() == 0
+    insert(mut s, "alpha", 100)
+    insert(mut s, "beta", 200)
+    insert(mut s, "gamma", 300)
+    assert s.items.len() == 3
+    assert s.items[0].text == "gamma" && s.items[0].when == 300
+    assert s.items[2].text == "alpha"
+
+    pin(mut s, 2)
+    assert s.items[2].pinned
+    assert !s.items[0].pinned
+
+    insert(mut s, "alpha", 400)
+    assert s.items.len() == 3
+    assert s.items[0].text == "alpha" && s.items[0].when == 400
+    assert s.items[0].pinned
+
+    pin(mut s, 0)
+    assert !s.items[0].pinned
+
+    // Out-of-range indices are no-ops.
+    pin(mut s, 99)
+    remove(mut s, 99)
+    assert s.items.len() == 3
+
+    remove(mut s, 1)
+    assert s.items.len() == 2
+    assert s.items[0].text == "alpha"
+    assert s.items[1].text == "beta"
+}
+
+test "stash: whitespace and empty input ignored, max 30 items with pinned preference" {
+    let s = Shelf {}
+    insert(mut s, "", 1)
+    insert(mut s, "   \n\t ", 2)
+    assert s.items.len() == 0
+
+    for i in 0..35 {
+        insert(mut s, "item-${i}", i.to_i64())
+    }
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "item-34"
+    assert s.items[29].text == "item-5"
+
+    pin(mut s, 29)
+    insert(mut s, "newest", 1000)
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "newest"
+    let kept_pinned = false
+    for item in s.items {
+        if item.text == "item-5" {
+            assert item.pinned
+            kept_pinned = true
+        }
+    }
+    assert kept_pinned
+
+    // Even when every slot is pinned, the shelf never exceeds 30 items.
+    for i in 0..MAX_ITEMS {
+        pin(mut s, i)
+    }
+    insert(mut s, "another", 2000)
+    assert s.items.len() == MAX_ITEMS
+    assert s.items[0].text == "another"
+}
+
+test "stash: individual text capped at 64 kB on UTF-8 character boundary" {
+    let s = Shelf {}
+    // Multi-byte 4-byte emoji plus padding: 64 KiB lands inside the emoji.
+    let pad = ""
+    for i in 0..65_533 {
+        pad.push("a")
+    }
+    let long = "${pad}🦀tail"
+    assert long.len() > MAX_TEXT_BYTES
+    insert(mut s, long, 42)
+    assert s.items.len() == 1
+    assert s.items[0].text.len() <= MAX_TEXT_BYTES
+    assert s.items[0].text == pad
+    assert s.items[0].text.is_char_boundary(s.items[0].text.len())
+
+    // Dedup still works after capping.
+    insert(mut s, long, 99)
+    assert s.items.len() == 1
+    assert s.items[0].when == 99
+}
+
+test "stash: utf16 conversion handles BMP, surrogate pairs, unpaired surrogates and NUL" {
+    let s = "Hi 中文 🦀"
+    let units = to_utf16_units(s)
+    assert units[units.len() - 1] == 0
+    assert from_utf16_units(units.view_of()) == s
+
+    // Unpaired high and low surrogates become U+FFFD, and NUL terminates.
+    let broken: [u16] = [65, 0xd800, 66, 0xdc00, 0, 67]
+    assert from_utf16_units(broken) == "A\u{fffd}B\u{fffd}"
+
+    // High surrogate followed by a normal character is replaced and next char kept.
+    let bad_hi: [u16] = [0xd83d, 50, 0]
+    assert from_utf16_units(bad_hi) == "\u{fffd}2"
+}
+
+test "stash: Google Passwords URL prefix matches upstream secret rule" {
+    let good = std.bytes.of_str("https://passwords.google.com/entry/1?x=2")
+    assert from_passwords(good.view_of())
+    for url in [
+        "https://www.google.com/search?q=passwords.google.com",
+        "https://passwords.google.com.example.com/",
+        "https://example.com/https://passwords.google.com/",
+        ""
+    ] {
+        let bytes = std.bytes.of_str(url)
+        assert !from_passwords(bytes.view_of())
+    }
+}
+priv fn set32le(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = ((v >> 8) & 255).to_u8()
+    b[at + 2] = ((v >> 16) & 255).to_u8()
+    b[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+// Builds a valid header + palette/masks + zeroed pixel DIB; caller fills pixel bytes.
+priv fn synth_dib(w: u32, h_bits: u32, bpp: u32, comp: u32, bi_size: u32, colors: u32) -> Vec<u8> {
+    let masks = if comp == 3 && bi_size == 40 { 12u64 } else { 0u64 }
+    let start = bi_size.to_u64() + masks + colors.to_u64() * 4
+    let stride = ((w.to_u64() * bpp.to_u64() + 31) / 32) * 4
+    let h = if h_bits >= 2_147_483_648u32 { 4_294_967_296u64 - h_bits.to_u64() } else { h_bits.to_u64() }
+    let b: Vec<u8> = Vec.filled(start + stride * h, 0u8)
+    set32le(mut b, 0, bi_size)
+    set32le(mut b, 4, w)
+    set32le(mut b, 8, h_bits)
+    b[12] = 1
+    b[14] = bpp.to_u8()
+    set32le(mut b, 16, comp)
+    set32le(mut b, 32, colors)
+    b
+}
+
+priv fn put_px(mut b: Vec<u8>, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { b[at + i] = bytes[i] }
+}
+
+test "stash: DROPFILES roundtrips Unicode and supplementary paths" {
+    let files = [
+        "C:\\Users\\测试\\图片 🦀.png",
+        "D:\\文档\\报告 final.txt",
+        "\\\\server\\共享\\空 格.pdf"
+    ]
+    let .Some(b) = build_dropfiles(files) else { assert false; return }
+    assert b.len() >= 24 && b[b.len() - 1] == 0 && b[b.len() - 2] == 0
+    assert b[0] == 20 && b[16] == 1
+    let .Some(got) = parse_dropfiles(b.view_of()) else { assert false; return }
+    assert got.len() == files.len()
+    for i in 0..files.len() {
+        assert got[i] == files[i]
+    }
+
+    // Rejects interior NUL in build and empty file lists.
+    assert build_dropfiles(["C:\\bad\0name"]).is_none()
+    assert build_dropfiles([]).is_none()
+    assert build_dropfiles([""]).is_none()
+}
+
+test "stash: DROPFILES strict validation rejects malformed and truncated blocks" {
+    let .Some(b) = build_dropfiles(["C:\\a.txt"]) else { assert false; return }
+    assert parse_dropfiles([]).is_none()
+    assert parse_dropfiles(b[0..19]).is_none()
+    // Missing the final list-terminating NUL.
+    assert parse_dropfiles(b[0..b.len() - 2]).is_none()
+    // Truncated mid-character.
+    assert parse_dropfiles(b[0..23]).is_none()
+
+    // fWide must be 1.
+    let ansi = b.clone()
+    ansi[16] = 0
+    assert parse_dropfiles(ansi.view_of()).is_none()
+
+    // pFiles offset bounds and alignment.
+    for bad in [19u8, 21u8, 250u8] {
+        let bad_off = b.clone()
+        bad_off[0] = bad
+        assert parse_dropfiles(bad_off.view_of()).is_none()
+    }
+
+    // Double NUL immediately at offset 20 -> no files -> rejected.
+    let empty_files = b.clone()
+    for i in 20..empty_files.len() { empty_files[i] = 0 }
+    assert parse_dropfiles(empty_files.view_of()).is_none()
+
+    // Too many paths (> MOST_FILES = 2000).
+    let many: Vec<u8> = []
+    push_u32_le(mut many, 20)
+    push_u32_le(mut many, 0)
+    push_u32_le(mut many, 0)
+    push_u32_le(mut many, 0)
+    push_u32_le(mut many, 1)
+    for i in 0..(MOST_FILES + 1) {
+        many.push(97)
+        many.push(0)
+        many.push(0)
+        many.push(0)
+    }
+    many.push(0)
+    many.push(0)
+    assert parse_dropfiles(many.view_of()).is_none()
+
+    // Lone UTF-16 surrogate in a path is converted lossily to U+FFFD, never panics.
+    let lone = b.clone()
+    // Path "C:\a.txt" units start at 20; replace the 'a' (unit index 3 -> byte 26) with 0xD800.
+    lone[26] = 0
+    lone[27] = 0xd8
+    let .Some(lpaths) = parse_dropfiles(lone.view_of()) else { assert false; return }
+    assert lpaths[0] == "C:\\\u{fffd}.txt"
+}
+
+test "stash: DIB 24bpp bottom-up and top-down pixels, row padding and 32bpp alpha" {
+    // 2x2 24bpp bottom-up: stride 8 (6 bytes pixels + 2 pad).
+    let b = synth_dib(2, 2, 24, 0, 40, 0)
+    // File row 0 = bottom of picture: blue (B=255,G=0,R=0), white.
+    put_px(mut b, 40, [255, 0, 0, 255, 255, 255])
+    // File row 1 = top of picture: red, green.
+    put_px(mut b, 48, [0, 0, 255, 0, 255, 0])
+    let .Some((w, h)) = dib_dimensions(b.view_of()) else { assert false; return }
+    assert w == 2 && h == 2
+    let .Some(p) = dib_preview(b.view_of(), 0) else { assert false; return }
+    assert p.width == 2 && p.height == 2 && p.bgra.len() == 16
+    // Top-left red, top-right green, bottom-left blue, bottom-right white.
+    assert p.bgra[0] == 0 && p.bgra[1] == 0 && p.bgra[2] == 255 && p.bgra[3] == 255
+    assert p.bgra[4] == 0 && p.bgra[5] == 255 && p.bgra[6] == 0 && p.bgra[7] == 255
+    assert p.bgra[8] == 255 && p.bgra[9] == 0 && p.bgra[10] == 0
+    assert p.bgra[12] == 255 && p.bgra[13] == 255 && p.bgra[14] == 255
+
+    // Top-down 2x2: negative height -2 -> 0xFFFFFFFE; file row 0 is top row (red first).
+    let td = synth_dib(2, 0xFFFFFFFEu32, 24, 0, 40, 0)
+    put_px(mut td, 40, [0, 0, 255, 0, 255, 0])
+    put_px(mut td, 48, [255, 0, 0, 255, 255, 255])
+    let .Some(tp) = dib_preview(td.view_of(), 0) else { assert false; return }
+    assert tp.bgra[2] == 255 && tp.bgra[0] == 0
+
+    // 32bpp BI_RGB forces alpha = 255 like upstream `dib()`.
+    let d32 = synth_dib(1, 1, 32, 0, 40, 0)
+    put_px(mut d32, 40, [10, 20, 30, 0])
+    let .Some(p32) = dib_preview(d32.view_of(), 0) else { assert false; return }
+    assert p32.bgra[0] == 10 && p32.bgra[1] == 20 && p32.bgra[2] == 30 && p32.bgra[3] == 255
+}
+
+test "stash: DIB bitfields, 16bpp 555, 8bpp palette and scaled preview" {
+    // 32bpp BI_BITFIELDS in 56-byte header with alpha mask: half-alpha red premultiplies.
+    let v4 = synth_dib(1, 1, 32, 3, 56, 0)
+    set32le(mut v4, 40, 0x00FF0000u32)
+    set32le(mut v4, 44, 0x0000FF00u32)
+    set32le(mut v4, 48, 0x000000FFu32)
+    set32le(mut v4, 52, 0xFF000000u32)
+    // Pixels start at bi_size = 56.
+    set32le(mut v4, 56, 0x80FF0000u32)
+    let .Some(p) = dib_preview(v4.view_of(), 0) else { assert false; return }
+    assert p.bgra[0] == 0 && p.bgra[1] == 0 && p.bgra[2] == 128 && p.bgra[3] == 128
+
+    // 16bpp BI_RGB (RGB555): pure green at 0x03E0.
+    let d16 = synth_dib(1, 1, 16, 0, 40, 0)
+    d16[40] = 0xE0
+    d16[41] = 0x03
+    let .Some(p16) = dib_preview(d16.view_of(), 0) else { assert false; return }
+    assert p16.bgra[1] == 255 && p16.bgra[0] == 0 && p16.bgra[2] == 0
+
+    // 8bpp indexed with 2 palette entries (BGRA): entry 1 red, entry 0 blue.
+    let d8 = synth_dib(2, 1, 8, 0, 40, 2)
+    put_px(mut d8, 40, [255, 0, 0, 0])
+    put_px(mut d8, 44, [0, 0, 255, 0])
+    // Pixel data at 48: indices [1, 0].
+    d8[48] = 1
+    d8[49] = 0
+    let .Some(p8) = dib_preview(d8.view_of(), 0) else { assert false; return }
+    assert p8.bgra[2] == 255 && p8.bgra[4] == 255
+
+    // Palette index out of range falls back safely without OOB.
+    d8[48] = 9
+    assert dib_preview(d8.view_of(), 0).is_some()
+
+    // Downscale 4x2 -> max_side 2 gives 2x1.
+    let wide = synth_dib(4, 2, 32, 0, 40, 0)
+    let .Some(sp) = dib_preview(wide.view_of(), 2) else { assert false; return }
+    assert sp.width == 2 && sp.height == 1 && sp.bgra.len() == 8
+}
+
+test "stash: DIB rejects invalid headers, truncations, masks and oversize claims" {
+    let good = synth_dib(4, 4, 32, 0, 40, 0)
+    assert parse_dropfiles(good.view_of()).is_none() // not a DROPFILES block (fWide != 1)
+    assert dib_dimensions(good[0..39]).is_none()
+    assert dib_dimensions(good[0..good.len() - 1]).is_none()
+
+    let cases: Vec<Vec<u8>> = []
+    let small_hdr = good.clone()
+    set32le(mut small_hdr, 0, 39u32)
+    cases.push(small_hdr)
+    let big_hdr = good.clone()
+    set32le(mut big_hdr, 0, 1000u32)
+    cases.push(big_hdr)
+    let zero_w = good.clone()
+    set32le(mut zero_w, 4, 0u32)
+    cases.push(zero_w)
+    let neg_w = good.clone()
+    set32le(mut neg_w, 4, 0xFFFFFFFFu32)
+    cases.push(neg_w)
+    let zero_h = good.clone()
+    set32le(mut zero_h, 8, 0u32)
+    cases.push(zero_h)
+    let wide_dim = good.clone()
+    set32le(mut wide_dim, 4, 20_001u32)
+    cases.push(wide_dim)
+    let many_px = synth_dib(20_000, 2_000, 32, 0, 40, 0)
+    cases.push(many_px)
+    let planes2 = good.clone()
+    planes2[12] = 2
+    cases.push(planes2)
+    let bpp12 = good.clone()
+    bpp12[14] = 12
+    cases.push(bpp12)
+    let rle = good.clone()
+    set32le(mut rle, 16, 1u32)
+    cases.push(rle)
+    let overlap = synth_dib(1, 1, 32, 3, 40, 0)
+    set32le(mut overlap, 40, 0x00FF0000u32)
+    set32le(mut overlap, 44, 0x00FF0000u32)
+    set32le(mut overlap, 48, 0x000000FFu32)
+    cases.push(overlap)
+    let zero_mask = synth_dib(1, 1, 32, 3, 40, 0)
+    set32le(mut zero_mask, 44, 0x0000FF00u32)
+    set32le(mut zero_mask, 48, 0x000000FFu32)
+    cases.push(zero_mask)
+
+    for c in cases {
+        assert dib_dimensions(c.view_of()).is_none()
+        assert dib_preview(c.view_of(), 64).is_none()
+    }
+}
+
+test "stash: insert_item dedups per kind, preserves pinned, bounds and encodes original format" {
+    let s = Shelf {}
+    insert(mut s, "same-label", 10)
+    insert_item(mut s, Item { text: "", when: 20, kind: .Files, files: ["C:\\dir\\a.txt", "C:\\dir\\b.txt"] })
+    insert_item(mut s, Item { text: "", when: 30, kind: .Files, files: ["C:\\other\\a.txt"] })
+    assert s.items.len() == 3
+    assert s.items[1].kind == .Files && s.items[1].files[0] == "C:\\dir\\a.txt"
+
+    pin(mut s, 1)
+    // Re-copy of same file set moves to front with new timestamp and keeps pinned.
+    insert_item(mut s, Item { text: "", when: 40, kind: .Files, files: ["C:\\dir\\a.txt", "C:\\dir\\b.txt"] })
+    assert s.items.len() == 3
+    assert s.items[0].kind == .Files && s.items[0].pinned && s.items[0].when == 40
+    // Text item with unrelated text unaffected.
+    assert s.items[2].kind == .Text
+
+    // Image item: 32bpp DIBV5 format retained and re-emitted verbatim on encode.
+    let dib = synth_dib(3, 2, 32, 0, 40, 0)
+    insert_item(mut s, Item { text: "", when: 50, kind: .Image, image: dib.clone(), image_format: CF_DIBV5 })
+    assert s.items.len() == 4
+    assert s.items[0].kind == .Image && s.items[0].width == 3 && s.items[0].height == 2
+    let .Some((fmt, out)) = encode_item_payload(s.items[0]) else { assert false; return }
+    assert fmt == CF_DIBV5 && bytes_equal(out.view_of(), dib.view_of())
+
+    // Invalid image bytes or format are refused by insert_item and encode_item_payload.
+    let before = s.items.len()
+    insert_item(mut s, Item { text: "", when: 60, kind: .Image, image: [1, 2, 3], image_format: CF_DIB })
+    insert_item(mut s, Item { text: "", when: 61, kind: .Image, image: dib.clone(), image_format: 13u32 })
+    assert s.items.len() == before
+    assert encode_item_payload(Item { text: "", when: 1, kind: .Image, image: dib, image_format: 99u32 }).is_none()
+
+    // File payload encodes CF_HDROP and roundtrips.
+    let .Some((ffmt, fdata)) = encode_item_payload(Item { text: "", when: 1, kind: .Files, files: ["C:\\x\\文件.txt"] }) else { assert false; return }
+    assert ffmt == CF_HDROP
+    let .Some(back) = parse_dropfiles(fdata.view_of()) else { assert false; return }
+    assert back.len() == 1 && back[0] == "C:\\x\\文件.txt"
+}

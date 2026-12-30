@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/home.rs: media card, multi-player source picker,
+// transport/progress/loudness controls and synchronized lyrics list. Local LRC
+// lines come from Tidebar's existing caption loader; no online lookup or fixture
+// track data is synthesized here.
+// Ported from Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// original authors fursonek and contributors. Licensed GPL-3.0-only.
+namespace tidebar.main
+
+priv fn media_view_fraction(elapsed: i64, duration: i64) -> f32 {
+    if duration <= 0 { return 0.0 }
+    std.f32.clamp(elapsed.to_f32() / duration.to_f32(), 0.0, 1.0)
+}
+
+priv fn media_view_elapsed(t: tidebar.media.Track) -> i64 {
+    if t.duration > 0 { std.num.clamp(t.elapsed, 0i64, t.duration) } else { std.num.max(0i64, t.elapsed) }
+}
+
+priv fn media_view_has_lyrics(st: State, t: tidebar.media.Track) -> bool {
+    !st.captions.is_empty() && st.caption_track == t.title && st.caption_artist == t.artist
+}
+
+priv fn media_view_lyric_line(st: State, t: tidebar.media.Track) -> Option<u64> {
+    if !media_view_has_lyrics(st, t) { return .None }
+    tidebar.lyrics.line_at(st.captions, media_view_elapsed(t).to_f64())
+}
+
+priv fn media_view_lyrics_expanded(st: State, list_height: f32) -> bool {
+    st.tab == 3 && list_height > 0.0
+}
+
+priv fn media_view_lyric_target(st: State) -> i32 {
+    if st.tab == 3 { 0 } else { 3 }
+}
+
+priv fn media_view_lyric_text(st: State, t: tidebar.media.Track, lyrics_expanded: bool) -> str {
+    if !lyrics_expanded && media_view_lyric_line(st, t) is .Some(i) {
+        let words = st.captions[i].text.trim()
+        if !words.is_empty() { return words.clone() }
+    }
+    ""
+}
+
+priv fn media_view_subtitle(st: State, t: tidebar.media.Track, lyrics_expanded: bool) -> str {
+    let lyric = media_view_lyric_text(st, t, lyrics_expanded)
+    if !lyric.is_empty() { return lyric }
+    if t.artist.is_empty() { return "未知艺术家" }
+    t.artist.clone()
+}
+
+priv fn media_view_source_index(st: State) -> u64 {
+    if st.player.is_empty() { return 0u64 }
+    for i in 0..st.players.len() {
+        if st.players[i].id == st.player { return i }
+    }
+    0u64
+}
+
+priv fn media_view_next_source(st: State) -> u64 {
+    let count = st.players.len()
+    if count == 0 { return 0u64 }
+    (media_view_source_index(st) + 1u64) % count
+}
+
+priv fn media_lyric_window(total: u64, current: Option<u64>, visible: u64) -> u64 {
+    if total == 0 || visible >= total { return 0u64 }
+    let anchor = std.num.min(current ?? 0u64, total - 1u64)
+    let half = visible / 2u64
+    let start = if anchor > half { anchor - half } else { 0u64 }
+    std.num.min(start, total - visible)
+}
+
+priv fn media_icon_button(mut ui: Ui, cx: f32, cy: f32, glyph: str, act: Act, on: bool) needs { Win, std.Unsafe } {
+    let p = ui.p
+    if on { p.fill(cx - 14.0, cy - 14.0, 28.0, 28.0, 14.0, p.c.accent.alpha(0.24)) }
+    ui.button(cx - 14.0, cy - 14.0, 28.0, 28.0, 12.0, act)
+    p.glyph(glyph, cx, cy, 14.0, if on { p.c.accent } else { p.c.dim })
+}
+
+priv fn media_lyrics_list(mut ui: Ui, st: State, y: f32, height: f32) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let w = p.w - 36.0
+    if height <= 0.0 { return }
+    let .Some(t) = st.track else {
+        let mid = y + height * 0.5
+        p.text("暂无播放中的音乐", 18.0, mid - 22.0, w, 22.0, 13.0, 600, CENTER, c.dim)
+        p.text("播放音乐后可在此查看同步歌词", 18.0, mid + 2.0, w, 18.0, 12.0, 400, CENTER, c.faint)
+        return
+    }
+    if !media_view_has_lyrics(st, t) {
+        let block = y + std.f32.max(4.0, (height - 86.0) * 0.5)
+        p.text(t.title, 26.0, block, w - 16.0, 22.0, 13.5, 600, CENTER, c.text)
+        p.text("本地 LRC 歌词随播放进度同步", 26.0, block + 23.0, w - 16.0, 18.0, 11.5, 400, CENTER, c.faint)
+        let bx = (p.w - 132.0) * 0.5
+        let by = block + 50.0
+        p.fill(bx, by, 132.0, 30.0, 10.0, c.accent)
+        ui.button(bx, by, 132.0, 30.0, 10.0, .PickFile(2))
+        p.text("选择 LRC 文件", bx, by, 132.0, 30.0, 12.5, 600, CENTER, c.on_accent)
+        return
+    }
+    let fit = std.f32.floor(height / 34.0).to_u64()
+    if fit == 0 { return }
+    let current = media_view_lyric_line(st, t)
+    let start = media_lyric_window(st.captions.len(), current, fit)
+    let count = std.num.min(fit, st.captions.len() - start)
+    for row in 0..count {
+        let i = start + row
+        let top = y + row.to_f32() * 34.0
+        let on = current == .Some(i)
+        if on { p.fill(26.0, top + 2.0, p.w - 52.0, 30.0, 10.0, c.accent.alpha(0.12)) }
+        let raw = st.captions[i].text.trim()
+        let words = if raw.is_empty() { "♪" } else { raw }
+        p.text(words, 32.0, top, p.w - 64.0, 34.0, if on { 14.5 } else { 13.5 }, if on { 600 } else { 400 }, LEFT, if on { c.text } else { c.dim })
+    }
+}
+
+priv fn media_player(mut ui: Ui, st: State, y: f32, list_height: f32) needs { Win, std.Unsafe } {
+    let .Some(t) = st.track else { return }
+    let p = ui.p
+    let c = p.c
+    p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.card)
+    p.fill(18.0, y, p.w - 36.0, 116.0, 18.0, c.accent.alpha(0.07))
+    if !p.cover(st.cover, 30.0, y + 12.0, 92.0, 92.0, 13.0) {
+        p.fill(30.0, y + 12.0, 92.0, 92.0, 13.0, c.track)
+        p.glyph("\u{E8D6}", 76.0, y + 58.0, 31.0, c.accent)
+    }
+
+    let right = p.w - 30.0
+    let sources = st.players.len()
+    let dots = if sources > 1 && sources <= 5 { sources } else { 0u64 }
+    let block_w = if sources > 1 { std.f32.max(30.0, dots.to_f32() * 13.0) } else { 28.0 }
+    let cast_cx = right - block_w * 0.5
+    let switch_act: Act = if sources > 1 { .Player(media_view_next_source(st)) } else { .Open(.Players) }
+    media_icon_button(mut ui, cast_cx, y + 23.0, "\u{EC15}", switch_act, false)
+    for k in 0..dots {
+        let dx = cast_cx + (k.to_f32() - (dots.to_f32() - 1.0) * 0.5) * 13.0
+        let dy = y + 44.5
+        let on = media_view_source_index(st) == k
+        p.dot(dx, dy, if on { 3.0 } else { 2.5 }, if on { c.text } else { c.faint })
+        ui.spot(dx - 6.5, dy - 7.5, 13.0, 15.0, .Player(k))
+    }
+    let cursor_right = right - block_w - 6.0
+    let lyric_on = st.tab == 3
+    media_icon_button(mut ui, cursor_right - 14.0, y + 23.0, "\u{E8D2}", .Tab(media_view_lyric_target(st)), lyric_on)
+    let text_w = std.f32.max(20.0, cursor_right - 34.0 - 136.0)
+    let expanded = media_view_lyrics_expanded(st, list_height)
+    p.text(t.title, 136.0, y + 12.0, text_w, 21.0, 14.5, 600, LEFT, c.text)
+    p.text(media_view_subtitle(st, t, expanded), 136.0, y + 32.0, text_w, 18.0, 12.5, 400, LEFT, c.dim)
+
+    if t.duration > 0 {
+        let now = media_view_elapsed(t)
+        let whole = tidebar.date.countdown(t.duration)
+        let tw = measure(p.m, p.writer, whole, 11.5, 400) + 10.0
+        let bar_x = 136.0 + tw
+        let bar_w = std.f32.max(1.0, right - 2.0 * tw - 136.0)
+        p.text(tidebar.date.countdown(now), 136.0, y + 52.0, tw, 20.0, 11.5, 400, LEFT, c.dim)
+        p.text(whole, bar_x + bar_w, y + 52.0, tw, 20.0, 11.5, 400, RIGHT, c.dim)
+        let v = media_view_fraction(now, t.duration)
+        p.fill(bar_x, y + 60.0, bar_w, 4.0, 2.0, c.track)
+        p.fill(bar_x, y + 60.0, std.f32.max(4.0, bar_w * v), 4.0, 2.0, c.accent)
+        p.dot(bar_x + bar_w * v, y + 62.0, 5.0, c.accent.mix(c.text, 0.3))
+        ui.spot(bar_x, y + 52.0, bar_w, 20.0, .Seek)
+    }
+
+    ui.key(152.0, y + 88.0, "\u{F8AC}", .Transport(-1))
+    p.dot(200.0, y + 88.0, 16.0, c.text)
+    p.glyph(if t.playing { "\u{F8AE}" } else { "\u{F5B0}" }, 200.0, y + 88.0, 14.0, if c.dark { tidebar.shapes.rgb(0x111114) } else { c.solid })
+    ui.button(184.0, y + 72.0, 32.0, 32.0, 16.0, .Transport(0))
+    ui.key(248.0, y + 88.0, "\u{F8AD}", .Transport(1))
+
+    if st.stats.volume >= 0 {
+        ui.key(296.0, y + 88.0, volume_symbol(st.stats), .Mute)
+        let vw = std.f32.max(1.0, p.w - 350.0)
+        let level = if st.stats.muted { 0.0f32 } else { st.stats.volume.to_f32() }
+        let part = vw * std.f32.clamp(level / 100.0, 0.0, 1.0)
+        p.fill(314.0, y + 86.0, vw, 4.0, 2.0, c.track)
+        p.fill(314.0, y + 86.0, std.f32.max(4.0, part), 4.0, 2.0, c.dim)
+        p.dot(314.0 + part, y + 88.0, 5.0, c.text)
+        ui.spot(314.0, y + 73.0, vw, 30.0, .Volume)
+    }
+}

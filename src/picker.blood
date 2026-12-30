@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows native file and colour pickers (IFileOpenDialog / IFileSaveDialog / ChooseColorW)
+// and desktop accent (DwmGetColorizationColor), raw COM / Win32 ABI in pure Blood.
+// Ported from Smooth at upstream commit 1f8b2cc (https://github.com/fursonek/smooth):
+// - smooth/crates/shell/src/pick.rs: `ask` (IFileDialog SetFileTypes / SetFileName /
+//   SetDefaultExtension / Show / GetResult -> SIGDN_FILESYSPATH, cancel -> None) and colour picking.
+// Original Smooth authors: fursonek and contributors. Smooth and this Blood port are licensed GPL-3.0-only
+// (see LICENSE and NOTICE.md). File dialogs must only be shown by main on button click (STA apartment).
+namespace tidebar.picker
+
+@repr(C)
+@derive(Copy)
+priv struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8,
+}
+
+// {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+priv const CLSID_FILE_OPEN_DIALOG: Guid = Guid { d1: 0xDC1C5A9C, d2: 0xE88A, d3: 0x4DDE, b0: 0xA5, b1: 0xA1, b2: 0x60, b3: 0xF8, b4: 0x2A, b5: 0x20, b6: 0xAE, b7: 0xF7 }
+// {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+priv const CLSID_FILE_SAVE_DIALOG: Guid = Guid { d1: 0xC0B4E2F3, d2: 0xBA21, d3: 0x4773, b0: 0x8D, b1: 0xBA, b2: 0x33, b3: 0x5E, b4: 0xC9, b5: 0x46, b6: 0xEB, b7: 0x8B }
+// {42F85136-DB7E-439C-85F1-E4075D135FC8}
+priv const IID_IFILE_DIALOG: Guid = Guid { d1: 0x42F85136, d2: 0xDB7E, d3: 0x439C, b0: 0x85, b1: 0xF1, b2: 0xE4, b3: 0x07, b4: 0x5D, b5: 0x13, b6: 0x5F, b7: 0xC8 }
+
+priv const CLSCTX_ALL: u32 = 23
+priv const COINIT_APARTMENTTHREADED: u32 = 2
+priv const SIGDN_FILESYSPATH: u32 = 0x80058000
+
+// IFileDialog vtable slots (IUnknown 0..2, IModalWindow.Show 3, then IFileDialog).
+priv const SLOT_SHOW: u64 = 3
+priv const SLOT_SET_TYPES: u64 = 4
+priv const SLOT_SET_OPTIONS: u64 = 9
+priv const SLOT_SET_FILE_NAME: u64 = 15
+priv const SLOT_SET_TITLE: u64 = 17
+priv const SLOT_GET_RESULT: u64 = 20
+priv const SLOT_SET_DEFAULT_EXT: u64 = 22
+
+// FILEOPENDIALOGOPTIONS
+priv const FOS_OVERWRITEPROMPT: u32 = 0x2
+priv const FOS_FORCEFILESYSTEM: u32 = 0x40
+priv const FOS_FILEMUSTEXIST: u32 = 0x1000
+
+// CHOOSECOLORW on x64: sizeof == 72, custom colours (16 * DWORD = 64 B) follow at offset 72.
+priv const CC_HEADER_BYTES: u64 = 72
+priv const CC_TOTAL_BYTES: u64 = 136
+priv const CC_RGBINIT: u32 = 0x1
+priv const CC_FULLOPEN: u32 = 0x2
+priv const CC_ANYCOLOR: u32 = 0x100
+
+pub shareable extern service Picker {
+    fn co_create(rclsid: Guid, outer: u64, ctx: u32, riid: Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    fn co_uninit() = "CoUninitialize";
+    fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    fn task_free(p: u64) = "CoTaskMemFree";
+    fn choose_color(cc: u64) -> i32 = "ChooseColorW";
+    fn dwm_color(color: u64, opaque: u64) -> i32 = "DwmGetColorizationColor";
+
+    @indirect fn vt_u32_1(fp: u64, this: u64) -> u32;
+    @indirect fn vt_show(fp: u64, this: u64, hwnd: u64) -> i32;
+    @indirect fn vt_set_types(fp: u64, this: u64, count: u32, specs: u64) -> i32;
+    @indirect fn vt_set_options(fp: u64, this: u64, opts: u32) -> i32;
+    @indirect fn vt_set_wide(fp: u64, this: u64, text: u64) -> i32;
+    @indirect fn vt_get_result(fp: u64, this: u64, out_item: u64) -> i32;
+    @indirect fn vt_display_name(fp: u64, this: u64, sigdn: u32, out_name: u64) -> i32;
+    @indirect fn vt_set_wallpaper(fp: u64, this: u64, monitor: u64, wallpaper: u64) -> i32;
+    @indirect fn vt_get_wallpaper(fp: u64, this: u64, monitor: u64, out_path: u64) -> i32;
+}
+
+priv struct FilterChoice {
+    save: bool
+    title: str
+    filter_name: str
+    pattern: str
+    suggest: str
+    ext: str
+}
+
+/// Map a `choose` kind to its dialog spec (0 wallpaper image, 1 ICS, 2 LRC, 3 JSON open, 4 JSON save).
+priv fn choose_spec(kind: i32) -> Option<FilterChoice> {
+    if kind == 0 {
+        return .Some(FilterChoice { save: false, title: "选择壁纸图片", filter_name: "图片文件", pattern: "*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp", suggest: "", ext: "" })
+    }
+    if kind == 1 {
+        return .Some(FilterChoice { save: false, title: "选择日历文件", filter_name: "iCalendar 日历", pattern: "*.ics", suggest: "", ext: "" })
+    }
+    if kind == 2 {
+        return .Some(FilterChoice { save: false, title: "选择歌词文件", filter_name: "LRC 歌词", pattern: "*.lrc", suggest: "", ext: "" })
+    }
+    if kind == 3 {
+        return .Some(FilterChoice { save: false, title: "打开 JSON 文件", filter_name: "JSON 文件", pattern: "*.json", suggest: "", ext: "" })
+    }
+    if kind == 5 {
+        return .Some(FilterChoice { save: false, title: "打开本地用量报告", filter_name: "用量报告", pattern: "*.json;*.jsonl", suggest: "", ext: "" })
+    }
+    if kind == 4 {
+        return .Some(FilterChoice { save: true, title: "保存 JSON 文件", filter_name: "JSON 文件", pattern: "*.json", suggest: "tidebar.json", ext: "json" })
+    }
+    .None
+}
+
+/// Convert `0xRRGGBB` to Win32 COLORREF `0x00BBGGRR` (involution on 24-bit RGB).
+priv fn bgr_from_rgb(rgb: u32) -> u32 {
+    ((rgb & 0xFFu32) << 16u32) | (rgb & 0xFF00u32) | ((rgb >> 16u32) & 0xFFu32)
+}
+
+priv fn rgb_from_bgr(bgr: u32) -> u32 {
+    bgr_from_rgb(bgr)
+}
+
+/// `DwmGetColorizationColor` yields `0xAARRGGBB`; Tidebar colours use `0xRRGGBB`.
+priv fn accent_rgb_from_argb(argb: u32) -> u32 {
+    argb & 0x00FFFFFFu32
+}
+
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+priv fn vfunc(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vt = load64(obj)
+    load64(vt + slot * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Picker, std.Unsafe } {
+    if obj != 0u64 { let _ = Picker.vt_u32_1(vfunc(obj, 2u64), obj) }
+}
+
+/// Balance `CoInitializeEx(COINIT_APARTMENTTHREADED)` on this thread. Already-apartmented threads
+/// (S_FALSE) and MTA threads (RPC_E_CHANGED_MODE, where we must not uninit) are handled safely.
+priv fn com_enter() -> bool needs { Picker } {
+    Picker.co_init(0u64, COINIT_APARTMENTTHREADED) >= 0i32
+}
+
+priv fn com_leave(did_init: bool) needs { Picker } {
+    if did_init { Picker.co_uninit() }
+}
+
+/// Write `s` as NUL-terminated UTF-16LE at `buf` (`(s.len() + 1) * 2` bytes suffice).
+priv fn write_wide(buf: u64, s: str) -> u64 needs { std.Unsafe } {
+    if buf == 0u64 { return 0u64 }
+    let p = std.ffi.MutPtr.from_raw<u16>(buf)
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            p.write_at(n, c.to_u16())
+            n += 1u64
+        } else {
+            let v = c - 0x10000u32
+            p.write_at(n, (0xD800u32 + (v >> 10u32)).to_u16())
+            p.write_at(n + 1u64, (0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            n += 2u64
+        }
+    }
+    p.write_at(n, 0u16)
+    n
+}
+
+priv fn alloc_wide(s: str) -> u64 needs { Picker, std.Unsafe } {
+    let buf = Picker.alloc((s.len() + 1u64) * 2u64)
+    if buf != 0u64 { let _ = write_wide(buf, s) }
+    buf
+}
+
+/// Decode UTF-16 code units up to the first NUL; unpaired surrogates become U+FFFD.
+priv fn decode_units(units: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = units[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { out.push_scalar(0xFFFDu32) } else { out.push_scalar(u) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read a NUL-terminated UTF-16LE string from a native address (bounded to 32767 code units).
+priv fn wide_ptr_to_str(p: u64) -> str needs { std.Unsafe } {
+    if p == 0u64 { return "" }
+    let q = std.ffi.Ptr.from_raw<u16>(p)
+    let units: Vec<u16> = Vec.new()
+    let i: u64 = 0u64
+    while i < 32767u64 {
+        let u = q.read_at(i)
+        units.push(u)
+        if u == 0u16 { break }
+        i += 1u64
+    }
+    decode_units(units.view_of())
+}
+
+/// Populate CHOOSECOLORW (x64) + its 16 custom-colour DWORDs in `buf` (CC_TOTAL_BYTES bytes).
+priv fn cc_init(buf: u64, owner: u64, rgb: u32) needs { std.Unsafe } {
+    if buf == 0u64 { return }
+    store32(buf, CC_HEADER_BYTES.to_u32())
+    store64(buf + 8u64, owner)
+    store64(buf + 16u64, 0u64)
+    store32(buf + 24u64, bgr_from_rgb(rgb))
+    store64(buf + 32u64, buf + CC_HEADER_BYTES)
+    store32(buf + 40u64, CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR)
+    store64(buf + 48u64, 0u64)
+    store64(buf + 56u64, 0u64)
+    store64(buf + 64u64, 0u64)
+    // Preset custom-colour swatches stored as COLORREF (0x00BBGGRR).
+    let presets = [0xFFFFFFu32, 0xC0C0C0u32, 0x808080u32, 0x000000u32, 0x0000FFu32, 0x00FF00u32, 0xFF0000u32, 0xFFFF00u32,
+        0xFF00FFu32, 0x00FFFFu32, 0x804000u32, 0x800080u32, 0x008080u32, 0x808000u32, 0x404040u32, 0xC0C0FFu32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        store32(buf + CC_HEADER_BYTES + i * 4u64, rgb_from_bgr(presets[i]))
+        i += 1u64
+    }
+}
+
+/// Show a native common file dialog for `kind`:
+/// 0 wallpaper image, 1 local `.ics`, 2 local `.lrc`, 3 JSON open, 4 JSON save.
+/// Returns the chosen filesystem path, or `.None` on cancel, invalid kind, or failure.
+/// Call from main on button click in an STA thread.
+pub fn choose(owner: u64, kind: i32) -> Option<str> needs { Picker, std.Unsafe } {
+    let .Some(spec) = choose_spec(kind) else { return .None }
+    let did_com = com_enter()
+    defer com_leave(did_com)
+
+    let clsid = if spec.save { CLSID_FILE_SAVE_DIALOG } else { CLSID_FILE_OPEN_DIALOG }
+    let dlg: u64 = 0u64
+    if Picker.co_create(clsid, 0u64, CLSCTX_ALL, IID_IFILE_DIALOG, mut dlg) < 0i32 || dlg == 0u64 { return .None }
+    defer release_com(dlg)
+
+    let scratch = Picker.alloc(64u64)
+    if scratch == 0u64 { return .None }
+    defer Picker.task_free(scratch)
+
+    let name_w = alloc_wide(spec.filter_name)
+    if name_w == 0u64 { return .None }
+    defer Picker.task_free(name_w)
+    let pat_w = alloc_wide(spec.pattern)
+    if pat_w == 0u64 { return .None }
+    defer Picker.task_free(pat_w)
+    store64(scratch, name_w)
+    store64(scratch + 8u64, pat_w)
+    if Picker.vt_set_types(vfunc(dlg, SLOT_SET_TYPES), dlg, 1u32, scratch) < 0i32 { return .None }
+
+    let title_w = alloc_wide(spec.title)
+    if title_w != 0u64 {
+        let _ = Picker.vt_set_wide(vfunc(dlg, SLOT_SET_TITLE), dlg, title_w)
+        Picker.task_free(title_w)
+    }
+
+    let opts = FOS_FORCEFILESYSTEM | (if spec.save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST })
+    if Picker.vt_set_options(vfunc(dlg, SLOT_SET_OPTIONS), dlg, opts) < 0i32 { return .None }
+
+    if spec.save {
+        let sug_w = alloc_wide(spec.suggest)
+        if sug_w != 0u64 {
+            let _ = Picker.vt_set_wide(vfunc(dlg, SLOT_SET_FILE_NAME), dlg, sug_w)
+            Picker.task_free(sug_w)
+        }
+        let ext_w = alloc_wide(spec.ext)
+        if ext_w != 0u64 {
+            let _ = Picker.vt_set_wide(vfunc(dlg, SLOT_SET_DEFAULT_EXT), dlg, ext_w)
+            Picker.task_free(ext_w)
+        }
+    }
+
+    // HRESULT_FROM_WIN32(ERROR_CANCELLED) (0x800704C7) and other failures are negative -> .None.
+    if Picker.vt_show(vfunc(dlg, SLOT_SHOW), dlg, owner) < 0i32 { return .None }
+
+    store64(scratch + 32u64, 0u64)
+    if Picker.vt_get_result(vfunc(dlg, SLOT_GET_RESULT), dlg, scratch + 32u64) < 0i32 { return .None }
+    let item = load64(scratch + 32u64)
+    if item == 0u64 { return .None }
+    defer release_com(item)
+
+    store64(scratch + 32u64, 0u64)
+    if Picker.vt_display_name(vfunc(item, 5u64), item, SIGDN_FILESYSPATH, scratch + 32u64) < 0i32 { return .None }
+    let path_w = load64(scratch + 32u64)
+    if path_w == 0u64 { return .None }
+    defer Picker.task_free(path_w)
+    let path = wide_ptr_to_str(path_w)
+    if path.is_empty() { return .None }
+    .Some(path)
+}
+
+/// Show the native Windows colour dialog (`ChooseColorW`) preloaded with `rgb` (`0xRRGGBB`).
+/// Returns the selected colour as `0xRRGGBB`, or `.None` on cancel or dialog error.
+pub fn colour(owner: u64, rgb: u32) -> Option<u32> needs { Picker, std.Unsafe } {
+    let buf = Picker.alloc(CC_TOTAL_BYTES)
+    if buf == 0u64 { return .None }
+    defer Picker.task_free(buf)
+    cc_init(buf, owner, rgb)
+    if Picker.choose_color(buf) == 0i32 { return .None }
+    .Some(rgb_from_bgr(load32(buf + 24u64)))
+}
+
+/// Current Windows desktop accent colour from `DwmGetColorizationColor` as `0xRRGGBB`.
+pub fn accent() -> Option<u32> needs { Picker, std.Unsafe } {
+    let buf = Picker.alloc(8u64)
+    if buf == 0u64 { return .None }
+    defer Picker.task_free(buf)
+    if Picker.dwm_color(buf, buf + 4u64) < 0i32 { return .None }
+    .Some(accent_rgb_from_argb(load32(buf)))
+}

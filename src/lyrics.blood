@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Local LRC timed-text parsing for user-supplied files.
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/core/src/lyrics.rs: `time` (`mm:ss`, `mm:ss.xx` or `mm:ss:xx` with seconds in 0..60),
+///   `parse` (multiple leading `[time]` tags per line, `[offset:ms]` metadata offset in milliseconds with positive values
+///   meaning words come sooner and clamped at 0, non-time/non-offset `[...]` tags end tag scanning so the bracket text
+///   stays part of the line, lines sorted stably by timestamp), and `line_at` (`partition_point(at <= t) - 1`).
+/// Only pure local text parsing is ported: Smooth's online LRCLIB query/selection helpers (`plain`, `address`, `songs`, `pick`)
+/// are intentionally NOT ported. Callers supply local LRC text; this module never fetches music or lyrics and never touches
+/// files, network, or media playback.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.lyrics
+
+pub struct Line {
+    pub seconds: f64,
+    pub text: str,
+}
+
+/// Parse unsigned i32 minutes/offset pieces or f64 seconds using std parsers with explicit failure catches.
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let v = std.num.parse_u32(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let v = std.num.parse_i32(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Seconds in `mm:ss`, `mm:ss.xx` or `mm:ss:xx`; seconds must be finite and in `0..60` (Smooth `time`).
+priv fn lrc_time(s: str) -> Option<f64> {
+    let colon = std.text.find(s, ":") catch {
+        std.NotFound { .. } => return .None
+    }
+    let mins = parse_u32_opt(s[0..colon].trim())
+    if mins.is_none() { return .None }
+    let raw_rest = s[(colon + 1u64)..].trim()
+    // Rust `replacen(':', ".", 1)`: turn only the first remaining ':' into '.', leaving any further ':' to fail parsing.
+    let r_colon = std.text.find(raw_rest, ":") catch {
+        std.NotFound { .. } => raw_rest.len()
+    }
+    let rest = if r_colon < raw_rest.len() {
+        std.text.concat(std.text.concat(raw_rest[0..r_colon], "."), raw_rest[(r_colon + 1u64)..])
+    } else {
+        raw_rest.clone()
+    }
+    if rest.is_empty() { return .None }
+    // Keep Rust `f64::from_str`-like character set: digits, '.', signs and exponent letters only (no underscores, spaces, hex).
+    let n = rest.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = rest.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let ok = digit || b == 46u8 || b == 43u8 || b == 45u8 || b == 101u8 || b == 69u8
+        if !ok { return .None }
+        continue(i + 1u64)
+    }
+    let secs = std.num.parse_f64(rest) catch {
+        std.Malformed { .. } => return .None
+    }
+    // Comparison pair also rejects NaN (both comparisons false for NaN -> guard fails).
+    if !(secs >= 0.0 && secs < 60.0) { return .None }
+    .Some(mins.unwrap_or(0u32).to_u64().to_f64() * 60.0 + secs)
+}
+
+/// Parse LRC text into timed `Line`s sorted by `seconds` (Smooth `lyrics.rs` `parse`). Pure, local input only.
+pub fn parse(lrc: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let offset: f64 = 0.0
+    let raw_lines = lrc.split("\n")
+    for raw in raw_lines {
+        let rest = raw.trim()
+        let times: Vec<f64> = []
+        while true {
+            if !rest.starts_with("[") { break }
+            let close = std.text.find(rest, "]") catch {
+                std.NotFound { .. } => rest.len()
+            }
+            if close >= rest.len() { break }
+            let tag = rest[1..close]
+            let after = rest[(close + 1u64)..]
+            let t_opt = lrc_time(tag)
+            if t_opt.is_some() {
+                times.push(t_opt.unwrap_or(0.0))
+            } else if tag.starts_with("offset:") {
+                let ms_opt = parse_i32_opt(tag[7..].trim())
+                if ms_opt.is_none() { break }
+                offset = ms_opt.unwrap_or(0i32).to_f64() / 1000.0
+            } else {
+                // Unrecognized tag is NOT consumed: it stays at the front of `rest` (Smooth `break` before `rest = after`).
+                break
+            }
+            rest = after.trim_start()
+        }
+        let text = rest.trim().clone()
+        for t in times {
+            out.push(Line { seconds: t, text: text.clone() })
+        }
+    }
+
+    // A positive offset means the words come sooner; apply the final offset to all lines and clamp at 0.
+    for item in mut out {
+        let shifted = item.seconds - offset
+        item.seconds = if shifted > 0.0 { shifted } else { 0.0 }
+    }
+    out.sort_by(line_cmp)
+    out
+}
+
+priv fn line_cmp(a: Line, b: Line) -> std.Ordering {
+    if a.seconds < b.seconds { return std.Ordering.Less }
+    if a.seconds > b.seconds { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// Index of the last line whose `seconds` <= `seconds` (the line at `t` unless the first is still to come). Pure.
+pub fn line_at(lines: [Line], seconds: f64) -> Option<u64> {
+    // Binary upper-bound (`partition_point(|l| l.at <= t)`), then subtract 1 unless 0. NaN gives 0 -> `.None`.
+    let low: u64 = 0u64
+    let high = lines.len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if lines[mid].seconds <= seconds {
+            low = mid + 1u64
+        } else {
+            high = mid
+        }
+    }
+    if low == 0u64 { return .None }
+    .Some(low - 1u64)
+}

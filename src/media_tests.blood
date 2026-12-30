@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Tests for `tidebar.media`. Pure timeline/slot rules plus read-only COM smoke checks.
+/// Transport commands are NEVER sent to real players, and track titles/artists are never printed.
+namespace tidebar.media
+
+test "transport action maps to GSMTC vtable slots and rejects unknown actions" {
+    assert transport_slot(-1i32) == 17u64
+    assert transport_slot(0i32) == 20u64
+    assert transport_slot(1i32) == 16u64
+    assert transport_slot(2i32) == 0u64
+    assert transport_slot(-2i32) == 0u64
+    assert transport_slot(99i32) == 0u64
+}
+
+test "timeline duration is EndTime minus StartTime in seconds and never negative" {
+    // 10 s start, 250 s end -> 240 s duration; position 65 s stays 65 s when paused.
+    let paused = timeline_seconds(650000000u64.to_i64(), 100000000i64, 2500000000i64, 0u64, 0u64, false)
+    assert paused.0 == 65i64 && paused.1 == 240i64
+    // Inverted or zero timeline duration clamps to 0.
+    let inverted = timeline_seconds(50000000i64, 300000000i64, 100000000i64, 0u64, 0u64, true)
+    assert inverted.1 == 0i64
+    let zero = timeline_seconds(0i64, 0i64, 0i64, 0u64, 0u64, false)
+    assert zero.0 == 0i64 && zero.1 == 0i64
+}
+
+test "timeline age applies only when playing with plausible timestamp and clamps" {
+    // 1970 + 1700000000 s is > 1e9 s after Unix epoch (post-2001).
+    let updated: u64 = UNIX_EPOCH_TICKS + 1700000000u64 * TICKS_PER_SEC
+    let now: u64 = updated + 30u64 * TICKS_PER_SEC
+    let playing = timeline_seconds(100000000i64, 0i64, 6000000000i64, updated, now, true)
+    assert playing.0 == 40i64 && playing.1 == 600i64
+    // Paused -> no age added even though clock advanced.
+    let paused = timeline_seconds(100000000i64, 0i64, 6000000000i64, updated, now, false)
+    assert paused.0 == 10i64
+    // Future timestamp (clock skew / Windows writing slightly ahead) -> age 0, not negative.
+    let future = timeline_seconds(100000000i64, 0i64, 6000000000i64, now, updated, true)
+    assert future.0 == 10i64
+    // Ancient timestamp (10 h old) -> age capped at 6 h on a long track.
+    let ancient_now = updated + 36000u64 * TICKS_PER_SEC
+    let capped = timeline_seconds(100000000i64, 0i64, 1000000000000i64, updated, ancient_now, true)
+    assert capped.0 == 21610i64 && capped.1 == 100000i64
+    let short_track = timeline_seconds(100000000i64, 0i64, 2000000000i64, updated, ancient_now, true)
+    assert short_track.0 == 200i64 && short_track.1 == 200i64
+    // Pre-2001 / zero LastUpdatedTime is treated as unknown (Smooth `stamp > 1e9` guard).
+    let no_stamp = timeline_seconds(100000000i64, 0i64, 6000000000i64, 0u64, now, true)
+    assert no_stamp.0 == 10i64
+    // Negative position clamps to 0.
+    let neg = timeline_seconds(-50000000i64, 0i64, 6000000000i64, 0u64, 0u64, false)
+    assert neg.0 == 0i64
+}
+
+test "wide ASCII and HSTRING UTF-16 surrogate decoding round-trip" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            let ascii = Media.alloc(32u64)
+            assert ascii != 0u64
+            assert wide_ascii(ascii, "GSMTC") == 5u32
+            assert load16(ascii) == 71u16 && load16(ascii + 6u64) == 84u16 && load16(ascii + 8u64) == 67u16 && load16(ascii + 10u64) == 0u16
+            Media.free(ascii)
+
+            let buf = Media.alloc(32u64)
+            assert buf != 0u64
+            // A, 歌 (U+6B4C = 27468), 🎵 (U+1F3B5 surrogate pair 55356/57269), lone high surrogate 55296 -> U+FFFD.
+            std.ffi.MutPtr.from_raw<u16>(buf).write(65u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 2u64).write(27468u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 4u64).write(55356u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 6u64).write(57269u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 8u64).write(55296u16)
+            std.ffi.MutPtr.from_raw<u16>(buf + 10u64).write(0u16)
+            let out_slot = Media.alloc(16u64)
+            assert out_slot != 0u64
+            store64(out_slot, 0u64)
+            let hr = Media.create_string(buf, 5u32, out_slot)
+            let handle = load64(out_slot)
+            Media.free(buf)
+            Media.free(out_slot)
+            assert hr >= 0i32 && handle != 0u64
+            let got = take_hstring(handle)
+            let want = "A歌🎵"
+            std.text.push_scalar(mut want, 65533u32)
+            assert got == want
+        }
+    }
+}
+
+test "take_hstring frees only after full decode of long and empty strings" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            assert take_hstring(0u64) == ""
+            let buf = Media.alloc(1024u64)
+            assert buf != 0u64
+            defer Media.free(buf)
+            // Build 120 repeats of "A歌🎵" (4 UTF-16 code units and 8 UTF-8 bytes each).
+            loop (i: u64 = 0u64) {
+                if i >= 480u64 { break }
+                std.ffi.MutPtr.from_raw<u16>(buf + i * 2u64).write(65u16)
+                std.ffi.MutPtr.from_raw<u16>(buf + (i + 1u64) * 2u64).write(27468u16)
+                std.ffi.MutPtr.from_raw<u16>(buf + (i + 2u64) * 2u64).write(55356u16)
+                std.ffi.MutPtr.from_raw<u16>(buf + (i + 3u64) * 2u64).write(57269u16)
+                continue(i + 4u64)
+            }
+            let out_slot = Media.alloc(16u64)
+            assert out_slot != 0u64
+            defer Media.free(out_slot)
+            store64(out_slot, 0u64)
+            let hr = Media.create_string(buf, 480u32, out_slot)
+            let handle = load64(out_slot)
+            assert hr >= 0i32 && handle != 0u64
+            let got = take_hstring(handle)
+            assert got.len() == 120u64 * 8u64
+            assert got.starts_with("A歌🎵") && got.ends_with("A歌🎵")
+
+            // Empty HSTRING -> "" without reading raw buffer.
+            store64(out_slot, 0u64)
+            let hr_empty = Media.create_string(buf, 0u32, out_slot)
+            let h_empty = load64(out_slot)
+            assert hr_empty >= 0i32
+            assert take_hstring(h_empty) == ""
+        }
+    }
+}
+
+test "seek tick conversion bounds and invalid inputs never touch COM" {
+    assert seek_ticks(0i64) == 0i64
+    assert seek_ticks(90i64) == 900000000i64
+    assert seek_ticks(922337203685i64) == 9223372036850000000i64
+    assert seek_ticks(-1i64) == -1i64
+    assert seek_ticks(-9223372036854775808i64) == -1i64
+    assert seek_ticks(922337203686i64) == -1i64
+    assert seek_ticks(9223372036854775807i64) == -1i64
+
+    provide { std.Unsafe } {
+        provide { Media } {
+            assert !seek(0u64, 0i64)
+            assert !seek(0u64, 42i64)
+            // Invalid seconds are rejected before dereferencing a non-zero manager pointer.
+            assert !seek(1234u64, -1i64)
+            assert !seek(1234u64, 922337203686i64)
+            assert cover(0u64, 64u32) == 0u64
+            assert cover(1234u64, 0u32) == 0u64
+        }
+    }
+}
+
+test "cover_wic decodes 24bpp BMP stream to owned HICON and falls back to 0 on bad data" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            let hr_init = Media.ro_init(1u32)
+            defer { if hr_init >= 0i32 { Media.ro_uninit() } }
+            let buf = Media.alloc(128u64)
+            assert buf != 0u64
+            defer Media.free(buf)
+            loop (off: u64 = 0u64) {
+                if off >= 128u64 { break }
+                store64(buf + off, 0u64)
+                continue(off + 8u64)
+            }
+            // 2x2 24bpp BI_RGB BMP: file header 14 bytes + BITMAPINFOHEADER 40 bytes + 16 pixel bytes = 70 bytes.
+            store16(buf, 0x4d42u16)
+            store32(buf + 2u64, 70u32)
+            store32(buf + 10u64, 54u32)
+            store32(buf + 14u64, 40u32)
+            store32(buf + 18u64, 2u32)
+            store32(buf + 22u64, 2u32)
+            store16(buf + 26u64, 1u16)
+            store16(buf + 28u64, 24u16)
+            store32(buf + 34u64, 16u32)
+            store32(buf + 54u64, 0x0000ffffu32)
+            store32(buf + 58u64, 0x00ff00ffu32)
+            store32(buf + 62u64, 0x00ff0000u32)
+            store32(buf + 66u64, 0x00ffffffu32)
+
+            let scratch = Media.alloc(256u64)
+            assert scratch != 0u64
+            defer Media.free(scratch)
+
+            store64(scratch, 0u64)
+            let hr_s = Media.stream_on_hglobal(0u64, 1u32, scratch)
+            let st = load64(scratch)
+            assert hr_s >= 0i32 && st != 0u64
+            defer release_com(st)
+
+            // IStream::Write (slot 4) then Seek to origin (slot 5).
+            let hr_w = Media.call3(slot(st, 4u64), st, buf, 70u64, scratch + 8u64)
+            assert hr_w >= 0i32 && load32(scratch + 8u64) == 70u32
+            let hr_seek = Media.call3(slot(st, 5u64), st, 0u64, 0u64, scratch + 8u64)
+            assert hr_seek >= 0i32
+
+            let icon = cover_wic(st, 16u32, scratch + 16u64)
+            assert icon != 0u64
+            assert Media.destroy_icon(icon) != 0
+
+            // Non-image bytes fail cleanly with 0 (no leaked bitmaps or COM refs).
+            store64(scratch, 0u64)
+            let hr_sb = Media.stream_on_hglobal(0u64, 1u32, scratch)
+            let st_bad = load64(scratch)
+            assert hr_sb >= 0i32 && st_bad != 0u64
+            defer release_com(st_bad)
+            let hr_gw = Media.call3(slot(st_bad, 4u64), st_bad, buf + 64u64, 8u64, scratch + 8u64)
+            assert hr_gw >= 0i32
+            let bad_scratch = Media.alloc(256u64)
+            assert bad_scratch != 0u64
+            defer Media.free(bad_scratch)
+            assert cover_wic(st_bad, 16u32, bad_scratch) == 0u64
+        }
+    }
+}
+
+test "null handles and invalid control actions are safe no-ops" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            assert current(0u64) is .None
+            assert !control(0u64, 0i32)
+            assert !control(0u64, 1i32)
+            assert !control(0u64, -1i32)
+            // Non-zero manager pointer with an invalid action must return false without touching memory.
+            assert !control(1234u64, 7i32)
+            assert !control(1234u64, -5i32)
+            close(0u64)
+        }
+    }
+}
+
+test "player id assignment is pure, unique, and never collides with empty default id" {
+    let unique = player_ids(["app.one", "app.two"])
+    assert unique.len() == 2u64
+    assert unique[0] == "app.one" && unique[1] == "app.two"
+
+    let dup = player_ids(["dup", "other", "dup", "", ""])
+    assert dup.len() == 5u64
+    assert dup[1] == "other"
+    assert dup[0] != dup[2]
+    assert !dup[3].is_empty() && !dup[4].is_empty()
+    assert dup[3] != dup[4]
+    // Every non-default session id is non-empty so "" stays reserved for the default session.
+    loop (i: u64 = 0u64) {
+        if i >= dup.len() { break }
+        assert !dup[i].is_empty()
+        continue(i + 1u64)
+    }
+}
+
+test "multi-player entry points validate null managers and invalid inputs without COM or media control" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            assert players(0u64).is_empty()
+            assert selected(0u64, "") is .None
+            assert selected(0u64, "synthetic.player") is .None
+            assert !control_player(0u64, "", 0i32)
+            assert !control_player(0u64, "synthetic.player", -1i32)
+            assert !seek_player(0u64, "", 0i64)
+            assert !seek_player(0u64, "synthetic.player", 5i64)
+            assert cover_player(0u64, "", 64u32) == 0u64
+            assert cover_player(0u64, "synthetic.player", 64u32) == 0u64
+
+            // Invalid action / negative seek / zero cover size return before dereferencing a bogus non-zero manager.
+            assert !control_player(1234u64, "", 99i32)
+            assert !control_player(1234u64, "synthetic.player", -2i32)
+            assert !seek_player(1234u64, "", -1i64)
+            assert !seek_player(1234u64, "synthetic.player", 922337203686i64)
+            assert cover_player(1234u64, "", 0u32) == 0u64
+            assert cover_player(1234u64, "synthetic.player", 0u32) == 0u64
+        }
+    }
+}
+
+test "read-only GSMTC manager connect and current smoke without control or title exposure" {
+    provide { std.Unsafe } {
+        provide { Media } {
+            // Caller apartment contract: STA via RoInitialize(RO_INIT_SINGLETHREADED = 0).
+            // RPC_E_CHANGED_MODE (<0) is handled gracefully: GSMTC calls either work or return 0/.None/false.
+            let hr_init = Media.ro_init(0u32)
+            let start_ms = Media.tick_ms()
+            let m = connect()
+            assert Media.tick_ms() - start_ms <= CONNECT_TIMEOUT_MS + 2000u64
+            if m != 0u64 {
+                let read_start = Media.tick_ms()
+                let t = current(m)
+                assert Media.tick_ms() - read_start <= PROPS_TIMEOUT_MS + 3000u64
+                if t is .Some(track) {
+                    assert !track.title.is_empty()
+                    assert track.elapsed >= 0i64
+                    assert track.duration >= 0i64
+                    if track.duration > 0i64 {
+                        assert track.elapsed <= track.duration
+                    }
+                }
+                // Read-only cover decode smoke: never seeks or toggles playback; returned HICON is destroyed immediately.
+                let cover_start = Media.tick_ms()
+                let icon = cover(m, 64u32)
+                assert Media.tick_ms() - cover_start <= PROPS_TIMEOUT_MS + COVER_TIMEOUT_MS + 4000u64
+                if icon != 0u64 {
+                    assert Media.destroy_icon(icon) != 0
+                }
+            }
+            close(m)
+            if hr_init >= 0i32 { Media.ro_uninit() }
+        }
+    }
+}

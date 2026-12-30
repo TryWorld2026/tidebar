@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure fixture tests for tidebar.privacy. Never calls read(), shared() or any Win32/registry
+// query, so tests never observe real user device or screen activity.
+namespace tidebar.privacy
+
+test "privacy: upstream open rules reject pre-boot, closed or missing timestamps" {
+    assert open(.Some(200u64), .Some(0u64), 100u64)
+    assert !open(.Some(200u64), .Some(300u64), 100u64)
+    assert !open(.Some(50u64), .Some(0u64), 100u64)
+    assert !open(.None, .Some(0u64), 100u64)
+    assert !open(.Some(200u64), .None, 100u64)
+    // Boundary: start must be strictly after boot.
+    assert !open(.Some(100u64), .Some(0u64), 100u64)
+    assert open(.Some(101u64), .Some(0u64), 100u64)
+}
+
+test "privacy: boot_from converts uptime and saturates on underflow" {
+    assert boot_from(130000u64, 3u64) == 100000u64
+    assert boot_from(50000u64, 5u64) == 0u64
+    assert boot_from(50000u64, 4u64) == 10000u64
+    assert boot_from(0u64, 0u64) == 0u64
+    assert boot_from(10000u64, 1u64) == 0u64
+}
+
+test "privacy: qword_le accepts exact 8-byte little-endian values only" {
+    let bytes: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8]
+    assert qword_le(bytes.view_of(), 8u64) == .Some(0x0706050403020100u64)
+    assert qword_le(bytes.view_of(), 7u64).is_none()
+    assert qword_le(bytes.view_of(), 9u64).is_none()
+    assert qword_le([0u8, 0u8, 0u8, 0u8], 4u64).is_none()
+
+    let zero: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert qword_le(zero.view_of(), 8u64) == .Some(0u64)
+}
+
+test "privacy: NonPackaged path decoding and UTF-16 decoding fixtures" {
+    assert nonpackaged_path("C:#Program Files#Recorder#app.exe") == "C:\\Program Files\\Recorder\\app.exe"
+    assert nonpackaged_path("C:#工具#录屏.exe") == "C:\\工具\\录屏.exe"
+    assert nonpackaged_path("plain") == "plain"
+
+    // U+1F30A (wave emoji) surrogate pair + ASCII; lone surrogate becomes U+FFFD.
+    let units: Vec<u16> = [0xD83Cu16, 0xDF0Au16, 65u16]
+    assert decode_units(units.view_of()) == "🌊A"
+    let lone: Vec<u16> = [0xD83Cu16, 0u16]
+    assert decode_units(lone.view_of()) == "\u{FFFD}"
+}
+
+test "privacy: clean_names drops system32 case-insensitively, sorts and dedups" {
+    let raw: Vec<str> = [
+        "C:\\Tools\\z.exe",
+        "C:\\Windows\\System32\\svchost.exe",
+        "C:\\tools\\a.exe",
+        "c:\\WINDOWS\\system32\\ApplicationFrameHost.exe",
+        "C:\\Tools\\z.exe",
+        "C:\\Program Files\\App\\cam.exe"
+    ]
+    let cleaned = clean_names(mut raw)
+    assert cleaned == ["C:\\Program Files\\App\\cam.exe", "C:\\Tools\\z.exe", "C:\\tools\\a.exe"]
+
+    assert contains_ascii_ci("C:\\Windows\\SYSTEM32\\a.exe", "\\windows\\system32\\")
+    assert !contains_ascii_ci("C:\\Windows\\System32x\\a.exe", "\\windows\\system32\\")
+    assert !contains_ascii_ci("short", "much longer needle")
+    assert contains_ascii_ci("anything", "")
+    let none: Vec<str> = []
+    assert clean_names(mut none).is_empty()
+}
+
+test "privacy: presentation state and duplicated source fixtures" {
+    assert is_presentation(0i32, QUNS_PRESENTATION_MODE)
+    assert is_presentation(0i32, 4u32)
+    assert !is_presentation(0i32, 1u32)
+    assert !is_presentation(0i32, 5u32)
+    assert !is_presentation(-2147024891i32, QUNS_PRESENTATION_MODE)
+
+    assert !source_duplicated([])
+    assert !source_duplicated([(1u32, 0u32, 10u32)])
+    assert !source_duplicated([(1u32, 0u32, 10u32), (2u32, 0u32, 10u32)])
+    assert !source_duplicated([(1u32, 0u32, 10u32), (1u32, 0u32, 11u32)])
+    assert source_duplicated([(1u32, 0u32, 10u32), (2u32, 0u32, 20u32), (1u32, 0u32, 10u32)])
+
+    // Build two 72-byte DISPLAYCONFIG_PATH_INFO records sharing sourceInfo at offsets 0, 4, 8.
+    let buf: Vec<u8> = Vec.filled(2u64 * PATH_INFO_BYTES, 0u8)
+    // First source: low=0x11223344, high=0x55667788, id=0x99
+    buf[0] = 0x44u8
+    buf[1] = 0x33u8
+    buf[2] = 0x22u8
+    buf[3] = 0x11u8
+    buf[4] = 0x88u8
+    buf[5] = 0x77u8
+    buf[6] = 0x66u8
+    buf[7] = 0x55u8
+    buf[8] = 0x99u8
+    // Second path target differs, source identical -> duplicated.
+    buf[16] = 42u8
+    let off = PATH_INFO_BYTES
+    buf[off] = 0x44u8
+    buf[off + 1u64] = 0x33u8
+    buf[off + 2u64] = 0x22u8
+    buf[off + 3u64] = 0x11u8
+    buf[off + 4u64] = 0x88u8
+    buf[off + 5u64] = 0x77u8
+    buf[off + 6u64] = 0x66u8
+    buf[off + 7u64] = 0x55u8
+    buf[off + 8u64] = 0x99u8
+
+    let sources = path_sources(buf.view_of(), 2u64)
+    assert sources.len() == 2u64
+    assert source_duplicated(sources)
+    assert !source_duplicated(path_sources(buf.view_of(), 1u64))
+    assert path_sources(buf.view_of(), 10u64).len() == 2u64
+}
+
+test "privacy: InUse defaults and public API shape" {
+    let empty = InUse {}
+    assert empty.camera.is_empty()
+    assert empty.microphone.is_empty()
+    assert !empty.shared
+
+    let sample = InUse {
+        camera: ["CameraApp"],
+        microphone: ["VoiceApp"],
+        shared: true,
+    }
+    assert sample.camera == ["CameraApp"]
+    assert sample.microphone == ["VoiceApp"]
+    assert sample.shared
+
+    assert CONSENT_STORE == "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore"
+    assert QUNS_PRESENTATION_MODE == 4u32
+    assert PATH_INFO_BYTES == 72u64
+}

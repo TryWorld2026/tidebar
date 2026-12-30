@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell/jobs.rs and core/feeds.rs. Sources are never inferred from the user account.
+namespace tidebar.main
+
+@derive(Eq)
+priv struct Sources {
+    city: str = ""
+    github: str = ""
+    calendar: str = ""
+}
+
+priv fn source_value(s: Sources, field: Field) -> str {
+    match field {
+        .City => s.city.clone()
+        .Github => s.github.clone()
+        .Calendar => s.calendar.clone()
+        _ => ""
+    }
+}
+
+priv fn load_sources(path: str) -> Sources needs { std.sys.Fs } {
+    try {
+        let v = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        if v.get("version")?.as_i64() != .Some(1) { return Sources {} }
+        Sources {
+            city: v.get("city")?.as_str() ?? "",
+            github: v.get("github")?.as_str() ?? "",
+            calendar: v.get("calendar")?.as_str() ?? ""
+        }
+    } catch {
+        std.sys.IoError { .. } => Sources {}
+        std.Malformed { .. } => Sources {}
+        std.json.Bad { .. } => Sources {}
+        std.NotFound { .. } => Sources {}
+    }
+}
+
+priv fn save_sources(s: Sources, folder: str) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"city\":")
+    out.push_str(std.json.encode(s.city))
+    out.push_str(",\"github\":")
+    out.push_str(std.json.encode(s.github))
+    out.push_str(",\"calendar\":")
+    out.push_str(std.json.encode(s.calendar))
+    out.push_str("}\n")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/sources.json", out.into_vec())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn change_source(mut st: State, text: str) needs { std.sys.Fs } {
+    let s = st.sources.clone()
+    match st.field {
+        .City => s.city = text.clone()
+        .Github => {
+            s.github = tidebar.feeds.github_user(text)
+            if !text.is_empty() && !tidebar.feeds.valid_github_user(s.github) {
+                st.error = "请填写 GitHub 用户名或个人主页链接"
+                return
+            }
+        }
+        .Calendar => {
+            if !text.is_empty() && tidebar.feeds.calendar(text).is_none() && !text.lower().contains(".ics") {
+                st.error = "请填写 HTTPS、Webcal 地址或本地 .ics 文件路径"
+                return
+            }
+            s.calendar = text.clone()
+        }
+        _ => return
+    }
+    if !save_sources(s, st.folder) { st.error = "数据源保存失败"; return }
+    if s.city != st.sources.city { st.weather = .None; st.forecast_day = 0 }
+    if s.github != st.sources.github { st.heatmap.clear() }
+    if s.calendar != st.sources.calendar { st.imported.clear(); st.first_event = 0 }
+    st.sources = s
+    st.refresh_data = true
+    st.field = .None
+    st.draft = ""
+    st.error = ""
+}
+
+priv enum DataJob {
+    Calendar(str, tidebar.date.Date, i64)
+    City(str)
+    Github(str)
+}
+
+priv enum DataReply {
+    Calendar(str, Option<Vec<tidebar.ics.Event>>)
+    Weather(str, Option<tidebar.feeds.Weather>)
+    Github(str, Vec<(tidebar.date.Date, u8, u32)>)
+}
+
+priv fn calendar_source(source: str, today: tidebar.date.Date, offset: i64) -> Option<Vec<tidebar.ics.Event>> needs { std.sys.Fs, tidebar.feeds.Web } {
+    let text = if tidebar.feeds.calendar(source).is_some() {
+        tidebar.ics.fetch_url(source) ?? return .None
+    } else {
+        let path = tidebar.feeds.calendar_file(source) ?? return .None
+        tidebar.ics.load_local(path) ?? return .None
+    }
+    if !tidebar.ics.whole(text) { return .None }
+    .Some(tidebar.ics.parse(text, today.add(-90), today.add(366), offset))
+}
+
+priv fn data_worker(hwnd: u64, stop: std.sync.Atomic<bool>, jobs: std.sync.Channel<DataJob>, results: std.sync.Channel<ResultMsg>) needs { Dispatch, std.sys.Fs, tidebar.feeds.Web, std.Unsafe } {
+    while !stop.load(.Relaxed) {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if stop.load(.Relaxed) { break }
+        let reply = match job {
+            .Calendar(source, today, offset) => DataReply.Calendar(source, calendar_source(source, today, offset))
+            .City(city) => DataReply.Weather(city, tidebar.feeds.forecast(city))
+            .Github(name) => DataReply.Github(name, tidebar.feeds.github(name))
+        }
+        let _ = results.try_send(.Data(reply))
+        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+    }
+}
+
+priv fn refresh_sources(mut st: State, m: u64, queue: std.sync.Channel<DataJob>) needs { Desktop, std.Unsafe } {
+    if !st.refresh_data || st.pending_sources > 0 { return }
+    st.refresh_data = false
+    st.data_error = ""
+    let s = st.sources
+    if !s.calendar.is_empty() {
+        let offset = st.today.at(st.minute) / 60 - utc(m) / 60
+        if queue.try_send(.Calendar(s.calendar.clone(), st.today, offset)) is .Ok(_) { st.pending_sources += 1 }
+    }
+    if !s.city.is_empty() && queue.try_send(.City(s.city.clone())) is .Ok(_) { st.pending_sources += 1 }
+    if !s.github.is_empty() && queue.try_send(.Github(s.github.clone())) is .Ok(_) { st.pending_sources += 1 }
+}
+
+priv fn apply_data(mut st: State, reply: DataReply) {
+    if st.pending_sources > 0 { st.pending_sources -= 1 }
+    match reply {
+        .Calendar(source, events) => {
+            if source != st.sources.calendar { return }
+            if events is .Some(rows) { st.imported = rows.clone() }
+            else { st.data_error.push("日历加载失败  ") }
+        }
+        .Weather(name, weather) => {
+            if name != st.sources.city { return }
+            if weather.is_some() { st.weather = weather.clone() }
+            else { st.data_error.push("天气加载失败  ") }
+        }
+        .Github(name, cells) => {
+            if name != st.sources.github { return }
+            if !cells.is_empty() { st.heatmap = cells.clone() }
+            else { st.data_error.push("GitHub 加载失败  ") }
+        }
+    }
+}
+
+priv struct Appointment {
+    minutes: Option<i64>
+    text: str
+    local: Option<u64> = .None
+    link: Option<u64> = .None
+}
+
+priv fn on_day(e: tidebar.ics.Event, day: tidebar.date.Date) -> bool {
+    e.date == day || (e.date.days() < day.days() && e.end > day.at(0))
+}
+
+priv fn event_count(st: State, day: tidebar.date.Date) -> u64 {
+    let count = st.book.on(day.days()).len()
+    for event in st.imported {
+        if event.date.days() > day.days() { break }
+        if on_day(event, day) { count += 1 }
+    }
+    count
+}
+
+priv fn appointments(st: State, day: tidebar.date.Date) -> Vec<Appointment> {
+    let rows: Vec<Appointment> = []
+    for i in st.book.on(day.days()) {
+        let e = st.book.events[i]
+        rows.push(Appointment { minutes: e.minutes, text: e.text.clone(), local: .Some(i) })
+    }
+    for i in 0..st.imported.len() {
+        let e = st.imported[i]
+        if e.date.days() > day.days() { break }
+        if !on_day(e, day) { continue }
+        let label = if e.location.is_empty() { e.title.clone() } else { "${e.title} · ${e.location}" }
+        let minutes = e.minutes
+        if e.date != day {
+            minutes = .None
+            if !e.all_day && e.end < day.add(1).at(0) {
+                label = "至 ${tidebar.date.clock(tidebar.date.minutes(e.end), !st.prefs.twelve)}  $label"
+            }
+        }
+        let row = Appointment { minutes, text: label }
+        if e.url.starts_with("https://") { row.link = .Some(i) }
+        rows.push(row)
+    }
+    rows.sort_by(appointment_time)
+    rows
+}
+
+priv fn appointment_time(a: Appointment, b: Appointment) -> std.Ordering {
+    let av = a.minutes ?? -1
+    let bv = b.minutes ?? -1
+    av.cmp(bv)
+}

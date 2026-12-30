@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows Wi-Fi list and known-profile connect/disconnect via native WLAN API (wlanapi.dll).
+// Ported from Smooth at upstream commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+// - crates/platform/src/net.rs: `Wifi` fields, `Wlan::open` (`WlanOpenHandle` version 2, `WlanEnumInterfaces`
+//   preference connected > not `wlan_interface_state_not_ready` > first), `Wlan::entries`
+//   (`WlanGetAvailableNetworkList` with flags 0 = cached OS entries only, SSID `min(uSSIDLength, 32)` UTF-8
+//   lossy decode skipping empty SSIDs, `dwFlags` bit 0 connected / bit 1 HAS_PROFILE, `bSecurityEnabled`,
+//   `strProfileName`, duplicate-SSID merge `signal=max, known|=, secure|=, connected|=`, fill empty `profile`),
+//   displayed sort `(!connected, !known, b.signal, a.ssid)`, known-profile `WlanConnect`
+//   (`WLAN_CONNECTION_MODE_PROFILE`, existing profile name, `dot11_BSS_type_any`, no profile XML and no
+//   password handling) and `Cmd::Disconnect` (`WlanDisconnect`).
+// Original Smooth authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// `list()` reads only cached OS network lists (never `WlanScan`, never hidden/adhoc include flags) and
+// returns `[]` on access denied, radio/service unavailable or no Wi-Fi device. `select()` only joins an
+// already-known profile (`w.known`) or disconnects the current interface when `w.connected`; main calls
+// `select` only on explicit user action. Tests never invoke OS WLAN APIs.
+namespace tidebar.wlan
+
+pub shareable extern service Wlan {
+    priv fn open_handle(client_version: u32, reserved: u64, mut negotiated: u32, mut handle: u64) -> u32 = "WlanOpenHandle";
+    priv fn close_handle(handle: u64, reserved: u64) -> u32 = "WlanCloseHandle";
+    priv fn enum_interfaces(handle: u64, reserved: u64, mut list: u64) -> u32 = "WlanEnumInterfaces";
+    priv fn get_available_network_list(handle: u64, guid: u64, flags: u32, reserved: u64, mut list: u64) -> u32 = "WlanGetAvailableNetworkList";
+    priv fn free_memory(p: u64) = "WlanFreeMemory";
+    priv fn connect(handle: u64, guid: u64, params: u64, reserved: u64) -> u32 = "WlanConnect";
+    priv fn disconnect(handle: u64, guid: u64, reserved: u64) -> u32 = "WlanDisconnect";
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn task_free(p: u64) = "CoTaskMemFree";
+}
+
+/// One Wi-Fi row for the network panel. `signal` is 0..100, `interface_id` is the canonical
+/// lowercase GUID string of the Windows WLAN interface that supplied (or is connected on) this row,
+/// and `profile` is Windows' profile name (not always equal to `ssid`).
+pub struct Wifi {
+    pub ssid: str = "",
+    pub signal: i32 = 0,
+    pub connected: bool = false,
+    pub known: bool = false,
+    pub secure: bool = false,
+    pub profile: str = "",
+    pub interface_id: str = "",
+}
+
+// x64 Windows SDK layouts (verified against wlanapi.h / windot11.h).
+priv const LIST_HEADER_BYTES: u64 = 8
+priv const IFACE_INFO_BYTES: u64 = 532
+priv const IFACE_STATE_OFFSET: u64 = 528
+priv const NET_INFO_BYTES: u64 = 628
+priv const NET_PROFILE_OFFSET: u64 = 0
+priv const NET_SSID_LEN_OFFSET: u64 = 512
+priv const NET_SSID_OFFSET: u64 = 516
+priv const NET_SIGNAL_OFFSET: u64 = 604
+priv const NET_SECURE_OFFSET: u64 = 608
+priv const NET_FLAGS_OFFSET: u64 = 620
+
+priv const WLAN_MAX_SSID_LEN: u64 = 32
+priv const WLAN_MAX_NAME_UNITS: u64 = 256
+priv const MAX_INTERFACES: u64 = 256
+priv const MAX_NETWORKS: u64 = 4096
+
+priv const FLAG_CONNECTED: u32 = 1u32
+priv const FLAG_HAS_PROFILE: u32 = 2u32
+priv const IFACE_NOT_READY: u32 = 0u32
+priv const IFACE_CONNECTED: u32 = 1u32
+
+priv const CONN_PARAMS_BYTES: u64 = 40
+priv const CONN_MODE_PROFILE: u32 = 0u32
+priv const BSS_TYPE_ANY: u32 = 3u32
+
+priv struct IfaceInfo {
+    guid: str,
+    state: u32,
+}
+
+priv fn le_u32(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    b[off].to_u32() |
+        (b[off + 1u64].to_u32() << 8u32) |
+        (b[off + 2u64].to_u32() << 16u32) |
+        (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn put_u32_le(mut b: Vec<u8>, off: u64, v: u32) {
+    if off + 4u64 > b.len() { return }
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_le(mut b: Vec<u8>, off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if off + i < b.len() { b[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8() }
+        i += 1u64
+    }
+}
+
+priv fn hex_digit(n: u32) -> u32 {
+    if n < 10u32 { 48u32 + n } else { 87u32 + n }
+}
+
+priv fn push_hex_seq(mut out: str, b: [u8], base: u64, indices: [u64]) {
+    for k in indices {
+        out.push_scalar(hex_digit((b[base + k].to_u32() >> 4u32) & 0xFu32))
+        out.push_scalar(hex_digit(b[base + k].to_u32() & 0xFu32))
+    }
+}
+
+/// Canonical lowercase GUID string from the 16-byte Windows `GUID` memory layout at `off`.
+priv fn guid_to_string(b: [u8], off: u64) -> str {
+    if off + 16u64 > b.len() { return "" }
+    let out = ""
+    push_hex_seq(mut out, b, off, [3u64, 2u64, 1u64, 0u64])
+    out.push("-")
+    push_hex_seq(mut out, b, off, [5u64, 4u64])
+    out.push("-")
+    push_hex_seq(mut out, b, off, [7u64, 6u64])
+    out.push("-")
+    push_hex_seq(mut out, b, off, [8u64, 9u64])
+    out.push("-")
+    push_hex_seq(mut out, b, off, [10u64, 11u64, 12u64, 13u64, 14u64, 15u64])
+    out
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    -1i32
+}
+
+/// Parse a 36-char `8-4-4-4-12` GUID (optionally wrapped in `{...}`) into 16 Windows `GUID` bytes.
+priv fn guid_to_bytes(s: str) -> Option<Vec<u8>> {
+    let t = s.trim()
+    if t.len() == 38u64 && t.byte(0u64) == 123u8 && t.byte(37u64) == 125u8 {
+        t = t[1u64..37u64].clone()
+    }
+    if t.len() != 36u64 { return .None }
+    let digits: Vec<u8> = Vec.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let ch = t.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if ch != 45u8 { return .None }
+        } else {
+            let v = hex_val(ch)
+            if v < 0i32 { return .None }
+            digits.push(v.to_u8())
+        }
+        i += 1u64
+    }
+    let be: Vec<u8> = Vec.with_capacity(16u64)
+    for j in 0u64..16u64 {
+        be.push((((digits[2u64 * j].to_u32()) << 4u32) | digits[2u64 * j + 1u64].to_u32()).to_u8())
+    }
+    let out: Vec<u8> = [
+        be[3u64], be[2u64], be[1u64], be[0u64],
+        be[5u64], be[4u64],
+        be[7u64], be[6u64],
+        be[8u64], be[9u64], be[10u64], be[11u64], be[12u64], be[13u64], be[14u64], be[15u64]
+    ]
+    .Some(out)
+}
+
+/// Decode a fixed slice of UTF-16 code units (stopping at NUL) to `str`; unpaired surrogates become U+FFFD.
+priv fn decode_units(units: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = units[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { out.push_scalar(0xFFFDu32) } else { out.push_scalar(u) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read at most `max_units` UTF-16 code units from byte offset `off` (bounds-checked little-endian).
+priv fn utf16_at(b: [u8], off: u64, max_units: u64) -> str {
+    let units: Vec<u16> = Vec.new()
+    let i: u64 = 0u64
+    while i < max_units {
+        let p = off + i * 2u64
+        if p + 2u64 > b.len() { break }
+        let u: u16 = (b[p].to_u32() | (b[p + 1u64].to_u32() << 8u32)).to_u16()
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    decode_units(units.view_of())
+}
+
+/// Rust `String::from_utf8_lossy`: maximal-subpart U+FFFD replacement on invalid UTF-8.
+priv fn utf8_lossy(b: [u8]) -> str {
+    let out = ""
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = b[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push_scalar(b0)
+            i += 1u64
+            continue
+        }
+        let need: u64 = if b0 >= 0xC2u32 && b0 <= 0xDFu32 { 2u64 } else if b0 >= 0xE0u32 && b0 <= 0xEFu32 { 3u64 } else if b0 >= 0xF0u32 && b0 <= 0xF4u32 { 4u64 } else { 0u64 }
+        if need == 0u64 {
+            out.push_scalar(0xFFFDu32)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            out.push_scalar(0xFFFDu32)
+            i += 1u64
+            continue
+        }
+        let b1 = b[i + 1u64].to_u32()
+        let b1_ok = if b0 == 0xE0u32 { b1 >= 0xA0u32 && b1 <= 0xBFu32 }
+            else if b0 == 0xEDu32 { b1 >= 0x80u32 && b1 <= 0x9Fu32 }
+            else if b0 == 0xF0u32 { b1 >= 0x90u32 && b1 <= 0xBFu32 }
+            else if b0 == 0xF4u32 { b1 >= 0x80u32 && b1 <= 0x8Fu32 }
+            else { b1 >= 0x80u32 && b1 <= 0xBFu32 }
+        if !b1_ok {
+            out.push_scalar(0xFFFDu32)
+            i += 1u64
+            continue
+        }
+        if need == 2u64 {
+            out.push_scalar(((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32))
+            i += 2u64
+            continue
+        }
+        if i + 2u64 >= n {
+            out.push_scalar(0xFFFDu32)
+            i += 2u64
+            continue
+        }
+        let b2 = b[i + 2u64].to_u32()
+        if b2 < 0x80u32 || b2 > 0xBFu32 {
+            out.push_scalar(0xFFFDu32)
+            i += 2u64
+            continue
+        }
+        if need == 3u64 {
+            out.push_scalar(((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32))
+            i += 3u64
+            continue
+        }
+        if i + 3u64 >= n {
+            out.push_scalar(0xFFFDu32)
+            i += 3u64
+            continue
+        }
+        let b3 = b[i + 3u64].to_u32()
+        if b3 < 0x80u32 || b3 > 0xBFu32 {
+            out.push_scalar(0xFFFDu32)
+            i += 3u64
+            continue
+        }
+        out.push_scalar(((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32))
+        i += 4u64
+    }
+    out
+}
+
+priv fn str_cmp(a: str, b: str) -> std.Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return if x < y { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 1u64
+    }
+    if la == lb { return std.Ordering.Equal }
+    if la < lb { std.Ordering.Less } else { std.Ordering.Greater }
+}
+
+/// Smooth `net.rs` displayed order: `(!connected, !known, b.signal, a.ssid)`.
+priv fn wifi_cmp(a: Wifi, b: Wifi) -> std.Ordering {
+    if a.connected != b.connected { return if a.connected { std.Ordering.Less } else { std.Ordering.Greater } }
+    if a.known != b.known { return if a.known { std.Ordering.Less } else { std.Ordering.Greater } }
+    if a.signal != b.signal { return b.signal.cmp(a.signal) }
+    str_cmp(a.ssid, b.ssid)
+}
+
+priv fn clone_wifi(w: Wifi) -> Wifi {
+    Wifi {
+        ssid: w.ssid.clone(),
+        signal: w.signal,
+        connected: w.connected,
+        known: w.known,
+        secure: w.secure,
+        profile: w.profile.clone(),
+        interface_id: w.interface_id.clone(),
+    }
+}
+
+// A profile belongs to an adapter. Display the strongest signal but direct
+// the action to a connected adapter, then a known one with a named profile.
+priv fn adapter_rank(w: Wifi) -> i32 {
+    if w.connected { return 3 }
+    if !w.known { return 0 }
+    if w.profile.is_empty() { 1 } else { 2 }
+}
+
+/// Combine rows across BSSIDs/interfaces by SSID (Smooth merge rules) and sort for display.
+priv fn dedupe_and_sort(items: [Wifi]) -> Vec<Wifi> {
+    let out: Vec<Wifi> = Vec.new()
+    let n = items.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = 0u64
+        let found: i64 = -1i64
+        while j < out.len() {
+            if out[j].ssid == items[i].ssid { found = j.to_i64(); break }
+            j += 1u64
+        }
+        if found < 0i64 {
+            out.push(clone_wifi(items[i]))
+        } else {
+            let k = found.to_u64()
+            let next = adapter_rank(items[i])
+            let current = adapter_rank(out[k])
+            if next > current || (next == current && items[i].signal > out[k].signal) {
+                out[k].interface_id = items[i].interface_id.clone()
+                out[k].profile = items[i].profile.clone()
+            }
+            if items[i].signal > out[k].signal { out[k].signal = items[i].signal }
+            out[k].connected = out[k].connected || items[i].connected
+            out[k].known = out[k].known || items[i].known
+            out[k].secure = out[k].secure || items[i].secure
+        }
+        i += 1u64
+    }
+    out.sort_by(wifi_cmp)
+    out
+}
+
+priv fn parse_interfaces(bytes: [u8]) -> Vec<IfaceInfo> {
+    let out: Vec<IfaceInfo> = Vec.new()
+    if bytes.len() < LIST_HEADER_BYTES { return out }
+    let cap = (bytes.len() - LIST_HEADER_BYTES) / IFACE_INFO_BYTES
+    let declared = le_u32(bytes, 0u64).to_u64()
+    let n = if declared < cap { declared } else { cap }
+    let i: u64 = 0u64
+    while i < n {
+        let base = LIST_HEADER_BYTES + i * IFACE_INFO_BYTES
+        let guid = guid_to_string(bytes, base)
+        if !guid.is_empty() {
+            out.push(IfaceInfo { guid: guid, state: le_u32(bytes, base + IFACE_STATE_OFFSET) })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Smooth `Wlan::open` interface preference: connected, else not `not_ready`, else first.
+priv fn pick_interface(infos: [IfaceInfo]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].state == IFACE_CONNECTED { return .Some(infos[i].guid.clone()) }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < infos.len() {
+        if infos[j].state != IFACE_NOT_READY { return .Some(infos[j].guid.clone()) }
+        j += 1u64
+    }
+    if infos.len() > 0u64 { return .Some(infos[0u64].guid.clone()) }
+    .None
+}
+
+/// Parse `WLAN_AVAILABLE_NETWORK_LIST` bytes for one interface into `out` (unmerged raw rows).
+priv fn parse_networks_into(bytes: [u8], interface_id: str, mut out: Vec<Wifi>) {
+    if bytes.len() < LIST_HEADER_BYTES { return }
+    let cap = (bytes.len() - LIST_HEADER_BYTES) / NET_INFO_BYTES
+    let declared = le_u32(bytes, 0u64).to_u64()
+    let n = if declared < cap { declared } else { cap }
+    let i: u64 = 0u64
+    while i < n {
+        let base = LIST_HEADER_BYTES + i * NET_INFO_BYTES
+        let raw_len = le_u32(bytes, base + NET_SSID_LEN_OFFSET).to_u64()
+        let ssid_len = if raw_len < WLAN_MAX_SSID_LEN { raw_len } else { WLAN_MAX_SSID_LEN }
+        let sb: Vec<u8> = Vec.with_capacity(ssid_len)
+        let k: u64 = 0u64
+        while k < ssid_len {
+            sb.push(bytes[base + NET_SSID_OFFSET + k])
+            k += 1u64
+        }
+        let ssid = utf8_lossy(sb.view_of())
+        i += 1u64
+        if ssid.is_empty() { continue }
+        let quality = le_u32(bytes, base + NET_SIGNAL_OFFSET)
+        let signal = if quality > 100u32 { 100i32 } else { quality.to_i32() }
+        let flags = le_u32(bytes, base + NET_FLAGS_OFFSET)
+        out.push(Wifi {
+            ssid: ssid,
+            signal: signal,
+            connected: (flags & FLAG_CONNECTED) != 0u32,
+            known: (flags & FLAG_HAS_PROFILE) != 0u32,
+            secure: le_u32(bytes, base + NET_SECURE_OFFSET) != 0u32,
+            profile: utf16_at(bytes, base + NET_PROFILE_OFFSET, WLAN_MAX_NAME_UNITS),
+            interface_id: interface_id.clone(),
+        })
+    }
+}
+
+priv fn parse_networks(bytes: [u8], interface_id: str) -> Vec<Wifi> {
+    let out: Vec<Wifi> = Vec.new()
+    parse_networks_into(bytes, interface_id, mut out)
+    out
+}
+
+/// Known-profile reconnect name (Smooth `None if e.wifi.known => e.wifi.profile`), or `.None` when
+/// the network is connected (disconnect path), unknown, or has no usable profile name.
+priv fn connect_profile_name(w: Wifi) -> Option<str> {
+    if w.connected || !w.known { return .None }
+    let name: str = if w.profile.is_empty() { w.ssid.clone() } else { w.profile.clone() }
+    if name.is_empty() { return .None }
+    for c in name.chars() {
+        if c == 0u32 { return .None }
+    }
+    .Some(name)
+}
+
+/// 40-byte x64 `WLAN_CONNECTION_PARAMETERS` for `wlan_connection_mode_profile` + `dot11_BSS_type_any`.
+priv fn build_conn_params(profile_ptr: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(CONN_PARAMS_BYTES, 0u8)
+    put_u32_le(mut out, 0u64, CONN_MODE_PROFILE)
+    put_u64_le(mut out, 8u64, profile_ptr)
+    put_u32_le(mut out, 32u64, BSS_TYPE_ANY)
+    out
+}
+
+priv fn wide_z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for c: u32 in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn read_native(p: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let q = std.ffi.Ptr.from_raw<u8>(p)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(q.read_at(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn write_native(p: u64, b: [u8]) needs { std.Unsafe } {
+    if p == 0u64 { return }
+    let q = std.ffi.MutPtr.from_raw<u8>(p)
+    let i: u64 = 0u64
+    while i < b.len() {
+        q.write_at(i, b[i])
+        i += 1u64
+    }
+}
+
+priv fn write_wide_ptr(p: u64, units: [u16]) needs { std.Unsafe } {
+    if p == 0u64 { return }
+    let q = std.ffi.MutPtr.from_raw<u16>(p)
+    let i: u64 = 0u64
+    while i < units.len() {
+        q.write_at(i, units[i])
+        i += 1u64
+    }
+}
+
+priv fn enum_interface_infos(h: u64) -> Vec<IfaceInfo> needs { Wlan, std.Unsafe } {
+    let list_ptr: u64 = 0u64
+    let rc = Wlan.enum_interfaces(h, 0u64, mut list_ptr)
+    if rc != 0u32 || list_ptr == 0u64 {
+        if list_ptr != 0u64 { Wlan.free_memory(list_ptr) }
+        return []
+    }
+    defer { Wlan.free_memory(list_ptr) }
+    let hdr = read_native(list_ptr, LIST_HEADER_BYTES)
+    let count = le_u32(hdr.view_of(), 0u64).to_u64()
+    if count > MAX_INTERFACES { count = MAX_INTERFACES }
+    let raw = read_native(list_ptr, LIST_HEADER_BYTES + count * IFACE_INFO_BYTES)
+    parse_interfaces(raw.view_of())
+}
+
+priv fn append_interface_networks(h: u64, guid: str, mut all: Vec<Wifi>) needs { Wlan, std.Unsafe } {
+    let .Some(gb) = guid_to_bytes(guid) else { return }
+    let gptr = Wlan.alloc(16u64)
+    if gptr == 0u64 { return }
+    defer { Wlan.task_free(gptr) }
+    write_native(gptr, gb.view_of())
+
+    let nlist: u64 = 0u64
+    // Flags 0: cached OS entries only — no active scan, no hidden/manual or ad-hoc inclusion flags.
+    let rc = Wlan.get_available_network_list(h, gptr, 0u32, 0u64, mut nlist)
+    if rc != 0u32 || nlist == 0u64 {
+        if nlist != 0u64 { Wlan.free_memory(nlist) }
+        return
+    }
+    defer { Wlan.free_memory(nlist) }
+    let hdr = read_native(nlist, LIST_HEADER_BYTES)
+    let count = le_u32(hdr.view_of(), 0u64).to_u64()
+    if count > MAX_NETWORKS { count = MAX_NETWORKS }
+    let raw = read_native(nlist, LIST_HEADER_BYTES + count * NET_INFO_BYTES)
+    parse_networks_into(raw.view_of(), guid, mut all)
+}
+
+priv fn resolve_interface_bytes(h: u64, preferred: str) -> Option<Vec<u8>> needs { Wlan, std.Unsafe } {
+    let direct = guid_to_bytes(preferred)
+    if direct is .Some(gb) { return .Some(gb) }
+    let infos = enum_interface_infos(h)
+    let .Some(picked) = pick_interface(infos.view_of()) else { return .None }
+    guid_to_bytes(picked)
+}
+
+/// Cached Wi-Fi rows for the network panel: enumerates WLAN interfaces, reads cached available
+/// network lists (`WlanGetAvailableNetworkList` flags 0), combines duplicates and sorts displayed
+/// rows. Returns `[]` when Wi-Fi is unavailable, no device exists, or access is denied (e.g.
+/// location privacy `ERROR_ACCESS_DENIED`). Never scans actively and never traps on OS errors.
+pub fn list() -> Vec<Wifi> needs { Wlan, std.Unsafe } {
+    let handle: u64 = 0u64
+    let negotiated: u32 = 0u32
+    if Wlan.open_handle(2u32, 0u64, mut negotiated, mut handle) != 0u32 || handle == 0u64 {
+        return []
+    }
+    defer { let _ = Wlan.close_handle(handle, 0u64) }
+
+    let infos = enum_interface_infos(handle)
+    let all: Vec<Wifi> = Vec.new()
+    let i: u64 = 0u64
+    while i < infos.len() {
+        append_interface_networks(handle, infos[i].guid, mut all)
+        i += 1u64
+    }
+    dedupe_and_sort(all.view_of())
+}
+
+/// User-initiated action on a selected row: if `w.connected`, disconnect that WLAN interface via
+/// `WlanDisconnect`; otherwise reconnect an already-known saved profile via `WlanConnect` with
+/// `WLAN_CONNECTION_MODE_PROFILE` and the existing profile name. Never handles passwords, never
+/// writes profile XML and never joins unknown/open networks. Returns `true` when the OS accepted
+/// the request. Main must call this only on explicit user action.
+pub fn select(w: Wifi) -> bool needs { Wlan, std.Unsafe } {
+    let handle: u64 = 0u64
+    let negotiated: u32 = 0u32
+    if Wlan.open_handle(2u32, 0u64, mut negotiated, mut handle) != 0u32 || handle == 0u64 {
+        return false
+    }
+    defer { let _ = Wlan.close_handle(handle, 0u64) }
+
+    let .Some(gb) = resolve_interface_bytes(handle, w.interface_id) else { return false }
+    let gptr = Wlan.alloc(16u64)
+    if gptr == 0u64 { return false }
+    defer { Wlan.task_free(gptr) }
+    write_native(gptr, gb.view_of())
+
+    if w.connected {
+        return Wlan.disconnect(handle, gptr, 0u64) == 0u32
+    }
+
+    let .Some(profile_name) = connect_profile_name(w) else { return false }
+    let wide = wide_z(profile_name)
+    let wptr = Wlan.alloc(wide.len() * 2u64)
+    if wptr == 0u64 { return false }
+    defer { Wlan.task_free(wptr) }
+    write_wide_ptr(wptr, wide.view_of())
+
+    let params_bytes = build_conn_params(wptr)
+    let pptr = Wlan.alloc(CONN_PARAMS_BYTES)
+    if pptr == 0u64 { return false }
+    defer { Wlan.task_free(pptr) }
+    write_native(pptr, params_bytes.view_of())
+
+    Wlan.connect(handle, gptr, pptr, 0u64) == 0u32
+}

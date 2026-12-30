@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure helper tests and read-only registry/theme queries for tidebar.startup.
+// Never calls set(): tests never modify HKCU Run, StartupApproved, or theme settings.
+namespace tidebar.startup
+
+test "startup: namespaced value name and upstream key paths" {
+    assert VALUE_NAME == "Tidebar.Blood"
+    assert VALUE_NAME != "Smooth"
+    assert RUN_KEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    assert APPROVED_KEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+    assert PERSONALIZE_KEY == "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    assert THEME_VALUE == "AppsUseLightTheme"
+    // WinReg.h casts the signed LONG to LONG_PTR before HKEY on x64.
+    assert HKEY_CURRENT_USER == 0xFFFFFFFF80000001u64
+    assert RRF_RT_REG_BINARY == 8u32
+}
+
+test "startup: quote_command quotes spaces and roundtrips normal executable paths" {
+    assert quote_command("C:\\Tidebar\\tidebar.exe") == .Some("\"C:\\Tidebar\\tidebar.exe\"")
+    assert quote_command("C:\\Program Files\\Tidebar\\Tidebar.exe") == .Some("\"C:\\Program Files\\Tidebar\\Tidebar.exe\"")
+    assert quote_command("/home/user/My Apps/tidebar") == .Some("\"/home/user/My Apps/tidebar\"")
+
+    let paths = [
+        "C:\\Program Files\\Tidebar\\Tidebar.exe",
+        "C:\\Tidebar\\tidebar.exe",
+        "D:\\中文 文件夹\\潮汐 栏.exe",
+        "C:\\tools\\tidebar.cmd"
+    ]
+    for p in paths {
+        let q = quote_command(p)
+        assert q.is_some()
+        let cmd = q ?? ""
+        assert cmd.starts_with("\"") && cmd.ends_with("\"")
+        assert command_program(cmd) == .Some(p.clone())
+    }
+}
+
+test "startup: quote_command handles trailing backslashes safely" {
+    // Trailing backslash run is doubled so CommandLineToArgvW does not escape the closing quote.
+    let q = quote_command("C:\\dir\\")
+    assert q.is_some()
+    let s = q ?? ""
+    assert s == "\"C:\\dir\\\\\""
+    assert s.byte(0) == 34u8 && s.byte(s.len() - 1) == 34u8
+    assert s.byte(s.len() - 2) == 92u8 && s.byte(s.len() - 3) == 92u8
+}
+
+test "startup: quote_command rejects blank, NUL, quote and overlong paths" {
+    assert quote_command("").is_none()
+    assert quote_command("   ").is_none()
+    assert quote_command("C:\\a\u{0}b.exe").is_none()
+    assert quote_command("C:\\a\"b.exe").is_none()
+
+    // Boundary: MAX_VALUE_UNITS - 2 characters plus two quotes fit MAX_VALUE_UNITS.
+    let max_ok = ""
+    let i: u64 = 0
+    while i < MAX_VALUE_UNITS - 2 {
+        max_ok.push("a")
+        i += 1
+    }
+    assert max_ok.len() == MAX_VALUE_UNITS - 2
+    assert quote_command(max_ok).is_some()
+    assert quote_command("${max_ok}a").is_none()
+}
+
+test "startup: command_program parses quoted and unquoted command lines" {
+    assert command_program("\"C:\\Program Files\\Tidebar\\Tidebar.exe\" --quick") == .Some("C:\\Program Files\\Tidebar\\Tidebar.exe")
+    assert command_program("  \"C:\\A B\\tidebar.exe\"  ") == .Some("C:\\A B\\tidebar.exe")
+    assert command_program("C:\\Tidebar\\tidebar.exe --home") == .Some("C:\\Tidebar\\tidebar.exe")
+    assert command_program("C:\\Tools With Spaces\\Tidebar.EXE --x") == .Some("C:\\Tools With Spaces\\Tidebar.EXE")
+    assert command_program("cmd /c start tidebar") == .Some("cmd")
+    assert command_program("").is_none()
+    assert command_program("   ").is_none()
+    assert command_program("\"unterminated path.exe").is_none()
+    assert command_program("\"\" --arg").is_none()
+}
+
+test "startup: utf16_le_bytes and reg_sz_text roundtrip UTF-16LE payloads" {
+    let texts = ["Tidebar", "\"C:\\Program Files\\Tidebar\\tidebar.exe\"", "中文与🌊emoji😀", ""]
+    for t in texts {
+        let b = utf16_le_bytes(t)
+        assert b.len() >= 2 && b.len() % 2 == 0
+        assert b[b.len() - 1] == 0 && b[b.len() - 2] == 0
+        assert reg_sz_text(b.view_of(), b.len()) == .Some(t.clone())
+    }
+    // Trailing garbage after NUL is not part of the string.
+    let b = utf16_le_bytes("A")
+    let padded: Vec<u8> = [b[0], b[1], b[2], b[3], 65u8, 0u8, 66u8, 0u8]
+    assert reg_sz_text(padded.view_of(), 4) == .Some("A")
+    assert reg_sz_text(padded.view_of(), 8) == .Some("A")
+}
+
+test "startup: reg_sz_text rejects invalid lengths and handles lone surrogates" {
+    let b: Vec<u8> = [65u8, 0u8, 0u8, 0u8]
+    assert reg_sz_text(b.view_of(), 0).is_none()
+    assert reg_sz_text(b.view_of(), 1).is_none()
+    assert reg_sz_text(b.view_of(), 3).is_none()
+    assert reg_sz_text(b.view_of(), 6).is_none()
+    assert reg_sz_text(b.view_of(), MAX_REG_BYTES + 2).is_none()
+
+    let lone: Vec<u8> = [0x00u8, 0xD8u8, 0u8, 0u8] // U+D800 unpaired high surrogate
+    assert reg_sz_text(lone.view_of(), 4) == .Some("\u{FFFD}")
+
+    // Exact max string size cap enforced (32768 non-NUL units rejected).
+    let huge: Vec<u8> = Vec.filled(MAX_REG_BYTES, 65u8)
+    assert reg_sz_text(huge.view_of(), MAX_REG_BYTES).is_none()
+}
+
+test "startup: dark_from_light_value and task_manager_disabled semantics" {
+    assert dark_from_light_value([0u8, 0u8, 0u8, 0u8], 4)
+    assert !dark_from_light_value([1u8, 0u8, 0u8, 0u8], 4)
+    assert !dark_from_light_value([0u8, 1u8, 0u8, 0u8], 4)
+    assert dark_from_light_value([0u8, 0u8, 0u8, 0u8, 99u8], 4)
+    assert !dark_from_light_value([0u8, 0u8, 0u8, 0u8], 3)
+    assert !dark_from_light_value([0u8, 0u8, 0u8], 4)
+
+    assert !task_manager_disabled([])
+    assert !task_manager_disabled([0u8, 0u8, 0u8, 0u8])
+    assert !task_manager_disabled([2u8, 0u8, 0u8, 0u8])
+    assert task_manager_disabled([1u8])
+    assert task_manager_disabled([3u8, 0u8, 0u8, 0u8])
+}
+
+test "startup: exe_path_from_units validates lengths and embedded NUL" {
+    let units = wide_units("C:\\Tidebar\\tidebar.exe")
+    let cap = units.len() + 16
+    let padded: Vec<u16> = Vec.filled(cap, 0u16)
+    for i in 0..units.len() { padded[i] = units[i] }
+    assert exe_path_from_units(padded.view_of(), units.len(), cap) == .Some("C:\\Tidebar\\tidebar.exe")
+    assert exe_path_from_units(padded.view_of(), 0, cap).is_none()
+    assert exe_path_from_units(padded.view_of(), cap, cap).is_none()
+    assert exe_path_from_units(padded.view_of(), cap + 1, cap).is_none()
+    assert exe_path_from_units(units.view_of(), units.len(), units.len()).is_none()
+    assert exe_path_from_units(padded.view_of(), units.len(), 0).is_none()
+    assert exe_path_from_units(padded.view_of(), 0, cap).is_none()
+
+    let with_nul: Vec<u16> = [65u16, 0u16, 66u16, 0u16]
+    assert exe_path_from_units(with_nul.view_of(), 3, 4).is_none()
+    assert exe_path_from_units([0u16, 0u16], 1, 2).is_none()
+}
+
+test "startup: read-only dark() and enabled() are stable and never write" {
+    provide { std.Unsafe } {
+        provide { Login } {
+            let d1 = dark()
+            let d2 = dark()
+            assert d1 == d2
+
+            // Independent raw read of AppsUseLightTheme agrees with dark().
+            let sub = wide_z(PERSONALIZE_KEY)
+            let name = wide_z(THEME_VALUE)
+            let buf: Vec<u8> = Vec.filled(8, 0u8)
+            let size: u32 = 8
+            let kind: u32 = 0
+            let status = Login.reg_get_value(HKEY_CURRENT_USER, sub.view_of(), name.view_of(), RRF_RT_REG_DWORD, mut kind, mut buf[..], mut size)
+            if status == ERROR_SUCCESS {
+                assert d1 == (size == 4 && dark_from_light_value(buf.view_of(), size.to_u64()))
+            } else {
+                assert !d1
+            }
+
+            let e1 = enabled()
+            let e2 = enabled()
+            assert e1 == e2
+
+            // Read-only current executable query produces a quotable path.
+            if current_exe_path() is .Some(p) {
+                let q = quote_command(p)
+                assert q.is_some()
+                assert command_program(q ?? "") == .Some(p)
+            }
+        }
+    }
+}

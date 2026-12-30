@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Primary display brightness for Quick Settings on Windows 11 (read and user-initiated set, pure Blood FFI).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only (smooth/Cargo.toml):
+/// - smooth/crates/platform/src/power.rs: `panel()` (`\\.\LCD` `CreateFileW` + `DeviceIoControl` with
+///   `IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS` 0x230498 / `IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS` 0x23049C), `panel_level`
+///   policy/AC selection and 0..100 cap, `built_in` output technologies, `built_in_names` / `own_panel` built-in panel
+///   identification, `shows_hdr` (`GET_ADVANCED_COLOR_INFO_2` 15 `activeColorMode == HDR` with fallback to
+///   `GET_ADVANCED_COLOR_INFO` 9 bit 1), `hdr` (`DISPLAYCONFIG_GET_SDR_WHITE_LEVEL` 11 and Twinkle Tray's
+///   `SET_WHITE` 0xFFFFFFEE with white = 1000 + 50 * percent), and `external` DDC/CI (`GetPhysicalMonitorsFromHMONITOR`,
+///   `GetMonitorBrightness`/`SetMonitorBrightness` scaled min..max, `DestroyPhysicalMonitors`).
+/// - Smooth's `level(m, own, set)` order is kept for the primary monitor `m`: laptop panel (only when `m` is the built-in
+///   panel, or when Windows built-in names are unavailable) -> external non-built-in HDR SDR white level -> DDC/CI.
+/// - Unlike Smooth, DDC set checks `SetMonitorBrightness`'s return value and queries min/max per set (no cross-thread
+///   cache needed); SDR white set failure falls through to DDC just as Smooth's `None` falls through `or_else`.
+/// Both `level` and `set_level` do blocking synchronous Win32/DDC calls (DDC typically tens of milliseconds); they must be
+/// called on an MTA background thread only on Quick Settings open or explicit user clicks. Nothing is spawned or cached in globals.
+/// `level()` returns integer percent 0..100, or -1 when unsupported. `set_level(value)` clamps value to 0..100 and
+/// returns true only when a backend reports success; unsupported machines return false without side effects.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.brightness
+
+pub shareable extern service Display {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    priv fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    priv fn monitor_info(mon: u64, info: u64) -> i32 = "GetMonitorInfoW";
+    priv fn power_status(p: u64) -> i32 = "GetSystemPowerStatus";
+    priv fn create_file(path: u64, access: u32, share: u32, sa: u64, disp: u32, flags: u32, templ: u64) -> u64 = "CreateFileW";
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle";
+    priv fn device_io(h: u64, code: u32, in_buf: u64, in_len: u32, out_buf: u64, out_len: u32, returned: u64, overlapped: u64) -> i32 = "DeviceIoControl";
+    priv fn config_sizes(flags: u32, num_paths: u64, num_modes: u64) -> i32 = "GetDisplayConfigBufferSizes";
+    priv fn query_config(flags: u32, num_paths: u64, paths: u64, num_modes: u64, modes: u64, topo: u64) -> i32 = "QueryDisplayConfig";
+    priv fn config_get_info(info: u64) -> i32 = "DisplayConfigGetDeviceInfo";
+    priv fn config_set_info(info: u64) -> i32 = "DisplayConfigSetDeviceInfo";
+    priv fn phys_count(mon: u64, count: u64) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR";
+    priv fn phys_list(mon: u64, count: u32, arr: u64) -> i32 = "GetPhysicalMonitorsFromHMONITOR";
+    priv fn phys_destroy(count: u32, arr: u64) -> i32 = "DestroyPhysicalMonitors";
+    priv fn mon_brightness(h: u64, lo: u64, cur: u64, hi: u64) -> i32 = "GetMonitorBrightness";
+    priv fn set_mon_brightness(h: u64, val: u32) -> i32 = "SetMonitorBrightness";
+    priv fn level_bridge() -> i32 = "tb_brightness_level_native";
+    priv fn set_bridge(value: i32) -> i32 = "tb_brightness_set_native";
+}
+
+priv const QDC_ONLY_ACTIVE_PATHS: u32 = 2u32
+priv const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
+priv const PATH_INFO_BYTES: u64 = 72u64
+priv const MODE_INFO_BYTES: u64 = 64u64
+priv const PHYSICAL_MONITOR_BYTES: u64 = 264u64
+priv const MONITORINFOEX_BYTES: u64 = 104u64
+priv const MONITORINFOEX_DEVICE_OFFSET: u64 = 40u64
+priv const SOURCE_NAME_DEVICE_OFFSET: u64 = 20u64
+priv const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const IOCTL_QUERY_BRIGHTNESS: u32 = 0x230498u32
+priv const IOCTL_SET_BRIGHTNESS: u32 = 0x23049Cu32
+priv const TYPE_SOURCE_NAME: u32 = 1u32
+priv const TYPE_SDR_WHITE: u32 = 11u32
+priv const TYPE_ADVANCED_COLOR: u32 = 9u32
+priv const TYPE_COLOR_INFO_2: u32 = 15u32
+priv const TYPE_SET_WHITE: u32 = 0xFFFFFFEEu32
+priv const TECH_INTERNAL: u32 = 0x80000000u32
+priv const TECH_LVDS: u32 = 6u32
+priv const TECH_DP_EMBEDDED: u32 = 11u32
+priv const TECH_UDI_EMBEDDED: u32 = 13u32
+priv const HDR_MODE: u32 = 2u32
+priv const DIMMEST_WHITE: u32 = 1000u32
+priv const WHITE_STEP: u32 = 50u32
+
+priv fn clamp_percent(value: i32) -> i32 {
+    if value < 0i32 { 0i32 } else if value > 100i32 { 100i32 } else { value }
+}
+
+/// Smooth `built_in`: INTERNAL, LVDS, DISPLAYPORT_EMBEDDED, UDI_EMBEDDED output technologies.
+priv fn built_in_tech(tech: u32) -> bool {
+    tech == TECH_INTERNAL || tech == TECH_LVDS || tech == TECH_DP_EMBEDDED || tech == TECH_UDI_EMBEDDED
+}
+
+/// Smooth `panel_level`: policy 1 -> AC byte, 2 -> DC byte, otherwise DC on battery (`ac_line == 0`) else AC; capped at 100. Pure.
+priv fn panel_percent(policy: u32, ac_level: u32, dc_level: u32, ac_line: u32) -> i32 {
+    let raw = if policy == 1u32 { ac_level } else if policy == 2u32 { dc_level } else if ac_line == 0u32 { dc_level } else { ac_level }
+    if raw > 100u32 { 100i32 } else { raw.to_i32() }
+}
+
+/// Smooth `level_of` rounded to whole percent: SDR white in thousandths of 80 nits, 1000 -> 0, step 50 -> 1%. Pure.
+priv fn hdr_percent(white: u32) -> i32 {
+    if white <= DIMMEST_WHITE { return 0i32 }
+    let steps = (white - DIMMEST_WHITE + 25u32) / WHITE_STEP
+    if steps >= 100u32 { 100i32 } else { steps.to_i32() }
+}
+
+/// Smooth `white_of` for whole percent: clamped percent * 50 + 1000 (1000..6000). Pure.
+priv fn hdr_white(percent: i32) -> u32 {
+    DIMMEST_WHITE + WHITE_STEP * clamp_percent(percent).to_u32()
+}
+
+/// Smooth `external` read `(now - lo) / (hi - lo)` as whole percent, or -1 when `hi <= lo`. Pure.
+priv fn ddc_percent(current: u32, lo: u32, hi: u32) -> i32 {
+    if hi <= lo { return -1i32 }
+    let span = hi.to_u64() - lo.to_u64()
+    let off: u64 = if current > lo { current.to_u64() - lo.to_u64() } else { 0u64 }
+    let capped = if off > span { span } else { off }
+    ((capped * 100u64 + span / 2u64) / span).to_i32()
+}
+
+/// Smooth `external` set `lo + (hi - lo) * level` for clamped percent, rounded to nearest DDC unit. Pure.
+priv fn ddc_value(percent: i32, lo: u32, hi: u32) -> u32 {
+    if hi <= lo { return lo }
+    let span = hi.to_u64() - lo.to_u64()
+    (lo.to_u64() + (span * clamp_percent(percent).to_u64() + 50u64) / 100u64).to_u32()
+}
+
+/// Smooth `own_panel` decision for the primary monitor: trust Windows built-in names when queried, else primary fallback. Pure.
+priv fn own_panel_match(names_known: bool, name_matches: bool) -> bool {
+    !names_known || name_matches
+}
+
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(p).read().to_u32()
+}
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(p).read()
+}
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read()
+}
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(p).read()
+}
+priv fn store8(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(p).write(v.to_u8())
+}
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+}
+
+priv fn zero_bytes(p: u64, n: u64) needs { std.Unsafe } {
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        store8(p + i, 0u32)
+        continue(i + 1u64)
+    }
+}
+
+priv fn wide_eq(a: u64, b: u64, max_chars: u64) -> bool needs { std.Unsafe } {
+    loop (i: u64 = 0u64) {
+        if i >= max_chars { break true }
+        let ca = load16(a + i * 2u64)
+        let cb = load16(b + i * 2u64)
+        if ca != cb { break false }
+        if ca == 0u16 { break true }
+        continue(i + 1u64)
+    }
+}
+
+/// Fill a zeroed 88-byte `DISPLAYCONFIG_DEVICE_INFO_HEADER` at `buf`.
+priv fn put_header(buf: u64, kind: u32, size: u32, adapter_lo: u32, adapter_hi: u32, id: u32) needs { std.Unsafe } {
+    zero_bytes(buf, 88u64)
+    store32(buf, kind)
+    store32(buf + 4u64, size)
+    store32(buf + 8u64, adapter_lo)
+    store32(buf + 12u64, adapter_hi)
+    store32(buf + 16u64, id)
+}
+
+/// Load active display config paths into an owned `CoTaskMemAlloc` buffer. Returns `(paths, count, known)`;
+/// caller must `Display.free(paths)` when `paths != 0`. `known` is false when Windows could not report paths.
+priv fn load_paths() -> (u64, u64, bool) needs { Display, std.Unsafe } {
+    let scratch = Display.alloc(32u64)
+    if scratch == 0u64 { return (0u64, 0u64, false) }
+    defer Display.free(scratch)
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 2u64 { break }
+        store32(scratch, 0u32)
+        store32(scratch + 4u64, 0u32)
+        if Display.config_sizes(QDC_ONLY_ACTIVE_PATHS, scratch, scratch + 4u64) != 0i32 { break }
+        let np = load32(scratch).to_u64()
+        let nm = load32(scratch + 4u64).to_u64()
+        if np == 0u64 { return (0u64, 0u64, true) }
+        let paths_buf = Display.alloc(np * PATH_INFO_BYTES)
+        let modes_bytes = if nm > 0u64 { nm * MODE_INFO_BYTES } else { MODE_INFO_BYTES }
+        let modes_buf = Display.alloc(modes_bytes)
+        if paths_buf == 0u64 || modes_buf == 0u64 {
+            if paths_buf != 0u64 { Display.free(paths_buf) }
+            if modes_buf != 0u64 { Display.free(modes_buf) }
+            break
+        }
+        let rc = Display.query_config(QDC_ONLY_ACTIVE_PATHS, scratch, paths_buf, scratch + 4u64, modes_buf, 0u64)
+        Display.free(modes_buf)
+        if rc == 0i32 {
+            let actual = load32(scratch).to_u64()
+            return (paths_buf, if actual < np { actual } else { np }, true)
+        }
+        Display.free(paths_buf)
+        // Retry once on ERROR_INSUFFICIENT_BUFFER (122) when a display mode changed mid-query.
+        if rc != 122i32 { break }
+        continue(attempt + 1u64)
+    }
+    (0u64, 0u64, false)
+}
+
+/// Whether the path's source GDI name equals the primary monitor's `szDevice` (`device_name` = UTF-16 buffer).
+priv fn source_matches_path(p: u64, device_name: u64, info_buf: u64) -> bool needs { Display, std.Unsafe } {
+    put_header(info_buf, TYPE_SOURCE_NAME, 84u32, load32(p), load32(p + 4u64), load32(p + 8u64))
+    if Display.config_get_info(info_buf) != 0i32 { return false }
+    wide_eq(info_buf + SOURCE_NAME_DEVICE_OFFSET, device_name, 32u64)
+}
+
+/// Smooth `shows_hdr`: COLOR_INFO_2 `activeColorMode == HDR` (2), falling back to advancedColorEnabled bit on older Windows.
+priv fn target_shows_hdr(p: u64, info_buf: u64) -> bool needs { Display, std.Unsafe } {
+    let lo = load32(p + 20u64)
+    let hi = load32(p + 24u64)
+    let id = load32(p + 28u64)
+    put_header(info_buf, TYPE_COLOR_INFO_2, 36u32, lo, hi, id)
+    if Display.config_get_info(info_buf) == 0i32 {
+        return load32(info_buf + 32u64) == HDR_MODE
+    }
+    put_header(info_buf, TYPE_ADVANCED_COLOR, 36u32, lo, hi, id)
+    Display.config_get_info(info_buf) == 0i32 && (load32(info_buf + 20u64) & 2u32) != 0u32
+}
+
+/// Smooth `panel`: `\\.\LCD` IOCTL query/set. `set_pct < 0` queries, else sets clamped percent; returns percent or -1.
+priv fn panel_native(set_pct: i32) -> i32 needs { Display, std.Unsafe } {
+    let buf = Display.alloc(128u64)
+    if buf == 0u64 { return -1i32 }
+    defer Display.free(buf)
+    // UTF-16LE "\\.\LCD\0".
+    store32(buf + 0u64, 92u32 + 92u32 * 65536u32)
+    store32(buf + 4u64, 46u32 + 92u32 * 65536u32)
+    store32(buf + 8u64, 76u32 + 67u32 * 65536u32)
+    store32(buf + 12u64, 68u32)
+    let h = Display.create_file(buf, 0u32, 3u32, 0u64, 3u32, 0u32, 0u64)
+    if h == 0u64 || h == INVALID_HANDLE { return -1i32 }
+    defer { let _ = Display.close_handle(h) }
+
+    let b_ptr = buf + 32u64
+    let ret_ptr = buf + 48u64
+    if set_pct >= 0i32 {
+        let v = clamp_percent(set_pct)
+        store8(b_ptr, 3u32)
+        store8(b_ptr + 1u64, v.to_u32())
+        store8(b_ptr + 2u64, v.to_u32())
+        store32(ret_ptr, 0u32)
+        let ok = Display.device_io(h, IOCTL_SET_BRIGHTNESS, b_ptr, 3u32, 0u64, 0u32, ret_ptr, 0u64)
+        return if ok != 0i32 { v } else { -1i32 }
+    }
+
+    zero_bytes(b_ptr, 16u64)
+    store32(ret_ptr, 0u32)
+    if Display.device_io(h, IOCTL_QUERY_BRIGHTNESS, 0u64, 0u32, b_ptr, 3u32, ret_ptr, 0u64) == 0i32 {
+        return -1i32
+    }
+    if load32(ret_ptr) != 3u32 { return -1i32 }
+    let status_ptr = buf + 64u64
+    zero_bytes(status_ptr, 16u64)
+    let ac_line = if Display.power_status(status_ptr) != 0i32 { load8(status_ptr) } else { 255u32 }
+    panel_percent(load8(b_ptr), load8(b_ptr + 1u64), load8(b_ptr + 2u64), ac_line)
+}
+
+/// Smooth `hdr`: non-built-in HDR targets attached to primary monitor's source GDI name.
+/// `set_pct < 0` reads SDR white percent; otherwise sets white level. Returns percent (or `set_pct` on set) or -1.
+priv fn hdr_level(paths: u64, count: u64, device_name: u64, set_pct: i32) -> i32 needs { Display, std.Unsafe } {
+    let info_buf = Display.alloc(96u64)
+    if info_buf == 0u64 { return -1i32 }
+    defer Display.free(info_buf)
+    let out: i32 = -1i32
+    for i in 0..count {
+        let p = paths + i * PATH_INFO_BYTES
+        if built_in_tech(load32(p + 36u64)) { continue }
+        if !source_matches_path(p, device_name, info_buf) || !target_shows_hdr(p, info_buf) { continue }
+        let lo = load32(p + 20u64)
+        let hi = load32(p + 24u64)
+        let id = load32(p + 28u64)
+        if set_pct >= 0i32 {
+            put_header(info_buf, TYPE_SET_WHITE, 28u32, lo, hi, id)
+            store32(info_buf + 20u64, hdr_white(set_pct))
+            store8(info_buf + 24u64, 1u32)
+            if Display.config_set_info(info_buf) == 0i32 { out = set_pct }
+        } else {
+            put_header(info_buf, TYPE_SDR_WHITE, 28u32, lo, hi, id)
+            if Display.config_get_info(info_buf) == 0i32 {
+                out = hdr_percent(load32(info_buf + 20u64))
+            }
+        }
+    }
+    out
+}
+
+/// Smooth `external`: DDC/CI over physical monitors of `mon`. `set_pct < 0` reads, else sets. Returns percent or -1.
+priv fn external_level(mon: u64, set_pct: i32) -> i32 needs { Display, std.Unsafe } {
+    let scratch = Display.alloc(32u64)
+    if scratch == 0u64 { return -1i32 }
+    defer Display.free(scratch)
+    store32(scratch, 0u32)
+    if Display.phys_count(mon, scratch) == 0i32 { return -1i32 }
+    let n = load32(scratch)
+    if n == 0u32 || n > 64u32 { return -1i32 }
+    let arr = Display.alloc(n.to_u64() * PHYSICAL_MONITOR_BYTES)
+    if arr == 0u64 { return -1i32 }
+    defer Display.free(arr)
+    if Display.phys_list(mon, n, arr) == 0i32 { return -1i32 }
+    defer { let _ = Display.phys_destroy(n, arr) }
+
+    let out: i32 = -1i32
+    for i in 0..n.to_u64() {
+        let h = load64(arr + i * PHYSICAL_MONITOR_BYTES)
+        if h != 0u64 {
+            store32(scratch, 0u32)
+            store32(scratch + 4u64, 0u32)
+            store32(scratch + 8u64, 0u32)
+            if Display.mon_brightness(h, scratch, scratch + 4u64, scratch + 8u64) != 0i32 {
+                let lo = load32(scratch)
+                let cur = load32(scratch + 4u64)
+                let hi = load32(scratch + 8u64)
+                if hi > lo {
+                    if set_pct >= 0i32 {
+                        if Display.set_mon_brightness(h, ddc_value(set_pct, lo, hi)) != 0i32 { out = clamp_percent(set_pct) }
+                    } else {
+                        out = ddc_percent(cur, lo, hi)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Smooth `level(m, own, set)` for the primary monitor: own panel -> non-built-in HDR -> DDC/CI external.
+priv fn read_primary() -> i32 needs { Display, std.Unsafe } {
+    let mon = Display.monitor_from_window(0u64, MONITOR_DEFAULTTOPRIMARY)
+    if mon == 0u64 { return -1i32 }
+    let mi = Display.alloc(128u64)
+    if mi == 0u64 { return -1i32 }
+    defer Display.free(mi)
+    zero_bytes(mi, 112u64)
+    store32(mi, MONITORINFOEX_BYTES.to_u32())
+    if Display.monitor_info(mon, mi) == 0i32 { return -1i32 }
+    let device_name = mi + MONITORINFOEX_DEVICE_OFFSET
+
+    let (paths, count, known) = load_paths()
+    defer { if paths != 0u64 { Display.free(paths) } }
+    let name_matches = if known && paths != 0u64 { builtin_name_matches(paths, count, device_name) } else { false }
+    if own_panel_match(known, name_matches) {
+        let pv = panel_native(-1i32)
+        if pv >= 0i32 { return pv }
+    }
+    let hv = hdr_level(paths, count, device_name, -1i32)
+    if hv >= 0i32 { return hv }
+    external_level(mon, -1i32)
+}
+
+priv fn builtin_name_matches(paths: u64, count: u64, device_name: u64) -> bool needs { Display, std.Unsafe } {
+    let info_buf = Display.alloc(96u64)
+    if info_buf == 0u64 { return false }
+    defer Display.free(info_buf)
+    loop (i: u64 = 0u64) {
+        if i >= count { break false }
+        let p = paths + i * PATH_INFO_BYTES
+        if built_in_tech(load32(p + 36u64)) && source_matches_path(p, device_name, info_buf) { break true }
+        continue(i + 1u64)
+    }
+}
+
+priv fn set_primary(value: i32) -> bool needs { Display, std.Unsafe } {
+    let v = clamp_percent(value)
+    let mon = Display.monitor_from_window(0u64, MONITOR_DEFAULTTOPRIMARY)
+    if mon == 0u64 { return false }
+    let mi = Display.alloc(128u64)
+    if mi == 0u64 { return false }
+    defer Display.free(mi)
+    zero_bytes(mi, 112u64)
+    store32(mi, MONITORINFOEX_BYTES.to_u32())
+    if Display.monitor_info(mon, mi) == 0i32 { return false }
+    let device_name = mi + MONITORINFOEX_DEVICE_OFFSET
+
+    let (paths, count, known) = load_paths()
+    defer { if paths != 0u64 { Display.free(paths) } }
+    let name_matches = if known && paths != 0u64 { builtin_name_matches(paths, count, device_name) } else { false }
+    if own_panel_match(known, name_matches) && panel_native(v) >= 0i32 { return true }
+    if hdr_level(paths, count, device_name, v) >= 0i32 { return true }
+    external_level(mon, v) >= 0i32
+}
+
+// Root-only needs-free C-ABI trampolines encapsulate std.Unsafe so callers only provide `Display`.
+@c_fn("tb_brightness_level_native")
+fn level_native_bridge() -> i32 {
+    provide { std.Unsafe } {
+        provide { Display } {
+            read_primary()
+        }
+    }
+}
+
+@c_fn("tb_brightness_set_native")
+fn set_native_bridge(value: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Display } {
+            if set_primary(value) { 1i32 } else { 0i32 }
+        }
+    }
+}
+
+/// Read primary display brightness as percent 0..100, or -1 when unsupported.
+/// Synchronous Win32/DDC calls: call on an MTA background thread only when Quick Settings opens. Never changes brightness.
+pub fn level() -> i32 needs { Display } {
+    Display.level_bridge()
+}
+
+/// User-initiated Quick Settings brightness set on the primary display (value clamped to 0..100).
+/// Returns true when a backend succeeds, false when unsupported/failed. Call on an MTA background thread on explicit user clicks only.
+pub fn set_level(value: i32) -> bool needs { Display } {
+    Display.set_bridge(value) != 0i32
+}
