@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Original sources: crates/platform/src/sqlite.rs, agents.rs and opencode.rs.
+// Read-only access to explicitly chosen SQLite databases via Windows' winsqlite3.
+
+namespace tidebar.agent_platform
+
+pub fn current_pid() -> u32 needs { tidebar.picker.Picker } { tidebar.picker.Picker.agent_self_pid() }
+
+/// Whether `pid` names a currently running process (SYNCHRONIZE + zero-timeout wait).
+pub fn pid_alive(pid: u32) -> bool needs { tidebar.picker.Picker } {
+    if pid == 0 { return false }
+    let h = tidebar.picker.Picker.agent_open_process(0x100000, 0, pid)
+    if h == 0 { return false }
+    defer { let _ = tidebar.picker.Picker.agent_close_handle(h) }
+    tidebar.picker.Picker.agent_wait_single(h, 0) == 258
+}
+
+pub const T3_THREADS_SQL: str = r#"
+SELECT t.thread_id, t.title,
+  (SELECT p.title FROM projection_projects p WHERE p.project_id = t.project_id),
+  CASE json_extract(t.payload_json, '$.lineage.relationshipToParent')
+    WHEN 'subagent' THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
+  r.run_id, r.status,
+  EXISTS (SELECT 1 FROM orchestration_v2_projection_runs q WHERE q.thread_id = t.thread_id AND q.status = 'queued'),
+  (SELECT q.kind FROM orchestration_v2_projection_runtime_requests q
+    WHERE q.thread_id = t.thread_id AND q.status = 'pending' ORDER BY q.created_at DESC LIMIT 1),
+  (SELECT json_extract(p.payload_json, '$.pendingBackgroundTasks') FROM orchestration_v2_projection_provider_threads p
+    WHERE p.provider_thread_id = t.active_provider_thread_id)
+FROM orchestration_v2_projection_threads t
+LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
+  SELECT l.run_id FROM orchestration_v2_projection_runs l
+  WHERE l.thread_id = t.thread_id AND l.status <> 'queued' ORDER BY l.ordinal DESC LIMIT 1)
+WHERE t.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' days')
+  AND t.archived_at IS NULL AND t.deleted_at IS NULL"#;
+pub const OPENCODE_SESSIONS_SQL: str = r#"
+s AS (SELECT *, COALESCE(time_busy > COALESCE(time_idle, 0), 0) AND time_updated > ?1 - 43200000 AS busy FROM session_v2
+  WHERE time_updated > ?1 - 172800000 AND time_archived IS NULL)
+SELECT id, title, directory, parent_id, time_busy,
+  CASE WHEN busy THEN 'running' WHEN idle_outcome = 'succeeded' THEN 'completed' WHEN idle_outcome = 'failed' THEN 'failed' END,
+  CASE WHEN busy AND EXISTS (SELECT 1 FROM session_part p WHERE p.session_id = s.id AND p.type = 'tool'
+    AND json_extract(p.data, '$.name') = 'question' AND json_extract(p.data, '$.state.status') = 'running') THEN 'user_input' END
+FROM s"#;
+pub const OPENCODE_OLDER_SQL: str = r#"
+s AS (SELECT s.*, m.id AS last, m.data, json_extract(m.data, '$.error.name') AS error,
+    COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.message_id = m.id), m.time_created) AS heard
+  FROM session s LEFT JOIN message m ON m.id = (SELECT n.id FROM message n WHERE n.session_id = s.id ORDER BY n.time_created DESC, n.id DESC LIMIT 1)
+  WHERE s.time_updated > ?1 - 172800000 AND s.time_archived IS NULL)
+SELECT id, title, directory, parent_id, last,
+  CASE WHEN error = 'MessageAbortedError' THEN '' WHEN error IS NOT NULL THEN 'failed'
+    WHEN json_extract(data, '$.time.completed') IS NOT NULL AND COALESCE(json_extract(data, '$.finish'), '') NOT IN ('tool-calls', 'unknown') THEN 'completed'
+    WHEN heard > ?1 - 1800000 THEN 'running' END,
+  CASE WHEN heard > ?1 - 43200000 AND EXISTS (SELECT 1 FROM part p WHERE p.message_id = last
+    AND json_extract(p.data, '$.tool') = 'question' AND json_extract(p.data, '$.state.status') = 'running') THEN 'user_input' END
+FROM s"#;
+
+priv fn zbytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    b
+}
+
+priv fn column_text(st: u64, col: i32) -> Option<str> needs { tidebar.picker.Picker, std.Unsafe } {
+    let n = tidebar.picker.Picker.sqlite_column_bytes(st, col)
+    if n <= 0 { return .Some("") }
+    if n > 2097152 { return .None }
+    let p = tidebar.picker.Picker.sqlite_column_blob(st, col)
+    if p == 0 { return .Some("") }
+    let bytes: Vec<u8> = []
+    for i in 0..n.to_u64() {
+        bytes.push(std.ffi.Ptr.from_raw<u8>(p + i).read())
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// Every value as text (NULL -> ""), `arg` bound to `?1`. Opens read-only and closes
+/// on every path. Returns `.None` on open/prepare/step failure or oversized results.
+pub fn query_sql(db_path: str, sql: str, arg: i64) -> Option<Vec<Vec<str>>> needs { tidebar.picker.Picker, std.Unsafe } {
+    if db_path.is_empty() || db_path.contains("\u{0}") || sql.contains("\u{0}") { return .None }
+    let trimmed = sql.trim()
+    let ok_head = (trimmed.len() >= 6 && trimmed[0..6].lower() == "select") || (trimmed.len() >= 4 && trimmed[0..4].lower() == "with")
+    if !ok_head { return .None }
+    let path_b = zbytes(db_path)
+    let db: u64 = 0
+    let rc = tidebar.picker.Picker.sqlite_open_v2(path_b.view_of(), mut db, 1, 0)
+    if rc != 0 {
+        if db != 0 { let _ = tidebar.picker.Picker.sqlite_close(db) }
+        return .None
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_close(db) }
+    let sql_b = zbytes(sql)
+    let st: u64 = 0
+    if tidebar.picker.Picker.sqlite_prepare_v2(db, sql_b.view_of(), -1, mut st, 0) != 0 || st == 0 {
+        if st != 0 { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+        return .None
+    }
+    defer { let _ = tidebar.picker.Picker.sqlite_finalize(st) }
+    if tidebar.picker.Picker.sqlite_stmt_readonly(st) != 1 { return .None }
+    let _ = tidebar.picker.Picker.sqlite_bind_int64(st, 1, arg)
+    let out: Vec<Vec<str>> = []
+    let total_bytes: u64 = 0
+    loop (steps: u64 = 0) {
+        if steps >= 20000 || total_bytes > 33554432 { return .None }
+        let code = tidebar.picker.Picker.sqlite_step(st)
+        if code == 101 { break }
+        if code != 100 { return .None }
+        let nc = tidebar.picker.Picker.sqlite_column_count(st)
+        if nc < 0 || nc > 64 { return .None }
+        let row: Vec<str> = []
+        for c in 0..nc.to_u64() {
+            let .Some(t) = column_text(st, c.to_i32()) else { return .None }
+            total_bytes += t.len()
+            if total_bytes > 33554432 { return .None }
+            row.push(t)
+        }
+        out.push(row)
+        continue(steps + 1)
+    }
+    .Some(out)
+}
+
+priv fn tail_name(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == 47 || s.byte(end - 1) == 92) { end -= 1 }
+    let trimmed = s[0..end]
+    let start = 0u64
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 47 || trimmed.byte(i) == 92 { start = i + 1 }
+    }
+    trimmed[start..trimmed.len()].clone()
+}
+
+pub fn urlencode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn t3_thread_link(environment: str, thread: str) -> str {
+    let s = "t3code://threads/"
+    s.push(urlencode(environment.trim()))
+    s.push("/")
+    s.push(urlencode(thread))
+    s
+}
+
+pub fn t3_link(root: str, thread: str) -> Option<str> needs { std.sys.Fs } {
+    let env = tidebar.ics.read_file(std.path.join(root, "userdata/environment-id"), 4096) ?? return .None
+    if env.trim().is_empty() || thread.trim().is_empty() { return .None }
+    let u = t3_thread_link(env, thread)
+    if strict_agent_uri(u) { .Some(u) } else { .None }
+}
+
+pub fn opencode_link(app: str, session: str) -> str {
+    let id = urlencode(session)
+    if app.starts_with("OpenChamber") {
+        let s = "openchamber://session/"
+        s.push(id)
+        s.push("?host=local")
+        return s
+    }
+    let s = "opencode://session/"
+    s.push(id)
+    s
+}
+
+pub fn t3_rows(v: Vec<Vec<str>>) -> Vec<tidebar.agents.Row> {
+    let out: Vec<tidebar.agents.Row> = []
+    for r in v {
+        if r.len() != 9 { continue }
+        out.push(tidebar.agents.Row {
+            id: r[0].clone(), title: r[1].clone(), project: r[2].clone(),
+            parent: r[3].clone(), run: r[4].clone(), status: r[5].clone(),
+            queued: r[6] == "1", request: r[7].clone(), background: r[8].clone(), link: ""
+        })
+    }
+    out
+}
+
+pub fn t3_query(db_path: str, days: i64) -> Option<Vec<tidebar.agents.Row>> needs { tidebar.picker.Picker, std.Unsafe } {
+    let .Some(v) = query_sql(db_path, T3_THREADS_SQL, days) else { return .None }
+    .Some(t3_rows(v))
+}
+
+priv fn opencode_map(v: Vec<Vec<str>>, app: str) -> Vec<tidebar.agents.Row> {
+    let out: Vec<tidebar.agents.Row> = []
+    for r in v {
+        if r.len() != 7 { continue }
+        let t = r[1].trim()
+        let title = if t.is_empty() { "OpenCode" } else { r[1].clone() }
+        let id = r[0].clone()
+        out.push(tidebar.agents.Row {
+            id: id.clone(), title: title, project: tail_name(r[2]), parent: r[3].clone(),
+            run: r[4].clone(), status: r[5].clone(), request: r[6].clone(),
+            queued: false, background: "", link: opencode_link(app, id)
+        })
+    }
+    out
+}
+
+/// `tables` replaces table definitions with CTEs (must end with a comma if non-empty).
+pub fn opencode_query_with(db_path: str, tables: str, now_ms: i64) -> Option<Vec<tidebar.agents.Row>> needs { tidebar.picker.Picker, std.Unsafe } {
+    let q1 = "WITH ${tables}${OPENCODE_SESSIONS_SQL}"
+    let r1 = query_sql(db_path, q1, now_ms)
+    if r1 is .Some(rows) && !rows.is_empty() { return .Some(opencode_map(rows, "OpenCode")) }
+    let q2 = "WITH ${tables}${OPENCODE_OLDER_SQL}"
+    let r2 = query_sql(db_path, q2, now_ms) ?? return .None
+    .Some(opencode_map(r2, "OpenCode"))
+}
+
+pub fn opencode_query(db_path: str, now_ms: i64) -> Option<Vec<tidebar.agents.Row>> needs { tidebar.picker.Picker, std.Unsafe } {
+    opencode_query_with(db_path, "", now_ms)
+}
+
+priv fn stamp_one(p: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    .Some((st.len, st.modified.ns))
+}
+
+pub fn db_stamp(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let wal = path.clone()
+    wal.push("-wal")
+    if stamp_one(wal) is .Some(s) { return .Some(s) }
+    stamp_one(path)
+}
+
+/// Read a user-explicitly selected T3 or OpenCode `.sqlite` database from a background worker.
+/// Tries T3 `THREADS` first, then OpenCode `SESSIONS`/`OLDER`; read-only and bounded by `query_sql`.
+pub fn read_explicit_sqlite(db_path: str, now_ms: i64, days: i64) -> Option<Vec<tidebar.agents.Row>> needs { tidebar.picker.Picker, std.Unsafe } {
+    let t3r = t3_query(db_path, days)
+    if t3r is .Some(r) && !r.is_empty() { return .Some(r.clone()) }
+    let ocr = opencode_query(db_path, now_ms)
+    if ocr is .Some(r) && !r.is_empty() { return .Some(r.clone()) }
+    if t3r is .Some(r) { return .Some(r.clone()) }
+    if ocr is .Some(r) { return .Some(r.clone()) }
+    .None
+}
+
+// Strict protocol whitelist for links constructed locally from verified session identifiers.
+// Rejects raw whitespace/control bytes, bare '%', extra path segments and query strings.
+priv fn uri_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn uri_seg_ok(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 {
+            if i + 2 >= s.len() || !uri_hex_byte(s.byte(i + 1)) || !uri_hex_byte(s.byte(i + 2)) { return false }
+            i += 3
+            continue
+        }
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn strict_agent_uri(s: str) -> bool {
+    if s.len() < 10 || s.len() > 512 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    let t3 = "t3code://threads/"
+    if s.starts_with(t3) {
+        let rest: str = s[t3.len()..s.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 { return false }
+        return uri_seg_ok(parts[0]) && uri_seg_ok(parts[1])
+    }
+    let oc = "opencode://session/"
+    if s.starts_with(oc) {
+        let rest: str = s[oc.len()..s.len()].clone()
+        return uri_seg_ok(rest)
+    }
+    let chamber = "openchamber://session/"
+    if s.starts_with(chamber) {
+        let rest: str = s[chamber.len()..s.len()].clone()
+        let suffix = "?host=local"
+        if rest.ends_with(suffix) {
+            let trimmed: str = rest[0..rest.len() - suffix.len()].clone()
+            return uri_seg_ok(trimmed)
+        }
+        return uri_seg_ok(rest)
+    }
+    false
+}
+
+/// Target URI for a session row, derived only from local identifiers and validated locally.
+/// OpenCode uses a freshly encoded session id; T3 requires a locally resolved environment link;
+/// JSON-supplied `link` fields are never present here and never used blindly.
+pub fn agent_open_uri(a: tidebar.agents.Agent) -> Option<str> {
+    if a.by == .OpenCode {
+        if a.id.trim().is_empty() { return .None }
+        let u = opencode_link("OpenCode", a.id)
+        if strict_agent_uri(u) { return .Some(u) }
+        return .None
+    }
+    if a.by == .T3 && strict_agent_uri(a.link) { return .Some(a.link.clone()) }
+    .None
+}

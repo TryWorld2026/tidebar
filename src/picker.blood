@@ -48,6 +48,7 @@ priv const SLOT_SET_DEFAULT_EXT: u64 = 22
 priv const FOS_OVERWRITEPROMPT: u32 = 0x2
 priv const FOS_FORCEFILESYSTEM: u32 = 0x40
 priv const FOS_FILEMUSTEXIST: u32 = 0x1000
+priv const FOS_PICKFOLDERS: u32 = 0x20
 
 // CHOOSECOLORW on x64: sizeof == 72, custom colours (16 * DWORD = 64 B) follow at offset 72.
 priv const CC_HEADER_BYTES: u64 = 72
@@ -64,6 +65,25 @@ pub shareable extern service Picker {
     fn task_free(p: u64) = "CoTaskMemFree";
     fn choose_color(cc: u64) -> i32 = "ChooseColorW";
     fn dwm_color(color: u64, opaque: u64) -> i32 = "DwmGetColorizationColor";
+
+    // Background read-only SQLite and process-liveness bridge for user-explicit sources.
+    // Exposed on Picker so action_worker reuses root-provided authority until main.blood
+    // gains a dedicated root provide in a later wave. All symbols are linked from
+    // system winsqlite3 / kernel32 via package.blood ffi.symbols.
+    pub fn sqlite_open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    pub fn sqlite_close(db: u64) -> i32 = "sqlite3_close";
+    pub fn sqlite_prepare_v2(db: u64, @ptr sql: [u8], len: i32, mut st: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    pub fn sqlite_bind_int64(st: u64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    pub fn sqlite_step(st: u64) -> i32 = "sqlite3_step";
+    pub fn sqlite_column_count(st: u64) -> i32 = "sqlite3_column_count";
+    pub fn sqlite_column_blob(st: u64, i: i32) -> u64 = "sqlite3_column_blob";
+    pub fn sqlite_column_bytes(st: u64, i: i32) -> i32 = "sqlite3_column_bytes";
+    pub fn sqlite_finalize(st: u64) -> i32 = "sqlite3_finalize";
+    pub fn sqlite_stmt_readonly(st: u64) -> i32 = "sqlite3_stmt_readonly";
+    pub fn agent_self_pid() -> u32 = "GetCurrentProcessId";
+    pub fn agent_open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    pub fn agent_close_handle(h: u64) -> i32 = "CloseHandle";
+    pub fn agent_wait_single(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
 
     @indirect fn vt_u32_1(fp: u64, this: u64) -> u32;
     @indirect fn vt_show(fp: u64, this: u64, hwnd: u64) -> i32;
@@ -83,9 +103,11 @@ priv struct FilterChoice {
     pattern: str
     suggest: str
     ext: str
+    folders: bool = false
 }
 
-/// Map a `choose` kind to its dialog spec (0 wallpaper image, 1 ICS, 2 LRC, 3 JSON open, 4 JSON save).
+/// Map a `choose` kind to its dialog spec (0 wallpaper, 1 ICS, 2 LRC, 3 JSON open, 4 JSON save,
+/// 5 usage JSON/JSONL, 7 local SQLite, 8 source folder; 6 stays unused).
 priv fn choose_spec(kind: i32) -> Option<FilterChoice> {
     if kind == 0 {
         return .Some(FilterChoice { save: false, title: "选择壁纸图片", filter_name: "图片文件", pattern: "*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp", suggest: "", ext: "" })
@@ -101,6 +123,12 @@ priv fn choose_spec(kind: i32) -> Option<FilterChoice> {
     }
     if kind == 5 {
         return .Some(FilterChoice { save: false, title: "打开本地用量报告", filter_name: "用量报告", pattern: "*.json;*.jsonl", suggest: "", ext: "" })
+    }
+    if kind == 7 {
+        return .Some(FilterChoice { save: false, title: "选择本地 SQLite 数据库", filter_name: "SQLite 数据库", pattern: "*.sqlite;*.sqlite3;*.db", suggest: "", ext: "" })
+    }
+    if kind == 8 {
+        return .Some(FilterChoice { save: false, title: "选择本地来源文件夹", filter_name: "文件夹", pattern: "", suggest: "", ext: "", folders: true })
     }
     if kind == 4 {
         return .Some(FilterChoice { save: true, title: "保存 JSON 文件", filter_name: "JSON 文件", pattern: "*.json", suggest: "tidebar.json", ext: "json" })
@@ -232,7 +260,7 @@ priv fn cc_init(buf: u64, owner: u64, rgb: u32) needs { std.Unsafe } {
 }
 
 /// Show a native common file dialog for `kind`:
-/// 0 wallpaper image, 1 local `.ics`, 2 local `.lrc`, 3 JSON open, 4 JSON save.
+/// 0 wallpaper image, 1 local `.ics`, 2 local `.lrc`, 3 JSON open, 4 JSON save, 5 usage JSON/JSONL, 7 SQLite, 8 folder.
 /// Returns the chosen filesystem path, or `.None` on cancel, invalid kind, or failure.
 /// Call from main on button click in an STA thread.
 pub fn choose(owner: u64, kind: i32) -> Option<str> needs { Picker, std.Unsafe } {
@@ -255,9 +283,11 @@ pub fn choose(owner: u64, kind: i32) -> Option<str> needs { Picker, std.Unsafe }
     let pat_w = alloc_wide(spec.pattern)
     if pat_w == 0u64 { return .None }
     defer Picker.task_free(pat_w)
-    store64(scratch, name_w)
-    store64(scratch + 8u64, pat_w)
-    if Picker.vt_set_types(vfunc(dlg, SLOT_SET_TYPES), dlg, 1u32, scratch) < 0i32 { return .None }
+    if !spec.folders {
+        store64(scratch, name_w)
+        store64(scratch + 8u64, pat_w)
+        if Picker.vt_set_types(vfunc(dlg, SLOT_SET_TYPES), dlg, 1u32, scratch) < 0i32 { return .None }
+    }
 
     let title_w = alloc_wide(spec.title)
     if title_w != 0u64 {
@@ -266,6 +296,7 @@ pub fn choose(owner: u64, kind: i32) -> Option<str> needs { Picker, std.Unsafe }
     }
 
     let opts = FOS_FORCEFILESYSTEM | (if spec.save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST })
+    if spec.folders { opts = opts | FOS_PICKFOLDERS }
     if Picker.vt_set_options(vfunc(dlg, SLOT_SET_OPTIONS), dlg, opts) < 0i32 { return .None }
 
     if spec.save {

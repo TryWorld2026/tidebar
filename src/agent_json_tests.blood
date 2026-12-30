@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for user-selected session JSON/JSONL parsing: upstream Row rules plus synthetic
+// Claude Code and Codex rollout JSONL fixtures (no real user files or conversation text kept).
+namespace tidebar.agents
+
+priv fn aj_by_id(items: Vec<Agent>, by: Maker, id: str) -> Option<Agent> {
+    for a in items { if a.by == by && a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+test "agent_json: row arrays, wrappers, makers and parent helpers" {
+    let doc = r#"{"threads":[
+        {"thread_id":"r1","title":"  Root task  ","directory":"C:/work/demo/","run_id":"run1","status":"running","by":"t3"},
+        {"id":"child","parentId":"r1","status":"running","request":"command","provider":"t3"},
+        {"id":"oc1","title":"","project":"notes","state":"completed","app":"OpenCode"},
+        {"id":"cr1","status":"failed","maker":"claudeAgent"},
+        {"id":"od1","status":"running","request":"user_input","by":"opencode"}
+    ]}"#
+    let v = parse_sessions(doc, "export", .T3)
+    assert v.len() == 4
+    let .Some(r1) = aj_by_id(v, .T3, "r1") else { assert false; return }
+    assert r1.title == "Root task" && r1.project == "demo" && r1.phase == .Approval
+    assert aj_by_id(v, .T3, "child") is .None
+    assert aj_by_id(v, .OpenCode, "oc1") is .Some(o) && o.phase == .Done && o.project == "notes"
+    assert aj_by_id(v, .Claude, "cr1") is .Some(c) && c.phase == .Failed
+    assert aj_by_id(v, .OpenCode, "od1") is .Some(q) && q.phase == .Question
+
+    let l1 = "{\"id\":\"a\",\"title\":\"L\",\"status\":\"completed\",\"background\":[{\"kind\":\"subagent\"}]}"
+    let l2 = r#"{"id":"skipme","type":"user.message","title":"skip"}"#
+    let l3 = r#"{"rate_limits":{"primary":{"used_percent":10}}}"#
+    let l4 = r#"{"id":"badlink","status":"running","link":"https://example.invalid/x"}"#
+    let l5 = r#"{"id":"goodlink","status":"running","link":"t3code://threads/env/t1"}"#
+    let l6 = r#"{"id":"fakeoc","status":"running","link":"opencode://session/forged"}"#
+    let text = "${l1}\nnot json\n${l2}\n${l3}\n${l4}\n${l5}\n${l6}\n"
+    let j = parse_sessions(text, "", .OpenCode)
+    assert j.len() == 4
+    assert aj_by_id(j, .OpenCode, "fakeoc") is .Some(fk) && fk.link == ""
+    assert aj_by_id(j, .OpenCode, "a") is .Some(a) && a.phase == .Working
+    assert aj_by_id(j, .OpenCode, "badlink") is .Some(b) && b.link == ""
+    assert aj_by_id(j, .OpenCode, "goodlink") is .Some(g) && g.link == ""
+}
+
+test "agent_json: Claude JSONL state machine and privacy" {
+    let secret = "SECRET_PROMPT_BODY_9911"
+    let lines: Vec<str> = [
+        "{\"type\":\"summary\",\"summary\":\"  Fix the \u{4e2d}\u{6587} parser  \",\"sessionId\":\"cs1\"}",
+        "{\"type\":\"user\",\"sessionId\":\"cs1\",\"uuid\":\"u1\",\"cwd\":\"C:\\\\proj\\\\alpha\",\"message\":{\"role\":\"user\",\"content\":\"${secret}\"}}",
+        r#"{"type":"assistant","sessionId":"cs1","isSidechain":true,"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"side"}]}}"#,
+        r#"{"type":"assistant","sessionId":"cs1","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash","input":{"command":"secret"}}]}}"#,
+        "{\"type\":\"user\",\"sessionId\":\"cs1\",\"uuid\":\"utool\",\"toolUseResult\":{},\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"${secret}\"}]}}",
+    ]
+    let joined = std.text.join(lines, "\n")
+    let a1 = parse_sessions(joined, "fallback", .Claude)
+    assert a1.len() == 1
+    let .Some(s1) = aj_by_id(a1, .Claude, "cs1") else { assert false; return }
+    assert s1.phase == .Working && s1.run == "u1"
+    assert s1.title == "Fix the \u{4e2d}\u{6587} parser" && s1.project == "alpha"
+    assert !s1.title.contains(secret) && !s1.project.contains(secret) && !s1.run.contains(secret)
+
+    let done = parse_sessions("${joined}\n{\"type\":\"assistant\",\"sessionId\":\"cs1\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done body\"}]}}", "h", .Claude)
+    assert aj_by_id(done, .Claude, "cs1") is .Some(d) && d.phase == .Done
+
+    let apierr = parse_sessions("{\"type\":\"assistant\",\"sessionId\":\"cs1\",\"isApiErrorMessage\":true,\"message\":{}}", "h", .Claude)
+    assert aj_by_id(apierr, .Claude, "cs1") is .Some(e) && e.phase == .Failed
+
+    let res1 = parse_sessions("{\"type\":\"result\",\"sessionId\":\"cs1\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"${secret}\"}", "h", .Claude)
+    assert aj_by_id(res1, .Claude, "cs1") is .Some(r) && r.phase == .Done && r.title == "Claude" && r.run == ""
+    let res2 = parse_sessions(r#"{"type":"result","sessionId":"cs1","is_error":true}"#, "h", .Claude)
+    assert aj_by_id(res2, .Claude, "cs1") is .Some(r2) && r2.phase == .Failed
+
+    // Multi-session, isMeta ignored, summary char-boundary truncation.
+    let long_title = ""
+    for i in 0..90 { long_title.push("\u{4e2d}") }
+    let mixed = "{\"type\":\"summary\",\"sessionId\":\"longs\",\"summary\":\"${long_title}\"}\n{\"type\":\"user\",\"sessionId\":\"m2\",\"uuid\":\"mu\",\"isMeta\":true}\n{\"type\":\"user\",\"sessionId\":\"m2\",\"uuid\":\"mu2\"}"
+    let mv = parse_sessions(mixed, "h", .Claude)
+    assert mv.len() == 2
+    assert aj_by_id(mv, .Claude, "longs") is .Some(ls) && ls.title.len() == 240 && ls.phase == .Idle
+    assert aj_by_id(mv, .Claude, "m2") is .Some(m2) && m2.phase == .Working && m2.run == "mu2"
+}
+
+test "agent_json: Codex rollout approvals, resume, completion and privacy" {
+    let lines: Vec<str> = [
+        r#"{"type":"session_meta","payload":{"id":"cx1","cwd":"C:\\repo\\ship"}}"#,
+        r#"{"type":"turn_context","payload":{"cwd":"C:\\repo\\ship"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"SECRET_ARGS"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"exec_approval_request","call_id":"c1","command":["rm","SECRET"]}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c2"}}"#,
+    ]
+    let s1 = parse_sessions(std.text.join(lines, "\n"), "rollout", .Codex)
+    assert s1.len() == 1
+    let .Some(a1) = aj_by_id(s1, .Codex, "cx1") else { assert false; return }
+    assert a1.phase == .Approval && a1.run == "turn-1" && a1.project == "ship"
+    assert !a1.title.contains("SECRET") && !a1.run.contains("SECRET")
+
+    let resumed = std.text.join(lines, "\n")
+    resumed.push("\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"SECRET_OUT\"}}")
+    resumed.push("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"request_user_input\",\"call_id\":\"q1\"}}")
+    let s2 = parse_sessions(resumed, "rollout", .Codex)
+    assert aj_by_id(s2, .Codex, "cx1") is .Some(b) && b.phase == .Question
+
+    let finished = resumed.clone()
+    finished.push("\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"q1\"}}")
+    assert aj_by_id(parse_sessions(finished, "r", .Codex), .Codex, "cx1") is .Some(c) && c.phase == .Working
+    let done = finished.clone()
+    done.push("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"last_agent_message\":\"SECRET_FINAL\"}}")
+    assert aj_by_id(parse_sessions(done, "r", .Codex), .Codex, "cx1") is .Some(d) && d.phase == .Done
+    assert aj_by_id(parse_sessions(done, "r", .Codex), .Codex, "cx1") is .Some(d2) && !d2.title.contains("SECRET") && !d2.project.contains("SECRET")
+    let aborted = done.clone()
+    aborted.push("\n")
+    aborted.push(r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#)
+    assert aj_by_id(parse_sessions(aborted, "r", .Codex), .Codex, "cx1") is .Some(z) && z.phase == .Idle
+    let failed = aborted.clone()
+    failed.push("\n")
+    failed.push(r#"{"type":"event_msg","payload":{"type":"error","message":"boom secret"}}"#)
+    assert aj_by_id(parse_sessions(failed, "r", .Codex), .Codex, "cx1") is .Some(f) && f.phase == .Failed
+
+    // Quota-only Codex export produces plans, not sessions.
+    let tok = r#"{"timestamp":100,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12,"resets_at":900}}}}"#
+    assert parse_sessions(tok, "q", .Codex).is_empty()
+    assert tidebar.usage.parse(tok, 100).len() == 1
+}
+
+test "agent_json: corrupt, oversized, out-of-order and session cap safety" {
+    assert parse_sessions("", "h", .T3).is_empty()
+    assert parse_sessions("not json at all\n{broken\n123\n[]", "h", .T3).is_empty()
+    let huge = "x".repeat(2200000)
+    let big_title = parse_sessions("{\"id\":\"h1\",\"title\":\"${huge}\",\"status\":\"running\"}\n{\"id\":\"ok\",\"title\":\"ok\",\"status\":\"running\"}", "h", .T3)
+    assert aj_by_id(big_title, .T3, "h1") is .None && aj_by_id(big_title, .T3, "ok") is .Some(_)
+
+    // Out-of-order and repeated ids deduplicate to one Agent per (by, id).
+    let dup = "[{\"id\":\"s\",\"status\":\"running\"},{\"id\":\"s\",\"status\":\"failed\"}]"
+    assert parse_sessions(dup, "h", .T3).len() == 1
+
+    let many = ""
+    for i in 0..80 {
+        let l = "{\"type\":\"user\",\"sessionId\":\"s${i}\",\"uuid\":\"u${i}\"}\n"
+        many.push(l)
+    }
+    let capped = parse_sessions(many, "h", .Claude)
+    assert capped.len() == 64
+
+    // Deterministic corruption fuzz across formats.
+    let seeds = [
+        r#"{"type":"assistant","sessionId":"s1","message":{"stop_reason":"end_turn","content":[{"type":"tool_use"}]}}"#,
+        r#"{"type":"event_msg","payload":{"type":"exec_approval_request","call_id":"c"}}"#,
+        r#"{"id":"r1","title":"abc","status":"running","request":"user_input"}"#,
+    ]
+    let n = 0u64
+    let state: u64 = 987654321
+    while n < 200 {
+        let s0 = seeds[n % seeds.len()]
+        state = (state * 1103515245 + 12345) % 2147483647
+        let cut = state % (s0.len() + 1)
+        let damaged = s0[0..cut].clone()
+        damaged.push(s0[cut..s0.len()])
+        let res = parse_sessions(damaged, "f", .T3)
+        assert res.len() <= 2000
+        for a in res { assert !a.id.is_empty() && a.title.len() < 4096 }
+        n += 1
+    }
+}

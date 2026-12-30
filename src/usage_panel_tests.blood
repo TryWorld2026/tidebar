@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Synthetic-only tests for PR7 usage/session panel integration, strict local links,
+// incremental source aggregation, failure cleanup, reminders and offscreen rendering.
+namespace tidebar.main
+
+priv fn up_agent(by: tidebar.agents.Maker, id: str, phase: tidebar.agents.Phase) -> tidebar.agents.Agent {
+    tidebar.agents.Agent { id: id.clone(), title: id.clone(), project: "proj", phase: phase, by: by }
+}
+
+priv fn up_claude_plan(pct: f64) -> tidebar.usage.Plan {
+    let raw = "${pct}"
+    let json = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":${raw},\"resets_at\":1900000000}}}"
+    tidebar.usage.claude(json, 1700000000) ?? tidebar.usage.Plan {}
+}
+
+priv fn up_has_agent(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str) -> bool {
+    for a in items { if a.by == by && a.id == id { return true } }
+    false
+}
+
+priv fn up_find_agent(items: Vec<tidebar.agents.Agent>, by: tidebar.agents.Maker, id: str) -> Option<tidebar.agents.Agent> {
+    for a in items { if a.by == by && a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+test "usage panel: strict local URI whitelist and open targets reject forged links" {
+    let t3u = tidebar.agent_platform.t3_thread_link(" env pr7 ", "th/9")
+    assert t3u == "t3code://threads/env%20pr7/th%2F9"
+    assert tidebar.agent_platform.strict_agent_uri(t3u)
+    let ocu = tidebar.agent_platform.opencode_link("OpenCode", "ses_a b/会话")
+    assert tidebar.agent_platform.strict_agent_uri(ocu)
+    assert tidebar.agent_platform.strict_agent_uri("openchamber://session/ses_1?host=local")
+    assert tidebar.agent_platform.strict_agent_uri("openchamber://session/ses_1")
+
+    let bad: Vec<str> = [
+        "", "https://example.com/x", "javascript:alert(1)", "ms-settings:",
+        "file:///C:/Windows/notepad.exe", "t3code://threads/onlyone", "t3code://threads/a/b/c",
+        "t3code://threads//b", "t3code://threads/./b", "t3code://threads/../b",
+        "t3code://threads/a/%", "t3code://threads/a/%2", "t3code://threads/a/%GG",
+        "opencode://session/", "opencode://session/a/b", "opencode://session/a?x=1",
+        "opencode://session/a b", "opencode://session/..", "opencode://session/会话",
+        "openchamber://session/x?host=evil", "openchamber://session/x?host=local&y=1",
+        " opencode://session/a", "opencode://session/a\n"
+    ]
+    for u in bad { assert !tidebar.agent_platform.strict_agent_uri(u) }
+    let long_id = "a"
+    for i in 0..600 { long_id.push("a") }
+    assert !tidebar.agent_platform.strict_agent_uri("opencode://session/${long_id}")
+
+    let oc_forged = tidebar.agents.Agent { id: "ses 1", by: .OpenCode, link: "https://evil.invalid/x" }
+    let .Some(oc_target) = tidebar.agent_platform.agent_open_uri(oc_forged) else { assert false; return }
+    assert oc_target == "opencode://session/ses%201" && tidebar.agent_platform.strict_agent_uri(oc_target)
+
+    let t3_evil = tidebar.agents.Agent { id: "t1", by: .T3, link: "https://evil.invalid" }
+    assert tidebar.agent_platform.agent_open_uri(t3_evil).is_none()
+    let t3_good = tidebar.agents.Agent { id: "th9", by: .T3, link: "t3code://threads/env%20pr7/th9" }
+    assert tidebar.agent_platform.agent_open_uri(t3_good) == .Some("t3code://threads/env%20pr7/th9")
+    let claude_a = tidebar.agents.Agent { id: "c1", by: .Claude }
+    assert tidebar.agent_platform.agent_open_uri(claude_a).is_none()
+}
+
+test "usage panel: UsageTracker dedups, isolates source failures and removals" {
+    let tracker = UsageTracker {}
+    let pA_plan = up_claude_plan(30.0)
+    let sc1 = SourceScan { plans: [pA_plan.clone()], agents: [up_agent(.Claude, "a-only", .Working)], note: "a", readable: true }
+    tracker.set("A", sc1, "s1")
+    let agg1 = tracker.aggregate("")
+    assert agg1.agents.len() == 1 && agg1.plans.len() == 1 && agg1.readable
+
+    // Re-scanning the same source replaces its slot (no duplicates), then another source merges.
+    tracker.set("A", SourceScan { plans: [pA_plan], agents: [up_agent(.Claude, "a-only", .Done)], note: "a2", readable: true }, "s2")
+    let agg1b = tracker.aggregate("")
+    assert agg1b.agents.len() == 1 && agg1b.agents[0].phase == .Done
+
+    let b_plan = tidebar.usage.Plan { id: "codex", name: "Codex", maker: "Codex", windows: [tidebar.usage.Window { used: 0.2, length: 18000 }] }
+    tracker.set("B", SourceScan { plans: [b_plan], agents: [up_agent(.Codex, "b-only", .Approval)], note: "b", readable: true }, "s3")
+    let agg2 = tracker.aggregate("")
+    assert agg2.agents.len() == 2 && agg2.plans.len() == 2
+
+    // Source A fails: A's old sessions/plans disappear from aggregate while B remains.
+    tracker.set("A", SourceScan { readable: false, note: "所选路径不存在或无法访问" }, "missing")
+    let agg3 = tracker.aggregate("")
+    assert !up_has_agent(agg3.agents, .Claude, "a-only")
+    assert up_has_agent(agg3.agents, .Codex, "b-only")
+    assert agg3.plans.len() == 1 && agg3.plans[0].id == "codex"
+    assert agg3.readable && agg3.note.contains("1 个来源失败已清除其旧状态")
+
+    // Removing B and retaining nothing empties the aggregate immediately.
+    tracker.retain([])
+    let agg4 = tracker.aggregate("")
+    assert agg4.agents.is_empty() && agg4.plans.is_empty() && tracker.paths().is_empty()
+}
+
+test "usage panel: SourceScan replies handle seq ordering, failure cleanup and opt-in alerts" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.sources.agent_seq = 10
+    st.reading_usage = true
+    let sc_ok = SourceScan { plans: [up_claude_plan(42.0)], agents: [up_agent(.Claude, "s1", .Working)], note: "ok", readable: true }
+
+    // Out-of-order / stale reply (seq 9 < current 10) is ignored.
+    action_result(mut st, .SourceScan(sc_ok.clone(), 9, false))
+    assert st.reading_usage && st.sources.agent_sessions.is_empty()
+
+    // Matching seq is accepted; explicit initial import never alerts even with alerts enabled.
+    st.sources.agent_alerts = true
+    action_result(mut st, .SourceScan(sc_ok, 10, false))
+    assert !st.reading_usage && st.sources.agent_sessions.len() == 1
+    assert st.quotas.len() == 1 && st.sources.agent_last_scan != 0 && st.error.is_empty()
+    assert st.alerts.is_empty()
+
+    // Unsolicited background push (seq 0) is ignored while an explicit scan is in flight.
+    st.reading_usage = true
+    let sc_q1 = SourceScan { agents: [up_agent(.Claude, "s1", .Question)], note: "q1", readable: true }
+    action_result(mut st, .SourceScan(sc_q1.clone(), 0, true))
+    assert st.reading_usage && st.sources.agent_sessions[0].phase == .Working
+    st.reading_usage = false
+
+    // Incremental change to Question with allow_alert=true alerts once; repeat does not re-alert.
+    action_result(mut st, .SourceScan(sc_q1.clone(), 0, true))
+    assert st.sources.agent_sessions[0].phase == .Question && st.alerts.len() == 1
+    action_result(mut st, .SourceScan(sc_q1.clone(), 0, true))
+    assert st.alerts.len() == 1
+
+    // Opting out stops alerts on further transitions.
+    st.sources.agent_alerts = false
+    let sc_fail_a = SourceScan { agents: [up_agent(.Claude, "s1", .Failed), up_agent(.Codex, "s2", .Approval)], note: "q2", readable: true }
+    action_result(mut st, .SourceScan(sc_fail_a, 0, true))
+    assert st.alerts.len() == 1
+
+    // Failure scan clears prior sessions and quotas and surfaces Chinese reason.
+    let sc_bad = SourceScan { readable: false, note: "SQLite 数据库无法只读打开，或不是支持的 T3 / OpenCode 结构" }
+    st.quotas = [up_claude_plan(50.0)]
+    st.sources.agent_paths = ["C:/synthetic/gone.sqlite"]
+    action_result(mut st, .SourceScan(sc_bad, 0, true))
+    assert st.sources.agent_sessions.is_empty() && st.quotas.is_empty()
+    assert !st.error.is_empty() && st.sources.agent_note.contains("SQLite") && !st.reading_usage
+}
+
+test "usage panel: usage_handle_tag drives refresh, removal, clear and strict open without desktop IO" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 1700000100
+    st.sources.agent_paths = ["C:/synthetic/a.jsonl", "C:/synthetic/b.jsonl"]
+    st.sources.agent_sessions = [tidebar.agents.Agent { id: "ses/1", by: .OpenCode }]
+    let ch = std.sync.Channel.new<ActionJob>(16)
+    defer { std.sync.Channel.release(move ch) }
+
+    // OpenCode session target is built locally from id, strict whitelisted.
+    let uri = usage_handle_tag(mut st, ch, USAGE_TAG_OPEN_BASE)
+    assert uri == "opencode://session/ses%2F1"
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_OPEN_BASE + 99) == ""
+    st.panel = .Home
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_REFRESH) == ""
+    st.panel = .Usage
+
+    // Toggle collapsible source management without touching persisted paths.
+    assert !st.sources.agent_manage
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_MANAGE) == ""
+    assert st.sources.agent_manage && st.sources.agent_paths.len() == 2
+    assert usage_count(st) == usage_rows(st).len()
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_MANAGE) == ""
+    assert !st.sources.agent_manage
+
+    // Toggle alerts and verify non-destructive.
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_ALERTS) == ""
+    assert st.sources.agent_alerts
+
+    // Refresh queues background refresh of watched paths once while reading.
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_REFRESH) == ""
+    assert st.reading_usage
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_REFRESH) == ""
+    match ch.try_recv() {
+        .Ok(job) => { assert job is .UsageRefresh(_, _, _) }
+        .Err(_) => { assert false }
+    }
+    assert ch.try_recv().is_err()
+
+    st.reading_usage = false
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_REMOVE_BASE) == ""
+    assert st.sources.agent_paths == ["C:/synthetic/b.jsonl"] && st.reading_usage
+    match ch.try_recv() {
+        .Ok(job) => {
+            let .UsageRefresh(ps, _, _) = job else { assert false; return }
+            assert ps == ["C:/synthetic/b.jsonl"]
+        }
+        .Err(_) => { assert false }
+    }
+
+    st.reading_usage = false
+    st.quotas = [up_claude_plan(20.0)]
+    assert usage_handle_tag(mut st, ch, USAGE_TAG_CLEAR) == ""
+    assert st.sources.agent_paths.is_empty() && st.sources.agent_sessions.is_empty() && st.quotas.is_empty()
+    assert !st.reading_usage && st.sources.agent_note.contains("已清除")
+    match ch.try_recv() {
+        .Ok(job) => {
+            let .UsageRefresh(ps, _, _) = job else { assert false; return }
+            assert ps.is_empty()
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "usage panel: real explicit sources flow through tracker and clear failed slots end-to-end" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, IoFixtureDb, tidebar.picker.Picker } {
+            std.sys.Fs.make_dir_all("build")?
+            let base = std.sys.Fs.resolve("build")?
+            let tmp = std.r#test.TempDir.new_in(base, "pr7e2e")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+
+            // Source 1: T3 root with local environment-id and statev2.sqlite.
+            let t3root = "${root}/t3data"
+            std.sys.Fs.make_dir_all("${t3root}/userdata")?
+            std.sys.write_text("${t3root}/userdata/environment-id", "env-local-7")?
+            let dbp = "${t3root}/userdata/statev2.sqlite"
+            assert io_fixture_exec(dbp, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, project_id TEXT, payload_json TEXT, active_provider_thread_id TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT); CREATE TABLE projection_projects (project_id TEXT, title TEXT); CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, ordinal INTEGER); CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, kind TEXT, created_at TEXT); CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, payload_json TEXT); INSERT INTO projection_projects VALUES ('p1','Prj'); INSERT INTO orchestration_v2_projection_threads VALUES ('th-e2e','E2E Thread','p1','{}',NULL,'2999-01-01T00:00:00Z',NULL,NULL); INSERT INTO orchestration_v2_projection_runs VALUES ('run-e2e','th-e2e','running',1);")
+
+            // Source 2: OpenCode row JSON whose `link` field is hostile and must be ignored.
+            let ocfile = "${root}/opencode-sessions.json"
+            std.sys.write_text(ocfile, "{\"threads\":[{\"id\":\"oc-1\",\"title\":\"OC Task\",\"status\":\"running\",\"by\":\"opencode\",\"link\":\"https://evil.invalid/run\"}]}")?
+
+            let tracker = UsageTracker {}
+            let cache: Map<str, CopilotKept> = Map.new()
+            let sc_t3 = scan_source_path(t3root, 1800000000, source_default_maker(t3root), mut cache)
+            assert sc_t3.readable && up_has_agent(sc_t3.agents, .T3, "th-e2e")
+            tracker.set(t3root, sc_t3, source_stamp(t3root))
+
+            let sc_oc = scan_source_path(ocfile, 1800000000, source_default_maker(ocfile), mut cache)
+            assert sc_oc.readable && up_has_agent(sc_oc.agents, .OpenCode, "oc-1")
+            tracker.set(ocfile, sc_oc, source_stamp(ocfile))
+
+            let agg = tracker.aggregate("")
+            assert agg.agents.len() == 2
+
+            let st = render_state(false)
+            st.panel = .Usage
+            st.sources.agent_seq = 1
+            action_result(mut st, .SourceScan(agg, 1, false))
+            assert st.sources.agent_sessions.len() == 2
+            assert up_has_agent(st.sources.agent_sessions, .T3, "th-e2e")
+
+            // Find indices via pure open target over rows (never uses forged JSON link).
+            let found_oc_local = false
+            for i in 0..st.sources.agent_sessions.len() {
+                if st.sources.agent_sessions[i].by == .OpenCode {
+                    let .Some(u) = usage_open_target(st, i) else { assert false; return }
+                    assert u == "opencode://session/oc-1" && tidebar.agent_platform.strict_agent_uri(u)
+                    found_oc_local = true
+                }
+                if st.sources.agent_sessions[i].by == .T3 {
+                    let .Some(tu) = usage_open_target(st, i) else { assert false; return }
+                    assert tu.starts_with("t3code://threads/env-local-7/") && tidebar.agent_platform.strict_agent_uri(tu)
+                }
+            }
+            assert found_oc_local
+
+            // Corrupt T3 sqlite on disk -> rescan fails -> T3 slot cleared while OpenCode stays.
+            std.sys.write_text(dbp, "corrupted sqlite header not a database")?
+            let sc_t3_bad = scan_source_path(t3root, 1800000000, source_default_maker(t3root), mut cache)
+            // T3 root may still parse empty caches, so also test explicit DB path failure:
+            let sc_db_bad = scan_source_path(dbp, 1800000000, source_default_maker(dbp), mut cache)
+            assert !sc_db_bad.readable && sc_db_bad.note.len() > 0
+            tracker.set(dbp, SourceScan { agents: [up_agent(.T3, "db-old", .Working)], note: "old" }, "s0")
+            tracker.set(dbp, sc_db_bad, source_stamp(dbp))
+            tracker.retain([t3root.clone(), ocfile.clone()]) // t3root and ocfile tracked; drop explicit dbp slot
+            tracker.set(t3root, sc_t3_bad, source_stamp(t3root))
+            tracker.retain([ocfile]) // Remove broken T3 source: its sessions vanish from aggregate
+            let agg_clean = tracker.aggregate("")
+            assert !up_has_agent(agg_clean.agents, .T3, "th-e2e")
+            assert up_has_agent(agg_clean.agents, .OpenCode, "oc-1")
+
+            // Incremental Claude JSONL growth transitions Working -> Failed and alerts once.
+            let claude_file = "${root}/claude-live.jsonl"
+            std.sys.write_text(claude_file, "{\"type\":\"user\",\"sessionId\":\"cs1\",\"uuid\":\"u1\",\"cwd\":\"D:/proj\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n")?
+            let mut_tr = UsageTracker {}
+            let st1 = source_stamp(claude_file)
+            let sc_c1 = scan_source_path(claude_file, 1800000000, source_default_maker(claude_file), mut cache)
+            mut_tr.set(claude_file, sc_c1, st1)
+            assert up_has_agent(mut_tr.aggregate("").agents, .Claude, "cs1")
+            let line2 = "{\"type\":\"assistant\",\"sessionId\":\"cs1\",\"isApiErrorMessage\":true,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"api error\"}]}}\n"
+            let prev_text = std.sys.Fs.read_text(claude_file)?
+            let joined = prev_text.clone()
+            joined.push(line2)
+            std.sys.write_text(claude_file, joined)?
+            let st2 = source_stamp(claude_file)
+            assert st2 != st1
+            let sc_c2 = scan_source_path(claude_file, 1800000000, source_default_maker(claude_file), mut cache)
+            mut_tr.set(claude_file, sc_c2, st2)
+            let agg_c2 = mut_tr.aggregate("")
+            let st_ui = render_state(false)
+            st_ui.panel = .Usage
+            st_ui.sources.agent_alerts = true
+            st_ui.sources.agent_seq = 5
+            action_result(mut st_ui, .SourceScan(sc_c1, 5, false))
+            assert st_ui.sources.agent_last_scan != 0
+            action_result(mut st_ui, .SourceScan(agg_c2, 0, true))
+            assert st_ui.alerts.len() == 1 && up_find_agent(st_ui.sources.agent_sessions, .Claude, "cs1") is .Some(fa) && fa.phase == .Failed
+            action_result(mut st_ui, .SourceScan(mut_tr.aggregate(""), 0, true))
+            assert st_ui.alerts.len() == 1
+        }
+    }
+}
+
+test "usage panel: offscreen render with marks, quotas and all five makers" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let st = render_state(false)
+            render_page(mut st, "usage")
+            st.prefs.dark = false
+            st.quotas = [
+                tidebar.usage.Plan { name: "Claude", maker: "Claude", id: "claude", windows: [tidebar.usage.Window { label: "5h", used: 0.36, reset: st.wall + 9000, length: 18000 }] },
+                tidebar.usage.Plan { name: "OpenAI API", maker: "OpenAI", id: "codex", windows: [tidebar.usage.Window { label: "Week", used: 0.91, reset: st.wall + 200000, length: 604800 }] },
+                tidebar.usage.Plan { name: "DeepSeek", maker: "DeepSeek", id: "ds", balance: .Some(tidebar.usage.Money { amount: 18.5, unit: "CNY" }) },
+                tidebar.usage.Plan { name: "OpenRouter", maker: "OpenRouter", id: "or", windows: [tidebar.usage.Window { used: 0.12, reset: st.wall + 30000, length: 18000 }] }
+            ]
+            st.sources.agent_paths = ["C:/synthetic/claude-live.jsonl", "C:/synthetic/opencode.sqlite"]
+            st.sources.agent_alerts = true
+            st.sources.agent_note = "5 个会话 · 1 个待处理 · 1 个进行中 · 3 个来源"
+            st.sources.agent_sessions = [
+                up_agent(.Claude, "claude-1", .Question),
+                tidebar.agents.Agent { id: "codex-1", title: "Fix parser edge cases", project: "Tidebar", by: .Codex, phase: .Working },
+                tidebar.agents.Agent { id: "th1", title: "T3 thread", by: .T3, phase: .Done, link: "t3code://threads/env/t1" },
+                up_agent(.OpenCode, "oc-1", .Failed),
+                up_agent(.Copilot, "cp-1", .Idle)
+            ]
+            st.sources.agent_sessions[0].title = "等待你确认后台同步"
+            st.sources.agent_sessions[0].project = "Tidebar PR7"
+            let (w, h) = panel_size(st, 1080.0)
+            let s = new_scope()?
+            defer { s.close() }
+            let writer = s.take(Win.writer(0, guid(s.m, IID_IDWriteFactory), s.m+32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(s.m, IID_WicClass), 0, 1, guid(s.m+16, IID_IWICImagingFactory), s.m+32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+            let sheet = offscreen(mut s, g, 1.0, w, h, palette)?
+            sheet.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
+            let ui = Ui { p: sheet.p }
+            usage_view(mut ui, st)
+            std.sys.Fs.make_dir_all("build")?
+            export_png(sheet, "build/pr7-usage-sessions.png")?
+            st.sources.agent_manage = true
+            st.scroll = 3
+            let sheet2 = offscreen(mut s, g, 1.0, w, h, palette)?
+            sheet2.p.fill(0.0, 0.0, w, h, 28.0, palette.solid)
+            let ui2 = Ui { p: sheet2.p }
+            usage_view(mut ui2, st)
+            export_png(sheet2, "build/pr7-usage-manage.png")?
+            assert usage_count(st) > 0
+        }
+    }
+}

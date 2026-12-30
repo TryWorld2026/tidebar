@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Local session JSON / JSONL parsing for Tidebar agent sessions (Claude Code, Codex, T3/OpenCode row exports).
+// Ported conventions follow Smooth crates/core/src/agents.rs (commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786).
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Conversation bodies, tool arguments and tokens are never copied into Agent values.
+namespace tidebar.agents
+
+priv const AJ_MAX_LINE: u64 = 2097152
+priv const AJ_MAX_SESSIONS: u64 = 64
+priv const AJ_MAX_ROWS: u64 = 20000
+priv const AJ_MAX_AGENTS: u64 = 2000
+
+priv fn aj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    try { .Some(v.get(key)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn aj_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() { return .None }
+    try { .Some(v.at(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn aj_s(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = aj_field(v, key) else { return .None }
+    x.as_str()
+}
+
+priv fn aj_first_s(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if aj_s(v, k) is .Some(s) && !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+priv fn aj_bool_true(v: std.json.Value, key: str) -> bool {
+    if aj_field(v, key) is .Some(x) { return x.as_bool() == .Some(true) }
+    false
+}
+
+priv fn aj_basename(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == 47 || s.byte(end - 1) == 92) { end -= 1 }
+    let t = s[0..end]
+    let start = 0u64
+    for i in 0..t.len() {
+        if t.byte(i) == 47 || t.byte(i) == 92 { start = i + 1 }
+    }
+    t[start..t.len()].clone()
+}
+
+priv fn aj_trunc(s: str, max_chars: u64) -> str {
+    let t = s.trim()
+    let end = 0u64
+    let count = 0u64
+    while end < t.len() && count < max_chars {
+        end += 1
+        while end < t.len() && !std.text.is_char_boundary(t, end) { end += 1 }
+        count += 1
+    }
+    t[0..end].clone()
+}
+
+priv fn aj_queued(v: std.json.Value) -> bool {
+    let .Some(x) = aj_field(v, "queued") else { return false }
+    if x.as_bool() == .Some(true) { return true }
+    if x.as_str() is .Some(s) { return s == "1" || s == "true" }
+    if x.as_f64() is .Some(n) { return n == 1.0 }
+    false
+}
+
+priv fn aj_row_from(v: std.json.Value) -> Option<Row> {
+    let .Some(id) = aj_first_s(v, ["id", "thread_id", "threadId", "session_id", "sessionId"]) else { return .None }
+    if aj_field(v, "title").is_none() && aj_field(v, "status").is_none() && aj_field(v, "state").is_none() && aj_field(v, "run").is_none() && aj_field(v, "parent").is_none() && aj_field(v, "project").is_none() && aj_field(v, "directory").is_none() && aj_field(v, "queued").is_none() && aj_field(v, "request").is_none() {
+        return .None
+    }
+    let title = aj_s(v, "title") ?? (aj_s(v, "name") ?? "")
+    let project = if aj_s(v, "project") is .Some(p) && !p.is_empty() { p.clone() } else { aj_basename(aj_s(v, "directory") ?? (aj_s(v, "cwd") ?? "")) }
+    let parent = aj_first_s(v, ["parent", "parent_id", "parentId"]) ?? ""
+    let run = aj_first_s(v, ["run", "run_id", "runId"]) ?? ""
+    let status = aj_s(v, "status") ?? (aj_s(v, "state") ?? "")
+    let request = aj_s(v, "request") ?? ""
+    let background = if aj_field(v, "background") is .Some(b) {
+        if b.is_str() { b.as_str() ?? "" } else if b.is_array() || b.is_object() { b.encode() } else { "" }
+    } else { "" }
+    // Links from JSON are never trusted; deep links are built only from local verified state.
+    .Some(Row {
+        id: id.clone(), title: title.clone(), project: project, parent: parent,
+        run: run, status: status, request: request, background: background,
+        queued: aj_queued(v), link: "",
+    })
+}
+
+priv fn aj_is_event_type(t: str) -> bool {
+    if t.contains(".") { return true }
+    t == "user" || t == "assistant" || t == "system" || t == "summary" || t == "result" || t == "event_msg" || t == "response_item" || t == "session_meta" || t == "turn_context"
+}
+
+priv fn aj_looks_quota(v: std.json.Value) -> bool {
+    aj_field(v, "rate_limits").is_some() || aj_field(v, "usageLimits").is_some() || aj_field(v, "usage_report").is_some() || aj_field(v, "series").is_some() || aj_field(v, "rateLimits").is_some()
+}
+
+priv fn aj_is_row(v: std.json.Value) -> bool {
+    if !v.is_object() || aj_looks_quota(v) { return false }
+    if aj_s(v, "type") is .Some(t) && aj_is_event_type(t) { return false }
+    aj_row_from(v).is_some()
+}
+
+priv fn aj_maker_of(v: std.json.Value, fallback: Maker) -> Maker {
+    for k in ["by", "maker", "app", "provider"] {
+        if aj_s(v, k) is .Some(s) {
+            if maker_from_str(s) is .Some(m) { return m }
+        }
+    }
+    fallback
+}
+
+priv struct AjClaude {
+    id: str = ""
+    title: str = ""
+    project: str = ""
+    run: str = ""
+    phase: Phase = .Idle
+    touched: bool = false
+}
+
+priv struct AjCodex {
+    id: str = ""
+    project: str = ""
+    run: str = ""
+    phase: Phase = .Idle
+    pending: Vec<str> = []
+    touched: bool = false
+}
+
+priv fn aj_claude_idx(ss: [AjClaude], id: str) -> Option<u64> {
+    for i in 0..ss.len() { if ss[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn aj_codex_idx(ss: [AjCodex], id: str) -> Option<u64> {
+    for i in 0..ss.len() { if ss[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn aj_claude_has_tool(v: std.json.Value) -> bool {
+    let .Some(msg) = aj_field(v, "message") else { return false }
+    let .Some(content) = aj_field(msg, "content") else { return false }
+    if !content.is_array() { return false }
+    let cap = std.num.min(content.len(), 256)
+    for i in 0..cap {
+        if aj_at(content, i) is .Some(item) {
+            if aj_s(item, "type") == .Some("tool_use") { return true }
+        }
+    }
+    false
+}
+
+priv fn aj_claude_tool_result(v: std.json.Value) -> bool {
+    if aj_field(v, "toolUseResult").is_some() { return true }
+    let .Some(msg) = aj_field(v, "message") else { return false }
+    let .Some(content) = aj_field(msg, "content") else { return false }
+    if !content.is_array() { return false }
+    let cap = std.num.min(content.len(), 256)
+    for i in 0..cap {
+        if aj_at(content, i) is .Some(item) {
+            if aj_s(item, "type") == .Some("tool_result") { return true }
+        }
+    }
+    false
+}
+
+priv fn aj_apply_claude(mut ss: Vec<AjClaude>, idx: u64, v: std.json.Value, kind: str) {
+    if aj_s(v, "cwd") is .Some(cwd) && !cwd.is_empty() { ss[idx].project = aj_basename(cwd) }
+    if kind == "summary" {
+        if aj_s(v, "summary") is .Some(sum) && !sum.trim().is_empty() {
+            ss[idx].title = aj_trunc(sum, 80)
+            ss[idx].touched = true
+        }
+        return
+    }
+    if aj_bool_true(v, "isSidechain") || aj_bool_true(v, "isMeta") { return }
+    ss[idx].touched = true
+    if kind == "user" {
+        ss[idx].phase = .Working
+        if !aj_claude_tool_result(v) {
+            if aj_s(v, "uuid") is .Some(u) { ss[idx].run = u.clone() }
+        }
+    } else if kind == "assistant" {
+        if aj_bool_true(v, "isApiErrorMessage") {
+            ss[idx].phase = .Failed
+            return
+        }
+        let has_tool = aj_claude_has_tool(v)
+        let stop_reason = if aj_field(v, "message") is .Some(m2) { aj_s(m2, "stop_reason") ?? "" } else { aj_s(v, "stop_reason") ?? "" }
+        if has_tool || stop_reason == "tool_use" {
+            ss[idx].phase = .Working
+        } else if stop_reason == "end_turn" || stop_reason == "stop_sequence" {
+            ss[idx].phase = .Done
+        }
+    } else if kind == "result" {
+        if aj_bool_true(v, "is_error") {
+            ss[idx].phase = .Failed
+        } else if aj_s(v, "subtype") == .Some("success") || (aj_field(v, "is_error") is .Some(ie) && ie.as_bool() == .Some(false)) {
+            ss[idx].phase = .Done
+        }
+    }
+}
+
+priv fn aj_feed_claude(mut ss: Vec<AjClaude>, v: std.json.Value, hint: str) {
+    let .Some(kind) = aj_s(v, "type") else { return }
+    if kind != "user" && kind != "assistant" && kind != "summary" && kind != "result" { return }
+    let id = if aj_s(v, "sessionId") is .Some(sid) && !sid.is_empty() { sid.clone() } else if !hint.is_empty() { hint.clone() } else { "claude" }
+    if aj_claude_idx(ss.view_of(), id) is .Some(i) {
+        aj_apply_claude(mut ss, i, v, kind)
+    } else if ss.len() < AJ_MAX_SESSIONS {
+        ss.push(AjClaude { id: id.clone() })
+        let n = ss.len()
+        if n > 0 { aj_apply_claude(mut ss, n - 1, v, kind) }
+    }
+}
+
+priv fn aj_add_pending(mut p: Vec<str>, id: Option<str>) {
+    let .Some(x) = id else { return }
+    if p.contains(x) { return }
+    if p.len() >= 1024 { let _ = p.try_remove(0) }
+    p.push(x.clone())
+}
+
+priv fn aj_del_pending(mut p: Vec<str>, id: Option<str>) {
+    let .Some(want) = id else { return }
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p[i] == want { let _ = p.try_remove(i) }
+    }
+}
+
+priv fn aj_feed_codex(mut ss: Vec<AjCodex>, v: std.json.Value, def_id: str, mut cur_id: str) {
+    let .Some(kind) = aj_s(v, "type") else { return }
+    let payload: std.json.Value = aj_field(v, "payload") ?? .Null
+    if kind == "session_meta" {
+        let sid = aj_first_s(payload, ["id", "session_id"]) ?? aj_first_s(v, ["session_id", "id"]) ?? def_id
+        cur_id = sid.clone()
+        if aj_codex_idx(ss.view_of(), sid) is .None && ss.len() < AJ_MAX_SESSIONS {
+            ss.push(AjCodex { id: sid.clone() })
+        }
+        if aj_codex_idx(ss.view_of(), sid) is .Some(ii) {
+            ss[ii].project = aj_basename(aj_s(payload, "cwd") ?? "")
+        }
+        return
+    }
+    if kind != "turn_context" && kind != "event_msg" && kind != "response_item" { return }
+    let sid = if aj_s(v, "session_id") is .Some(s) && !s.is_empty() { s.clone() } else { cur_id.clone() }
+    let found = aj_codex_idx(ss.view_of(), sid)
+    if found.is_none() {
+        if ss.len() >= AJ_MAX_SESSIONS { return }
+        ss.push(AjCodex { id: sid.clone() })
+    }
+    let .Some(idx) = aj_codex_idx(ss.view_of(), sid) else { return }
+    if kind == "turn_context" {
+        let cwd = aj_s(payload, "cwd") ?? aj_s(v, "cwd") ?? ""
+        if !cwd.is_empty() { ss[idx].project = aj_basename(cwd) }
+        return
+    }
+    if kind == "event_msg" {
+        let .Some(pt) = aj_s(payload, "type") else { return }
+        if pt == "token_count" || pt.ends_with("_delta") { return }
+        ss[idx].touched = true
+        if pt == "task_started" {
+            ss[idx].pending.clear()
+            ss[idx].phase = .Working
+            if aj_s(payload, "turn_id") is .Some(tid) { ss[idx].run = tid.clone() } else if aj_s(v, "id") is .Some(vid) { ss[idx].run = vid.clone() }
+        } else if pt == "user_message" {
+            if ss[idx].pending.is_empty() { ss[idx].phase = .Working }
+        } else if pt == "task_complete" || pt == "turn_complete" {
+            ss[idx].pending.clear()
+            ss[idx].phase = .Done
+        } else if pt == "turn_aborted" {
+            ss[idx].pending.clear()
+            ss[idx].phase = .Idle
+        } else if pt == "error" || pt == "stream_error" {
+            ss[idx].phase = .Failed
+        } else if pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "approval_request" {
+            aj_add_pending(mut ss[idx].pending, aj_first_s(payload, ["call_id", "approval_id", "id"]))
+            ss[idx].phase = .Approval
+        } else if pt == "request_user_input" || pt == "user_input_request" {
+            aj_add_pending(mut ss[idx].pending, aj_first_s(payload, ["call_id", "id"]))
+            ss[idx].phase = .Question
+        }
+    } else {
+        let .Some(pt) = aj_s(payload, "type") else { return }
+        if pt == "message" {
+            if aj_s(payload, "role") == .Some("user") {
+                ss[idx].touched = true
+                if ss[idx].pending.is_empty() { ss[idx].phase = .Working }
+            }
+        } else if pt == "function_call" || pt == "local_shell_call" || pt == "custom_tool_call" {
+            ss[idx].touched = true
+            if ss[idx].pending.is_empty() { ss[idx].phase = .Working }
+        } else if pt == "function_call_output" || pt == "custom_tool_call_output" {
+            aj_del_pending(mut ss[idx].pending, aj_s(payload, "call_id"))
+            if ss[idx].pending.is_empty() && ss[idx].phase.waits() { ss[idx].phase = .Working }
+        }
+    }
+}
+
+priv fn aj_dispatch_value(v: std.json.Value, default_by: Maker, mut buckets: Vec<Vec<Row>>, mut claude_ss: Vec<AjClaude>, mut codex_ss: Vec<AjCodex>, hint: str, mut cur_codex_id: str) {
+    if !v.is_object() { return }
+    let ty = aj_s(v, "type") ?? ""
+    if ty == "session_meta" || ty == "turn_context" || ty == "event_msg" || ty == "response_item" {
+        aj_feed_codex(mut codex_ss, v, hint, mut cur_codex_id)
+    } else if ty == "user" || ty == "assistant" || ty == "summary" || ty == "result" {
+        if !aj_looks_quota(v) { aj_feed_claude(mut claude_ss, v, hint) }
+    } else if aj_is_row(v) {
+        let m = aj_maker_of(v, default_by)
+        if aj_row_from(v) is .Some(row) {
+            let bi = m.rank()
+            if buckets[bi].len() < AJ_MAX_ROWS { buckets[bi].push(row) }
+        }
+    }
+}
+
+priv fn aj_collect_value(v: std.json.Value, default_by: Maker, mut buckets: Vec<Vec<Row>>, mut claude_ss: Vec<AjClaude>, mut codex_ss: Vec<AjCodex>, hint: str, mut cur_codex_id: str) {
+    if v.is_array() {
+        let cap = std.num.min(v.len(), 50000)
+        for i in 0..cap {
+            if aj_at(v, i) is .Some(item) {
+                aj_dispatch_value(item, default_by, mut buckets, mut claude_ss, mut codex_ss, hint, mut cur_codex_id)
+            }
+        }
+        return
+    }
+    for key in ["threads", "sessions", "rows", "items"] {
+        if aj_field(v, key) is .Some(arr) && arr.is_array() {
+            let cap = std.num.min(arr.len(), 50000)
+            for i in 0..cap {
+                if aj_at(arr, i) is .Some(item) {
+                    aj_dispatch_value(item, default_by, mut buckets, mut claude_ss, mut codex_ss, hint, mut cur_codex_id)
+                }
+            }
+            return
+        }
+    }
+    aj_dispatch_value(v, default_by, mut buckets, mut claude_ss, mut codex_ss, hint, mut cur_codex_id)
+}
+
+priv fn aj_push_agent(mut out: Vec<Agent>, a: Agent) {
+    if a.id.is_empty() || out.len() >= AJ_MAX_AGENTS { return }
+    for b in out { if b.by == a.by && b.id == a.id { return } }
+    out.push(a.clone())
+}
+
+/// Parse user-selected JSON or JSONL exports into session summaries. `hint` is a file/session
+/// hint (for example the file stem) and `default_by` is used for row objects without an explicit maker.
+pub fn parse_sessions(text: str, hint: str, default_by: Maker) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    if text.is_empty() { return out }
+    let body = if text.len() > 33554432 {
+        let start = text.floor_char_boundary(text.len() - 8388608)
+        text[start..text.len()]
+    } else { text }
+
+    let buckets: Vec<Vec<Row>> = [[], [], [], [], []]
+    let claude_ss: Vec<AjClaude> = []
+    let codex_ss: Vec<AjCodex> = []
+    let cur_codex_id = hint.clone()
+
+    let whole: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    if whole is .Some(wv) {
+        aj_collect_value(wv, default_by, mut buckets, mut claude_ss, mut codex_ss, hint, mut cur_codex_id)
+    } else {
+        for line in body.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.len() > AJ_MAX_LINE { continue }
+            let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(t)?) } catch { std.json.Bad { .. } => .None }
+            if v is .Some(pv) {
+                aj_dispatch_value(pv, default_by, mut buckets, mut claude_ss, mut codex_ss, hint, mut cur_codex_id)
+            }
+        }
+    }
+
+    for m in maker_all() {
+        for a in agents(buckets[m.rank()].clone(), m) { aj_push_agent(mut out, a) }
+    }
+    for cs in claude_ss {
+        if !cs.touched { continue }
+        let title = if cs.title.is_empty() { "Claude" } else { cs.title.clone() }
+        aj_push_agent(mut out, Agent {
+            id: cs.id.clone(), title: title, project: cs.project.clone(), run: cs.run.clone(),
+            phase: cs.phase, by: .Claude, within: [], link: "",
+        })
+    }
+    for xs in codex_ss {
+        if !xs.touched { continue }
+        let title = if xs.project.is_empty() { "Codex" } else { xs.project.clone() }
+        aj_push_agent(mut out, Agent {
+            id: xs.id.clone(), title: title, project: xs.project.clone(), run: xs.run.clone(),
+            phase: xs.phase, by: .Codex, within: [], link: "",
+        })
+    }
+    display_agents(out)
+}

@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported and adapted from Smooth (https://github.com/fursonek/smooth), commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+// Original sources: crates/platform/src/copilot.rs, crates/platform/src/agents.rs,
+// crates/platform/src/opencode.rs and crates/core/src/usage.rs.
+//
+// Explicit-source local readers for Tidebar. Every entry point takes a path the user
+// explicitly chose; nothing here probes $HOME / USERPROFILE / production folders,
+// launches programs, reads credential files, or sends data anywhere.
+
+namespace tidebar.main
+
+priv const IO_RECENT_SECS: i64 = 172800
+priv const IO_MAX_JSON: u64 = 8388608
+priv const IO_TAIL_JSONL: u64 = 4194304
+priv const IO_MAX_WORKSPACE: u64 = 262144
+priv const IO_MAX_CACHES: u64 = 32
+priv const IO_MAX_SUBDIRS: u64 = 256
+priv const IO_BFS_DEPTH: u64 = 4
+priv const IO_BFS_DIRS: u64 = 160
+priv const IO_BFS_FILES: u64 = 64
+priv const IO_BFS_BYTES: u64 = 67108864
+priv const IO_MAX_AGENTS: u64 = 512
+priv const IO_MAX_PLANS: u64 = 256
+priv const IO_MAX_WINDOWS: u64 = 2048
+priv const IO_CACHE_CAP: u64 = 1024
+
+pub struct CopilotKept {
+    pub session: tidebar.copilot.Session
+    pub to: u64 = 0
+}
+
+pub struct SourceScan {
+    pub plans: Vec<tidebar.usage.Plan> = []
+    pub agents: Vec<tidebar.agents.Agent> = []
+    pub spent: bool = false
+    pub too_large: bool = false
+    pub db_only: bool = false
+    pub readable: bool = true
+    pub note: str = ""
+}
+
+priv struct IoAcc {
+    plans: Vec<tidebar.usage.Plan> = []
+    agents: Vec<tidebar.agents.Agent> = []
+    spent: bool = false
+    too_large: bool = false
+}
+
+priv fn io_leaf(s: str) -> str {
+    let t = s.replace("\\", "/")
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == 47 { end -= 1 }
+    let trimmed = t[0..end]
+    let start = 0u64
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 47 { start = i + 1 }
+    }
+    trimmed[start..trimmed.len()].clone()
+}
+
+priv fn io_stem(s: str) -> str {
+    let low = s.lower()
+    if low.ends_with(".jsonl") { return s[0..s.len() - 6].clone() }
+    if low.ends_with(".json") { return s[0..s.len() - 5].clone() }
+    s.clone()
+}
+
+
+priv fn io_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+priv fn io_is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+priv fn io_is_db_name(name: str) -> bool {
+    let n = name.lower()
+    n.ends_with(".db") || n.ends_with(".sqlite") || n.ends_with(".sqlite3")
+}
+
+/// Never open credential, token or key stores even if a directory walk meets them.
+pub fn io_is_credential_name(name: str) -> bool {
+    let n = name.lower()
+    n == "auth.json" || n == "credentials.json" || n == ".credentials.json" ||
+        n == "credential.json" || n == "credentials" || n == "secrets.json" ||
+        n == "secret.json" || n == "tokens.json" || n == "token.json" ||
+        n == "access_token" || n == "keys.json" || n == "apikeys.json" ||
+        n == "api-keys.json" || n == "oauth.json" || n == "keyring.json"
+}
+
+priv fn io_account_for_path(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    for p in parts {
+        let low = p.lower()
+        if !low.ends_with(".json") && !low.ends_with(".jsonl") && low.starts_with(".claude-") && low.len() > 8 {
+            let acct = tidebar.usage.claude_account(p)
+            if !acct.is_empty() { return acct }
+        }
+    }
+    ""
+}
+
+priv fn io_read_text(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path, cap) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// Reads `events.jsonl` bytes in `[from, to)` and feeds whole lines only.
+/// Returns the number of consumed bytes up to the last newline.
+priv fn cp_lines(file: str, from: u64, to: u64, mut s: tidebar.copilot.Session) -> Option<u64> needs { std.sys.Fs } {
+    if to <= from { return .Some(0) }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, from, to - from) catch { std.sys.IoError { .. } => return .None }
+    let n = 0u64
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 10u8 { n = i + 1; break }
+    }
+    if n > 0 {
+        let start = 0u64
+        let j = 0u64
+        while j < n {
+            if bytes[j] == 10u8 {
+                if j > start {
+                    let part = bytes.slice(start, j)
+                    let text: Option<str> = try { .Some(std.text.from_utf8_slice(part.view_of())?) } catch { std.Malformed { .. } => .None }
+                    if text is .Some(t) { s.read(t) }
+                }
+                start = j + 1
+            }
+            j += 1
+        }
+    }
+    .Some(n)
+}
+
+/// Incremental Copilot `events.jsonl` follower with Smooth's two tail tiers (256 KiB, 4 MiB).
+pub fn copilot_follow(file: str, len: u64, was: Option<CopilotKept>) -> Option<CopilotKept> needs { std.sys.Fs } {
+    if was is .Some(w) {
+        if w.to <= len && len - w.to <= 4194304 {
+            let k = w.clone()
+            let sess = k.session
+            if cp_lines(file, k.to, len, mut sess) is .Some(n) {
+                k.session = sess
+                k.to += n
+                return .Some(k)
+            }
+            return .None
+        }
+    }
+    let last: Option<CopilotKept> = .None
+    let tails: Vec<u64> = [262144, 4194304]
+    for tail in tails {
+        let from = if len > tail { len - tail } else { 0u64 }
+        let session = tidebar.copilot.Session.new(from > 0)
+        let n = cp_lines(file, from, len, mut session) ?? return .None
+        let done = session.sure()
+        last = .Some(CopilotKept { session: session, to: from + n })
+        if done { break }
+    }
+    last
+}
+
+priv fn io_runner(dir: str) -> Option<u32> needs { std.sys.Fs, tidebar.picker.Picker } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if e.kind != .File { continue }
+        if !e.name.starts_with("inuse.") || !e.name.ends_with(".lock") { continue }
+        let digits = e.name[6..e.name.len() - 5]
+        let n = std.num.parse_u64(digits) ?? 0u64
+        if n == 0 || n >= 4294967295 { continue }
+        let pid = n.to_u32()
+        if tidebar.agent_platform.pid_alive(pid) { return .Some(pid) }
+    }
+    .None
+}
+
+priv fn io_copilot_dir_agent(dir: str, id: str, now_unix: i64, mut cache: Map<str, CopilotKept>) -> Option<tidebar.agents.Agent> needs { std.sys.Fs, tidebar.picker.Picker } {
+    let file = std.path.join(dir, "events.jsonl")
+    let st = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let mt_s = st.modified.ns / 1000000000
+    if now_unix - mt_s > IO_RECENT_SECS { return .None }
+    let was = cache.remove(file)
+    let k = copilot_follow(file, st.len, was) ?? return .None
+    let pid = io_runner(dir)
+    let phase = k.session.phase(pid.is_some())
+    let within: Vec<u32> = []
+    if pid is .Some(p) { within.push(p) }
+    let ws = io_read_text(std.path.join(dir, "workspace.yaml"), IO_MAX_WORKSPACE) ?? ""
+    let pair = tidebar.copilot.about(ws)
+    cache.insert(file, k.clone())
+    .Some(tidebar.agents.Agent {
+        id: id.clone(), title: pair.0, project: pair.1, run: k.session.run_id(),
+        phase: phase, by: .Copilot, within: within, link: "",
+    })
+}
+
+/// Reads one level of Copilot session folders under `root` (the `session-state` directory).
+pub fn read_copilot_root(root: str, now_unix: i64, mut cache: Map<str, CopilotKept>) -> Vec<tidebar.agents.Agent> needs { std.sys.Fs, tidebar.picker.Picker } {
+    let out: Vec<tidebar.agents.Agent> = []
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let sub = std.path.join(root, e.name)
+        let st = std.sys.Fs.lstat(sub) catch { std.sys.IoError { .. } => continue }
+        if st.kind != .Dir { continue }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    let cap = std.num.min(names.len(), IO_MAX_SUBDIRS)
+    for i in 0..cap {
+        let name = names[i].clone()
+        if io_is_credential_name(name) { continue }
+        if io_copilot_dir_agent(std.path.join(root, name), name, now_unix, mut cache) is .Some(a) { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn io_tail_text(path: str, len: u64, mut too_large: bool) -> Option<str> needs { std.sys.Fs } {
+    if len <= IO_MAX_JSON {
+        return io_read_text(path, IO_MAX_JSON)
+    }
+    too_large = true
+    if !path.lower().ends_with(".jsonl") { return .None }
+    let from = len - IO_TAIL_JSONL
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, from, len - from) catch { std.sys.IoError { .. } => return .None }
+    // Drop the first, possibly partial line of the tail slice.
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 { start = i + 1; break }
+    }
+    .Some(std.text.from_utf8_lossy(bytes.slice(start, bytes.len()).view_of()))
+}
+
+priv fn io_push_plans(mut acc: IoAcc, more: Vec<tidebar.usage.Plan>) {
+    for p in more {
+        if acc.plans.len() >= 4096 { return }
+        acc.plans.push(p.clone())
+    }
+}
+
+/// Bounded byte-wise JSONL pass (never materialises an unbounded Vec of line views).
+priv fn io_line_pass(text: str, acct: str, now_unix: i64, mut acc: IoAcc) {
+    let n = text.len()
+    let pos = 0u64
+    let count = 0u64
+    let last_status: Option<tidebar.usage.Plan> = .None
+    let extra_lines: Vec<str> = []
+    let extra_bytes = 0u64
+    while pos <= n && count < 50000 {
+        let end = pos
+        while end < n && text.byte(end) != 10 { end += 1 }
+        count += 1
+        if end > pos && end - pos <= 2097152 {
+            let line = text[pos..end]
+            if line.contains("\"rate_limits\"") {
+                if tidebar.usage.claude_of(acct, line, now_unix) is .Some(cp) { last_status = .Some(cp) }
+                if extra_lines.len() < 512 {
+                    extra_lines.push(line.clone())
+                    extra_bytes += line.len()
+                }
+            } else if extra_lines.len() < 512 && extra_bytes < IO_MAX_JSON {
+                if line.contains("\"rateLimits\"") || line.contains("\"usage_report\"") || line.contains("\"usageLimits\"") {
+                    extra_lines.push(line.clone())
+                    extra_bytes += line.len()
+                }
+            }
+        }
+        if end >= n { break }
+        pos = end + 1
+    }
+    if last_status is .Some(p) { acc.plans.push(p.clone()) }
+    if !extra_lines.is_empty() {
+        let joined = std.text.join(extra_lines, "\n")
+        io_push_plans(mut acc, tidebar.usage.parse_all_for(joined, "jsonl", acct, now_unix, false))
+    }
+}
+
+priv fn io_scan_text(text: str, path: str, default_by: tidebar.agents.Maker, now_unix: i64, mut acc: IoAcc) {
+    let acct = io_account_for_path(path)
+    let stem = io_stem(io_leaf(path))
+    io_push_plans(mut acc, tidebar.usage.parse_all_for(text, stem, acct, now_unix, true))
+    io_line_pass(text, acct, now_unix, mut acc)
+    if tidebar.usage.report_spent(tidebar.usage.claude_report(text, now_unix)) { acc.spent = true }
+    let found = tidebar.agents.parse_sessions(text, stem, default_by)
+    for a in found { acc.agents.push(a.clone()) }
+}
+
+priv fn io_sqlite_agents(path: str, now_unix: i64, mut acc: IoAcc) -> bool needs { std.sys.Fs, tidebar.picker.Picker, std.Unsafe } {
+    if now_unix <= 0 || now_unix > 9000000000000 { return false }
+    let now_ms = now_unix * 1000
+    let t3r = tidebar.agent_platform.t3_query(path, 2)
+    let ocr = tidebar.agent_platform.opencode_query(path, now_ms)
+    let maker: tidebar.agents.Maker = .T3
+    let rows: Vec<tidebar.agents.Row> = []
+    let ok = false
+    if t3r is .Some(r) && !r.is_empty() {
+        rows = r.clone(); maker = .T3; ok = true
+    } else if ocr is .Some(r2) && !r2.is_empty() {
+        rows = r2.clone(); maker = .OpenCode; ok = true
+    } else if t3r is .Some(r3) {
+        rows = r3.clone(); maker = .T3; ok = true
+    } else if ocr is .Some(r4) {
+        rows = r4.clone(); maker = .OpenCode; ok = true
+    }
+    if !ok { return false }
+    let mut_agents = tidebar.agents.agents(rows, maker)
+    if maker == .T3 {
+        let dir = std.path.parent(path) ?? ""
+        for i in 0..mut_agents.len() {
+            if mut_agents[i].link.is_empty() {
+                if tidebar.agent_platform.t3_link(dir, mut_agents[i].id) is .Some(u) {
+                    mut_agents[i].link = u
+                } else if io_leaf(dir).lower() == "userdata" {
+                    let pdir2 = std.path.parent(dir) ?? ""
+                    if !pdir2.is_empty() {
+                        if tidebar.agent_platform.t3_link(pdir2, mut_agents[i].id) is .Some(u2) { mut_agents[i].link = u2 }
+                    }
+                }
+            }
+            if mut_agents[i].link.is_empty() {
+                // Layouts where environment-id sits directly beside the database file.
+                if io_read_text(std.path.join(dir, "environment-id"), 4096) is .Some(env2) && !env2.trim().is_empty() {
+                    let u3 = tidebar.agent_platform.t3_thread_link(env2, mut_agents[i].id)
+                    if tidebar.agent_platform.strict_agent_uri(u3) { mut_agents[i].link = u3 }
+                }
+            }
+        }
+    }
+    for a in mut_agents { acc.agents.push(a.clone()) }
+    true
+}
+
+priv fn io_skip_dir_name(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "caches" || name == ".t3" || name == ".copilot"
+}
+
+priv fn io_t3_dir(root: str, now_unix: i64, mut acc: IoAcc) needs { std.sys.Fs, tidebar.picker.Picker, std.Unsafe } {
+    let settings_path = std.path.join(root, "userdata/desktop-settings.json")
+    let mut_only = false
+    if io_read_text(settings_path, IO_MAX_WORKSPACE) is .Some(text) {
+        if tidebar.agents.wsl(text) is .Some(w) { mut_only = w.only }
+    }
+    if !mut_only {
+        let cdir = std.path.join(root, "caches")
+        if io_is_dir(cdir) {
+            let names: Vec<str> = []
+            let entries = std.sys.Fs.list(cdir) catch { std.sys.IoError { .. } => [] }
+            for e in entries {
+                if e.kind != .File || !e.name.lower().ends_with(".json") || io_is_credential_name(e.name) { continue }
+                names.push(e.name.clone())
+            }
+            names.sort()
+            let cap = std.num.min(names.len(), IO_MAX_CACHES)
+            for i in 0..cap {
+                let fp = std.path.join(cdir, names[i].clone())
+                if io_read_text(fp, IO_MAX_JSON) is .Some(text) {
+                    io_push_plans(mut acc, tidebar.usage.parse_all(text, names[i].clone(), now_unix))
+                }
+            }
+        }
+    }
+    let dbp = std.path.join(root, "userdata/statev2.sqlite")
+    if io_is_file(dbp) {
+        let _ = io_sqlite_agents(dbp, now_unix, mut acc)
+    }
+}
+
+priv fn io_dedup_agents(items: Vec<tidebar.agents.Agent>) -> Vec<tidebar.agents.Agent> {
+    let out: Vec<tidebar.agents.Agent> = []
+    for a in items {
+        let found = false
+        for i in 0..out.len() {
+            if out[i].by == a.by && out[i].id == a.id {
+                found = true
+                if out[i].title.is_empty() && !a.title.is_empty() { out[i].title = a.title.clone() }
+                break
+            }
+        }
+        if !found && out.len() < IO_MAX_AGENTS { out.push(a.clone()) }
+    }
+    tidebar.agents.display_agents(out)
+}
+
+priv fn io_finish(acc: IoAcc) -> SourceScan {
+    let agents = io_dedup_agents(acc.agents)
+    let ordered = tidebar.usage.in_order(tidebar.usage.merge(acc.plans))
+    let plans: Vec<tidebar.usage.Plan> = []
+    let windows = 0u64
+    for p in ordered {
+        if plans.len() >= IO_MAX_PLANS || windows + p.windows.len() > IO_MAX_WINDOWS { break }
+        windows += p.windows.len()
+        plans.push(p.clone())
+    }
+    let spent = acc.spent && plans.is_empty() && agents.is_empty()
+    let out = SourceScan {
+        plans: plans, agents: agents, spent: spent, too_large: acc.too_large,
+        db_only: false, readable: true, note: "",
+    }
+    if out.agents.len() > 0 {
+        out.note = tidebar.agents.summary_line(tidebar.agents.summarize(out.agents))
+        if out.plans.len() > 0 { out.note.push("；${out.plans.len()} 组额度") }
+    } else if out.plans.len() > 0 {
+        out.note = "已读取 ${out.plans.len()} 组额度"
+        if out.too_large { out.note.push("（大文件仅读末尾）") }
+    } else if spent {
+        out.note = "所选报告为消费/回合记录，未包含额度窗口"
+    } else if out.too_large {
+        out.note = "文件超过 8 MB，末尾内容中未识别到支持的用量或会话"
+    } else {
+        out.note = "未识别到支持的用量报告或会话格式"
+    }
+    out
+}
+
+priv fn io_bfs_dir(root: str, now_unix: i64, default_by: tidebar.agents.Maker, mut acc: IoAcc, mut cache: Map<str, CopilotKept>) needs { std.sys.Fs, tidebar.picker.Picker, std.Unsafe } {
+    let mut_q: Vec<(str, u64)> = [(root.clone(), 0u64)]
+    let qi = 0u64
+    let visited_dirs = 0u64
+    let files_seen = 0u64
+    let bytes_read = 0u64
+    while qi < mut_q.len() && visited_dirs < IO_BFS_DIRS && files_seen < IO_BFS_FILES {
+        let dir = mut_q[qi].0.clone()
+        let depth = mut_q[qi].1
+        qi += 1
+        visited_dirs += 1
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if files_seen >= IO_BFS_FILES { break }
+            if e.kind == .Symlink || e.kind == .Other { continue }
+            if io_skip_dir_name(e.name) { continue }
+            let full = std.path.join(dir, e.name)
+            if e.kind == .Dir {
+                // Copilot session directories are read once as a session, not walked as generic JSONL.
+                let ev = std.path.join(full, "events.jsonl")
+                let has_ev = io_is_file(ev)
+                if has_ev {
+                    if io_copilot_dir_agent(full, e.name, now_unix, mut cache) is .Some(a) { acc.agents.push(a.clone()) }
+                    continue
+                }
+                if depth < IO_BFS_DEPTH && mut_q.len() < IO_BFS_DIRS * 3 {
+                    mut_q.push((full, depth + 1))
+                }
+                continue
+            }
+            if e.kind != .File { continue }
+            let low = e.name.lower()
+            if !low.ends_with(".json") && !low.ends_with(".jsonl") { continue }
+            if io_is_credential_name(e.name) { continue }
+            let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => continue }
+            if st.kind != .File { continue }
+            files_seen += 1
+            if st.len > IO_MAX_JSON && !low.ends_with(".jsonl") { acc.too_large = true; continue }
+            let want = if st.len <= IO_MAX_JSON { st.len } else { IO_TAIL_JSONL }
+            if bytes_read + want > IO_BFS_BYTES { acc.too_large = true; continue }
+            if io_tail_text(full, st.len, mut acc.too_large) is .Some(text) {
+                bytes_read += st.len
+                io_scan_text(text, full, default_by, now_unix, mut acc)
+            }
+        }
+    }
+}
+
+/// Scan a user-explicitly selected local file or folder for usage quotas and agent sessions.
+/// Supports T3 (.sqlite / T3 root caches / Row JSON), Copilot (`events.jsonl`, `session-state`
+/// root, session folder), OpenCode (.sqlite / JSON / JSONL), Orca JSON, Claude status line /
+/// `/usage` JSON or JSONL, and Claude / Codex session `.jsonl`. Never probes production
+/// directories or environment paths on its own and never touches network, credentials or external programs.
+pub fn scan_source_path(path: str, now_unix: i64, default_by: tidebar.agents.Maker, mut cache: Map<str, CopilotKept>) -> SourceScan needs { std.sys.Fs, tidebar.picker.Picker, std.Unsafe } {
+    let out = SourceScan {}
+    if path.trim().is_empty() {
+        out.readable = false
+        out.note = "路径为空"
+        return out
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => {
+            out.readable = false
+            out.note = "所选路径不存在或无法访问"
+            return out
+        }
+    }
+    if st.kind == .Symlink {
+        out.readable = false
+        out.note = "为避免意外读取，不跟随符号链接数据源"
+        return out
+    }
+    let acc = IoAcc {}
+    if st.kind == .File {
+        let leaf = io_leaf(path)
+        if io_is_credential_name(leaf) {
+            out.readable = false
+            out.note = "为保护登录凭证，不读取凭证/密钥文件"
+            return out
+        }
+        if io_is_db_name(leaf) {
+            out.db_only = true
+            if io_sqlite_agents(path, now_unix, mut acc) {
+                let res = io_finish(acc)
+                res.db_only = true
+                if res.agents.is_empty() { res.note = "数据库中近两天没有可显示的 T3 / OpenCode 会话" }
+                return res
+            } else {
+                out.readable = false
+                out.note = "SQLite 数据库无法只读打开，或不是支持的 T3 / OpenCode 结构"
+            }
+            return out
+        }
+        if leaf.lower() == "events.jsonl" {
+            let dir = std.path.parent(path) ?? path
+            let did = io_leaf(dir)
+            if io_copilot_dir_agent(dir, did, now_unix, mut cache) is .Some(a) {
+                acc.agents.push(a.clone())
+            }
+            // Also allow quota fields in exported event files.
+            if st.len <= IO_MAX_JSON {
+                if io_read_text(path, IO_MAX_JSON) is .Some(text) {
+                    io_push_plans(mut acc, tidebar.usage.parse_all_for(text, leaf, "", now_unix, true))
+                }
+            }
+            return io_finish(acc)
+        }
+        let mut_too = false
+        if io_tail_text(path, st.len, mut mut_too) is .Some(text) {
+            acc.too_large = mut_too
+            io_scan_text(text, path, default_by, now_unix, mut acc)
+        } else {
+            acc.too_large = mut_too
+        }
+        return io_finish(acc)
+    }
+    if st.kind == .Dir {
+        // A single Copilot session directory chosen directly.
+        let ev = std.path.join(path, "events.jsonl")
+        if io_is_file(ev) {
+            if io_copilot_dir_agent(path, io_leaf(path), now_unix, mut cache) is .Some(a) { acc.agents.push(a.clone()) }
+            return io_finish(acc)
+        }
+        for a in read_copilot_root(path, now_unix, mut cache) { acc.agents.push(a.clone()) }
+        let ss = std.path.join(path, "session-state")
+        if io_is_dir(ss) {
+            for a in read_copilot_root(ss, now_unix, mut cache) { acc.agents.push(a.clone()) }
+        }
+        io_t3_dir(path, now_unix, mut acc)
+        io_bfs_dir(path, now_unix, default_by, mut acc, mut cache)
+        let result = io_finish(acc)
+        // Keep the incremental cache bounded across many explicit selections.
+        while cache.len() > IO_CACHE_CAP {
+            let keys: Vec<str> = []
+            for k in cache.keys_view() {
+                keys.push(k.clone())
+                if keys.len() >= 64 { break }
+            }
+            if keys.is_empty() { break }
+            for k in keys { let _ = cache.remove(k) }
+        }
+        return result
+    }
+    out.readable = false
+    out.note = "所选路径不是普通文件或目录"
+    out
+}
+
+
+// --- Explicit source set tracking, incremental dedup and failure cleanup ---
+
+pub fn source_default_maker(path: str) -> tidebar.agents.Maker {
+    let low = io_leaf(path).lower()
+    if low.contains("codex") { return .Codex }
+    if low.contains("claude") { return .Claude }
+    if low.contains("opencode") { return .OpenCode }
+    if low.contains("copilot") { return .Copilot }
+    .T3
+}
+
+/// Change stamp of a source. Directories always return `"dir"` so periodic ticks
+/// re-check them (Copilot followers use byte cursors from the worker cache).
+pub fn source_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "missing" }
+    if st.kind == .Dir { return "dir" }
+    if st.kind != .File { return "other" }
+    let out = "${st.len}:${st.modified.ns}"
+    if io_is_db_name(io_leaf(path)) {
+        let wal = path.clone()
+        wal.push("-wal")
+        let wst = std.sys.Fs.lstat(wal) catch { std.sys.IoError { .. } => return out }
+        if wst.kind == .File { out.push("w${wst.len}:${wst.modified.ns}") }
+    }
+    out
+}
+
+pub struct UsageTracker {
+    pub order: Vec<str> = []
+    pub results: Map<str, SourceScan> = Map.new()
+    pub stamps: Map<str, str> = Map.new()
+}
+
+pub fn UsageTracker.paths(t: UsageTracker) -> Vec<str> { t.order.clone() }
+
+/// Record the newest result for one source path. Replaces (never merges) that
+/// path's previous slot so failed or emptied sources drop their stale sessions.
+pub fn UsageTracker.set(mut t: UsageTracker, path: str, sc: SourceScan, stamp: str) {
+    if !t.results.contains(path) {
+        if t.order.len() >= 32 { return }
+        t.order.push(path.clone())
+    }
+    t.results.insert(path.clone(), sc.clone())
+    t.stamps.insert(path.clone(), stamp.clone())
+}
+
+/// Restrict watched sources to `keep` (or known subset). Removed sources vanish
+/// from the very next aggregate, including their previously reported sessions.
+pub fn UsageTracker.retain(mut t: UsageTracker, keep: Vec<str>) {
+    let next: Vec<str> = []
+    for p in keep {
+        if !next.contains(p) && t.order.contains(p) && next.len() < 32 { next.push(p.clone()) }
+    }
+    t.order = next
+    let keys: Vec<str> = []
+    for k in t.results.keys_view() { keys.push(k.clone()) }
+    for k in keys {
+        if !t.order.contains(k) {
+            let _ = t.results.remove(k)
+            let _ = t.stamps.remove(k)
+        }
+    }
+}
+
+pub fn UsageTracker.stamp(t: UsageTracker, path: str) -> str {
+    t.stamps.get_cloned(path) ?? ""
+}
+
+priv fn plan_fingerprint(plans: Vec<tidebar.usage.Plan>) -> str {
+    let out = ""
+    for p in plans {
+        out.push("${p.id}|${p.name}|${p.seen}|")
+        if p.balance is .Some(b) { out.push("${b.amount}${b.unit};") }
+        for w in p.windows { out.push("${w.label}:${w.used}:${w.reset}:${w.length},") }
+        out.push("/")
+    }
+    out
+}
+
+pub fn tracker_plan_fingerprint(plans: Vec<tidebar.usage.Plan>) -> str {
+    plan_fingerprint(plans)
+}
+
+/// Combine current per-source slots into one bounded report. Duplicate sessions
+/// across sources are deduplicated by `(by, id)` with the later source refreshing
+/// the earlier entry. `note_override` (when non-empty) describes the user action.
+pub fn UsageTracker.aggregate(t: UsageTracker, note_override: str) -> SourceScan {
+    let plans_in: Vec<tidebar.usage.Plan> = []
+    let agents_raw: Vec<tidebar.agents.Agent> = []
+    let failed = 0u64
+    let failed_note = ""
+    let any_ok = t.order.is_empty()
+    let too_large = false
+    for path in t.order {
+        if t.results.get_cloned(path) is .Some(sc) {
+            if sc.readable { any_ok = true }
+            else {
+                failed += 1
+                if failed_note.is_empty() { failed_note = sc.note.clone() }
+            }
+            if sc.too_large { too_large = true }
+            for p in sc.plans { if plans_in.len() < 4096 { plans_in.push(p.clone()) } }
+            for a in sc.agents {
+                let hit = false
+                for j in 0..agents_raw.len() {
+                    if agents_raw[j].by == a.by && agents_raw[j].id == a.id {
+                        agents_raw[j] = a.clone()
+                        hit = true
+                        break
+                    }
+                }
+                if !hit && agents_raw.len() < IO_MAX_AGENTS { agents_raw.push(a.clone()) }
+            }
+        }
+    }
+    let agents = io_dedup_agents(agents_raw)
+    let ordered = tidebar.usage.in_order(tidebar.usage.merge(plans_in))
+    let plans: Vec<tidebar.usage.Plan> = []
+    let windows = 0u64
+    for p in ordered {
+        if plans.len() >= IO_MAX_PLANS || windows + p.windows.len() > IO_MAX_WINDOWS { break }
+        windows += p.windows.len()
+        plans.push(p.clone())
+    }
+    let note = note_override.clone()
+    if note.is_empty() {
+        if agents.len() > 0 {
+            note = tidebar.agents.summary_line(tidebar.agents.summarize(agents))
+            if plans.len() > 0 { note.push("；${plans.len()} 组额度") }
+        } else if plans.len() > 0 {
+            note = "已读取 ${plans.len()} 组额度"
+        } else {
+            note = "当前来源没有可显示的新数据"
+        }
+    }
+    if failed > 0 {
+        note.push(" · ${failed} 个来源失败已清除其旧状态")
+        if !failed_note.is_empty() && note_override.is_empty() { note.push("（${failed_note}）") }
+    }
+    SourceScan {
+        plans: plans, agents: agents, spent: false, too_large: too_large,
+        db_only: false, readable: any_ok, note: note,
+    }
+}

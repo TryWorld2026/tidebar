@@ -4,6 +4,8 @@ namespace tidebar.main
 
 priv enum ActionJob {
     Usage(str, i64)
+    UsageSource(str, i64, u64)
+    UsageRefresh(Vec<str>, i64, u64)
     Jumps(str, str)
     Files(str)
     Notes(bool)
@@ -15,6 +17,7 @@ priv enum ActionJob {
 
 priv enum ActionReply {
     Usage(Vec<tidebar.usage.Plan>)
+    SourceScan(SourceScan, u64, bool)
     Jumps(str, Vec<tidebar.jumps.Jump>)
     Files(str, Vec<tidebar.filehits.Hit>)
     Notes(Option<Vec<tidebar.notify.Note>>)
@@ -22,48 +25,105 @@ priv enum ActionReply {
     Done(bool)
 }
 
-priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, std.sys.Fs, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything } {
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str) needs { Win, Dispatch, Desktop, std.sys.Fs, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
+    // Picker is root-provided and carries the read-only SQLite / process bridge symbols.
+    let tracker = UsageTracker {}
+    let copilot_cache: Map<str, CopilotKept> = Map.new()
+    let ticks = 0u64
     while !stop.load(.Relaxed) {
-        let job = actions.recv() catch { std.sync.ChannelClosed { .. } => break }
-        if stop.load(.Relaxed) { break }
-        let reply = match job {
-            .Usage(path, now) => {
-                let body = tidebar.ics.read_file(path, 4194304) ?? ""
-                let plans = tidebar.usage.parse(body, now)
-                // Bound the per-account merge and layout work of imported reports.
-                let windows = 0u64
-                for plan in plans { windows += plan.windows.len() }
-                if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
-                else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
-            }
-            .Jumps(group, id) => {
-                let groups = tidebar.jumps.read(roaming, id)
-                let items: Vec<tidebar.jumps.Jump> = []
-                for section in tidebar.jumps.fit(groups, 10, []) {
-                    for jump in section.jumps { items.push(jump.clone()) }
+        let got = actions.recv_timeout(5_000_000_000u64)
+        match got {
+            .Ok(job) => {
+                if stop.load(.Relaxed) { break }
+                ticks = 0
+                let reply = match job {
+                    .UsageSource(path, now_unix, seq) => {
+                        let stamp = source_stamp(path)
+                        let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
+                        let note = sc.note.clone()
+                        tracker.set(path, sc, stamp)
+                        ActionReply.SourceScan(tracker.aggregate(note), seq, false)
+                    }
+                    .UsageRefresh(paths, now_unix, seq) => {
+                        tracker.retain(paths.clone())
+                        for p in paths {
+                            if !tracker.order.contains(p) && tracker.order.len() < 32 { tracker.order.push(p.clone()) }
+                        }
+                        let order_copy = tracker.order.clone()
+                        for p in order_copy {
+                            let stamp = source_stamp(p)
+                            let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                            tracker.set(p, sc, stamp)
+                        }
+                        ActionReply.SourceScan(tracker.aggregate(""), seq, true)
+                    }
+                    .Usage(path, now) => {
+                        let body = tidebar.ics.read_file(path, 4194304) ?? ""
+                        let plans = tidebar.usage.parse(body, now)
+                        let windows = 0u64
+                        for plan in plans { windows += plan.windows.len() }
+                        if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
+                        else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
+                    }
+                    .Jumps(group, id) => {
+                        let groups = tidebar.jumps.read(roaming, id)
+                        let items: Vec<tidebar.jumps.Jump> = []
+                        for section in tidebar.jumps.fit(groups, 10, []) {
+                            for jump in section.jumps { items.push(jump.clone()) }
+                        }
+                        ActionReply.Jumps(group.clone(), items)
+                    }
+                    .Files(query) => {
+                        let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
+                        ActionReply.Files(query.clone(), hits)
+                    }
+                    .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
+                    .Dismiss(id) => {
+                        let _ = tidebar.notify.remove(id)
+                        ActionReply.Notes(tidebar.notify.list(false))
+                    }
+                    .Clear => {
+                        let _ = tidebar.notify.clear()
+                        ActionReply.Notes(tidebar.notify.list(false))
+                    }
+                    .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
+                    .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
                 }
-                ActionReply.Jumps(group.clone(), items)
+                let _ = results.try_send(.Action(reply))
+                let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
             }
-            .Files(query) => {
-                let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
-                ActionReply.Files(query.clone(), hits)
+            .Err(err) => {
+                match err {
+                    .Closed => break
+                    .Timeout => {
+                        if !tracker.order.is_empty() {
+                            ticks += 1
+                            if ticks >= 3 {
+                                ticks = 0
+                                let now_unix = utc(Desktop.now())
+                                let before = tracker.aggregate("")
+                                let order_copy = tracker.order.clone()
+                                for p in order_copy {
+                                    if stop.load(.Relaxed) { break }
+                                    let stamp = source_stamp(p)
+                                    if stamp != tracker.stamp(p) || stamp == "dir" || stamp == "missing" {
+                                        let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                                        tracker.set(p, sc, stamp)
+                                    }
+                                }
+                                let agg = tracker.aggregate("")
+                                if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
+                                    let _ = results.try_send(.Action(.SourceScan(agg, 0, true)))
+                                    let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
-            .Dismiss(id) => {
-                let _ = tidebar.notify.remove(id)
-                ActionReply.Notes(tidebar.notify.list(false))
-            }
-            .Clear => {
-                let _ = tidebar.notify.clear()
-                ActionReply.Notes(tidebar.notify.list(false))
-            }
-            .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
-            .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
         }
-        let _ = results.try_send(.Action(reply))
-        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
     }
 }
 
@@ -73,7 +133,92 @@ priv fn load_notes(mut st: State, actions: std.sync.Channel<ActionJob>, action: 
     if actions.try_send(action.clone()) is .Ok(_) { st.notes_pending += 1 }
 }
 
-priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) {
+/// Pure panel-action handler for `.Usage` panel tags: mutates State and queues background
+/// jobs, returning a strictly validated local protocol URI if an external open was requested.
+/// Never opens URLs itself, so tests can exercise it without touching the desktop.
+priv fn usage_handle_tag(mut st: State, actions: std.sync.Channel<ActionJob>, tag: u64) -> str {
+    if st.panel != .Usage || tag < USAGE_TAG_BASE { return "" }
+    if tag == USAGE_TAG_REFRESH {
+        if st.reading_usage || st.sources.agent_paths.is_empty() { return "" }
+        let seq = st.sources.agent_seq + 1
+        st.sources.agent_seq = seq
+        st.sources.agent_note = "正在后台刷新已选来源…"
+        if actions.try_send(.UsageRefresh(st.sources.agent_paths.clone(), st.wall, seq)) is .Ok(_) {
+            st.reading_usage = true
+        } else {
+            st.sources.agent_note = "后台读取任务繁忙，请稍后重试"
+        }
+        return ""
+    }
+    if tag == USAGE_TAG_ALERTS {
+        st.sources.agent_alerts = !st.sources.agent_alerts
+        st.sources.agent_note = if st.sources.agent_alerts { "已开启会话待处理提醒（仅增量变化时提醒）" } else { "已关闭会话待处理提醒" }
+        return ""
+    }
+    if tag == USAGE_TAG_MANAGE {
+        st.sources.agent_manage = !st.sources.agent_manage
+        st.scroll = 0
+        return ""
+    }
+    if tag == USAGE_TAG_CLEAR {
+        let seq = st.sources.agent_seq + 1
+        st.sources.agent_seq = seq
+        st.sources.agent_paths = []
+        st.sources.agent_sessions = []
+        st.sources.agent_last_scan = 0
+        st.quotas = []
+        st.scroll = 0
+        st.reading_usage = false
+        st.error = ""
+        st.sources.agent_note = "已清除本地来源与旧状态"
+        let _ = actions.try_send(.UsageRefresh([], st.wall, seq))
+        return ""
+    }
+    if tag >= USAGE_TAG_REMOVE_BASE && tag < USAGE_TAG_REMOVE_BASE + 64 {
+        let idx = tag - USAGE_TAG_REMOVE_BASE
+        if idx >= st.sources.agent_paths.len() { return "" }
+        let removed = st.sources.agent_paths[idx].clone()
+        let next: Vec<str> = []
+        for p in st.sources.agent_paths {
+            if p != removed && !next.contains(p) { next.push(p.clone()) }
+        }
+        st.sources.agent_paths = next.clone()
+        let seq = st.sources.agent_seq + 1
+        st.sources.agent_seq = seq
+        st.sources.agent_note = "正在移除来源并更新会话…"
+        if actions.try_send(.UsageRefresh(next, st.wall, seq)) is .Ok(_) {
+            st.reading_usage = true
+        } else {
+            st.sources.agent_note = "后台读取任务繁忙，请稍后重试"
+        }
+        return ""
+    }
+    if tag >= USAGE_TAG_OPEN_BASE && tag < USAGE_TAG_OPEN_BASE + 256 {
+        if usage_open_target(st, tag - USAGE_TAG_OPEN_BASE) is .Some(u) {
+            if tidebar.agent_platform.strict_agent_uri(u) { return u }
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn service_action(mut st: State, actions: std.sync.Channel<ActionJob>, action: Act) needs { Win, Desktop, std.sys.Fs, std.Unsafe } {
+    if action is .Plan(tag) && tag >= USAGE_TAG_BASE && st.panel == .Usage {
+        let uri = usage_handle_tag(mut st, actions, tag)
+        if tag == USAGE_TAG_ALERTS || tag == USAGE_TAG_CLEAR || (tag >= USAGE_TAG_REMOVE_BASE && tag < USAGE_TAG_REMOVE_BASE + 64) {
+            let _ = save_sources(st.sources, st.folder)
+        }
+        if !uri.is_empty() && tidebar.agent_platform.strict_agent_uri(uri) {
+            let buf = Win.alloc(4096)
+            if buf != 0 {
+                defer { Win.free(buf) }
+                let _ = wide(buf, 2000, uri)
+                if Desktop.open_url(0, 0, buf, 0, 0, 1) > 32 { navigate(mut st, .Closed) }
+                else { st.error = "未能打开本地会话协议链接" }
+            }
+        }
+        return
+    }
     match action {
         .Notifications => {
             st.prefs.notifications = !st.prefs.notifications
@@ -104,6 +249,31 @@ priv fn action_result(mut st: State, reply: ActionReply) {
                 st.quotas = plans.clone()
                 if st.panel == .Usage { st.scroll = 0; st.error = "" }
             } else if st.panel == .Usage { st.error = "无法读取报告，请选择 4 MB 内的有效用量文件" }
+        }
+        .SourceScan(sc, seq, allow_alert) => {
+            if seq != 0 {
+                if seq != st.sources.agent_seq { return }
+            } else if st.reading_usage {
+                return
+            }
+            let prev = st.sources.agent_sessions.clone()
+            let first = st.sources.agent_last_scan == 0
+            st.sources.agent_sessions = sc.agents.clone()
+            st.sources.agent_note = sc.note.clone()
+            st.sources.agent_last_scan = if st.wall > 0 { st.wall } else { 1 }
+            st.quotas = sc.plans.clone()
+            st.reading_usage = false
+            if st.panel == .Usage {
+                st.error = if sc.readable { "" } else { sc.note.clone() }
+                let count = usage_count(st)
+                if count == 0 { st.scroll = 0 }
+                else if st.scroll >= count { st.scroll = count - 1 }
+            }
+            if allow_alert && !first && st.sources.agent_alerts {
+                if tidebar.agents.pick_alert(prev, sc.agents.clone(), .Needed) is .Some(a) {
+                    notify(mut st, "${a.by.name()} · ${tidebar.agents.doing(a.phase)}", .None)
+                }
+            }
         }
         .Jumps(group, jumps) => {
             if st.panel == .Group && st.group == group { st.jumps = jumps.clone() }
