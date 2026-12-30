@@ -308,3 +308,79 @@ test "ask host review fix: cmd bat metachar args stay single arguments" {
         assert heard[8] == "a9=\"\""
     }
 }
+
+test "ask wire cancel: mid-stream stop kills child tree well before timeout" {
+    provide { std.sys.Host } {
+        let dir = fresh_host_dir("cancel-tree")?
+        defer {
+            std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+        }
+        let other = tidebar.ask_proto.join_win(dir, "other.exe")
+        let ping_src = tidebar.ask_proto.join_win(system_root(), "System32\\ping.exe")
+        let _ = std.sys.Fs.copy_file(ping_src, other)?
+        let script = fake_cmd(dir, "cancel_hang.cmd", "@echo started\r\n@\"%~dp0other.exe\" -n 300 127.0.0.1 >nul")?
+        let stop = std.sync.Atomic.new<bool>(false)
+        let start_ns = std.sys.Clock.now()
+        let heard = ""
+        let res = talk_lines_with_stop(script, [], dir, 30000, .None, { l =>
+            heard.push(l.clone())
+            stop.store(true, .Relaxed)
+            tidebar.ask_proto.AskNext.Listen
+        }, stop)
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000u64
+        assert res.cancelled && !res.done_ok && !res.io_failed
+        assert heard == "started"
+        // Cancelled after ~one slice, nowhere near the 30s timeout budget.
+        assert elapsed_ms < 3000u64
+        let _ = std.sync.Atomic.into_inner(move stop)
+
+        // Process tree cleanup matches timeout path: child process releases its image file.
+        let gone = false
+        for _ in 0..50 {
+            if !gone {
+                if remove_file_ok(other) {
+                    gone = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+            }
+        }
+        assert gone
+    }
+}
+
+test "ask wire cancel: talk variants return Silent on pre-set and in-flight stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = fresh_host_dir("cancel-talk")?
+        defer {
+            std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+        }
+        let script = fake_cmd(dir, "silent_hang.cmd", "ping -n 300 127.0.0.1 >nul")?
+
+        let pre_stop = std.sync.Atomic.new<bool>(true)
+        let t0 = std.sys.Clock.now()
+        let ca = claude_talk_with_stop(script, dir, 30000, 1000, pre_stop)
+        let xa = codex_talk_with_stop(script, dir, 30000, 1000, "0.3.0", pre_stop)
+        let pre_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert ca.failure == .Some(tidebar.ask_proto.Outcome.Silent) && xa.failure == .Some(tidebar.ask_proto.Outcome.Silent)
+        assert pre_ms < 2000u64
+        let _ = std.sync.Atomic.into_inner(move pre_stop)
+
+        // In-flight stop on a silent process (no lines emitted, so `claude_finish` alone could
+        // only have returned after the 30s timeout without cancellation).
+        let mid_stop = std.sync.Atomic.new<bool>(false)
+        let t1 = std.sys.Clock.now()
+        scope {
+            let setter = fork {
+                std.sys.Clock.sleep(std.time.millis(200))
+                mid_stop.store(true, .Relaxed)
+            }
+            defer { std.tasks.Task.join_ok(move setter) }
+            let ma = claude_talk_with_stop(script, dir, 30000, 1000, mid_stop)
+            assert ma.failure == .Some(tidebar.ask_proto.Outcome.Silent)
+        }
+        let mid_ms = (std.sys.Clock.now() - t1) / 1000000u64
+        assert mid_ms < 5000u64
+        let _ = std.sync.Atomic.into_inner(move mid_stop)
+    }
+}

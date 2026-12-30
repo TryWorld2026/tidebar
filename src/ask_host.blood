@@ -11,6 +11,7 @@ pub const LINE_CAP: u64 = 8388608
 pub struct TalkResult {
     pub io_failed: bool = false
     pub done_ok: bool = false
+    pub cancelled: bool = false
 }
 
 // Port of Rust std `append_bat_arg` (`library/std/src/sys/args/windows.rs:219-290`), which is what
@@ -114,6 +115,18 @@ priv fn child_exited(mut child: std.sys.IoChild) -> bool {
 }
 
 pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, first, hear, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    res
+}
+
+// Cancellable variant of `talk_lines`: identical spawn and cleanup paths, plus a stop flag checked
+// before processing lines and after each bounded stdout read slice. Read slices are capped at
+// 100ms (plus at most one 10ms EOF sleep), so `stop` is observed within <=110ms of the last check;
+// on cancellation `res.cancelled = true` and `done_ok = false`, and `IoChild.abort` runs the exact
+// same tree-kill/reap cleanup as the timeout path. Never returns early between spawn and abort.
+pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, first: Option<str>, hear: str -> tidebar.ask_proto.AskNext, stop: std.sync.Atomic<bool>) -> TalkResult needs { std.sys.Process, std.sys.Clock } {
     let cmd = build_talk_command(exe, args, dir)
     let opts = std.sys.SpawnOptions.piped()
     // Upstream ask.rs:58: `stdin(if first.is_some() { Stdio::piped() } else { Stdio::null() })`.
@@ -143,6 +156,11 @@ pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Optio
     }
 
     while running {
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            break
+        }
         while true {
             let nl_opt = std.bytes.find_byte_opt(pending.view_of(), 10u8)
             if !(nl_opt is .Some(_)) { break }
@@ -183,6 +201,11 @@ pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Optio
         let slice_ns = if remaining_ns < 100000000u64 { remaining_ns } else { 100000000u64 }
         chunk.clear()
         let step = read_step(mut child, mut chunk, slice_ns)
+        if stop.load(.Relaxed) {
+            res.cancelled = true
+            res.done_ok = false
+            break
+        }
         if step.2 {
             res.io_failed = true
             res.done_ok = false
@@ -220,25 +243,43 @@ pub fn talk_lines(exe: str, args: [str], dir: str, timeout_ms: u64, first: Optio
 }
 
 pub fn claude_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let ans = claude_talk_with_stop(exe, dir, timeout_ms, now_sec, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    ans
+}
+
+pub fn claude_talk_with_stop(exe: str, dir: str, timeout_ms: u64, now_sec: i64, stop: std.sync.Atomic<bool>) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(.Relaxed) { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
     let all = ""
     let args = tidebar.ask_proto.claude_args()
-    let res = talk_lines(exe, args, dir, timeout_ms, .None, { line =>
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, .None, { line =>
         all.push(line)
         all.push("\n")
         tidebar.ask_proto.AskNext.Listen
-    })
+    }, stop)
+    if res.cancelled { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
     tidebar.ask_proto.claude_finish(all, res.io_failed, res.done_ok, now_sec)
 }
 
 pub fn codex_talk(exe: str, dir: str, timeout_ms: u64, now_sec: i64, client_version: str) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new<bool>(false)
+    let ans = codex_talk_with_stop(exe, dir, timeout_ms, now_sec, client_version, never)
+    let _ = std.sync.Atomic.into_inner(move never)
+    ans
+}
+
+pub fn codex_talk_with_stop(exe: str, dir: str, timeout_ms: u64, now_sec: i64, client_version: str, stop: std.sync.Atomic<bool>) -> tidebar.ask_proto.AskAnswer needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(.Relaxed) { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
     let answer: Option<tidebar.usage.Report> = .None
     let args: Vec<str> = ["app-server"]
     let first: Option<str> = .Some(tidebar.ask_proto.codex_hello(client_version))
-    let res = talk_lines(exe, args, dir, timeout_ms, first, { line =>
+    let res = talk_lines_with_stop(exe, args, dir, timeout_ms, first, { line =>
         let fed = tidebar.ask_proto.codex_feed(line, now_sec)
         if fed.1 is .Some(r) { answer = .Some(r.clone()) }
         fed.0
-    })
+    }, stop)
+    if res.cancelled { return tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent) }
     tidebar.ask_proto.codex_finish(res.io_failed, answer)
 }
 

@@ -280,7 +280,7 @@ test "ask wire review fix: UsageClear invalidates in-flight late reply without c
     }
 }
 
-test "ask wire review fix: same-second ask and SourceScan keep known Limits and consistent label" {
+test "ask wire review fix: same-second ask tie keeps first local plan and true seen" {
     let st = render_state(false)
     st.panel = .Usage
     st.wall = 10000
@@ -291,26 +291,32 @@ test "ask wire review fix: same-second ask and SourceScan keep known Limits and 
 
     assert ask_begin_click(mut st, ch, true)
     assert ch.try_recv() is .Ok(_)
-    let answer = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.77f32, 10000)))
-    action_result(mut st, .AskQuota(st.ask_seq, 1u64, answer, ""))
+    // Upstream `usage.merge` replaces only on strict `p.seen > o.seen`; local plans are listed before
+    // `ask::known`, so an exact tie keeps the local plan and `Plan.seen` is never rewritten.
+    let tie = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.77f32, 10000)))
+    action_result(mut st, .AskQuota(st.ask_seq, 1u64, tie, ""))
+    if st.ask_claude.plan is .Some(mp) { assert mp.seen == 10000 } else { assert false }
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.22f32).abs() < 0.0001f32
+    } else { assert false }
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
+    assert ask_detail(st, true) == "已获取"
+
+    // Strictly newer answer (past AGAIN_SECS cooldown, seen > 10000) wins; older scans keep known.
+    st.wall = 10000 + tidebar.ask_proto.AGAIN_SECS
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    let newer = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.77f32, st.wall)))
+    action_result(mut st, .AskQuota(st.ask_seq, 1u64, newer, ""))
     if wire_review_used(st, "claude") is .Some(u) {
         assert (u - 0.77f32).abs() < 0.0001f32
     } else { assert false }
-    assert ask_detail(st, true) == "已获取"
-
     let older = SourceScan { plans: [wire_review_plan("claude", 0.11f32, 9999)] }
     action_result(mut st, .SourceScan(older, 42, false))
     if wire_review_used(st, "claude") is .Some(u) {
         assert (u - 0.77f32).abs() < 0.0001f32
     } else { assert false }
-    assert ask_detail(st, true) == "已获取"
-
-    action_result(mut st, .SourceScan(SourceScan {}, 42, false))
-    assert wire_review_used(st, "claude").is_some() && ask_detail(st, true) == "已获取"
-
-    action_result(mut st, .Usage([wire_review_plan("codex", 0.40f32, 10000)]))
-    assert wire_review_used(st, "claude").is_some() && wire_review_used(st, "codex").is_some()
-    assert ask_detail(st, true) == "已获取" && usage_count(st) == usage_rows(st).len()
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
 }
 
 test "ask wire review fix: in-flight who and remembered plans for Claude and Codex do not cross" {
@@ -343,66 +349,266 @@ test "ask wire review fix: in-flight who and remembered plans for Claude and Cod
 }
 
 test "ask wire review fix: notice-test preview label and trial note feedback avoid cooldown" {
+    provide { std.sys.Host, tidebar.ver_info.WinVer, std.Unsafe } {
+        let st = render_state(false)
+        st.panel = .Usage
+        st.notice_test = true
+        st.trial = false
+        st.wall = 10000
+        assert ask_detail(st, true) == "预览不执行" && ask_detail(st, false) == "预览不执行"
+        let ch = std.sync.Channel.new<ActionJob>(8)
+        defer { std.sync.Channel.release(move ch) }
+        assert ask_begin_click(mut st, ch, true)
+        if ch.try_recv() is .Ok(job) {
+            if job is .AskQuota(spec) {
+                let worker_env: Vec<(str, str)> = []
+                let (pa, pn) = ask_run_job(spec, worker_env)
+                assert pn == "预览模式不启动外部 CLI"
+                ask_apply_reply(mut st, st.ask_seq, 1u64, pa, pn)
+            } else { assert false }
+        } else { assert false }
+        assert st.ask_inflight == 0u64 && st.ask_claude.at is .None
+        assert st.error == "预览模式不启动外部 CLI" && ask_detail(st, true) == "预览不执行"
+        assert ask_begin_click(mut st, ch, true)
+        assert ch.try_recv() is .Ok(_)
+
+        let st_t = render_state(false)
+        st_t.panel = .Usage
+        st_t.trial = true
+        st_t.wall = 10000
+        assert ask_begin_click(mut st_t, ch, true)
+        if ch.try_recv() is .Ok(job) {
+            if job is .AskQuota(spec) {
+                assert !spec.allow_run
+                let worker_env: Vec<(str, str)> = []
+                let (ta, tn) = ask_run_job(spec, worker_env)
+                assert tn == "试用模式不启动外部 CLI"
+                ask_apply_reply(mut st_t, st_t.ask_seq, 1u64, ta, tn)
+            } else { assert false }
+        } else { assert false }
+        assert st_t.ask_claude.at is .None && st_t.ask_claude.outcome == tidebar.ask_proto.Outcome.Idle
+        assert st_t.error == "试用模式不启动外部 CLI" && ask_detail(st_t, true) == "试用不执行"
+        assert ask_detail(st_t, false) == "手动询问"
+        assert ask_begin_click(mut st_t, ch, true)
+    }
+}
+
+test "ask wire review fix: ask notice is per who, survives other-side click and never masks Spent" {
     let st = render_state(false)
     st.panel = .Usage
-    st.notice_test = true
-    assert ask_detail(st, true) != "手动询问" && !ask_detail(st, true).is_empty()
-    assert ask_detail(st, false) != "手动询问" && !ask_detail(st, false).is_empty()
-
-    st.notice_test = false
     st.trial = true
     st.wall = 10000
     let ch = std.sync.Channel.new<ActionJob>(8)
     defer { std.sync.Channel.release(move ch) }
+
     assert ask_begin_click(mut st, ch, true)
     assert ch.try_recv() is .Ok(_)
     ask_apply_reply(mut st, st.ask_seq, 1u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "试用模式不启动外部 CLI")
-    assert st.ask_claude.at is .None && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Idle
-    assert st.error == "试用模式不启动外部 CLI" && ask_detail(st, true) != "手动询问"
-    assert ask_detail(st, false) == "手动询问"
-    assert ask_begin_click(mut st, ch, true)
+    assert st.ask_inflight == 0u64
+    assert ask_detail(st, true) == "试用不执行" && st.error == "试用模式不启动外部 CLI"
+
+    // Clicking Codex must only clear Codex's own notice; Claude's feedback stays on Claude's row.
+    assert ask_begin_click(mut st, ch, false)
+    assert ch.try_recv() is .Ok(_)
+    assert st.ask_inflight == 2u64
+    assert ask_detail(st, true) == "试用不执行" && ask_detail(st, false) == "询问中…"
+
+    // Codex finishes with a normal outcome; neither side's update disturbs Claude's feedback.
+    ask_apply_reply(mut st, st.ask_seq, 2u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Missing), "")
+    assert st.ask_inflight == 0u64
+    assert ask_detail(st, true) == "试用不执行"
+
+    // Spent lock wins over any stale notice on that row.
+    st.ask_claude.outcome = tidebar.ask_proto.Outcome.Spent
+    assert ask_detail(st, true) == "已锁定"
 }
 
-test "ask wire review fix: AskQuota hand-off loopback and closed queue fallback never wedge ask_inflight" {
+test "ask wire review fix: ask plan keeps true seen and merge backfills unexpired reset once per id" {
     let st = render_state(false)
     st.panel = .Usage
-    st.trial = false
     st.wall = 10000
+    st.sources.agent_seq = 42
+    st.quotas = [wire_review_plan("claude", 0.11f32, 20000)]
     let ch = std.sync.Channel.new<ActionJob>(8)
     defer { std.sync.Channel.release(move ch) }
+
     assert ask_begin_click(mut st, ch, true)
-    let job = ch.try_recv()
-    assert job is .Ok(_)
+    assert ch.try_recv() is .Ok(_)
+    // Existing local row has future seen=20000 (> wall=10000). Asked plan keeps its real seen=10000.
+    let answer = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.88f32, 10000)))
+    action_result(mut st, .AskQuota(st.ask_seq, 1u64, answer, ""))
+    if st.ask_claude.plan is .Some(mp) { assert mp.seen == 10000 } else { assert false }
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
 
-    let ask_jobs = std.sync.Channel.new<AskJobSpec>(1)
-    let results = std.sync.Channel.new<ResultMsg>(2)
-    defer {
-        std.sync.Channel.close(ask_jobs)
-        std.sync.Channel.release(move ask_jobs)
-        std.sync.Channel.release(move results)
-    }
+    // A later real source with seen=10050 beats the known ask (10000). With the old inflated
+    // plan.seen (20001), 10050 could never win.
+    action_result(mut st, .SourceScan(SourceScan { plans: [wire_review_plan("claude", 0.55f32, 10050)] }, 42, false))
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.55f32).abs() < 0.0001f32
+    } else { assert false }
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
 
-    if job is .Ok(j) && j is .AskQuota(spec) {
-        assert spec.allow_run
-        assert ask_enqueue_spec(ask_jobs, spec.clone())
-        // The hand-off only enqueues: no result appears until a separate consumer replies.
-        assert results.try_recv().is_err()
-        assert !ask_enqueue_spec(ask_jobs, spec.clone())
-        if ask_jobs.try_recv() is .Ok(back) {
-            assert back.seq == st.ask_seq && back.who == 1u64 && back.allow_run
-        } else { assert false }
+    // `merge` `reset_from` backfill: newer plan with reset=0 inherits unexpired reset from older reading.
+    let older_with_reset = wire_review_plan("claude", 0.30f32, 10000)
+    let newer_no_reset = wire_review_plan("claude", 0.40f32, 10050)
+    newer_no_reset.windows[0].reset = 0
+    st.ask_claude.plan = .Some(older_with_reset)
+    let merged = quotas_with_asks(st, [newer_no_reset])
+    assert merged.filter { q => q.id == "claude" }.len() == 1u64
+    assert (merged[0].windows[0].used - 0.40f32).abs() < 0.0001f32
+    assert merged[0].seen == 10050
+    assert merged[0].windows[0].reset == 1900000000
+
+    // Reverse order also backfills (newer known ask plan wins, inherits old reset), and an expired
+    // old reset (<= winner.seen) is not resurrected.
+    let newer_ask = wire_review_plan("claude", 0.66f32, 10050)
+    newer_ask.windows[0].reset = 0
+    st.ask_claude.plan = .Some(newer_ask)
+    let expired_old = wire_review_plan("claude", 0.20f32, 10000)
+    expired_old.windows[0].reset = 10020
+    let merged_exp = quotas_with_asks(st, [expired_old])
+    assert merged_exp.filter { q => q.id == "claude" }.len() == 1u64
+    assert (merged_exp[0].windows[0].used - 0.66f32).abs() < 0.0001f32
+    assert merged_exp[0].windows[0].reset == 0
+
+    let unexpired_old = wire_review_plan("claude", 0.20f32, 10000)
+    let merged_rev = quotas_with_asks(st, [unexpired_old])
+    assert merged_rev.filter { q => q.id == "claude" }.len() == 1u64
+    assert merged_rev[0].seen == 10050 && merged_rev[0].windows[0].reset == 1900000000
+}
+
+test "ask wire review fix: Usage report import is not overridden by session ask while SourceScan merges known" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 10000
+    st.sources.agent_seq = 42
+    st.ask_claude.plan = .Some(wire_review_plan("claude", 0.90f32, 10050))
+    st.ask_claude.outcome = tidebar.ask_proto.Outcome.Limits
+
+    // Explicitly imported report renders its own rows even when remembered ask has a newer `seen`.
+    action_result(mut st, .Usage([wire_review_plan("claude", 0.33f32, 10000)]))
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.33f32).abs() < 0.0001f32
     } else { assert false }
 
-    std.sync.Channel.close(ask_jobs)
-    if job is .Ok(j) && j is .AskQuota(spec) {
-        assert !ask_enqueue_spec(ask_jobs, spec.clone())
-        action_result(mut st, .AskQuota(spec.seq, spec.who, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "无法投递额度询问任务"))
-        assert st.ask_inflight == 0u64 && st.ask_claude.at is .None
-        assert st.error == "无法投递额度询问任务" && ask_detail(st, true) == "未执行询问"
+    // Live source scan merges known asks with upstream `merge` + `in_order` rules.
+    action_result(mut st, .SourceScan(SourceScan { plans: [wire_review_plan("claude", 0.22f32, 10020)] }, 42, false))
+    assert st.quotas.filter { q => q.id == "claude" }.len() == 1u64
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.90f32).abs() < 0.0001f32
     } else { assert false }
 }
 
-test "ask wire review fix: dedicated fork roundtrip returns allow_run=false refusal without touching sentinel" {
+test "ask wire review fix: UsageClear write failure and closed channel rollback keep asks untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("wire-clear-blocker", std.bytes.of_str("not a directory"))?
+        let st = render_state(false)
+        st.panel = .Usage
+        st.folder = "wire-clear-blocker/sub"
+        st.wall = 10000
+        st.sources.agent_seq = 42
+        st.sources.agent_paths = ["old-path"]
+        st.quotas = [wire_review_plan("claude", 0.44f32, 9000)]
+        st.ask_seq = 7u64
+        st.ask_inflight = 1u64
+        st.ask_claude.at = .Some(9000)
+        st.ask_claude.outcome = tidebar.ask_proto.Outcome.Limits
+        st.ask_claude.plan = .Some(wire_review_plan("claude", 0.44f32, 9000))
+        st.ask_codex.at = .Some(8000)
+        st.ask_codex.outcome = tidebar.ask_proto.Outcome.Nothing
+        let ch = std.sync.Channel.new<ActionJob>(8)
+        defer { std.sync.Channel.release(move ch) }
+
+        // 1. Disk write failure path: nothing about ask state changes.
+        assert usage_handle_act(mut st, ch, .UsageClear) == ""
+        assert st.error == "清除来源保存失败，已恢复原状态"
+        assert st.ask_seq == 7u64 && st.ask_inflight == 1u64
+        assert st.ask_claude.outcome == tidebar.ask_proto.Outcome.Limits
+        if st.ask_claude.at is .Some(t) { assert t == 9000 } else { assert false }
+        if st.ask_claude.plan is .Some(p) { assert p.seen == 9000 } else { assert false }
+        assert st.ask_codex.outcome == tidebar.ask_proto.Outcome.Nothing
+        if st.ask_codex.at is .Some(t) { assert t == 8000 } else { assert false }
+        assert st.sources.agent_paths.len() == 1u64 && st.sources.agent_paths[0] == "old-path"
+        assert ch.try_recv().is_err()
+
+        // 2. Persist succeeds but `actions` channel is closed: full rollback including asks.
+        st.folder = "wire-clear-ok"
+        let closed_ch = std.sync.Channel.new<ActionJob>(4)
+        std.sync.Channel.close(closed_ch)
+        defer { std.sync.Channel.release(move closed_ch) }
+        assert usage_handle_act(mut st, closed_ch, .UsageClear) == ""
+        assert st.error == "无法停止后台来源扫描，已恢复原状态"
+        assert st.ask_seq == 7u64 && st.ask_inflight == 1u64
+        assert st.ask_claude.outcome == tidebar.ask_proto.Outcome.Limits
+        if st.ask_claude.at is .Some(t) { assert t == 9000 } else { assert false }
+        if st.ask_claude.plan is .Some(p) { assert p.seen == 9000 } else { assert false }
+        assert st.ask_codex.outcome == tidebar.ask_proto.Outcome.Nothing
+        if st.ask_codex.at is .Some(t) { assert t == 8000 } else { assert false }
+        assert st.sources.agent_paths.len() == 1u64 && st.sources.agent_paths[0] == "old-path"
+    }
+}
+
+test "ask wire review fix: UsageClear success then second ask ignores late old-seq reply" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.panel = .Usage
+        st.folder = "wire-clear-seq"
+        st.wall = 10000
+        st.sources.agent_seq = 42
+        let ch = std.sync.Channel.new<ActionJob>(8)
+        defer { std.sync.Channel.release(move ch) }
+
+        assert ask_begin_click(mut st, ch, true)
+        let old_seq = st.ask_seq
+        assert ch.try_recv() is .Ok(_)
+        assert usage_handle_act(mut st, ch, .UsageClear) == ""
+        assert st.ask_inflight == 0u64 && st.ask_seq != old_seq
+
+        // Start a second ask right away.
+        assert ask_begin_click(mut st, ch, true)
+        let new_seq = st.ask_seq
+        assert new_seq != old_seq && st.ask_inflight == 1u64
+        assert ch.try_recv() is .Ok(_)
+
+        // Late reply from the pre-clear first ask must neither clear `ask_inflight` nor overwrite memory.
+        let late = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.99f32, 9999)))
+        action_result(mut st, .AskQuota(old_seq, 1u64, late, ""))
+        assert st.ask_inflight == 1u64 && st.ask_seq == new_seq
+        assert st.ask_claude.plan is .None
+        if st.ask_claude.at is .Some(t) { assert t == 10000 } else { assert false }
+
+        // The current ask's own reply still lands normally and releases `ask_inflight`.
+        let cur = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.21f32, 10001)))
+        action_result(mut st, .AskQuota(new_seq, 1u64, cur, ""))
+        assert st.ask_inflight == 0u64 && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Limits
+    }
+}
+
+test "ask wire review fix: closed actions channel rolls back click and frees in-flight fallback" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 10000
+    let closed_ch = std.sync.Channel.new<ActionJob>(0)
+    std.sync.Channel.close(closed_ch)
+    defer { std.sync.Channel.release(move closed_ch) }
+    assert !ask_begin_click(mut st, closed_ch, true)
+    assert st.ask_inflight == 0u64 && st.ask_seq == 0u64 && st.ask_claude.at is .None
+
+    // Open queue path: click claims in-flight, then a failed hand-off reply releases it.
+    let ch = std.sync.Channel.new<ActionJob>(2)
+    defer { std.sync.Channel.release(move ch) }
+    assert ask_begin_click(mut st, ch, false)
+    assert st.ask_inflight == 2u64
+    assert ch.try_recv() is .Ok(_)
+    action_result(mut st, .AskQuota(st.ask_seq, 2u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "无法投递额度询问任务"))
+    assert st.ask_inflight == 0u64 && st.ask_codex.at is .None
+    assert st.error == "无法投递额度询问任务" && ask_detail(st, false) == "未执行询问"
+    assert ask_begin_click(mut st, ch, false)
+}
+
+
+test "ask wire review fix: dedicated fork roundtrip runs real ask_quota_loop without touching sentinel" {
     provide { std.tasks.PoolTasks, std.sys.Host, tidebar.ver_info.WinVer, std.Unsafe } {
         let seed = std.sys.Fs.temp_seed("ask-wire-fork")
         let dir = "${std.sys.temp_dir()}\\tidebar-ask-wire-fork-${std.sys.Process.pid()}-${seed.1}"
@@ -413,8 +619,9 @@ test "ask wire review fix: dedicated fork roundtrip returns allow_run=false refu
         std.sys.Fs.write(marker, std.bytes.of_str("fork-sentinel"))?
         let worker_env: Vec<(str, str)> = [("PATH", dir.clone()), ("USERPROFILE", dir.clone())]
 
-        let ask_jobs = std.sync.Channel.new<AskJobSpec>(2)
+        let ask_jobs = std.sync.Channel.new<AskJobSpec>(0)
         let results = std.sync.Channel.new<ResultMsg>(2)
+        let stop = std.sync.Atomic.new<bool>(false)
         defer {
             std.sync.Channel.release(move ask_jobs)
             std.sync.Channel.release(move results)
@@ -424,13 +631,19 @@ test "ask wire review fix: dedicated fork roundtrip returns allow_run=false refu
 
         scope {
             let t = fork {
-                if ask_jobs.recv_timeout(5_000_000_000u64) is .Ok(got) {
-                    let out = ask_run_job(got, worker_env)
-                    let _ = results.try_send(.Action(.AskQuota(got.seq, got.who, out.0, out.1)))
-                }
+                // Production loop + production cancellable executor, only the UI channel post is captured.
+                ask_quota_loop(ask_jobs, stop, { got =>
+                    let out = ask_run_job_with_stop(got, worker_env, stop)
+                    if !stop.load(.Relaxed) {
+                        let _ = results.try_send(.Action(.AskQuota(got.seq, got.who, out.0, out.1)))
+                    }
+                })
             }
-            defer { std.tasks.Task.join_ok(move t) }
-            // Producers never call join or ask_run_job: they can keep doing work, then receive on results.
+            defer {
+                stop.store(true, .Relaxed)
+                std.sync.Channel.close(ask_jobs)
+                std.tasks.Task.join_ok(move t)
+            }
             assert results.try_recv().is_err()
             match results.recv_timeout(5_000_000_000u64) {
                 .Ok(msg) => {
@@ -441,7 +654,95 @@ test "ask wire review fix: dedicated fork roundtrip returns allow_run=false refu
                 }
                 .Err(_) => assert false
             }
+            stop.store(true, .Relaxed)
         }
         assert std.sys.decode_utf8_lossy(std.sys.Fs.read(marker)?) == "fork-sentinel"
+    }
+}
+
+test "ask wire cancel: production ask_quota_loop never starts queued backlog after stop or close" {
+    provide { std.sys.Host } {
+    let stop = std.sync.Atomic.new<bool>(false)
+    // Case 1: 5 queued specs with stop already set -> executor called 0 times, backlog untouched.
+    let jobs_a = std.sync.Channel.new<AskJobSpec>(0)
+    for i in 0..5u64 { assert jobs_a.try_send(AskJobSpec { who: 1u64, seq: i + 1u64, allow_run: false }) is .Ok(_) }
+    stop.store(true, .Relaxed)
+    let calls_a = 0u64
+    let t0 = std.sys.Clock.now()
+    ask_quota_loop(jobs_a, stop, { spec =>
+        let _ = spec
+        calls_a += 1u64
+    })
+    let elapsed_a_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    assert calls_a == 0u64 && elapsed_a_ms < 1000u64
+    assert jobs_a.len() == 5u64
+    std.sync.Channel.close(jobs_a)
+    std.sync.Channel.release(move jobs_a)
+
+    // Case 2: closed queue with backlog and stop=false also refuses to drain-and-run backlog.
+    let jobs_b = std.sync.Channel.new<AskJobSpec>(0)
+    for i in 0..5u64 { assert jobs_b.try_send(AskJobSpec { who: 1u64, seq: i + 1u64, allow_run: false }) is .Ok(_) }
+    std.sync.Channel.close(jobs_b)
+    stop.store(false, .Relaxed)
+    let calls_b = 0u64
+    ask_quota_loop(jobs_b, stop, { spec =>
+        let _ = spec
+        calls_b += 1u64
+    })
+    assert calls_b == 0u64
+    std.sync.Channel.release(move jobs_b)
+
+    // Case 3: 5 queued specs, first running job observes cancellation and sets stop -> remaining
+    // 4 never start, loop exits promptly without draining them.
+    let jobs_c = std.sync.Channel.new<AskJobSpec>(0)
+    for i in 0..5u64 { assert jobs_c.try_send(AskJobSpec { who: 1u64, seq: i + 1u64, allow_run: false }) is .Ok(_) }
+    let calls_c = 0u64
+    let t_c = std.sys.Clock.now()
+    ask_quota_loop(jobs_c, stop, { spec =>
+        calls_c += 1u64
+        stop.store(true, .Relaxed)
+        let _ = spec
+    })
+    let elapsed_c_ms = (std.sys.Clock.now() - t_c) / 1000000u64
+    assert calls_c == 1u64 && elapsed_c_ms < 1000u64
+    std.sync.Channel.close(jobs_c)
+    std.sync.Channel.release(move jobs_c)
+    }
+}
+
+test "ask wire cancel: idle worker notices stop within 200ms recv_timeout bound" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let jobs = std.sync.Channel.new<AskJobSpec>(0)
+        let stop = std.sync.Atomic.new<bool>(false)
+        defer { std.sync.Channel.release(move jobs) }
+        let calls = 0u64
+        let t0 = std.sys.Clock.now()
+        scope {
+            let setter = fork {
+                std.sys.Clock.sleep(std.time.millis(50))
+                stop.store(true, .Relaxed)
+            }
+            defer { std.tasks.Task.join_ok(move setter) }
+            ask_quota_loop(jobs, stop, { spec =>
+                let _ = spec
+                calls += 1u64
+            })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert calls == 0u64 && elapsed_ms < 2000u64
+    }
+}
+
+test "ask wire cancel: pre-stopped ask_run_job_with_stop skips discovery and spawn even with allow_run" {
+    provide { std.sys.Host, tidebar.ver_info.WinVer, std.Unsafe } {
+        let seed = std.sys.Fs.temp_seed("ask-wire-pre-stop")
+        let dir = "${std.sys.temp_dir()}\\tidebar-ask-pre-stop-${std.sys.Process.pid()}-${seed.1}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new<bool>(true)
+        let spec = AskJobSpec { who: 2u64, seq: 9u64, dir: dir.clone(), now_sec: 1000, allow_run: true }
+        let worker_env: Vec<(str, str)> = [("PATH", dir.clone()), ("USERPROFILE", dir.clone())]
+        let (ans, note) = ask_run_job_with_stop(spec, worker_env, stop)
+        assert ans.failure == .Some(tidebar.ask_proto.Outcome.Silent) && note.is_empty()
     }
 }
