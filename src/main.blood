@@ -223,10 +223,55 @@ priv fn clipboard_update(mut st: State, hwnd: u64) -> bool needs { tidebar.stash
     if sequence == st.sequence { return false }
     let .Some(item) = tidebar.stash.read_item(hwnd, mut st.sequence, st.now) else { return false }
     let shot = st.prefs.stash && clipboard_shot_offer(mut st, item)
-    tidebar.stash.insert_item(mut st.shelf, item)
+    // Automatic clipboard history respects `skip_secrets` (Smooth `clips.rs:85` `App.remembers`).
+    // Only runs while `prefs.stash` is on; explicit manual saves (`actions.blood` `insert`) keep
+    // their own semantics.
+    if st.prefs.stash {
+        let _ = tidebar.stash.insert_clipboard(mut st.shelf, item, st.prefs.skip_secrets)
+    }
     if st.tab == 0 && st.panel == .Home { st.scroll = 0 }
     if st.panel == .Clips { filter_clips(mut st) }
     st.panel == .Home || st.panel == .Clips || shot || note_active(st)
+}
+
+/// Host bridge between `tidebar.lyrics_online` and `State`/`data_jobs`. Pure decision logic
+/// lives in `tidebar.lyrics_online.step`; channel send failure rolls `loading` back via
+/// `apply_reply` (60s retry for current song) so a song never gets stuck loading forever.
+priv fn lyrics_tick(mut st: State, data_jobs: std.sync.Channel<DataJob>, now_ms: i64) -> bool {
+    let title = ""
+    let artist = ""
+    let duration = 0.0f64
+    let playing = false
+    if st.track is .Some(t) {
+        title = t.title.clone()
+        artist = t.artist.clone()
+        duration = t.duration.to_f64()
+        playing = t.playing
+    }
+    let has_track = st.track.is_some()
+    let cur_key = if has_track { tidebar.lyrics_online.song_key(title, artist) } else { "" }
+    let view = tidebar.lyrics_online.LyricsView {
+        captions: st.captions.clone(),
+        caption_track: st.caption_track.clone(),
+        caption_artist: st.caption_artist.clone(),
+        online_key: st.lyrics_online_key.clone(),
+        local_key: st.lyrics_local_key.clone()
+    }
+    let out = tidebar.lyrics_online.step(st.lyrics_flow, view, st.prefs.lyrics, st.prefs.media, has_track, title, artist, duration, playing, st.trial, now_ms)
+    st.lyrics_flow = out.flow
+    st.captions = out.view.captions
+    st.caption_track = out.view.caption_track
+    st.caption_artist = out.view.caption_artist
+    st.lyrics_online_key = out.view.online_key
+    st.lyrics_local_key = out.view.local_key
+    if !out.fetch_url.is_empty() {
+        let sent = data_jobs.try_send(.Lyrics(out.fetch_key.clone(), out.fetch_url)) is .Ok(_)
+        if !sent {
+            let is_current = has_track && cur_key == out.fetch_key
+            st.lyrics_flow = tidebar.lyrics_online.apply_reply(st.lyrics_flow, out.fetch_key, .None, is_current, now_ms)
+        }
+    }
+    out.changed
 }
 
 priv fn navigate(mut st: State, next: Panel) {
@@ -419,6 +464,19 @@ priv fn click(mut st: State, m: u64, act: Act, fraction: f32, actions: std.sync.
         .Keys => { st.prefs.shortcuts = !st.prefs.shortcuts }
         .Shell => { st.prefs.takeover = !st.prefs.takeover }
         .ShowDesktop => navigate(mut st, .Closed)
+        .Lyrics => {
+            st.prefs.lyrics = !st.prefs.lyrics
+            if !st.prefs.lyrics {
+                st.lyrics_flow = tidebar.lyrics_online.disable(st.lyrics_flow)
+                if !st.lyrics_online_key.is_empty() {
+                    st.captions.clear()
+                    st.caption_track = ""
+                    st.caption_artist = ""
+                    st.lyrics_online_key = ""
+                }
+            }
+        }
+        .SkipSecrets => { st.prefs.skip_secrets = !st.prefs.skip_secrets }
         .Media => {
             st.prefs.media = !st.prefs.media
             if !st.prefs.media { st.track = .None }
@@ -929,7 +987,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                     }
                     .Data(reply) => {
                         apply_data(mut st, reply)
-                        repaint = bit(PILL) | bit(STATUS) | bit(BAR_GITHUB)
+                        repaint |= bit(PILL) | bit(STATUS) | bit(BAR_GITHUB) | bit(owner(st.panel))
                         dirty = true
                     }
                     .Pinned(entries, icons) => {
@@ -1571,7 +1629,16 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             st.player = ""
             st.players.clear()
             st.captions.clear()
+            st.lyrics_online_key = ""
+            st.lyrics_local_key = ""
+            st.lyrics_flow = tidebar.lyrics_online.disable(st.lyrics_flow)
             let _ = requests.try_send(.Forget)
+        }
+        // Drives online lyrics sync + 1200ms debounce drain once per loop iteration (including
+        // media ticks and settings clicks). `hands_off = st.trial` keeps `--try` offline.
+        if lyrics_tick(mut st, data_jobs, st.now) {
+            dirty = true
+            repaint |= bit(PILL) | bit(owner(st.panel))
         }
         if timers != st.timers {
             st.prefs.timer = if st.timers.timer is .Some(t) { .Some(tidebar.timer.KeptTimer.of(t, st.now, utc(s.m))) } else { .None }

@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.main
+
+priv fn online9_track(title: str, artist: str, duration: i64, playing: bool) -> tidebar.media.Track {
+    tidebar.media.Track { title: title.clone(), artist: artist.clone(), duration: duration, playing: playing, elapsed: 0 }
+}
+
+priv fn online9_song(dur: f64, text: str) -> tidebar.lyrics.Song {
+    tidebar.lyrics.Song { duration: dur, lines: [tidebar.lyrics.Line { seconds: 1.0, text: text.clone() }, tidebar.lyrics.Line { seconds: 12.0, text: "${text} next" }] }
+}
+
+test "online9: apply_data Lyrics replies never touch pending_sources or data_error" {
+    let st = render_state(true)
+    st.pending_sources = 3u64
+    st.data_error = "keep existing error"
+    st.prefs.lyrics = true
+    st.prefs.media = true
+    st.lyrics_local_key = ""
+    st.lyrics_online_key = ""
+    st.track = .Some(online9_track("Song", "Artist", 200, true))
+    st.now = 5000
+
+    let key = tidebar.lyrics_online.song_key("Song", "Artist")
+    let found_songs: Vec<tidebar.lyrics.Song> = [online9_song(200.0, "line one")]
+    apply_data(mut st, .Lyrics(key.clone(), .Some(found_songs)))
+    assert st.pending_sources == 3u64
+    assert st.data_error == "keep existing error"
+    assert st.captions.len() == 2u64 && st.captions[0].text == "line one"
+    assert st.caption_track == "Song" && st.caption_artist == "Artist"
+    assert st.lyrics_online_key == key
+    assert media_view_has_lyrics(st, online9_track("Song", "Artist", 200, true))
+
+    // Network failure for current track schedules retry but still leaves batch counters/errors alone.
+    apply_data(mut st, .Lyrics(key.clone(), .None))
+    assert st.pending_sources == 3u64
+    assert st.data_error == "keep existing error"
+    assert st.lyrics_flow.wish == key && st.lyrics_flow.due_ms == st.now + 60000
+
+    // Reply for another song caches in flow without clobbering the current captions.
+    let other_key = tidebar.lyrics_online.song_key("Other", "Singer")
+    let other_songs: Vec<tidebar.lyrics.Song> = [online9_song(200.0, "other line")]
+    apply_data(mut st, .Lyrics(other_key.clone(), .Some(other_songs)))
+    assert st.pending_sources == 3u64 && st.data_error == "keep existing error"
+    assert st.captions.is_empty() && st.lyrics_online_key.is_empty()
+    assert st.lyrics_flow.entries.len() == 1u64 && st.lyrics_flow.entries[0].key == other_key
+
+    // Control: ordinary source replies still consume pending_sources and report errors.
+    apply_data(mut st, .Weather(st.sources.city.clone(), .None))
+    assert st.pending_sources == 2u64
+}
+
+test "online9: lyrics_tick fetch roundtrip, send-failure rollback and trial hands_off" {
+    let key = tidebar.lyrics_online.song_key("Song", "Artist")
+    let t0 = 100000i64
+
+    // Trial mode (`st.trial`) never emits online jobs even after the 1200ms debounce.
+    let trial_ch = std.sync.Channel.new<DataJob>(4)
+    defer { std.sync.Channel.release(move trial_ch) }
+    let trial_st = render_state(true)
+    trial_st.prefs.lyrics = true
+    trial_st.prefs.media = true
+    trial_st.trial = true
+    trial_st.track = .Some(online9_track("Song", "Artist", 200, true))
+    trial_st.now = t0
+    let _ = lyrics_tick(mut trial_st, trial_ch, t0)
+    let _ = lyrics_tick(mut trial_st, trial_ch, t0 + 5000)
+    assert trial_ch.try_recv().is_err() && trial_st.lyrics_flow.wish.is_empty()
+
+    // Normal enabled path: 1200ms debounce, one fetch, reply lights Home/pill lyrics.
+    let ch = std.sync.Channel.new<DataJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+    let st = render_state(true)
+    st.prefs.lyrics = true
+    st.prefs.media = true
+    st.trial = false
+    st.track = .Some(online9_track("Song", "Artist", 200, true))
+    st.now = t0
+    assert !lyrics_tick(mut st, ch, t0)
+    assert lyrics_tick(mut st, ch, t0 + 1199) == false
+    assert ch.try_recv().is_err()
+    let _ = lyrics_tick(mut st, ch, t0 + 1200)
+    let sent_key = ""
+    let sent_url = ""
+    match ch.try_recv() {
+        .Ok(job) => {
+            match job {
+                .Lyrics(k, u) => { sent_key = k; sent_url = u }
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+    assert sent_key == key && !sent_url.is_empty()
+    // In-flight placeholder prevents a second job on following ticks.
+    let _ = lyrics_tick(mut st, ch, t0 + 1300)
+    assert ch.try_recv().is_err()
+
+    let got: Vec<tidebar.lyrics.Song> = [online9_song(200.0, "online verse")]
+    apply_data(mut st, .Lyrics(key.clone(), .Some(got)))
+    assert st.captions.len() == 2u64 && st.lyrics_online_key == key
+    assert media_view_has_lyrics(st, online9_track("Song", "Artist", 200, true))
+
+    // Channel full -> try_send fails -> apply_reply(.None) removes loading and backs off 60s.
+    let full_ch = std.sync.Channel.new<DataJob>(1)
+    defer { std.sync.Channel.release(move full_ch) }
+    assert full_ch.try_send(.City("filler")) is .Ok(_)
+    let full_st = render_state(true)
+    full_st.prefs.lyrics = true
+    full_st.prefs.media = true
+    full_st.track = .Some(online9_track("Fresh", "Artist", 210, true))
+    full_st.now = t0
+    let _ = lyrics_tick(mut full_st, full_ch, t0)
+    let _ = lyrics_tick(mut full_st, full_ch, t0 + 1200)
+    let fresh_key = tidebar.lyrics_online.song_key("Fresh", "Artist")
+    assert full_st.lyrics_flow.wish == fresh_key && full_st.lyrics_flow.due_ms == t0 + 61200
+    assert full_st.lyrics_flow.entries.is_empty()
+}
+
+test "online9: local LRC takes priority and expires on track change" {
+    let ch = std.sync.Channel.new<DataJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+    let st = render_state(true)
+    st.prefs.lyrics = true
+    st.prefs.media = true
+    st.track = .Some(online9_track("LocalSong", "Singer", 200, true))
+    let local_key = tidebar.lyrics_online.song_key("LocalSong", "Singer")
+    st.lyrics_local_key = local_key.clone()
+    st.lyrics_online_key = ""
+    st.captions = tidebar.lyrics.parse("[00:01.00]Local first\n[00:10.00]Local second")
+    st.caption_track = "LocalSong"
+    st.caption_artist = "Singer"
+
+    let _ = lyrics_tick(mut st, ch, 1000)
+    assert st.lyrics_local_key == local_key && st.captions.len() == 2u64
+    assert st.captions[0].text == "Local first"
+    assert st.lyrics_flow.wish.is_empty() && st.lyrics_flow.due_ms == 0
+    assert ch.try_recv().is_err()
+
+    // Track changes: local key is invalidated, lyrics_tick never asks online until debounce.
+    st.track = .Some(online9_track("NextSong", "Singer", 210, true))
+    let _ = lyrics_tick(mut st, ch, 2000)
+    assert st.lyrics_local_key.is_empty()
+    assert st.lyrics_flow.wish == tidebar.lyrics_online.song_key("NextSong", "Singer")
+    assert ch.try_recv().is_err()
+}
+
+test "online9: lyrics off via prefs disables flow and clears online captions" {
+    let ch = std.sync.Channel.new<DataJob>(4)
+    defer { std.sync.Channel.release(move ch) }
+    let st = render_state(true)
+    st.prefs.lyrics = true
+    st.prefs.media = true
+    st.track = .Some(online9_track("Song", "Artist", 200, true))
+    st.lyrics_online_key = tidebar.lyrics_online.song_key("Song", "Artist")
+    st.captions = tidebar.lyrics.parse("[00:01.00]Online line")
+    st.caption_track = "Song"
+    st.caption_artist = "Artist"
+    st.lyrics_flow.wish = st.lyrics_online_key.clone()
+    st.lyrics_flow.due_ms = 99999
+
+    st.prefs.lyrics = false
+    let _ = lyrics_tick(mut st, ch, 1000)
+    assert !st.prefs.lyrics
+    assert st.lyrics_online_key.is_empty() && st.captions.is_empty()
+    assert st.lyrics_flow.wish.is_empty() && st.lyrics_flow.due_ms == 0
+    assert ch.try_recv().is_err()
+
+    assert act_a11y_name(.Lyrics) == "切换在线歌词"
+    assert act_a11y_name(.SkipSecrets) == "切换疑似密钥文本过滤"
+}
+
+priv fn online9_rects_overlap(a: tidebar.shapes.Rect, b: tidebar.shapes.Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+priv fn online9_rects_inside(r: tidebar.shapes.Rect, w: f32, h: f32) -> bool {
+    r.x >= -0.01 && r.y >= -0.01 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01
+}
+
+test "online9: settings spots across all sections and notes_denied never overlap or leave panel" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Offscreen } {
+            let hr = Win.initialize(0)
+            assert hr >= 0
+            defer { Win.uninitialize() }
+            let s = new_scope()?
+            defer { s.close() }
+            let m = s.m
+            let writer = s.take(Win.writer(0, guid(m, IID_IDWriteFactory), m + 32), "DWriteCreateFactory")?
+            let images = s.take(Win.create(guid(m, IID_WicClass), 0, 1, guid(m + 16, IID_IWICImagingFactory), m + 32), "WICImagingFactory")?
+            let g = Gfx { compositor: 0, brushes: 0, animation: 0, shapes: 0, clips: 0, values: 0, device: 0, writer, images, root: 0 }
+            let palette = tidebar.shapes.Palette.new(true, tidebar.shapes.rgb(0x7aa2f7), 0.62)
+
+            for section in 0u64..8u64 {
+                for denied in [false, true] {
+                    let mark = s.refs.len()
+                    let st = render_state(true)
+                    assert render_page(mut st, "settings")
+                    st.section = section
+                    st.notes_denied = denied
+                    let (pw, ph) = panel_size(st, 1080.0)
+                    assert pw >= 700.0
+                    let sheet = offscreen(mut s, g, 1.0, pw, ph, palette)?
+                    let ui = Ui { p: sheet.p }
+                    preferences(mut ui, st)
+                    for i in 0..ui.spots.len() {
+                        let r = ui.spots[i].r
+                        if r.w <= 0.0 || r.h <= 0.0 { continue }
+                        assert online9_rects_inside(r, pw, ph)
+                        for j in 0..i {
+                            let prev = ui.spots[j].r
+                            if prev.w <= 0.0 || prev.h <= 0.0 { continue }
+                            assert !online9_rects_overlap(prev, r)
+                        }
+                    }
+                    if section == 6u64 {
+                        let found_lyrics = false
+                        let found_skip = false
+                        let seen_lyrics = 0.0f32
+                        let seen_skip = 0.0f32
+                        for spot in ui.spots {
+                            if spot.act == .Lyrics { found_lyrics = true; seen_lyrics = spot.r.y; assert spot.r.h == 62.0 }
+                            if spot.act == .SkipSecrets { found_skip = true; seen_skip = spot.r.y; assert spot.r.h == 62.0 }
+                        }
+                        assert found_lyrics && found_skip
+                        assert seen_lyrics == 352.0 && seen_skip == 422.0
+                    }
+                    s.rewind(mark)
+                }
+            }
+        }
+    }
+}
+
+test "online9: i18n labels and skip_secrets filter" {
+    let hint = "开启后向 LRCLIB 查询歌名歌手获取歌词（本地 LRC 优先）"
+    let zh = tidebar.i18n.Translator.load(tidebar.i18n.ZH_CN)
+    assert zh.label("在线歌词") == "在线歌词"
+    assert zh.label(hint) == hint
+    assert zh.label(hint).contains("LRCLIB") && zh.label(hint).contains("LRC")
+    assert zh.label("跳过密钥和令牌") == "跳过密钥和令牌"
+    assert zh.label("看起来像访问密钥或私钥的文本不会被记住") == "看起来像访问密钥或私钥的文本不会被记住"
+    assert zh.tr("Leave out keys and tokens") == "跳过密钥和令牌"
+
+    let en = tidebar.i18n.Translator.load(0u8)
+    assert en.label("在线歌词") == "Lyrics"
+    assert en.label(hint) == "Title and artist of what plays go to lrclib.net"
+    assert en.label("跳过密钥和令牌") == "Leave out keys and tokens"
+    assert en.label("看起来像访问密钥或私钥的文本不会被记住") == "Text that looks like an access key or a private key is not remembered"
+    assert en.tr("Leave out keys and tokens") == "Leave out keys and tokens"
+
+    for idx in 0u8..16u8 {
+        let t = tidebar.i18n.Translator.load(idx)
+        assert !t.label("在线歌词").is_empty()
+        assert !t.label(hint).is_empty()
+        assert t.label("跳过密钥和令牌") == t.tr("Leave out keys and tokens")
+        assert t.label("看起来像访问密钥或私钥的文本不会被记住") == t.tr("Text that looks like an access key or a private key is not remembered")
+    }
+
+    let secret_item = tidebar.stash.Item { text: "ghp_a7Kq2Zx9Lm4Tb8Wd1Rf6a7Kq2Zx9Lm4Tb8Wd", when: 100 }
+    let plain_item = tidebar.stash.Item { text: "ordinary clipboard note", when: 101 }
+    let shelf = tidebar.stash.Shelf {}
+    assert !tidebar.stash.insert_clipboard(mut shelf, secret_item.clone(), true)
+    assert shelf.items.is_empty()
+    assert tidebar.stash.insert_clipboard(mut shelf, secret_item, false)
+    assert shelf.items.len() == 1u64
+    let shelf2 = tidebar.stash.Shelf {}
+    assert tidebar.stash.insert_clipboard(mut shelf2, plain_item, true)
+    assert shelf2.items.len() == 1u64
+}
