@@ -34,150 +34,180 @@ priv enum ActionReply {
     AskQuota(u64, u64, tidebar.ask_proto.AskAnswer, str)
 }
 
-priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str, worker_env: Vec<(str, str)>) needs { Win, Dispatch, Desktop, std.sys.Fs, std.sys.Process, std.sys.Clock, tidebar.ver_info.WinVer, tidebar.removal_host.RemovalHost, tidebar.launcher.Launcher, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web } {
+priv fn action_worker(hwnd: u64, stop: std.sync.Atomic<bool>, actions: std.sync.Channel<ActionJob>, results: std.sync.Channel<ResultMsg>, roaming: str, worker_env: Vec<(str, str)>) needs { Win, Dispatch, Desktop, std.sys.Fs, std.sys.Process, std.sys.Clock, tidebar.ver_info.WinVer, tidebar.removal_host.RemovalHost, tidebar.launcher.Launcher, tidebar.picker.Picker, tidebar.jumps.Destinations, std.Unsafe, tidebar.notify.Notifications, tidebar.shellbar.Shell, tidebar.ocr.Ocr, tidebar.filehits.Files, tidebar.filehits.Everything, tidebar.feeds.Web, std.tasks.Tasks } {
     let initialized = Win.initialize(1) >= 0
     defer { if initialized { Win.uninitialize() } }
-    // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
-    let time_buf = Win.alloc(64)
-    defer { if time_buf != 0 { Win.free(time_buf) } }
-    // Picker is root-provided and carries the read-only SQLite / process bridge symbols.
-    let tracker = UsageTracker {}
-    let copilot_cache: Map<str, CopilotKept> = Map.new()
-    let current_seq = 0u64
-    let last_now_unix = 0i64
-    let next_periodic_ms = Desktop.now() + 15_000u64
-    while !stop.load(.Relaxed) {
-        // Bounded 200ms wait keeps stop responsive and lets the monotonic deadline run
-        // regardless of unrelated job traffic on `actions`.
-        let got = actions.recv_timeout(200_000_000u64)
-        match got {
-            .Ok(job) => {
-                if stop.load(.Relaxed) { break }
-                let reply = match job {
-                    .UsageSource(path, now_unix, seq) => {
-                        if seq != 0 { current_seq = seq }
-                        last_now_unix = now_unix
-                        let note = ""
-                        if path.len() <= 1024 && (!path.is_empty()) && (tracker.order.contains(path) || tracker.order.len() < 32) {
-                            let stamp = source_stamp(path)
-                            let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
-                            note = sc.note.clone()
-                            tracker.set_at(path, sc, stamp, Desktop.now())
+    scope {
+        let ask_jobs = std.sync.Channel.new<AskJobSpec>(0)
+        let ask_task = fork { ask_quota_worker(hwnd, ask_jobs, results, worker_env) }
+        defer {
+            std.sync.Channel.close(ask_jobs)
+            std.tasks.Task.join_ok(move ask_task)
+            std.sync.Channel.release(move ask_jobs)
+        }
+        // GetSystemTimeAsFileTime writes 8 bytes to its pointer argument; never pass Desktop.now().
+        let time_buf = Win.alloc(64)
+        defer { if time_buf != 0 { Win.free(time_buf) } }
+        // Picker is root-provided and carries the read-only SQLite / process bridge symbols.
+        let tracker = UsageTracker {}
+        let copilot_cache: Map<str, CopilotKept> = Map.new()
+        let current_seq = 0u64
+        let last_now_unix = 0i64
+        let next_periodic_ms = Desktop.now() + 15_000u64
+        while !stop.load(.Relaxed) {
+            // Bounded 200ms wait keeps stop responsive and lets the monotonic deadline run
+            // regardless of unrelated job traffic on `actions`.
+            let got = actions.recv_timeout(200_000_000u64)
+            match got {
+                .Ok(job) => {
+                    if stop.load(.Relaxed) { break }
+                    let reply = match job {
+                        .UsageSource(path, now_unix, seq) => {
+                            if seq != 0 { current_seq = seq }
+                            last_now_unix = now_unix
+                            let note = ""
+                            if path.len() <= 1024 && (!path.is_empty()) && (tracker.order.contains(path) || tracker.order.len() < 32) {
+                                let stamp = source_stamp(path)
+                                let sc = scan_source_path(path, now_unix, source_default_maker(path), mut copilot_cache)
+                                note = sc.note.clone()
+                                tracker.set_at(path, sc, stamp, Desktop.now())
+                            }
+                            ActionReply.SourceScan(tracker.aggregate(note), seq, false)
                         }
-                        ActionReply.SourceScan(tracker.aggregate(note), seq, false)
+                        .UsageRefresh(paths, now_unix, seq) => {
+                            if seq != 0 { current_seq = seq }
+                            last_now_unix = now_unix
+                            // Never pre-push `tracker.order`: UsageTracker.set appends new slots
+                            // itself and caps at 32. retain + set keeps clean order without duplicates.
+                            let clean = usage_clean_paths(paths)
+                            tracker.retain(clean)
+                            for p in clean {
+                                if stop.load(.Relaxed) { break }
+                                let stamp = source_stamp(p)
+                                let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
+                                tracker.set_at(p, sc, stamp, Desktop.now())
+                            }
+                            ActionReply.SourceScan(tracker.aggregate(""), seq, true)
+                        }
+                        .Usage(path, now) => {
+                            last_now_unix = now
+                            let body = tidebar.ics.read_file(path, 4194304) ?? ""
+                            let plans = tidebar.usage.parse(body, now)
+                            let windows = 0u64
+                            for plan in plans { windows += plan.windows.len() }
+                            if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
+                            else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
+                        }
+                        .Jumps(group, id) => {
+                            let groups = tidebar.jumps.read(roaming, id)
+                            let items: Vec<tidebar.jumps.Jump> = []
+                            for section in tidebar.jumps.fit(groups, 10, []) {
+                                for jump in section.jumps { items.push(jump.clone()) }
+                            }
+                            ActionReply.Jumps(group.clone(), items)
+                        }
+                        .Files(query) => {
+                            let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
+                            ActionReply.Files(query.clone(), hits)
+                        }
+                        .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
+                        .Dismiss(id) => {
+                            let _ = tidebar.notify.remove(id)
+                            ActionReply.Notes(tidebar.notify.list(false))
+                        }
+                        .Clear => {
+                            let _ = tidebar.notify.clear()
+                            ActionReply.Notes(tidebar.notify.list(false))
+                        }
+                        .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
+                        .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
+                        .ReleaseCheck(seq) => ActionReply.ReleaseCheck(seq, tidebar.update.fetch_latest())
+                        .Removal(rjob) => {
+                            match rjob {
+                                .Match(seq, slot, name, target, path, app_id) => {
+                                    let all = tidebar.removal_host.entries()
+                                    let sysroot = tidebar.start_layout_io.env_lookup(worker_env, "SystemRoot")
+                                    let plan = tidebar.removal_host.match_app(name, target, path, app_id, all, sysroot)
+                                    ActionReply.RemovalMatched(seq, slot, plan)
+                                }
+                                .Run(seq, plan) => {
+                                    ActionReply.RemovalDone(seq, tidebar.removal_host.execute(plan))
+                                }
+                            }
+                        }
+                        .StartLayout(seq, catalog, initial) => {
+                            let exported_res = tidebar.start_layout_io.export_start_layout(worker_env)
+                            match exported_res {
+                                .Ok(json) => {
+                                    if tidebar.start_layout_io.merge_catalog_layout(json, initial, catalog, worker_env) is .Some(p) {
+                                        ActionReply.StartLayout(seq, .Some(p), "")
+                                    } else {
+                                        ActionReply.StartLayout(seq, .None, "开始布局内容无法合并".clone())
+                                    }
+                                }
+                                .Err(err) => ActionReply.StartLayout(seq, .None, tidebar.start_layout_io.export_error_text(err))
+                            }
+                        }
+                        .AskQuota(spec) => {
+                            let seq = spec.seq
+                            let who = spec.who
+                            if ask_enqueue_spec(ask_jobs, move spec) { continue }
+                            ActionReply.AskQuota(seq, who, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "无法投递额度询问任务".clone())
+                        }
                     }
-                    .UsageRefresh(paths, now_unix, seq) => {
-                        if seq != 0 { current_seq = seq }
-                        last_now_unix = now_unix
-                        // Never pre-push `tracker.order`: UsageTracker.set appends new slots
-                        // itself and caps at 32. retain + set keeps clean order without duplicates.
-                        let clean = usage_clean_paths(paths)
-                        tracker.retain(clean)
-                        for p in clean {
-                            if stop.load(.Relaxed) { break }
-                            let stamp = source_stamp(p)
+                    let _ = results.try_send(.Action(reply))
+                    let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
+                }
+                .Err(err) => {
+                    if err is .Closed { break }
+                }
+            }
+            if stop.load(.Relaxed) { break }
+            let now_mono = Desktop.now()
+            if now_mono >= next_periodic_ms {
+                next_periodic_ms = now_mono + 15_000u64
+                if !tracker.order.is_empty() && current_seq != 0 && !stop.load(.Relaxed) {
+                    let now_unix = if time_buf != 0 { utc(time_buf) } else { last_now_unix }
+                    let before = tracker.aggregate("")
+                    let order_copy = tracker.order.clone()
+                    let round_now_ms = Desktop.now()
+                    for p in order_copy {
+                        if stop.load(.Relaxed) { break }
+                        let stamp = source_stamp(p)
+                        if tracker.due(p, stamp, round_now_ms) {
                             let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
                             tracker.set_at(p, sc, stamp, Desktop.now())
                         }
-                        ActionReply.SourceScan(tracker.aggregate(""), seq, true)
                     }
-                    .Usage(path, now) => {
-                        last_now_unix = now
-                        let body = tidebar.ics.read_file(path, 4194304) ?? ""
-                        let plans = tidebar.usage.parse(body, now)
-                        let windows = 0u64
-                        for plan in plans { windows += plan.windows.len() }
-                        if plans.len() > 256 || windows > 2048 { ActionReply.Usage([]) }
-                        else { ActionReply.Usage(tidebar.usage.in_order(tidebar.usage.merge(plans))) }
-                    }
-                    .Jumps(group, id) => {
-                        let groups = tidebar.jumps.read(roaming, id)
-                        let items: Vec<tidebar.jumps.Jump> = []
-                        for section in tidebar.jumps.fit(groups, 10, []) {
-                            for jump in section.jumps { items.push(jump.clone()) }
+                    if !stop.load(.Relaxed) {
+                        let agg = tracker.aggregate("")
+                        if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
+                            let _ = results.try_send(.Action(.SourceScan(agg, current_seq, true)))
+                            let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
                         }
-                        ActionReply.Jumps(group.clone(), items)
-                    }
-                    .Files(query) => {
-                        let hits = tidebar.filehits.everything(query, 12) ?? tidebar.filehits.search(query, 12)
-                        ActionReply.Files(query.clone(), hits)
-                    }
-                    .Notes(ask) => ActionReply.Notes(tidebar.notify.list(ask))
-                    .Dismiss(id) => {
-                        let _ = tidebar.notify.remove(id)
-                        ActionReply.Notes(tidebar.notify.list(false))
-                    }
-                    .Clear => {
-                        let _ = tidebar.notify.clear()
-                        ActionReply.Notes(tidebar.notify.list(false))
-                    }
-                    .Ocr(item, epoch) => ActionReply.Recognized(tidebar.ocr.recognize(item), epoch)
-                    .Run => ActionReply.Done(tidebar.shellbar.run_dialog())
-                    .ReleaseCheck(seq) => ActionReply.ReleaseCheck(seq, tidebar.update.fetch_latest())
-                    .Removal(rjob) => {
-                        match rjob {
-                            .Match(seq, slot, name, target, path, app_id) => {
-                                let all = tidebar.removal_host.entries()
-                                let sysroot = tidebar.start_layout_io.env_lookup(worker_env, "SystemRoot")
-                                let plan = tidebar.removal_host.match_app(name, target, path, app_id, all, sysroot)
-                                ActionReply.RemovalMatched(seq, slot, plan)
-                            }
-                            .Run(seq, plan) => {
-                                ActionReply.RemovalDone(seq, tidebar.removal_host.execute(plan))
-                            }
-                        }
-                    }
-                    .StartLayout(seq, catalog, initial) => {
-                        let exported_res = tidebar.start_layout_io.export_start_layout(worker_env)
-                        match exported_res {
-                            .Ok(json) => {
-                                if tidebar.start_layout_io.merge_catalog_layout(json, initial, catalog, worker_env) is .Some(p) {
-                                    ActionReply.StartLayout(seq, .Some(p), "")
-                                } else {
-                                    ActionReply.StartLayout(seq, .None, "开始布局内容无法合并".clone())
-                                }
-                            }
-                            .Err(err) => ActionReply.StartLayout(seq, .None, tidebar.start_layout_io.export_error_text(err))
-                        }
-                    }
-                    .AskQuota(spec) => {
-                        let seq = spec.seq
-                        let who = spec.who
-                        let out = ask_run_job(spec, worker_env)
-                        ActionReply.AskQuota(seq, who, out.0, out.1)
                     }
                 }
-                let _ = results.try_send(.Action(reply))
+            }
+        }
+    }
+
+}
+
+/// Dedicated ask loop (upstream `jobs.rs` `thread("limits", ...)`): runs at most the explicit ask
+/// jobs handed off by `action_worker` and posts every finished outcome back to the UI thread.
+priv fn ask_quota_worker(hwnd: u64, jobs: std.sync.Channel<AskJobSpec>, results: std.sync.Channel<ResultMsg>, worker_env: Vec<(str, str)>) needs { Dispatch, std.sys.Process, std.sys.Clock, std.sys.Fs, tidebar.ver_info.WinVer, std.Unsafe } {
+    loop {
+        let got = jobs.recv_timeout(200_000_000u64)
+        match got {
+            .Ok(spec) => {
+                let seq = spec.seq
+                let who = spec.who
+                let out = ask_run_job(spec, worker_env)
+                let _ = results.try_send(.Action(.AskQuota(seq, who, out.0, out.1)))
                 let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
             }
             .Err(err) => {
                 if err is .Closed { break }
-            }
-        }
-        if stop.load(.Relaxed) { break }
-        let now_mono = Desktop.now()
-        if now_mono >= next_periodic_ms {
-            next_periodic_ms = now_mono + 15_000u64
-            if !tracker.order.is_empty() && current_seq != 0 && !stop.load(.Relaxed) {
-                let now_unix = if time_buf != 0 { utc(time_buf) } else { last_now_unix }
-                let before = tracker.aggregate("")
-                let order_copy = tracker.order.clone()
-                let round_now_ms = Desktop.now()
-                for p in order_copy {
-                    if stop.load(.Relaxed) { break }
-                    let stamp = source_stamp(p)
-                    if tracker.due(p, stamp, round_now_ms) {
-                        let sc = scan_source_path(p, now_unix, source_default_maker(p), mut copilot_cache)
-                        tracker.set_at(p, sc, stamp, Desktop.now())
-                    }
-                }
-                if !stop.load(.Relaxed) {
-                    let agg = tracker.aggregate("")
-                    if agg.agents != before.agents || tracker_plan_fingerprint(agg.plans) != tracker_plan_fingerprint(before.plans) || agg.note != before.note {
-                        let _ = results.try_send(.Action(.SourceScan(agg, current_seq, true)))
-                        let _ = Dispatch.post(hwnd, 0x8041, 0, 0)
-                    }
-                }
             }
         }
     }
@@ -272,6 +302,16 @@ priv fn usage_handle_act(mut st: State, actions: std.sync.Channel<ActionJob>, ac
                 st.reading_usage = prev_reading
                 let _ = save_sources(prev_sources, st.folder)
                 st.error = "无法停止后台来源扫描，已恢复原状态"
+            } else {
+                st.ask_claude.forget()
+                st.ask_codex.forget()
+                st.ask_claude.plan = .None
+                st.ask_codex.plan = .None
+                st.ask_seq += 1u64
+                if st.ask_seq == 0u64 { st.ask_seq = 1u64 }
+                st.ask_inflight = 0u64
+                st.ask_notice = ""
+                st.ask_notice_who = 0u64
             }
         }
         .UsageRemove(idx) => {
@@ -519,7 +559,7 @@ priv fn action_result(mut st: State, reply: ActionReply) {
         .Usage(plans) => {
             st.reading_usage = false
             if !plans.is_empty() {
-                st.quotas = plans.clone()
+                st.quotas = quotas_with_asks(st, plans)
                 if st.panel == .Usage { st.scroll = 0; st.error = "" }
             } else if st.panel == .Usage { st.error = "无法读取报告，请选择 4 MB 内的有效用量文件" }
         }
@@ -533,7 +573,7 @@ priv fn action_result(mut st: State, reply: ActionReply) {
             st.sources.agent_sessions = sc.agents.clone()
             if !keep_note { st.sources.agent_note = sc.note.clone() }
             st.sources.agent_last_scan = if st.wall > 0 { st.wall } else { 1 }
-            st.quotas = sc.plans.clone()
+            st.quotas = quotas_with_asks(st, sc.plans)
             st.reading_usage = false
             if st.panel == .Usage {
                 st.error = if sc.readable { "" } else { sc.note.clone() }

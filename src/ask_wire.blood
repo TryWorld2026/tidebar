@@ -43,6 +43,8 @@ pub fn ask_begin_click(mut st: State, actions: std.sync.Channel<ActionJob>, is_c
         client_version: tidebar.release.Version.text(tidebar.release.Version.own())
     }
     if actions.try_send(ActionJob.AskQuota(spec)) is .Ok(_) {
+        st.ask_notice = ""
+        st.ask_notice_who = 0u64
         st.error = ""
         return true
     }
@@ -63,17 +65,30 @@ pub fn ask_apply_reply(mut st: State, seq: u64, who: u64, answer: tidebar.ask_pr
         // Refused before running (e.g. trial mode): do not start the 10-minute cooldown.
         m.at = .None
         if is_claude { st.ask_claude = m } else { st.ask_codex = m }
+        st.ask_notice = if note == "试用模式不启动外部 CLI" { "试用不执行".clone() } else { "未执行询问".clone() }
+        st.ask_notice_who = who
         if st.panel == .Usage { st.error = note.clone() }
         return
     }
     m.heard(answer)
     let outcome = m.outcome
-    if outcome == tidebar.ask_proto.Outcome.Limits && m.plan is .Some(p) {
-        let all = st.quotas.clone()
-        all.push(p.clone())
-        st.quotas = tidebar.usage.in_order(tidebar.usage.merge(all))
+    st.ask_notice = ""
+    st.ask_notice_who = 0u64
+    if outcome == tidebar.ask_proto.Outcome.Limits && m.plan is .Some(p0) {
+        let p = p0.clone()
+        if st.wall > p.seen { p.seen = st.wall }
+        for q in st.quotas {
+            if q.id == p.id && q.seen >= p.seen {
+                p.seen = if q.seen >= i64.MAX { q.seen } else { q.seen + 1 }
+            }
+        }
+        m.plan = .Some(p.clone())
     }
     if is_claude { st.ask_claude = m } else { st.ask_codex = m }
+    if outcome == tidebar.ask_proto.Outcome.Limits {
+        let base = st.quotas.clone()
+        st.quotas = quotas_with_asks(st, base)
+    }
     if st.panel != .Usage { return }
     match outcome {
         .Limits => st.error = "",
@@ -93,7 +108,11 @@ pub fn ask_apply_reply(mut st: State, seq: u64, who: u64, answer: tidebar.ask_pr
 pub fn ask_detail(st: State, is_claude: bool) -> str {
     let who: u64 = if is_claude { 1u64 } else { 2u64 }
     if st.ask_inflight == who { return "询问中…" }
-    let outcome = if is_claude { st.ask_claude.outcome } else { st.ask_codex.outcome }
+    let m = if is_claude { st.ask_claude } else { st.ask_codex }
+    if m.outcome == tidebar.ask_proto.Outcome.Spent { return "已锁定" }
+    if st.notice_test { return "预览不执行" }
+    if !st.ask_notice.is_empty() && st.ask_notice_who == who { return st.ask_notice.clone() }
+    let outcome = m.outcome
     match outcome {
         .Idle => "手动询问",
         .Limits => "已获取",
@@ -103,6 +122,34 @@ pub fn ask_detail(st: State, is_claude: bool) -> str {
         .Silent => "超时未答",
         .Spent => "已锁定"
     }
+}
+
+/// Re-applies `ask::known`-style in-memory plans (`AskMemory.plan`) after source scans or reports
+/// replace `st.quotas`. Newer local source numbers (`seen > plan.seen`) still win as upstream
+/// `usage::merge` specifies; ties and older sources yield to the known asked plan.
+pub fn quotas_with_asks(st: State, base_plans: Vec<tidebar.usage.Plan>) -> Vec<tidebar.usage.Plan> {
+    let out = tidebar.usage.in_order(tidebar.usage.merge(base_plans))
+    for item in [st.ask_claude.plan.clone(), st.ask_codex.plan.clone()] {
+        if item is .Some(p) {
+            let oi: i64 = -1
+            for i in 0..out.len() {
+                if out[i].id == p.id { oi = i.to_i64(); break }
+            }
+            if oi < 0 {
+                out.push(p.clone())
+            } else {
+                let idx = oi.to_u64()
+                if p.seen >= out[idx].seen { out[idx] = p.clone() }
+            }
+        }
+    }
+    tidebar.usage.in_order(out)
+}
+
+/// Non-blocking hand-off from `action_worker` to the dedicated ask worker. Has no process/filesystem
+/// capability: forwarding can never run `ask_run_job` on the shared worker loop.
+pub fn ask_enqueue_spec(jobs: std.sync.Channel<AskJobSpec>, move spec: AskJobSpec) -> bool {
+    jobs.try_send(move spec) is .Ok(_)
 }
 
 /// Worker-side executor. Trial/notice-test (`!spec.allow_run`) refuses before touching discovery
