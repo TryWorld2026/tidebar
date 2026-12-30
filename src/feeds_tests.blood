@@ -1,0 +1,341 @@
+namespace tidebar.feeds
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth `crates/core/src/feeds.rs` (`mod tests`) and `crates/shell/src/jobs.rs`
+// fixtures at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus edge cases and URL fixtures.
+// Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+// All fixtures are local; tests never make network requests.
+
+test "feeds: calendar_addresses" {
+    for t in [
+        "https://a.example/B.ics?k=C",
+        "webcal://a.example/B.ics?k=C",
+        "webcals://a.example/B.ics?k=C",
+        "Webcal://a.example/B.ics?k=C",
+        " HTTPS://a.example/B.ics?k=C "
+    ] {
+        assert calendar(t) == .Some("https://a.example/B.ics?k=C")
+    }
+    assert calendar("https://a.example/?next=webcal://b") == .Some("https://a.example/?next=webcal://b")
+    for t in ["", "http://a.example/b.ics", "a.example/b.ics", "https://", "webcal:// ", "ftp://a.example"] {
+        assert calendar(t) == .None
+    }
+}
+
+test "feeds: reads_local_calendar_files" {
+    provide { std.sys.Host } {
+        let dedicated = "build/tidebar-feeds-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "cal")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("local.ics")?
+        std.sys.Fs.write(path, std.bytes.of_str("BEGIN:VCALENDAR\nEND:VCALENDAR\n"))?
+        let non_ics = tmp.join("notes.txt")?
+        std.sys.Fs.write(non_ics, std.bytes.of_str("x"))?
+        provide { Web } {
+            assert calendar_file(path) == .Some(path.clone())
+            assert calendar_file("\"${path}\"") == .Some(path.clone())
+            assert calendar_file(" https://a.example/B.ics ") == .None
+            assert calendar_file("missing.ics") == .None
+            assert calendar_file(non_ics) == .None
+            assert calendar_file("${path}.ics") == .None
+            assert calendar_file(dedicated) == .None
+            let fwd = path.replace("\\", "/")
+            assert calendar_file("file:///${fwd}") == .Some(path.clone())
+        }
+    }
+}
+
+test "feeds: links_to_calendar_files_may_be_escaped" {
+    provide { std.sys.Host } {
+        let dedicated = "build/tidebar-feeds-test"
+        std.sys.Fs.make_dir_all(dedicated)?
+        let base = std.sys.Fs.resolve(dedicated)?
+        let tmp = std.r#test.TempDir.new_in(base, "callink")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir_fwd = tmp.path().replace("\\", "/")
+        provide { Web } {
+            for pair in [
+                ("Đà Nẵng #100%.ics", "%C4%90%C3%A0%20N%E1%BA%B5ng%20%23100%25.ics"),
+                ("Work #1.ics", "Work #1.ics"),
+                ("100%.ics", "100%.ics"),
+                ("a%20b.ics", "a%20b.ics")
+            ] {
+                let f = tmp.join(pair.0)?
+                std.sys.Fs.write(f, std.bytes.of_str(""))?
+                let link = "file:///${dir_fwd}/${pair.1}"
+                assert calendar_file(link) == .Some(f.clone())
+            }
+            let spaced = tmp.join("a b.ics")?
+            std.sys.Fs.write(spaced, std.bytes.of_str(""))?
+            let link = "file:///${dir_fwd}/a%20b.ics"
+            assert calendar_file(link) == .Some(spaced.clone())
+        }
+    }
+}
+
+test "feeds: picks_a_london" {
+    let t = towns(
+        r#"{"results":[{"name":"London","admin1":"England","country":"United Kingdom","latitude":51.5,"longitude":-0.1},{"name":"London","admin1":"Ontario","country":"Canada","latitude":42.9,"longitude":-81.2}]}"#,
+        "London"
+    )
+    assert t.len() == 2
+    assert t[1].area == "Ontario, Canada"
+    assert t[0].name == "London" && t[0].area == "England, United Kingdom"
+    assert towns("{}", "").is_empty()
+    assert towns("x", "").is_empty()
+    assert towns("{\"results\":null}", "London").is_empty()
+}
+
+test "feeds: a_larger_town_comes_before_a_county_seat" {
+    let json = r#"{"results":["#
+    json.push(r#"{"name":"Auburn Dam","admin1":"California","feature_code":"DAM","population":0,"latitude":1.0,"longitude":1.0},"#)
+    json.push(r#"{"name":"Auburn","admin1":"Nebraska","feature_code":"PPLA2","population":3500,"latitude":1.0,"longitude":1.0},"#)
+    json.push(r#"{"name":"New Auburn","admin1":"Ohio","feature_code":"PPL","population":90000,"latitude":1.0,"longitude":1.0},"#)
+    json.push(r#"{"name":"Auburn","admin1":"Washington","feature_code":"PPL","population":87000,"latitude":1.0,"longitude":1.0}]}"#)
+    let found = towns(json, "auburn, us")
+    let areas: Vec<str> = []
+    for t in found { areas.push(t.area.clone()) }
+    assert areas == ["Washington", "Nebraska", "Ohio", "California"]
+}
+
+test "feeds: town_accent_folding_and_stability" {
+    let json = r#"{"results":[{"name":"Đà Nẵng","admin1":"","country":"Vietnam","feature_code":"PPLA","population":1000000,"latitude":16.0,"longitude":108.2},{"name":"Other","country":"X","feature_code":"PPL","population":5000000,"latitude":1,"longitude":2}]}"#
+    let found = towns(json, "Da Nang")
+    assert found.len() == 2
+    assert found[0].name == "Đà Nẵng"
+    assert found[0].area == "Vietnam"
+}
+
+test "feeds: a_state_gets_its_comma" {
+    assert town_names(" Auburn  Washington ") == ["Auburn Washington", "Auburn, Washington"]
+    assert town_names("Boston New Hampshire") == ["Boston New Hampshire", "Boston New, Hampshire", "Boston, New Hampshire"]
+    assert town_names("Auburn, WA") == ["Auburn, WA"]
+    assert town_names("London") == ["London"]
+    assert town_names("A B C D E") == ["A B C D E", "A B C D, E", "A B C, D E", "A B, C D E"]
+    assert town_names("  ") == [""]
+}
+
+test "feeds: sky_codes_match_upstream" {
+    assert sky(0) == Sky.Clear && sky(1) == Sky.Clear
+    assert sky(2) == Sky.Partly
+    assert sky(3) == Sky.Cloudy && sky(25) == Sky.Cloudy && sky(-1) == Sky.Cloudy
+    assert sky(45) == Sky.Fog && sky(48) == Sky.Fog
+    assert sky(51) == Sky.Rain && sky(67) == Sky.Rain && sky(80) == Sky.Rain && sky(82) == Sky.Rain
+    assert sky(71) == Sky.Snow && sky(77) == Sky.Snow && sky(85) == Sky.Snow && sky(86) == Sky.Snow
+    assert sky(68) == Sky.Cloudy && sky(95) == Sky.Storm && sky(99) == Sky.Storm && sky(200) == Sky.Storm
+}
+
+test "feeds: reads_weather" {
+    let w = weather(
+        r#"{"current":{"time":"2026-12-24T11:15","temperature_2m":5.1,"apparent_temperature":2.0,"wind_speed_10m":9,"relative_humidity_2m":80,"weather_code":61,"is_day":1},
+          "hourly":{"time":["2026-12-24T10:00","2026-12-24T11:00","2026-12-24T12:00"],"temperature_2m":[4,5,6],"weather_code":[3,61,0],"precipitation_probability":[1,2,3]},
+          "daily":{"time":["2026-12-24"],"temperature_2m_min":[1],"temperature_2m_max":[7],"weather_code":[95]}}"#
+    ) ?? return
+    assert w.sky == Sky.Rain
+    assert w.code == 61
+    assert w.temp > 5.09 && w.temp < 5.11
+    assert w.feels == 2.0 && w.wind == 9.0 && w.humidity == 80.0
+    assert w.day
+    assert w.hours(0)[0].hour == 11u8
+    assert w.days[0].sky == Sky.Storm
+    assert w.sun() == .None
+    assert w.hours(0)[0].light // hourly is_day absent -> != Some(0)
+    assert w.days[0].rain == 0.0 && w.days[0].uv == .None
+    assert weather("{}").is_none()
+}
+
+test "feeds: an_hour_without_a_temperature_is_left_out" {
+    let data = r#"{"current":{"time":"2026-12-24T10:00","temperature_2m":0,"apparent_temperature":0,"wind_speed_10m":9,"relative_humidity_2m":80,"weather_code":61,"is_day":1},
+          "hourly":{"time":["2026-12-24T10:00","2026-12-24T11:00","2026-12-24T12:00","2026-12-24T13:00"],"temperature_2m":[0,null,6],"weather_code":[3,61,0,3],"precipitation_probability":[1,2,3,4]},
+          "daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[7],"weather_code":[95]}}"#
+    let .Some(w) = weather(data) else { assert false; return }
+    assert w.hours.len() == 2
+    assert w.hours[0].hour == 10u8 && w.hours[0].temp == 0.0 && w.hours[0].rain == 1.0
+    assert w.hours[1].hour == 12u8 && w.hours[1].temp == 6.0 && w.hours[1].rain == 3.0
+    let hs = w.hours(0)
+    assert hs.len() == 2 && hs[0].hour == 10u8 && hs[1].hour == 12u8
+}
+
+priv fn week_weather() -> Option<Weather> {
+    let out_hours = ""
+    let temps = ""
+    let codes = ""
+    let lights = ""
+    let out_days = ""
+    let lows = ""
+    let highs = ""
+    let dcodes = ""
+    let rains = ""
+    let uvs = ""
+    let sunr = ""
+    let suns = ""
+    let d: i32 = 24
+    while d <= 30 {
+        let key = tidebar.date.Date { y: 2026, m: 12, d: d.to_u8() }.key()
+        if d > 24 {
+            out_days.push(",")
+            lows.push(",")
+            highs.push(",")
+            dcodes.push(",")
+            rains.push(",")
+            uvs.push(",")
+            sunr.push(",")
+            suns.push(",")
+        }
+        out_days.push("\"${key}\"")
+        lows.push("1")
+        highs.push("7")
+        dcodes.push("0")
+        rains.push("10")
+        uvs.push("0.4")
+        sunr.push("\"${key}T07:40\"")
+        suns.push("\"${key}T15:29\"")
+        let h: i32 = 0
+        while h < 24 {
+            if !(d == 24 && h == 0) {
+                out_hours.push(",")
+                temps.push(",")
+                codes.push(",")
+                lights.push(",")
+            }
+            out_hours.push("\"${key}T${pad2(h)}:00\"")
+            temps.push("0")
+            codes.push("0")
+            lights.push(if h >= 8 && h < 16 { "1" } else { "0" })
+            h += 1
+        }
+        d += 1
+    }
+    let data = "{\"current\":{\"time\":\"2026-12-24T11:15\",\"weather_code\":0,\"temperature_2m\":0,\"apparent_temperature\":0,\"wind_speed_10m\":0,\"relative_humidity_2m\":80,\"is_day\":1},\"hourly\":{\"time\":[${out_hours}],\"temperature_2m\":[${temps}],\"weather_code\":[${codes}],\"is_day\":[${lights}]},\"daily\":{\"time\":[${out_days}],\"temperature_2m_min\":[${lows}],\"temperature_2m_max\":[${highs}],\"weather_code\":[${dcodes}],\"precipitation_probability_max\":[${rains}],\"sunrise\":[${sunr}],\"sunset\":[${suns}],\"uv_index_max\":[${uvs}]}}"
+    weather(data)
+}
+
+priv fn pad2(v: i32) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+test "feeds: every_day_has_its_hours" {
+    let .Some(w) = week_weather() else { assert false; return }
+    let h0: Vec<(u8, u8)> = []
+    for h in w.hours(0) { h0.push((h.date.d, h.hour)) }
+    assert h0 == [(24u8, 11u8), (24, 13), (24, 15), (24, 17), (24, 19), (24, 21), (24, 23)]
+    let h6: Vec<(u8, u8)> = []
+    for h in w.hours(6) { h6.push((h.date.d, h.hour)) }
+    assert h6 == [(30u8, 3u8), (30, 6), (30, 9), (30, 12), (30, 15), (30, 18), (30, 21)]
+    let hs = w.hours(0)
+    assert hs[0].light && !hs[3].light
+}
+
+test "feeds: the_sun_rises_and_sets" {
+    let .Some(w0) = week_weather() else { assert false; return }
+    assert w0.sun() == .Some((false, 15 * 60 + 29))
+    w0.at = (w0.at.0, 60)
+    assert w0.sun() == .Some((true, 7 * 60 + 40))
+    w0.at = (w0.at.0, 23 * 60)
+    assert w0.sun() == .Some((true, 7 * 60 + 40))
+    let d1 = w0.days[1]
+    d1.sun = .None
+    w0.days[1] = d1
+    assert w0.sun() == .None
+}
+
+test "feeds: air_by_two_indexes" {
+    assert air(r#"{"current":{"european_aqi":44,"us_aqi":63}}"#) == .Some([44.0, 63.0])
+    assert air(r#"{"current":{"european_aqi":null,"us_aqi":63}}"#) == .None
+    assert air(r#"{"current":{"us_aqi":63}}"#) == .None
+    assert air("not json") == .None
+    assert [air_level(12.0, false), air_level(44.0, false), air_level(77.0, false), air_level(130.0, false)] == [0u64, 1, 2, 3]
+    assert [air_level(12.0, true), air_level(44.0, true), air_level(77.0, true), air_level(130.0, true)] == [0u64, 0, 1, 2]
+    assert air_level(40.0, false) == 0 && air_level(40.01, false) == 1
+}
+
+test "feeds: a_missing_observation_is_not_a_zero_reading" {
+    let base = "{\"current\":{\"time\":\"2026-12-24T11:15\",\"weather_code\":0,\"temperature_2m\":0,\"apparent_temperature\":0,\"wind_speed_10m\":0,\"relative_humidity_2m\":0},\"hourly\":{\"time\":[]},\"daily\":{\"time\":[]}}"
+    let .Some(w) = weather(base) else { assert false; return }
+    assert w.temp == 0.0
+    for field in ["temperature_2m", "apparent_temperature", "wind_speed_10m", "relative_humidity_2m"] {
+        let broken = base.replace("\"${field}\":0", "\"${field}\":null")
+        assert weather(broken) == .None
+        let missing = base.replace("\"${field}\":0,", "")
+        if missing != base {
+            assert weather(missing) == .None
+        }
+    }
+    // Missing is_day defaults to true (upstream as_i64() != Some(0)).
+    assert w.day
+    // Bad current time or non-array hourly time rejects whole document.
+    assert weather(base.replace("2026-12-24T11:15", "2026-12-24T25:00")) == .None
+    assert weather(base.replace("2026-12-24T11:15", "2026-02-30T10:00")) == .None
+    assert weather(base.replace("\"hourly\":{\"time\":[]}", "\"hourly\":{}")) == .None
+}
+
+test "feeds: moment_and_sun_edge_cases" {
+    // Sunrise/sunset from another date or equal/reversed order are discarded.
+    let json = r#"{"current":{"time":"2026-12-24T11:15","temperature_2m":1,"apparent_temperature":1,"wind_speed_10m":1,"relative_humidity_2m":80,"weather_code":0},
+          "hourly":{"time":["2026-12-24T24:00","2026-12-24T25:00","2026-12-24T09:5","2026-12-24T09:30"],"temperature_2m":[1,2,3,4],"weather_code":[0,0,0,0]},
+          "daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[2],"weather_code":[1],"sunrise":["2026-12-25T07:00"],"sunset":["2026-12-24T16:00"]}}"#
+    let .Some(w) = weather(json) else { assert false; return }
+    assert w.hours.len() == 1 && w.hours[0].hour == 9u8
+    assert w.days[0].sun == .None
+}
+
+test "feeds: reads_github_user_and_validation" {
+    for input in ["ada", "@ada", "https://github.com/ada/", "https://github.com/ada?tab=repositories", "https://github.com/ada/#readme", "https://github.com/ada?tab=repositories&q=org/repo"] {
+        assert github_user(input) == "ada"
+    }
+    assert github_user("@octocat/") == "octocat"
+    assert valid_github_user("octocat")
+    assert valid_github_user("a-b-c-1")
+    assert !valid_github_user("")
+    assert !valid_github_user("bad_user")
+    assert !valid_github_user("ada lovelace")
+    assert !valid_github_user("ada/name") // github_user already strips path, direct validator rejects '/'
+    // Invalid inputs never issue a request even with Web available.
+    provide { Web, std.Unsafe } {
+        assert github("bad user with spaces") == []
+        assert github("https://github.com/") == []
+        assert github("invalid_underscore") == []
+    }
+}
+
+test "feeds: reads_contributions" {
+    let h = r#"<td data-date="2026-12-24" id="d-0-1" data-level="3" role="x"></td><td data-date="2026-12-23" id="d-0-0" data-level="0"></td>
+          <tool-tip id="t1" for="d-0-1" x>13 contributions on December 24th.</tool-tip><tool-tip for="d-0-0">No contributions on December 23rd.</tool-tip>"#
+    let got = contributions(h)
+    assert got == [(tidebar.date.Date.new(2026, 12, 23), 0u8, 0u32), (tidebar.date.Date.new(2026, 12, 24), 3u8, 13u32)]
+
+    // Comma-grouped counts, orphan tooltips, missing ids (count 0), missing/invalid fields skipped.
+    let rich = r#"<td data-date="2026-12-03" id="a" data-level="4"></td><td data-date="2026-12-01" data-level="1"></td><td data-date="bad" id="a" data-level="2"></td><td data-date="2026-12-02" id="orphan" data-level="9x"></td><td data-date="2026-12-04" id="none" data-level="5"></td><tool-tip for="a">1,234 contributions on December 3rd</tool-tip><tool-tip for="unused">99 contributions</tool-tip>"#
+    let r = contributions(rich)
+    assert r.len() == 3
+    assert r[0] == (tidebar.date.Date.new(2026, 12, 1), 1u8, 0u32)
+    assert r[1] == (tidebar.date.Date.new(2026, 12, 3), 4u8, 1234u32)
+    assert r[2] == (tidebar.date.Date.new(2026, 12, 4), 5u8, 0u32)
+    assert contributions("").is_empty()
+}
+
+test "feeds: steam_names_may_have_quotes" {
+    assert vdf("\"name\" \"The \\\"Best\\\" Game\"", "name") == ["The \"Best\" Game"]
+    assert vdf("\"path\" \"D:\\\\Games\"", "path") == ["D:\\Games"]
+}
+
+test "feeds: reads_steam_and_vdf_edges" {
+    assert vdf("\"AppState\"\n{\n\t\"appid\"\t\t\"322170\"\n\t\"name\"\t\t\"Geometry Dash\"\n}", "name") == ["Geometry Dash"]
+    assert vdf("\"Name\" \"one\"\r\n\"name\" \"two\" extra \"three\"\r\n", "NAME") == ["one", "two"]
+    assert vdf("\"k\" \"C:\\new\\t folder\"", "k") == ["C:\\new\\t folder"]
+    assert vdf("\"k\" \"C:\\\\\"", "k") == ["C:\\"]
+    assert vdf("\"k\" \"unterminated", "k") == []
+    assert vdf("\"k\" \"v\" // trailing", "k") == ["v"]
+}
+
+test "feeds: url_fixtures_and_encoding" {
+    assert url_encode("Auburn WA") == "Auburn%20WA"
+    assert url_encode("Đà Nẵng") == "%C4%90%C3%A0%20N%E1%BA%B5ng"
+    assert url_encode("a+b/c?~") == "a%2Bb%2Fc%3F~"
+    assert towns_url("New York", "en") == "https://geocoding-api.open-meteo.com/v1/search?count=50&language=en&name=New%20York"
+    assert weather_url(51.5, -0.1) == "https://api.open-meteo.com/v1/forecast?latitude=51.500&longitude=-0.100&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&timezone=auto&forecast_days=7"
+    assert air_url(51.5, -0.1) == "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=51.500&longitude=-0.100&current=european_aqi,us_aqi"
+    assert github_url("ada") == "https://github.com/users/ada/contributions"
+}

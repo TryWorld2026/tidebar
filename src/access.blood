@@ -1,0 +1,1113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Native Windows UI Automation server provider for custom-drawn Tidebar controls.
+/// Port of Smooth `crates/shell/src/uia.rs` at upstream commit 1f8b2cc (GPL-3.0-only):
+/// - Snapshot publishing per window (`SNAPS` -> per-HWND property holding a refcounted `Slot`),
+///   `WM_GETOBJECT` (`UiaRootObjectId` = -25) handling through `UiaReturnRawElementProvider`,
+///   `forget` invalidating snapshots and releasing the window's hold, and `IRawElementProviderSimple` /
+///   `IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` COM fragments.
+/// - Original authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+///
+/// Threading and lifetime design (no mutable globals, no Blood heap objects shared with COM threads):
+/// - `publish` / `forget` / `answer` run on the UI thread (window thread) and locate state via a
+///   `SetPropW` property on `hwnd`, so there are no process-wide mutable Blood variables.
+/// - All state referenced by COM callbacks lives in `CoTaskMemAlloc` C blocks with refcounts
+///   serialized by the slot's Win32 SRWLOCK. UIAutomation clients invoke provider methods on
+///   UIA/RPC worker threads; those callbacks only touch refcounted C blocks under the slot's
+///   SRWLOCK, never Blood `str`/`Vec` buffers and never pointers passed through app messages.
+/// - COM objects use explicit x64 ABI vtables: each interface (`Simple`, `Fragment`, `FragmentRoot`)
+///   has its own vtable and interface pointer inside one `CoTaskMemAlloc` allocation, with separate
+///   QI/AddRef/Release wrappers per interface pointer offset. UIA HRESULT/VARIANT/BSTR/SAFEARRAY
+///   outputs are written directly to caller memory; UIA takes ownership of returned interface refs.
+///
+/// Scope is intentionally a bounded read-only tree: `Item` has no role/action field in the public
+/// API, so pattern providers and command/keyboard/mouse execution are not exposed. `SetFocus` only
+/// validates that the item is still present and returns `S_OK` without changing foreground focus.
+namespace tidebar.access
+
+pub shareable extern service Access {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn prop_get(hwnd: u64, name: u64) -> u64 = "GetPropW";
+    priv fn prop_set(hwnd: u64, name: u64, value: u64) -> i32 = "SetPropW";
+    priv fn prop_remove(hwnd: u64, name: u64) -> u64 = "RemovePropW";
+    priv fn lock_sh(p: u64) = "AcquireSRWLockShared";
+    priv fn unlock_sh(p: u64) = "ReleaseSRWLockShared";
+    priv fn lock_ex(p: u64) = "AcquireSRWLockExclusive";
+    priv fn unlock_ex(p: u64) = "ReleaseSRWLockExclusive";
+    priv fn uia_return(hwnd: u64, w: u64, l: i64, provider: u64) -> i64 = "UiaReturnRawElementProvider";
+    priv fn uia_host(hwnd: u64, out: u64) -> i32 = "UiaHostProviderFromHwnd";
+    priv fn sys_alloc_str(p: u64, len: u32) -> u64 = "SysAllocStringLen";
+    priv fn sys_free_str(b: u64) = "SysFreeString";
+    priv fn sys_str_len(b: u64) -> u32 = "SysStringLen";
+    priv fn sa_create(vt: u32, lbound: i32, count: u32) -> u64 = "SafeArrayCreateVector";
+    priv fn sa_put(sa: u64, idx: u64, val: u64) -> i32 = "SafeArrayPutElement";
+    priv fn sa_get_element(sa: u64, idx: u64, out: u64) -> i32 = "SafeArrayGetElement";
+    priv fn sa_destroy(sa: u64) -> i32 = "SafeArrayDestroy";
+    priv fn window_rect(hwnd: u64, rect: u64) -> i32 = "GetWindowRect";
+    priv fn default_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+    priv fn class_register(c: u64) -> u16 = "RegisterClassExW";
+    priv fn class_unregister(cls: u64, inst: u64) -> i32 = "UnregisterClassW";
+    priv fn module_handle(file: u64) -> u64 = "GetModuleHandleW";
+    priv fn window_create(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    priv fn window_destroy(hwnd: u64) -> i32 = "DestroyWindow";
+    priv fn message_send(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "SendMessageW";
+    priv fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninit() = "CoUninitialize";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+
+    @c_symbol("tb_uia_r_sqi") priv fn cb_r_sqi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_uia_r_sadd") priv fn cb_r_sadd() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_r_srel") priv fn cb_r_srel() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_r_fqi") priv fn cb_r_fqi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_uia_r_fadd") priv fn cb_r_fadd() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_r_frel") priv fn cb_r_frel() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_rf_qi") priv fn cb_rf_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_uia_rf_add") priv fn cb_rf_add() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_rf_rel") priv fn cb_rf_rel() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_i_sqi") priv fn cb_i_sqi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_sadd") priv fn cb_i_sadd() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_i_srel") priv fn cb_i_srel() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_i_fqi") priv fn cb_i_fqi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_fadd") priv fn cb_i_fadd() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_i_frel") priv fn cb_i_frel() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tb_uia_p_opts") priv fn cb_p_opts() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_p_pat") priv fn cb_p_pat() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("tb_uia_r_prop") priv fn cb_r_prop() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("tb_uia_r_host") priv fn cb_r_host() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_prop") priv fn cb_i_prop() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("tb_uia_host_none") priv fn cb_host_none() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_r_nav") priv fn cb_r_nav() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("tb_uia_rtid_none") priv fn cb_rtid_none() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_r_rect") priv fn cb_r_rect() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_roots_none") priv fn cb_roots_none() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_r_setf") priv fn cb_r_setf() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("tb_uia_r_froot") priv fn cb_r_froot() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_rf_pt") priv fn cb_rf_pt() -> std.ffi.CFn<fn(u64, f64, f64, u64) -> i32>;
+    @c_symbol("tb_uia_rf_focus") priv fn cb_rf_focus() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_nav") priv fn cb_i_nav() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("tb_uia_i_rtid") priv fn cb_i_rtid() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_rect") priv fn cb_i_rect() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_i_setf") priv fn cb_i_setf() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("tb_uia_i_froot") priv fn cb_i_froot() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tb_uia_selftest_wndproc") priv fn cb_selftest_wndproc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+
+    @indirect priv fn vt_call0(f: u64, this: u64) -> i32;
+    @indirect priv fn vt_call1(f: u64, this: u64, a: u64) -> i32;
+    @indirect priv fn vt_call2(f: u64, this: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn vt_call3(f: u64, this: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn vt_addref(f: u64, this: u64) -> u32;
+    @indirect priv fn vt_point(f: u64, this: u64, x: f64, y: f64, out: u64) -> i32;
+}
+
+pub struct Item {
+    pub name: str,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub focused: bool = false,
+}
+
+// HRESULTs (SDK 10.0.26100.0 UIAutomationCoreApi.h / winerror.h).
+priv const S_OK: i32 = 0
+priv const E_NOINTERFACE: i32 = -2147467262 // 0x80004002
+priv const E_FAIL: i32 = -2147467259 // 0x80004005
+priv const E_OUTOFMEMORY: i32 = -2147024882 // 0x8007000e
+priv const UIA_E_ELEMENTNOTAVAILABLE: i32 = -2147220991 // 0x80040201
+
+priv const UIA_ROOT_OBJECT_ID: i64 = -25 // UiaRootObjectId in UIAutomationCoreApi.h
+priv const UIA_APPEND_RUNTIME_ID: u32 = 3 // UiaAppendRuntimeId
+
+// ProviderOptions: ServerSideProvider (0x2) | UseComThreading (0x20), as in upstream uia.rs.
+priv const PROVIDER_OPTIONS: u32 = 0x22
+priv const MAX_ITEMS: u64 = 2048
+priv const MAX_NAME_UNITS: u64 = 1024
+priv const NO_INDEX: u64 = 0xffffffffffffffff
+
+// NavigateDirection (UIAutomationCore.h).
+priv const NAV_PARENT: i32 = 0
+priv const NAV_NEXT: i32 = 1
+priv const NAV_PREV: i32 = 2
+priv const NAV_FIRST_CHILD: i32 = 3
+priv const NAV_LAST_CHILD: i32 = 4
+
+// UIA property IDs (UIAutomationClient.h).
+priv const PROP_CONTROL_TYPE: i32 = 30003
+priv const PROP_NAME: i32 = 30005
+priv const PROP_HAS_FOCUS: i32 = 30008
+priv const PROP_KEYBOARD_FOCUSABLE: i32 = 30009
+priv const PROP_ENABLED: i32 = 30010
+priv const PROP_AUTOMATION_ID: i32 = 30011
+priv const PROP_CONTROL_ELEMENT: i32 = 30016
+priv const PROP_CONTENT_ELEMENT: i32 = 30017
+priv const PROP_OFFSCREEN: i32 = 30022
+
+priv const TYPE_PANE: i32 = 50033
+priv const TYPE_CUSTOM: i32 = 50025
+
+// VARIANT VARTYPEs.
+priv const VT_I4_VAL: i32 = 3
+priv const VT_BSTR_VAL: i32 = 8
+priv const VT_BOOL_VAL: i32 = 11
+
+// Slot C block (CoTaskMemAlloc): refcount, SRWLOCK, immutable Snap*, next non-reused item token.
+priv const S_REFS: u64 = 0
+priv const S_LOCK: u64 = 8
+priv const S_SNAP: u64 = 16
+priv const S_NEXT_TOKEN: u64 = 24
+priv const S_SIZE: u64 = 32
+
+// Snap C block (immutable once published): count, focused index, reserved, then records and UTF-16 text.
+priv const SNAP_COUNT: u64 = 0
+priv const SNAP_FOCUS: u64 = 8
+priv const SNAP_HEADER: u64 = 32
+priv const REC_SIZE: u64 = 48 // name_ptr(0), name_len u32(8), x(16), y(20), w(24), h(28), focused u64(32), token u64(40)
+
+// Root COM object allocation: three vtables, three interface pointers, refs, hwnd, slot, UTF-16 "Tidebar".
+priv const R_VT_SIMPLE: u64 = 0
+priv const R_VT_FRAG: u64 = 56
+priv const R_VT_FROOT: u64 = 128
+priv const R_IF_SIMPLE: u64 = 168
+priv const R_IF_FRAG: u64 = 176
+priv const R_IF_FROOT: u64 = 184
+priv const R_REFS: u64 = 192
+priv const R_HWND: u64 = 200
+priv const R_SLOT: u64 = 208
+priv const R_NAME: u64 = 216
+priv const R_SIZE: u64 = 240
+
+// Item COM object allocation: two vtables (Simple + Fragment), two interface pointers, refs, hwnd, slot, token.
+priv const I_VT_SIMPLE: u64 = 0
+priv const I_VT_FRAG: u64 = 56
+priv const I_IF_SIMPLE: u64 = 128
+priv const I_IF_FRAG: u64 = 136
+priv const I_REFS: u64 = 144
+priv const I_HWND: u64 = 152
+priv const I_SLOT: u64 = 160
+priv const I_TOKEN: u64 = 168
+priv const I_SIZE: u64 = 176
+
+// IID lo/hi u64 words in little-endian memory layout (verified in pure tests against put_guid).
+priv const IID_UNK_LO: u64 = 0x0
+priv const IID_UNK_HI: u64 = 0x46000000000000c0
+priv const IID_SIMPLE_LO: u64 = 0x433286fdd6dd68d1
+priv const IID_SIMPLE_HI: u64 = 0x4cd2a2debe9a6686
+priv const IID_FRAG_LO: u64 = 0x439c8359f7063da8
+priv const IID_FRAG_HI: u64 = 0x877d9a29c5bb9792
+priv const IID_FROOT_LO: u64 = 0x40a9ab8f620ce2a5
+priv const IID_FROOT_HI: u64 = 0x589b59753cdecb86
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load_i32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load_f64(p: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store_i32(p: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn store_f64(p: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(p).write(v) }
+
+
+priv fn put_guid(buf: u64, d1: u32, d2: u32, d3: u32, tail: u64) needs { std.Unsafe } {
+    store32(buf, d1)
+    store16(buf + 4, d2.to_u16())
+    store16(buf + 6, d3.to_u16())
+    store64(buf + 8, tail)
+}
+
+priv fn iid_is(iid: u64, lo: u64, hi: u64) -> bool needs { std.Unsafe } {
+    iid != 0 && load64(iid) == lo && load64(iid + 8) == hi
+}
+
+// Pure bounded navigation helpers (flat Root -> Item children).
+priv fn root_nav_target(count: u64, dir: i32) -> u64 {
+    if dir == NAV_FIRST_CHILD && count > 0 { return 0 }
+    if dir == NAV_LAST_CHILD && count > 0 { return count - 1 }
+    NO_INDEX
+}
+
+priv fn item_nav_target(count: u64, idx: u64, dir: i32) -> u64 {
+    if idx >= count { return NO_INDEX }
+    if dir == NAV_NEXT && idx + 1 < count { return idx + 1 }
+    if dir == NAV_PREV && idx > 0 { return idx - 1 }
+    NO_INDEX
+}
+
+priv fn rect_contains(rx: i32, ry: i32, rw: i32, rh: i32, px: f64, py: f64) -> bool {
+    if rw <= 0 || rh <= 0 { return false }
+    let left = rx.to_f64()
+    let top = ry.to_f64()
+    let right = (rx.to_i64() + rw.to_i64()).to_f64()
+    let bottom = (ry.to_i64() + rh.to_i64()).to_f64()
+    px >= left && px < right && py >= top && py < bottom
+}
+
+priv fn write_ascii_wide(p: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    for i in 0..n {
+        store16(p + i * 2, s.byte(i).to_u16())
+    }
+    store16(p + n * 2, 0u16)
+}
+
+priv fn units_of(s: str, cap: u64) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let add: u64 = if c < 0x10000u32 { 1u64 } else { 2u64 }
+        if n + add > cap { break }
+        n += add
+    }
+    n
+}
+
+priv fn write_wide_str(p: u64, s: str, cap: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            if n + 1 > cap { break }
+            store16(p + n * 2, c.to_u16())
+            n += 1
+        } else {
+            if n + 2 > cap { break }
+            let code = c - 0x10000u32
+            store16(p + n * 2, (0xd800u32 + (code >> 10)).to_u16())
+            store16(p + n * 2 + 2, (0xdc00u32 + (code & 0x3ffu32)).to_u16())
+            n += 2
+        }
+    }
+    store16(p + n * 2, 0u16)
+    n
+}
+
+
+// All refcount mutations are serialized by the owning Slot's exclusive SRWLOCK. Slot is never
+// re-locked while a shared/exclusive Slot lock is held by the same call chain.
+priv fn slot_addref(slot: u64) needs { Access, std.Unsafe } {
+    if slot == 0 { return }
+    Access.lock_ex(slot + S_LOCK)
+    store_i32(slot + S_REFS, load_i32(slot + S_REFS) + 1)
+    Access.unlock_ex(slot + S_LOCK)
+}
+
+priv fn slot_release(slot: u64) needs { Access, std.Unsafe } {
+    if slot == 0 { return }
+    Access.lock_ex(slot + S_LOCK)
+    let r = load_i32(slot + S_REFS) - 1
+    store_i32(slot + S_REFS, r)
+    let snap = if r <= 0 { load64(slot + S_SNAP) } else { 0u64 }
+    if r <= 0 { store64(slot + S_SNAP, 0) }
+    Access.unlock_ex(slot + S_LOCK)
+    if r <= 0 {
+        if snap != 0 { Access.free(snap) }
+        Access.free(slot)
+    }
+}
+
+priv fn new_slot() -> u64 needs { Access, std.Unsafe } {
+    let s = Access.alloc(S_SIZE)
+    if s == 0 { return 0 }
+    store32(s + S_REFS, 1)
+    store64(s + S_LOCK, 0)
+    store64(s + S_SNAP, 0)
+    store64(s + S_NEXT_TOKEN, 1)
+    s
+}
+
+priv fn build_snap(items: Vec<Item>) -> u64 needs { Access, std.Unsafe } {
+    let count = if items.len() > MAX_ITEMS { MAX_ITEMS } else { items.len() }
+    let mut_bytes: u64 = SNAP_HEADER + count * REC_SIZE
+    for i in 0..count {
+        let u = units_of(items[i].name, MAX_NAME_UNITS)
+        mut_bytes += (u + 1) * 2
+    }
+    let p = Access.alloc(mut_bytes)
+    if p == 0 { return 0 }
+    store64(p + SNAP_COUNT, count)
+    store64(p + SNAP_FOCUS, NO_INDEX)
+    store64(p + 16, 0)
+    let str_base = p + SNAP_HEADER + count * REC_SIZE
+    let cur = str_base
+    for i in 0..count {
+        let rec = p + SNAP_HEADER + i * REC_SIZE
+        let units = write_wide_str(cur, items[i].name, MAX_NAME_UNITS)
+        store64(rec, cur)
+        store32(rec + 8, units.to_u32())
+        store32(rec + 12, 0)
+        store_i32(rec + 16, items[i].x)
+        store_i32(rec + 20, items[i].y)
+        store_i32(rec + 24, items[i].w)
+        store_i32(rec + 28, items[i].h)
+        let is_f = items[i].focused
+        store64(rec + 32, if is_f { 1u64 } else { 0u64 })
+        store64(rec + 40, 0u64)
+        if is_f && load64(p + SNAP_FOCUS) == NO_INDEX { store64(p + SNAP_FOCUS, i) }
+        cur += (units + 1) * 2
+    }
+    p
+}
+
+// Caller holds the slot exclusive lock and `snap` is not yet published (or never escapes on failure).
+priv fn assign_snap_tokens(slot: u64, snap: u64) needs { std.Unsafe } {
+    let count = load64(snap + SNAP_COUNT)
+    let next = load64(slot + S_NEXT_TOKEN)
+    for i in 0..count {
+        let rec = snap + SNAP_HEADER + i * REC_SIZE
+        store64(rec + 40, next + i)
+    }
+    store64(slot + S_NEXT_TOKEN, next + count)
+}
+
+priv fn find_snap_index(snap: u64, token: u64) -> u64 needs { std.Unsafe } {
+    if snap == 0 || token == 0 { return NO_INDEX }
+    let count = load64(snap + SNAP_COUNT)
+    for i in 0..count {
+        let rec = snap + SNAP_HEADER + i * REC_SIZE
+        if load64(rec + 40) == token { return i }
+    }
+    NO_INDEX
+}
+
+priv fn root_target_token(slot: u64, dir: i32) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return NO_INDEX }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return NO_INDEX }
+    let target = root_nav_target(load64(snap + SNAP_COUNT), dir)
+    if target == NO_INDEX { return NO_INDEX }
+    let rec = snap + SNAP_HEADER + target * REC_SIZE
+    load64(rec + 40)
+}
+
+priv fn snap_item_count(slot: u64) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return 0 }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return 0 }
+    load64(snap + SNAP_COUNT)
+}
+
+priv fn focus_target(slot: u64) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return NO_INDEX }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return NO_INDEX }
+    let f = load64(snap + SNAP_FOCUS)
+    if f < load64(snap + SNAP_COUNT) {
+        let rec = snap + SNAP_HEADER + f * REC_SIZE
+        return load64(rec + 40)
+    }
+    NO_INDEX
+}
+
+priv fn hit_target(slot: u64, px: f64, py: f64) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return NO_INDEX }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return NO_INDEX }
+    let count = load64(snap + SNAP_COUNT)
+    loop (i: u64 = count) {
+        if i == 0 { break }
+        let idx = i - 1
+        let rec = snap + SNAP_HEADER + idx * REC_SIZE
+        // Later places lie above earlier ones (upstream rfind).
+        if rect_contains(load_i32(rec + 16), load_i32(rec + 20), load_i32(rec + 24), load_i32(rec + 28), px, py) {
+            return load64(rec + 40)
+        }
+        continue(idx)
+    }
+    NO_INDEX
+}
+
+priv fn item_exists(slot: u64, token: u64) -> bool needs { Access, std.Unsafe } {
+    if slot == 0 || token == 0 { return false }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return false }
+    find_snap_index(snap, token) != NO_INDEX
+}
+
+// Returns (live, target_token) in one shared-lock snapshot; NAV_PARENT uses target_token == NO_INDEX.
+priv fn item_nav_lookup(slot: u64, token: u64, dir: i32) -> (bool, u64) needs { Access, std.Unsafe } {
+    if slot == 0 || token == 0 { return (false, NO_INDEX) }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    if snap == 0 { return (false, NO_INDEX) }
+    let idx = find_snap_index(snap, token)
+    if idx == NO_INDEX { return (false, NO_INDEX) }
+    if dir == NAV_PARENT { return (true, NO_INDEX) }
+    let count = load64(snap + SNAP_COUNT)
+    let target = item_nav_target(count, idx, dir)
+    if target == NO_INDEX { return (true, NO_INDEX) }
+    let rec = snap + SNAP_HEADER + target * REC_SIZE
+    (true, load64(rec + 40))
+}
+
+priv fn variant_init_empty(out: u64) needs { std.Unsafe } {
+    store64(out, 0)
+    store64(out + 8, 0)
+    store64(out + 16, 0)
+}
+
+priv fn variant_i4(out: u64, v: i32) needs { std.Unsafe } {
+    variant_init_empty(out)
+    store32(out, VT_I4_VAL.to_u32())
+    store_i32(out + 8, v)
+}
+
+priv fn variant_bool(out: u64, b: bool) needs { std.Unsafe } {
+    variant_init_empty(out)
+    store32(out, VT_BOOL_VAL.to_u32())
+    store16(out + 8, if b { 0xffffu16 } else { 0u16 })
+}
+
+priv fn variant_bstr(out: u64, bstr: u64) -> i32 needs { std.Unsafe } {
+    if bstr == 0 {
+        variant_init_empty(out)
+        return E_OUTOFMEMORY
+    }
+    variant_init_empty(out)
+    store64(out + 8, bstr)
+    store32(out, VT_BSTR_VAL.to_u32())
+    S_OK
+}
+
+priv fn decimal_bstr(n: u64) -> u64 needs { Access, std.Unsafe } {
+    let tmp = Access.alloc(64)
+    if tmp == 0 { return 0 }
+    defer Access.free(tmp)
+    let v = n
+    let count: u64 = 0
+    loop (k: u64 = 0) {
+        if k >= 24 { break }
+        store16(tmp + count * 2, (0x30u32 + (v % 10).to_u32()).to_u16())
+        count += 1
+        v = v / 10
+        if v == 0 { break }
+        continue(k + 1)
+    }
+    for j in 0..(count / 2) {
+        let a = load16(tmp + j * 2)
+        let b = load16(tmp + (count - 1 - j) * 2)
+        store16(tmp + j * 2, b)
+        store16(tmp + (count - 1 - j) * 2, a)
+    }
+    store16(tmp + count * 2, 0u16)
+    Access.sys_alloc_str(tmp, count.to_u32())
+}
+
+priv fn item_prop_value(base: u64, prop: i32, out: u64) -> i32 needs { Access, std.Unsafe } {
+    if out == 0 { return E_FAIL }
+    variant_init_empty(out)
+    let slot = load64(base + I_SLOT)
+    let token = load64(base + I_TOKEN)
+    if slot == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
+    Access.lock_sh(slot + S_LOCK)
+    defer Access.unlock_sh(slot + S_LOCK)
+    let snap = load64(slot + S_SNAP)
+    let idx = find_snap_index(snap, token)
+    if idx == NO_INDEX { return UIA_E_ELEMENTNOTAVAILABLE }
+    let rec = snap + SNAP_HEADER + idx * REC_SIZE
+    if prop == PROP_NAME { return variant_bstr(out, Access.sys_alloc_str(load64(rec), load32(rec + 8))) }
+    if prop == PROP_CONTROL_TYPE { variant_i4(out, TYPE_CUSTOM); return S_OK }
+    if prop == PROP_KEYBOARD_FOCUSABLE { variant_bool(out, true); return S_OK }
+    if prop == PROP_HAS_FOCUS { variant_bool(out, load64(rec + 32) != 0); return S_OK }
+    if prop == PROP_ENABLED || prop == PROP_CONTROL_ELEMENT || prop == PROP_CONTENT_ELEMENT { variant_bool(out, true); return S_OK }
+    if prop == PROP_OFFSCREEN { variant_bool(out, false); return S_OK }
+    if prop == PROP_AUTOMATION_ID { return variant_bstr(out, decimal_bstr(token)) }
+    S_OK
+}
+
+priv fn root_prop_value(base: u64, prop: i32, out: u64) -> i32 needs { Access, std.Unsafe } {
+    if out == 0 { return E_FAIL }
+    variant_init_empty(out)
+    if prop == PROP_NAME { return variant_bstr(out, Access.sys_alloc_str(base + R_NAME, 7)) }
+    if prop == PROP_CONTROL_TYPE { variant_i4(out, TYPE_PANE); return S_OK }
+    if prop == PROP_KEYBOARD_FOCUSABLE { variant_bool(out, true); return S_OK }
+    if prop == PROP_ENABLED { variant_bool(out, true); return S_OK }
+    S_OK
+}
+
+// COM reference management for Root and Item interface subobjects.
+priv fn root_addref_base(base: u64) -> u32 needs { Access, std.Unsafe } {
+    let slot = load64(base + R_SLOT)
+    Access.lock_ex(slot + S_LOCK)
+    let r = load_i32(base + R_REFS) + 1
+    store_i32(base + R_REFS, r)
+    Access.unlock_ex(slot + S_LOCK)
+    (r & 0x7fffffff).to_u32()
+}
+
+priv fn root_release_base(base: u64) -> u32 needs { Access, std.Unsafe } {
+    let slot = load64(base + R_SLOT)
+    Access.lock_ex(slot + S_LOCK)
+    let r = load_i32(base + R_REFS) - 1
+    store_i32(base + R_REFS, r)
+    Access.unlock_ex(slot + S_LOCK)
+    if r <= 0 {
+        Access.free(base)
+        slot_release(slot)
+        return 0
+    }
+    r.to_u32()
+}
+
+priv fn item_addref_base(base: u64) -> u32 needs { Access, std.Unsafe } {
+    let slot = load64(base + I_SLOT)
+    Access.lock_ex(slot + S_LOCK)
+    let r = load_i32(base + I_REFS) + 1
+    store_i32(base + I_REFS, r)
+    Access.unlock_ex(slot + S_LOCK)
+    (r & 0x7fffffff).to_u32()
+}
+
+priv fn item_release_base(base: u64) -> u32 needs { Access, std.Unsafe } {
+    let slot = load64(base + I_SLOT)
+    Access.lock_ex(slot + S_LOCK)
+    let r = load_i32(base + I_REFS) - 1
+    store_i32(base + I_REFS, r)
+    Access.unlock_ex(slot + S_LOCK)
+    if r <= 0 {
+        Access.free(base)
+        slot_release(slot)
+        return 0
+    }
+    r.to_u32()
+}
+
+priv fn root_qi_base(base: u64, iid: u64, out: u64) -> i32 needs { Access, std.Unsafe } {
+    if out == 0 { return E_FAIL }
+    store64(out, 0)
+    if iid == 0 { return E_NOINTERFACE }
+    if iid_is(iid, IID_UNK_LO, IID_UNK_HI) || iid_is(iid, IID_SIMPLE_LO, IID_SIMPLE_HI) {
+        let _ = root_addref_base(base)
+        store64(out, base + R_IF_SIMPLE)
+        return S_OK
+    }
+    if iid_is(iid, IID_FRAG_LO, IID_FRAG_HI) {
+        let _ = root_addref_base(base)
+        store64(out, base + R_IF_FRAG)
+        return S_OK
+    }
+    if iid_is(iid, IID_FROOT_LO, IID_FROOT_HI) {
+        let _ = root_addref_base(base)
+        store64(out, base + R_IF_FROOT)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn item_qi_base(base: u64, iid: u64, out: u64) -> i32 needs { Access, std.Unsafe } {
+    if out == 0 { return E_FAIL }
+    store64(out, 0)
+    if iid == 0 { return E_NOINTERFACE }
+    if iid_is(iid, IID_UNK_LO, IID_UNK_HI) || iid_is(iid, IID_SIMPLE_LO, IID_SIMPLE_HI) {
+        let _ = item_addref_base(base)
+        store64(out, base + I_IF_SIMPLE)
+        return S_OK
+    }
+    if iid_is(iid, IID_FRAG_LO, IID_FRAG_HI) {
+        let _ = item_addref_base(base)
+        store64(out, base + I_IF_FRAG)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+
+// Construct a Root COM object with refs = 1 and +1 reference on `slot`. Returns object base (0 on OOM).
+priv fn new_root_base(hwnd: u64, slot: u64) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return 0 }
+    let p = Access.alloc(R_SIZE)
+    if p == 0 { return 0 }
+    // IRawElementProviderSimple vtable (7 slots).
+    store64(p + R_VT_SIMPLE + 0, Access.cb_r_sqi().raw())
+    store64(p + R_VT_SIMPLE + 8, Access.cb_r_sadd().raw())
+    store64(p + R_VT_SIMPLE + 16, Access.cb_r_srel().raw())
+    store64(p + R_VT_SIMPLE + 24, Access.cb_p_opts().raw())
+    store64(p + R_VT_SIMPLE + 32, Access.cb_p_pat().raw())
+    store64(p + R_VT_SIMPLE + 40, Access.cb_r_prop().raw())
+    store64(p + R_VT_SIMPLE + 48, Access.cb_r_host().raw())
+    // IRawElementProviderFragment vtable (9 slots).
+    store64(p + R_VT_FRAG + 0, Access.cb_r_fqi().raw())
+    store64(p + R_VT_FRAG + 8, Access.cb_r_fadd().raw())
+    store64(p + R_VT_FRAG + 16, Access.cb_r_frel().raw())
+    store64(p + R_VT_FRAG + 24, Access.cb_r_nav().raw())
+    store64(p + R_VT_FRAG + 32, Access.cb_rtid_none().raw())
+    store64(p + R_VT_FRAG + 40, Access.cb_r_rect().raw())
+    store64(p + R_VT_FRAG + 48, Access.cb_roots_none().raw())
+    store64(p + R_VT_FRAG + 56, Access.cb_r_setf().raw())
+    store64(p + R_VT_FRAG + 64, Access.cb_r_froot().raw())
+    // IRawElementProviderFragmentRoot vtable (5 slots).
+    store64(p + R_VT_FROOT + 0, Access.cb_rf_qi().raw())
+    store64(p + R_VT_FROOT + 8, Access.cb_rf_add().raw())
+    store64(p + R_VT_FROOT + 16, Access.cb_rf_rel().raw())
+    store64(p + R_VT_FROOT + 24, Access.cb_rf_pt().raw())
+    store64(p + R_VT_FROOT + 32, Access.cb_rf_focus().raw())
+    store64(p + R_IF_SIMPLE, p + R_VT_SIMPLE)
+    store64(p + R_IF_FRAG, p + R_VT_FRAG)
+    store64(p + R_IF_FROOT, p + R_VT_FROOT)
+    store32(p + R_REFS, 1)
+    store64(p + R_HWND, hwnd)
+    store64(p + R_SLOT, slot)
+    write_ascii_wide(p + R_NAME, "Tidebar")
+    slot_addref(slot)
+    p
+}
+
+// Construct an Item COM object with refs = 1 and +1 reference on `slot`. Returns object base (0 on OOM).
+priv fn new_item_base(hwnd: u64, slot: u64, token: u64) -> u64 needs { Access, std.Unsafe } {
+    if slot == 0 { return 0 }
+    let p = Access.alloc(I_SIZE)
+    if p == 0 { return 0 }
+    store64(p + I_VT_SIMPLE + 0, Access.cb_i_sqi().raw())
+    store64(p + I_VT_SIMPLE + 8, Access.cb_i_sadd().raw())
+    store64(p + I_VT_SIMPLE + 16, Access.cb_i_srel().raw())
+    store64(p + I_VT_SIMPLE + 24, Access.cb_p_opts().raw())
+    store64(p + I_VT_SIMPLE + 32, Access.cb_p_pat().raw())
+    store64(p + I_VT_SIMPLE + 40, Access.cb_i_prop().raw())
+    store64(p + I_VT_SIMPLE + 48, Access.cb_host_none().raw())
+    store64(p + I_VT_FRAG + 0, Access.cb_i_fqi().raw())
+    store64(p + I_VT_FRAG + 8, Access.cb_i_fadd().raw())
+    store64(p + I_VT_FRAG + 16, Access.cb_i_frel().raw())
+    store64(p + I_VT_FRAG + 24, Access.cb_i_nav().raw())
+    store64(p + I_VT_FRAG + 32, Access.cb_i_rtid().raw())
+    store64(p + I_VT_FRAG + 40, Access.cb_i_rect().raw())
+    store64(p + I_VT_FRAG + 48, Access.cb_roots_none().raw())
+    store64(p + I_VT_FRAG + 56, Access.cb_i_setf().raw())
+    store64(p + I_VT_FRAG + 64, Access.cb_i_froot().raw())
+    store64(p + I_IF_SIMPLE, p + I_VT_SIMPLE)
+    store64(p + I_IF_FRAG, p + I_VT_FRAG)
+    store32(p + I_REFS, 1)
+    store64(p + I_HWND, hwnd)
+    store64(p + I_SLOT, slot)
+    store64(p + I_TOKEN, token)
+    slot_addref(slot)
+    p
+}
+
+// ---- Shared IRawElementProviderSimple methods (no object state needed) ----
+
+@c_fn("tb_uia_p_opts")
+pub fn provider_options(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } { store32(out, PROVIDER_OPTIONS) } }
+    S_OK
+}
+
+@c_fn("tb_uia_p_pat")
+pub fn pattern_none(this: u64, pattern: i32, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } { store64(out, 0) } }
+    S_OK
+}
+
+@c_fn("tb_uia_host_none")
+pub fn host_none(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } { store64(out, 0) } }
+    S_OK
+}
+
+@c_fn("tb_uia_roots_none")
+pub fn roots_none(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } { store64(out, 0) } }
+    S_OK
+}
+
+@c_fn("tb_uia_rtid_none")
+pub fn rtid_none(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } { store64(out, 0) } }
+    S_OK
+}
+
+// ---- Root IUnknown / Simple / Fragment / FragmentRoot methods ----
+
+@c_fn("tb_uia_r_sqi")
+pub fn r_simple_qi(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { root_qi_base(this - R_IF_SIMPLE, iid, out) } }
+}
+
+@c_fn("tb_uia_r_sadd")
+pub fn r_simple_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_addref_base(this - R_IF_SIMPLE) } }
+}
+
+@c_fn("tb_uia_r_srel")
+pub fn r_simple_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_release_base(this - R_IF_SIMPLE) } }
+}
+
+@c_fn("tb_uia_r_fqi")
+pub fn r_frag_qi(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { root_qi_base(this - R_IF_FRAG, iid, out) } }
+}
+
+@c_fn("tb_uia_r_fadd")
+pub fn r_frag_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_addref_base(this - R_IF_FRAG) } }
+}
+
+@c_fn("tb_uia_r_frel")
+pub fn r_frag_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_release_base(this - R_IF_FRAG) } }
+}
+
+@c_fn("tb_uia_rf_qi")
+pub fn rf_qi(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { root_qi_base(this - R_IF_FROOT, iid, out) } }
+}
+
+@c_fn("tb_uia_rf_add")
+pub fn rf_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_addref_base(this - R_IF_FROOT) } }
+}
+
+@c_fn("tb_uia_rf_rel")
+pub fn rf_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { root_release_base(this - R_IF_FROOT) } }
+}
+
+@c_fn("tb_uia_r_prop")
+pub fn r_prop(this: u64, prop: i32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { root_prop_value(this - R_IF_SIMPLE, prop, out) } }
+}
+
+@c_fn("tb_uia_r_host")
+pub fn r_host(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let hwnd = load64(this - R_IF_SIMPLE + R_HWND)
+        if hwnd == 0 { return E_FAIL }
+        Access.uia_host(hwnd, out)
+    } }
+}
+
+@c_fn("tb_uia_r_nav")
+pub fn r_nav(this: u64, dir: i32, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - R_IF_FRAG
+        let slot = load64(base + R_SLOT)
+        let token = root_target_token(slot, dir)
+        if token == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + R_HWND), slot, token)
+        if ib == 0 { return E_OUTOFMEMORY }
+        store64(out, ib + I_IF_FRAG)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_r_rect")
+pub fn r_rect(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        let hwnd = load64(this - R_IF_FRAG + R_HWND)
+        if hwnd == 0 || Access.window_rect(hwnd, out) == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
+        let l = load_i32(out).to_f64()
+        let t = load_i32(out + 4).to_f64()
+        let r = load_i32(out + 8).to_f64()
+        let b = load_i32(out + 12).to_f64()
+        store_f64(out, l)
+        store_f64(out + 8, t)
+        store_f64(out + 16, r - l)
+        store_f64(out + 24, b - t)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_r_setf")
+pub fn root_setfocus(this: u64) -> i32 {
+    S_OK
+}
+
+@c_fn("tb_uia_r_froot")
+pub fn r_fragroot(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - R_IF_FRAG
+        let rb = new_root_base(load64(base + R_HWND), load64(base + R_SLOT))
+        if rb == 0 { return E_OUTOFMEMORY }
+        store64(out, rb + R_IF_FROOT)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_rf_pt")
+pub fn rf_point(this: u64, x: f64, y: f64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - R_IF_FROOT
+        let slot = load64(base + R_SLOT)
+        let target = hit_target(slot, x, y)
+        if target == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + R_HWND), slot, target)
+        if ib == 0 { return E_OUTOFMEMORY }
+        store64(out, ib + I_IF_FRAG)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_rf_focus")
+pub fn rf_focus(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - R_IF_FROOT
+        let slot = load64(base + R_SLOT)
+        let token = focus_target(slot)
+        if token == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + R_HWND), slot, token)
+        if ib == 0 { return E_OUTOFMEMORY }
+        store64(out, ib + I_IF_FRAG)
+        S_OK
+    } }
+}
+
+// ---- Item IUnknown / Simple / Fragment methods ----
+
+@c_fn("tb_uia_i_sqi")
+pub fn i_simple_qi(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { item_qi_base(this - I_IF_SIMPLE, iid, out) } }
+}
+
+@c_fn("tb_uia_i_sadd")
+pub fn i_simple_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { item_addref_base(this - I_IF_SIMPLE) } }
+}
+
+@c_fn("tb_uia_i_srel")
+pub fn i_simple_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { item_release_base(this - I_IF_SIMPLE) } }
+}
+
+@c_fn("tb_uia_i_fqi")
+pub fn i_frag_qi(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { item_qi_base(this - I_IF_FRAG, iid, out) } }
+}
+
+@c_fn("tb_uia_i_fadd")
+pub fn i_frag_addref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { item_addref_base(this - I_IF_FRAG) } }
+}
+
+@c_fn("tb_uia_i_frel")
+pub fn i_frag_release(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Access } { item_release_base(this - I_IF_FRAG) } }
+}
+
+@c_fn("tb_uia_i_prop")
+pub fn i_prop(this: u64, prop: i32, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } { item_prop_value(this - I_IF_SIMPLE, prop, out) } }
+}
+
+@c_fn("tb_uia_i_nav")
+pub fn i_nav(this: u64, dir: i32, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - I_IF_FRAG
+        let slot = load64(base + I_SLOT)
+        let token = load64(base + I_TOKEN)
+        let lookup = item_nav_lookup(slot, token, dir)
+        if !lookup.0 { return UIA_E_ELEMENTNOTAVAILABLE }
+        if dir == NAV_PARENT {
+            let rb = new_root_base(load64(base + I_HWND), slot)
+            if rb == 0 { return E_OUTOFMEMORY }
+            store64(out, rb + R_IF_FRAG)
+            return S_OK
+        }
+        if lookup.1 == NO_INDEX { return S_OK }
+        let ib = new_item_base(load64(base + I_HWND), slot, lookup.1)
+        if ib == 0 { return E_OUTOFMEMORY }
+        store64(out, ib + I_IF_FRAG)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_i_rtid")
+pub fn i_rtid(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - I_IF_FRAG
+        let token = load64(base + I_TOKEN)
+        if !item_exists(load64(base + I_SLOT), token) { return UIA_E_ELEMENTNOTAVAILABLE }
+        let sa = Access.sa_create(3u32, 0, 3u32)
+        if sa == 0 { return E_OUTOFMEMORY }
+        let scratch = Access.alloc(16)
+        if scratch == 0 { let _ = Access.sa_destroy(sa); return E_OUTOFMEMORY }
+        store32(scratch, 0)
+        store32(scratch + 4, UIA_APPEND_RUNTIME_ID)
+        let hr1 = Access.sa_put(sa, scratch, scratch + 4)
+        store32(scratch, 1)
+        store32(scratch + 4, (token & 0x7fffffffu64).to_u32())
+        let hr2 = Access.sa_put(sa, scratch, scratch + 4)
+        store32(scratch, 2)
+        store32(scratch + 4, ((token >> 31u32) & 0x7fffffffu64).to_u32())
+        let hr3 = Access.sa_put(sa, scratch, scratch + 4)
+        Access.free(scratch)
+        if hr1 < 0 || hr2 < 0 || hr3 < 0 {
+            let _ = Access.sa_destroy(sa)
+            return E_FAIL
+        }
+        store64(out, sa)
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_i_rect")
+pub fn i_rect(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        let base = this - I_IF_FRAG
+        let slot = load64(base + I_SLOT)
+        let token = load64(base + I_TOKEN)
+        if slot == 0 { return UIA_E_ELEMENTNOTAVAILABLE }
+        Access.lock_sh(slot + S_LOCK)
+        defer Access.unlock_sh(slot + S_LOCK)
+        let snap = load64(slot + S_SNAP)
+        let idx = find_snap_index(snap, token)
+        if idx == NO_INDEX { return UIA_E_ELEMENTNOTAVAILABLE }
+        let rec = snap + SNAP_HEADER + idx * REC_SIZE
+        store_f64(out, load_i32(rec + 16).to_f64())
+        store_f64(out + 8, load_i32(rec + 20).to_f64())
+        store_f64(out + 16, load_i32(rec + 24).to_f64())
+        store_f64(out + 24, load_i32(rec + 28).to_f64())
+        S_OK
+    } }
+}
+
+@c_fn("tb_uia_i_setf")
+pub fn i_setfocus(this: u64) -> i32 {
+    provide { std.Unsafe } { provide { Access } {
+        let base = this - I_IF_FRAG
+        if item_exists(load64(base + I_SLOT), load64(base + I_TOKEN)) { return S_OK }
+        UIA_E_ELEMENTNOTAVAILABLE
+    } }
+}
+
+@c_fn("tb_uia_i_froot")
+pub fn i_fragroot(this: u64, out: u64) -> i32 {
+    if out == 0 { return E_FAIL }
+    provide { std.Unsafe } { provide { Access } {
+        store64(out, 0)
+        let base = this - I_IF_FRAG
+        if !item_exists(load64(base + I_SLOT), load64(base + I_TOKEN)) { return UIA_E_ELEMENTNOTAVAILABLE }
+        let rb = new_root_base(load64(base + I_HWND), load64(base + I_SLOT))
+        if rb == 0 { return E_OUTOFMEMORY }
+        store64(out, rb + R_IF_FROOT)
+        S_OK
+    } }
+}
+
+/// Copy what is shown now. Item bounds are screen pixels; a fresh immutable snapshot replaces the old
+/// one under the slot lock. Each published item gets a token never reused in this slot, so COM fragments
+/// from a superseded snapshot fail with UIA_E_ELEMENTNOTAVAILABLE rather than aliasing a new row.
+pub fn publish(hwnd: u64, items: Vec<Item>) needs { Access, std.Unsafe } {
+    if hwnd == 0 { return }
+    provide { std.Unsafe } { provide { Access } {
+        let snap = build_snap(items)
+        if snap == 0 { return }
+        let key = Access.alloc(64)
+        if key == 0 {
+            Access.free(snap)
+            return
+        }
+        defer Access.free(key)
+        write_ascii_wide(key, "Tidebar.Access.Slot")
+        let slot_existing = Access.prop_get(hwnd, key)
+        if slot_existing != 0 {
+            Access.lock_ex(slot_existing + S_LOCK)
+            assign_snap_tokens(slot_existing, snap)
+            let old = load64(slot_existing + S_SNAP)
+            store64(slot_existing + S_SNAP, snap)
+            Access.unlock_ex(slot_existing + S_LOCK)
+            if old != 0 { Access.free(old) }
+            return
+        }
+        let slot = new_slot()
+        if slot == 0 {
+            Access.free(snap)
+            return
+        }
+        Access.lock_ex(slot + S_LOCK)
+        assign_snap_tokens(slot, snap)
+        store64(slot + S_SNAP, snap)
+        Access.unlock_ex(slot + S_LOCK)
+        if Access.prop_set(hwnd, key, slot) == 0 {
+            let _ = Access.prop_remove(hwnd, key)
+            slot_release(slot)
+            return
+        }
+    } }
+}
+
+/// Called from the window proc on `WM_GETOBJECT`. Returns `Some(LRESULT)` when the message targets
+/// the UIA root object and this window has a published snapshot; `None` to fall through to DefWindowProcW.
+pub fn answer(hwnd: u64, w: u64, l: i64) -> Option<i64> needs { Access, std.Unsafe } {
+    if hwnd == 0 || l != UIA_ROOT_OBJECT_ID { return .None }
+    provide { std.Unsafe } { provide { Access } {
+        let key = Access.alloc(64)
+        if key == 0 { return .None }
+        defer Access.free(key)
+        write_ascii_wide(key, "Tidebar.Access.Slot")
+        let slot = Access.prop_get(hwnd, key)
+        if slot == 0 { return .None }
+        let rb = new_root_base(hwnd, slot)
+        if rb == 0 { return .None }
+        let res = Access.uia_return(hwnd, w, l, rb + R_IF_SIMPLE)
+        // Mirror upstream dropping its local IRawElementProviderSimple after UiaReturnRawElementProvider.
+        let _ = root_release_base(rb)
+        return .Some(res)
+    } }
+}
+
+/// The window is about to go: detach and invalidate the snapshot immediately for live COM fragments,
+/// then drop the window property's Slot reference. Outstanding COM references keep Slot alive until Release.
+pub fn forget(hwnd: u64) needs { Access, std.Unsafe } {
+    if hwnd == 0 { return }
+    provide { std.Unsafe } { provide { Access } {
+        let key = Access.alloc(64)
+        if key == 0 { return }
+        defer Access.free(key)
+        write_ascii_wide(key, "Tidebar.Access.Slot")
+        let slot = Access.prop_remove(hwnd, key)
+        if slot == 0 { return }
+        Access.lock_ex(slot + S_LOCK)
+        let old = load64(slot + S_SNAP)
+        store64(slot + S_SNAP, 0)
+        Access.unlock_ex(slot + S_LOCK)
+        if old != 0 { Access.free(old) }
+        slot_release(slot)
+        // Mirror upstream `forget`: notify UIA core so it releases its cached raw provider
+        // pointer for this HWND immediately rather than waiting for another WM_GETOBJECT.
+        let _ = Access.uia_return(hwnd, 0, 0, 0)
+    } }
+}
+
+// Window proc used by the bounded native self-test (never shown, destroyed immediately by tests).
+@c_fn("tb_uia_selftest_wndproc")
+pub fn selftest_window_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe } { provide { Access } {
+        if msg == 0x3d {
+            match answer(hwnd, w, l) {
+                .Some(v) => { return v }
+                .None => {}
+            }
+        }
+        Access.default_proc(hwnd, msg, w, l)
+    } }
+}

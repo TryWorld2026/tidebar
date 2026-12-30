@@ -1,0 +1,556 @@
+namespace tidebar.prefs
+
+// Ported from Smooth core user preference persistence and timer restoration at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/core/src/store.rs` (`KeptTimer`, `load`, `save`, `write_atomic`, `keep_bad`, `read`)
+// - `crates/core/src/config.rs` (`Look.speed` MotionSpeed Relaxed/Normal/Snappy -> speed 0/1/2,
+//   `Home.media`, `Home.stash` local opt-in text clipboard subset; accent/opacity subset)
+// - `crates/shell/src/app.rs` (`timer.json` `KeptTimer` in `timer_changed` and `arrived` restore)
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+//
+// Conventions (following `tidebar.agenda` and `tidebar.timer`):
+// - Pure data model + caller-supplied path; `needs { std.sys.Fs }` on load/save only.
+// - On-disk format: versioned JSON `{"format":"tidebar.prefs","version":1, ...}`; unknown
+//   fields are ignored and missing known fields keep their defaults. `speed` is 0 (slow),
+//   1 (normal) or 2 (fast); `opacity` is 0.0..=1.0. `stash` defaults to false (opt-in).
+// - `Prefs.save` uses `std.sys.Fs.write` (atomic temp+rename on SystemFs) and creates the
+//   parent directory when needed. Invalid arguments or IO errors return false.
+// - `Prefs.load` returns defaults for a missing file. Malformed files (bad UTF-8/UTF-16LE,
+//   broken JSON, non-object root, missing or unsupported `version`, or a known field of
+//   wrong type/value) are copied best-effort to `<path>.bad` and yield `Prefs {}`; the
+//   original file at `path` is never modified or deleted by `load`.
+// - Time units match `tidebar.timer`: `KeptTimer.left` is milliseconds, `KeptTimer.at` is
+//   Unix epoch seconds, and `restore_timer` takes `utc` (Unix epoch seconds) and `now`
+//   (monotonic milliseconds).
+
+pub const FORMAT_VERSION: i64 = 1
+
+@derive(Copy, Eq)
+pub struct Prefs {
+    pub dark: bool = true
+    pub reduced: bool = false
+    pub speed: i32 = 1
+    pub calm: bool = false
+    pub accent: u32 = 0x7aa2f7
+    pub opacity: f32 = 0.62
+    pub media: bool = true
+    pub stash: bool = false
+    pub top: bool = false
+    pub magnify: bool = true
+    pub downloads: bool = false
+    pub seconds: bool = false
+    pub twelve: bool = false
+    pub indicators: bool = false
+    pub language: bool = false
+    pub system_theme: bool = false
+    pub peek: bool = true
+    pub habits: bool = false
+    pub files: bool = true
+    pub recent: bool = false
+    pub notifications: bool = false
+    pub all_screens: bool = true
+    pub floating: bool = false
+    pub shortcuts: bool = false
+    pub takeover: bool = false
+    pub show_desktop: bool = false
+    pub bar_ai: bool = false
+    pub bar_github: bool = false
+    pub bar_wallpaper: bool = false
+    pub paste: bool = true
+    pub side: i32 = 0
+    pub hide: i32 = 0
+    pub meters: u32 = 7
+    pub order: [i32; 6] = [1, 2, 3, 4, 5, 6]
+    // Interleaving of optional bar islands (9, 10, 11) among `order`'s six legacy items.
+    // `island_slots[j]` counts legacy items preceding `island_order[j]` (non-decreasing).
+    pub island_order: [i32; 3] = [9, 10, 11]
+    pub island_slots: [i32; 3] = [6, 6, 6]
+    pub timer: Option<tidebar.timer.KeptTimer> = .None
+}
+
+priv fn valid_speed(speed: i32) -> bool {
+    speed >= 0 && speed <= 2
+}
+
+priv fn valid_opacity(opacity: f32) -> bool {
+    opacity >= 0.0 && opacity <= 1.0
+}
+
+priv fn valid_order_kind(n: i64) -> bool {
+    (n >= 1 && n <= 6) || n == 9 || n == 10 || n == 11
+}
+
+priv fn valid_legacy_order(order: [i32; 6]) -> bool {
+    for i in 0..6 {
+        if order[i] < 1 || order[i] > 6 { return false }
+        for j in 0..i { if order[j] == order[i] { return false } }
+    }
+    true
+}
+
+priv fn valid_island_order(islands: [i32; 3]) -> bool {
+    for i in 0..3 {
+        if islands[i] < 9 || islands[i] > 11 { return false }
+        for j in 0..i { if islands[j] == islands[i] { return false } }
+    }
+    true
+}
+
+priv fn valid_island_slots(slots: [i32; 3]) -> bool {
+    for i in 0..3 {
+        if slots[i] < 0 || slots[i] > 6 { return false }
+        if i > 0 && slots[i] < slots[i - 1] { return false }
+    }
+    true
+}
+
+priv fn valid_order(p: Prefs) -> bool {
+    valid_legacy_order(p.order) && valid_island_order(p.island_order) && valid_island_slots(p.island_slots)
+}
+
+// Full 9-item sequence (legacy DISK..APPS plus BAR_AI, BAR_GITHUB, BAR_WALLPAPER) used by bar layout and drag reorder.
+pub fn Prefs.full_order(p: Prefs) -> [i32; 9] {
+    let out: [i32; 9] = [1, 2, 3, 4, 5, 6, 9, 10, 11]
+    let n = 0u64
+    for k in 0..7 {
+        for j in 0..3 {
+            let slot = std.num.min(std.num.max(p.island_slots[j], 0), 6).to_u64()
+            if slot == k { out[n] = p.island_order[j]; n += 1 }
+        }
+        if k < 6u64 { out[n] = p.order[k]; n += 1 }
+    }
+    out
+}
+
+// Splits a permutation of 1..6 and 9..11 back into legacy order plus island interleaving.
+// Invalid permutations leave `p` unchanged.
+pub fn Prefs.set_full_order(p: Prefs, seq: [i32; 9]) -> Prefs {
+    let order: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    let islands: [i32; 3] = [0, 0, 0]
+    let slots: [i32; 3] = [0, 0, 0]
+    let ln = 0u64
+    let ii = 0u64
+    for v in seq {
+        if v >= 1 && v <= 6 {
+            if ln >= 6u64 { return p }
+            order[ln] = v
+            ln += 1
+        } else if v >= 9 && v <= 11 {
+            if ii >= 3u64 { return p }
+            islands[ii] = v
+            slots[ii] = ln.to_i32()
+            ii += 1
+        } else {
+            return p
+        }
+    }
+    if ln != 6u64 || ii != 3u64 { return p }
+    if !valid_legacy_order(order) || !valid_island_order(islands) { return p }
+    let out = p
+    out.order = order
+    out.island_order = islands
+    out.island_slots = slots
+    out
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, key: str, value: bool) {
+    out.push_str("\"")
+    out.push_str(key)
+    out.push_str(if value { "\": true" } else { "\": false" })
+}
+
+priv fn push_timer(mut out: std.bytes.Bytes, k: tidebar.timer.KeptTimer) {
+    out.push_str("{\"total\": ")
+    out.push_i64(k.total)
+    out.push_str(", \"left\": ")
+    out.push_i64(k.left)
+    out.push_str(", \"at\": ")
+    out.push_i64(k.at)
+    out.push_str(", \"paused\": ")
+    out.push_str(if k.paused { "true" } else { "false" })
+    out.push_str(", \"focus\": ")
+    out.push_str(if k.focus { "true" } else { "false" })
+    out.push_str("}")
+}
+
+priv fn encode_prefs(p: Prefs) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"format\": \"tidebar.prefs\",\n  \"version\": ")
+    out.push_i64(FORMAT_VERSION)
+    out.push_str(",\n  ")
+    push_bool(mut out, "dark", p.dark)
+    out.push_str(",\n  ")
+    push_bool(mut out, "reduced", p.reduced)
+    out.push_str(",\n  \"speed\": ")
+    out.push_i64(p.speed.to_i64())
+    out.push_str(",\n  ")
+    push_bool(mut out, "calm", p.calm)
+    out.push_str(",\n  \"accent\": ")
+    out.push_u64(p.accent.to_u64())
+    out.push_str(",\n  \"opacity\": ")
+    out.push_str(std.json.encode(p.opacity))
+    out.push_str(",\n  ")
+    push_bool(mut out, "media", p.media)
+    out.push_str(",\n  ")
+    push_bool(mut out, "stash", p.stash)
+    out.push_str(",\n  ")
+    push_bool(mut out, "top", p.top)
+    out.push_str(",\n  ")
+    push_bool(mut out, "magnify", p.magnify)
+    out.push_str(",\n  ")
+    push_bool(mut out, "downloads", p.downloads)
+    out.push_str(",\n  ")
+    push_bool(mut out, "seconds", p.seconds)
+    out.push_str(",\n  ")
+    push_bool(mut out, "twelve", p.twelve)
+    out.push_str(",\n  ")
+    push_bool(mut out, "indicators", p.indicators)
+    out.push_str(",\n  ")
+    push_bool(mut out, "language", p.language)
+    out.push_str(",\n  ")
+    push_bool(mut out, "system_theme", p.system_theme)
+    out.push_str(",\n  ")
+    push_bool(mut out, "peek", p.peek)
+    out.push_str(",\n  ")
+    push_bool(mut out, "habits", p.habits)
+    out.push_str(",\n  ")
+    push_bool(mut out, "files", p.files)
+    out.push_str(",\n  ")
+    push_bool(mut out, "recent", p.recent)
+    out.push_str(",\n  ")
+    push_bool(mut out, "notifications", p.notifications)
+    out.push_str(",\n  ")
+    push_bool(mut out, "all_screens", p.all_screens)
+    out.push_str(",\n  ")
+    push_bool(mut out, "floating", p.floating)
+    out.push_str(",\n  ")
+    push_bool(mut out, "shortcuts", p.shortcuts)
+    out.push_str(",\n  ")
+    push_bool(mut out, "takeover", p.takeover)
+    out.push_str(",\n  ")
+    push_bool(mut out, "show_desktop", p.show_desktop)
+    out.push_str(",\n  ")
+    push_bool(mut out, "bar_ai", p.bar_ai)
+    out.push_str(",\n  ")
+    push_bool(mut out, "bar_github", p.bar_github)
+    out.push_str(",\n  ")
+    push_bool(mut out, "bar_wallpaper", p.bar_wallpaper)
+    out.push_str(",\n  ")
+    push_bool(mut out, "paste", p.paste)
+    out.push_str(",\n  \"side\": ")
+    out.push_i64(p.side.to_i64())
+    out.push_str(",\n  \"hide\": ")
+    out.push_i64(p.hide.to_i64())
+    out.push_str(",\n  \"meters\": ")
+    out.push_u64(p.meters.to_u64())
+    out.push_str(",\n  \"order\": [")
+    let full = p.full_order()
+    for i in 0..9 {
+        if i > 0 { out.push_str(", ") }
+        out.push_i64(full[i].to_i64())
+    }
+    out.push_str("]")
+    out.push_str(",\n  \"timer\": ")
+    if p.timer is .Some(k) {
+        push_timer(mut out, k)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\n}\n")
+    out.into_vec()
+}
+
+/// Atomically writes versioned JSON to `path`, creating parent directories as needed.
+/// Returns false for blank `path`, out-of-range `speed`/`opacity`, or IO failure.
+pub fn Prefs.save(p: Prefs, path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() || !valid_speed(p.speed) || !valid_opacity(p.opacity) {
+        return false
+    }
+    if p.side < 0 || p.side > 2 || p.hide < 0 || p.hide > 2 { return false }
+    if !valid_order(p) { return false }
+    let parent: Option<str> = (try std.path.parent_in(std.path.host_flavor(), path)).ok()
+    try {
+        if parent is .Some(dir) {
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        std.sys.Fs.write(path, encode_prefs(p))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn field_bool(v: std.json.Value, key: str, def: bool) -> Option<bool> {
+    let .Some(fv) = opt_field(v, key) else { return .Some(def) }
+    fv.as_bool()
+}
+
+priv fn field_i64(v: std.json.Value, key: str, def: i64) -> Option<i64> {
+    let .Some(fv) = opt_field(v, key) else { return .Some(def) }
+    fv.as_i64()
+}
+
+priv fn field_u64(v: std.json.Value, key: str, def: u64) -> Option<u64> {
+    let .Some(fv) = opt_field(v, key) else { return .Some(def) }
+    fv.as_u64()
+}
+
+priv fn field_f64(v: std.json.Value, key: str, def: f64) -> Option<f64> {
+    let .Some(fv) = opt_field(v, key) else { return .Some(def) }
+    fv.as_f64()
+}
+
+priv fn decode_timer(v: std.json.Value) -> Option<tidebar.timer.KeptTimer> {
+    if !v.is_object() {
+        return .None
+    }
+    let .Some(total) = field_i64(v, "total", 0) else { return .None }
+    let .Some(left) = field_i64(v, "left", 0) else { return .None }
+    let .Some(at) = field_i64(v, "at", 0) else { return .None }
+    let .Some(paused) = field_bool(v, "paused", false) else { return .None }
+    let .Some(focus) = field_bool(v, "focus", false) else { return .None }
+    if total < 0 || total > 86400 || at < 0 || at > 253402300799 || left < 0 || left > 253402300799000 { return .None }
+    .Some(tidebar.timer.KeptTimer { total: total, left: left, at: at, paused: paused, focus: focus })
+}
+
+priv fn decode_root(text: str) -> Option<Prefs> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    if opt_field(root, "format") is .Some(format) {
+        if format.as_str() != .Some("tidebar.prefs") { return .None }
+    }
+    let .Some(ver_v) = opt_field(root, "version") else { return .None }
+    let .Some(ver) = ver_v.as_i64() else { return .None }
+    if ver != FORMAT_VERSION {
+        return .None
+    }
+    let p = Prefs {}
+    let .Some(dark) = field_bool(root, "dark", p.dark) else { return .None }
+    let .Some(reduced) = field_bool(root, "reduced", p.reduced) else { return .None }
+    let .Some(speed) = field_i64(root, "speed", p.speed.to_i64()) else { return .None }
+    if speed < 0 || speed > 2 {
+        return .None
+    }
+    let .Some(calm) = field_bool(root, "calm", p.calm) else { return .None }
+    let .Some(accent) = field_u64(root, "accent", p.accent.to_u64()) else { return .None }
+    if accent > 4_294_967_295 {
+        return .None
+    }
+    let .Some(opacity) = field_f64(root, "opacity", p.opacity.to_f64()) else { return .None }
+    if !(opacity >= 0.0 && opacity <= 1.0) {
+        return .None
+    }
+    let .Some(media) = field_bool(root, "media", p.media) else { return .None }
+    let .Some(stash) = field_bool(root, "stash", p.stash) else { return .None }
+    let .Some(top) = field_bool(root, "top", p.top) else { return .None }
+    let .Some(magnify) = field_bool(root, "magnify", p.magnify) else { return .None }
+    let .Some(all_screens) = field_bool(root, "all_screens", p.all_screens) else { return .None }
+    let .Some(floating) = field_bool(root, "floating", p.floating) else { return .None }
+    let .Some(shortcuts) = field_bool(root, "shortcuts", p.shortcuts) else { return .None }
+    let .Some(takeover) = field_bool(root, "takeover", p.takeover) else { return .None }
+    let .Some(show_desktop) = field_bool(root, "show_desktop", p.show_desktop) else { return .None }
+    let .Some(bar_ai) = field_bool(root, "bar_ai", p.bar_ai) else { return .None }
+    let .Some(bar_github) = field_bool(root, "bar_github", p.bar_github) else { return .None }
+    let .Some(bar_wallpaper) = field_bool(root, "bar_wallpaper", p.bar_wallpaper) else { return .None }
+    let .Some(paste) = field_bool(root, "paste", p.paste) else { return .None }
+    let .Some(side) = field_i64(root, "side", 0) else { return .None }
+    if side < 0 || side > 2 { return .None }
+    let .Some(hide) = field_i64(root, "hide", 0) else { return .None }
+    if hide < 0 || hide > 2 { return .None }
+    let .Some(notifications) = field_bool(root, "notifications", p.notifications) else { return .None }
+    let .Some(peek) = field_bool(root, "peek", p.peek) else { return .None }
+    let .Some(habits) = field_bool(root, "habits", p.habits) else { return .None }
+    let .Some(files) = field_bool(root, "files", p.files) else { return .None }
+    let .Some(recent) = field_bool(root, "recent", p.recent) else { return .None }
+    let .Some(system_theme) = field_bool(root, "system_theme", p.system_theme) else { return .None }
+    let .Some(seconds) = field_bool(root, "seconds", p.seconds) else { return .None }
+    let .Some(twelve) = field_bool(root, "twelve", p.twelve) else { return .None }
+    let .Some(indicators) = field_bool(root, "indicators", p.indicators) else { return .None }
+    let .Some(language) = field_bool(root, "language", p.language) else { return .None }
+    let .Some(downloads) = field_bool(root, "downloads", p.downloads) else { return .None }
+    let .Some(meters) = field_u64(root, "meters", p.meters.to_u64()) else { return .None }
+    if meters > 7 { return .None }
+    let seq_order: [i32; 9] = [1, 2, 3, 4, 5, 6, 9, 10, 11]
+    let order_len = 9u64
+    if opt_field(root, "order") is .Some(array) {
+        // Legacy files store six ids [1..=6]; keep their exact relative order and append new islands.
+        if !array.is_array() || (array.len() != 6 && array.len() != 9) { return .None }
+        order_len = array.len()
+        for i in 0..array.len() {
+            let .Some(element) = (try array.at(i)).ok() else { return .None }
+            let .Some(n) = element.as_i64() else { return .None }
+            if !valid_order_kind(n) { return .None }
+            if array.len() == 6 && n > 6 { return .None }
+            for j in 0..i { if seq_order[j] == n.to_i32() { return .None } }
+            seq_order[i] = n.to_i32()
+        }
+    }
+    if order_len == 6u64 {
+        seq_order[6] = 9; seq_order[7] = 10; seq_order[8] = 11
+    }
+    let ordered_prefs = Prefs {}.set_full_order(seq_order)
+    if !valid_order(ordered_prefs) { return .None }
+    let order = ordered_prefs.order
+    let island_order = ordered_prefs.island_order
+    let island_slots = ordered_prefs.island_slots
+    let timer: Option<tidebar.timer.KeptTimer> = if opt_field(root, "timer") is .Some(tv) {
+        if tv.is_null() {
+            .None
+        } else {
+            let .Some(k) = decode_timer(tv) else { return .None }
+            .Some(k)
+        }
+    } else {
+        .None
+    }
+    .Some(Prefs {
+        dark: dark,
+        reduced: reduced,
+        speed: speed.to_i32(),
+        calm: calm,
+        accent: accent.to_u32(),
+        opacity: opacity.to_f32(),
+        media: media,
+        stash: stash,
+        all_screens, floating, shortcuts, takeover, show_desktop, paste, side: side.to_i32(), hide: hide.to_i32(),
+        bar_ai, bar_github, bar_wallpaper,
+        notifications,
+        peek, habits, files, recent,
+        system_theme,
+        seconds, twelve, indicators, language,
+        downloads,
+        top: top, magnify, meters: meters.to_u32(), order, island_order, island_slots,
+        timer: timer
+    })
+}
+
+// Lossy UTF-16LE decode after FF FE BOM, as in `agenda.blood` / `store.rs` `from_utf16_lossy`.
+priv fn utf16_le_lossy(bytes: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 2
+    let n = bytes.len()
+    while i + 1 < n {
+        let u = bytes[i].to_u32() + bytes[i + 1].to_u32() * 256
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < n {
+                let lo = bytes[i].to_u32() + bytes[i + 1].to_u32() * 256
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2
+                    std.text.push_scalar(mut out, 0x10000 + (u - 0xD800) * 0x400 + (lo - 0xDC00))
+                    continue
+                }
+            }
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+    }
+    out
+}
+
+priv fn decode_bytes(bytes: Vec<u8>) -> Option<str> {
+    let n = bytes.len()
+    if n >= 2 && bytes[0] == 255 && bytes[1] == 254 {
+        return .Some(utf16_le_lossy(bytes))
+    }
+    if n >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        let s = std.text.from_utf8_slice(bytes[3..]) catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(s)
+    }
+    let s = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+// A portable profile excludes live timers and local access choices. Import
+// validates the format before touching the active profile or its backup.
+pub fn Prefs.portable(source: Prefs) -> Prefs {
+    let p = source
+    p.timer = .None
+    p.takeover = false
+    p.shortcuts = false
+    p.downloads = false
+    p.notifications = false
+    p.stash = false
+    p.habits = false
+    p.paste = false
+    p.recent = false
+    p
+}
+
+pub fn Prefs.imported(current: Prefs, path: str) -> Option<Prefs> needs { std.sys.Fs } {
+    let .Some(text) = tidebar.ics.read_file(path, 1048576) else { return .None }
+    let .Some(p) = decode_root(text) else { return .None }
+    p.timer = current.timer
+    p.takeover = current.takeover
+    p.shortcuts = current.shortcuts
+    p.downloads = current.downloads
+    p.notifications = current.notifications
+    p.stash = current.stash
+    p.habits = current.habits
+    p.paste = current.paste
+    p.recent = current.recent
+    .Some(p)
+}
+
+priv fn keep_bad(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.copy_file(path, "${path}.bad")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Loads Prefs from `path`: defaults when missing, and `<path>.bad` copy + defaults when
+/// malformed or of an unsupported version. Unknown fields are ignored.
+pub fn Prefs.load(path: str) -> Prefs needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return Prefs {}
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return Prefs {}
+    }
+    let text: Option<str> = decode_bytes(bytes)
+    let .Some(s) = text else {
+        let _ = keep_bad(path)
+        return Prefs {}
+    }
+    let decoded = decode_root(s)
+    let .Some(p) = decoded else {
+        let _ = keep_bad(path)
+        return Prefs {}
+    }
+    p
+}
+
+/// Restores `p.timer` on process restart (`app.rs` `arrived`): `utc` is current Unix epoch
+/// seconds and `now` is current monotonic milliseconds (same units as `tidebar.timer`).
+/// Returns `.None` when no timer is stored or its countdown has already expired.
+pub fn Prefs.restore_timer(p: Prefs, utc: i64, now: i64) -> Option<tidebar.timer.Timer> {
+    let .Some(k) = p.timer else { return .None }
+    tidebar.timer.KeptTimer.restore(k, utc, now)
+}

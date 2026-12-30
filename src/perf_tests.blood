@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Pure helper tests plus a read-only local telemetry smoke test. No network traffic is generated.
+namespace tidebar.perf
+
+test "flow bytes between two looks and no spike after reset or switch" {
+    let s1 = flow_speed(.None, .Some(FlowCount { adapter: 1u32, down: 5000000u64, up: 700u64 }), 2.0)
+    assert s1.0 == 0.0 && s1.1 == 0.0
+    let s2 = flow_speed(
+        .Some(FlowCount { adapter: 1u32, down: 5000000u64, up: 700u64 }),
+        .Some(FlowCount { adapter: 1u32, down: 5003000u64, up: 900u64 }),
+        2.0
+    )
+    assert s2.0 == 1500.0 && s2.1 == 100.0
+    let reset = flow_speed(
+        .Some(FlowCount { adapter: 1u32, down: 5000u64, up: 10u64 }),
+        .Some(FlowCount { adapter: 1u32, down: 10u64, up: 10u64 }),
+        2.0
+    )
+    assert reset.0 == 0.0 && reset.1 == 0.0
+    let away = flow_speed(.None, .Some(FlowCount { adapter: 1u32, down: 6000u64, up: 10u64 }), 1.0)
+    assert away.0 == 0.0 && away.1 == 0.0
+    let switched = flow_speed(
+        .Some(FlowCount { adapter: 1u32, down: 5000u64, up: 10u64 }),
+        .Some(FlowCount { adapter: 2u32, down: 9000000u64, up: 10u64 }),
+        1.0
+    )
+    assert switched.0 == 0.0 && switched.1 == 0.0
+    assert flow_iface_score(6u32, 1u32, 1u32, 0u32) == 3i32
+    assert flow_iface_score(71u32, 1u32, 1u32, 0u32) == 2i32
+    assert flow_iface_score(24u32, 1u32, 1u32, 0u32) == 0i32
+    assert flow_iface_score(6u32, 2u32, 2u32, 0u32) == 0i32
+    assert flow_iface_score(6u32, 1u32, 1u32, 2u32) == 0i32
+}
+
+test "gpu names, busiest engine load, and sticky card choice match Smooth" {
+    let e1 = engine_part("pid_1328_luid_0x00000000_0x00015462_phys_0_eng_13_engtype_Video Codec 1")
+    assert e1 == .Some((1328u64, 0x15462u64, 13u64))
+    let e2 = engine_part("pid_4_luid_0x00000001_0x0000000A_phys_1_eng_2_engtype_")
+    assert e2 == .Some((4u64, 0x10000000Au64, 0x10002u64))
+    assert memory_card("luid_0x00000000_0x00015462_phys_0") == .Some(0x15462u64)
+    for bad in ["", "_Total", "pid_4", "pid_x_luid_0x0_0x1_phys_0_eng_1", "luid_0x0_0x1", "luid_0x0_0x1_eng_0"] {
+        assert engine_part(bad) is .None
+        assert memory_card(bad) is .None
+    }
+
+    // Engine running times: first reading warms baseline.
+    let r1: [(u64, u64, u64, u64)] = [(1u64, 7u64, 0u64, 500u64), (2u64, 7u64, 0u64, 500u64), (1u64, 7u64, 3u64, 900u64)]
+    let sh1 = engine_shares(1000u64, 0u64, [], r1)
+    assert card_load(sh1, 7u64) == 0.0
+    // Two processes on engine 0 sum, engine 3 alone is 0.4 -> card load max(0.5, 0.4) = 0.5.
+    let r2: [(u64, u64, u64, u64)] = [(1u64, 7u64, 0u64, 800u64), (2u64, 7u64, 0u64, 700u64), (1u64, 7u64, 3u64, 1300u64), (1u64, 8u64, 0u64, 0u64)]
+    let sh2 = engine_shares(2000u64, 1000u64, r1, r2)
+    assert card_load(sh2, 7u64) == 0.5
+    assert card_load(sh2, 8u64) == 0.0
+
+    // Smooth Choice: stick with current card until the rival has clearly more sustained work.
+    let empty_cards: [(u64, f32)] = []
+    let ids: Vec<u64> = []
+    let usual: Vec<f32> = []
+    let c0 = choice_pick(empty_cards, ids, usual, 0u64, false)
+    assert !c0.3
+    let a1: [(u64, f32)] = [(1u64, 0.0), (2u64, 0.0)]
+    let c1 = choice_pick(a1, ids, usual, 0u64, false)
+    assert c1.3 && c1.2 == 1u64
+    let a2: [(u64, f32)] = [(1u64, 0.05), (2u64, 0.1)]
+    let c2 = choice_pick(a2, c1.0, c1.1, c1.2, c1.3)
+    assert c2.2 == 1u64
+    let mut_c = (c2.0, c2.1, c2.2, c2.3)
+    for _ in 0..6 {
+        let next = choice_pick([(1u64, 0.05), (2u64, 0.8)], mut_c.0, mut_c.1, mut_c.2, mut_c.3)
+        mut_c = (next.0, next.1, next.2, next.3)
+    }
+    assert mut_c.2 == 2u64
+}
+
+priv fn test_words(v: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() * 4u64)
+    for x in v {
+        out.push_u32_le(x)
+    }
+    out
+}
+
+priv fn test_answer(kind: u32, body: [u8]) -> Vec<u8> {
+    let size = (48u64 + 16u64 + body.len()).to_u32()
+    let mh = test_words([size, 1u32, 0u32, 0u32, 7000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+    let bh = test_words([0u32, kind, (16u64 + body.len()).to_u32(), 0u32])
+    let out = Vec.with_capacity<u8>(size.to_u64() + 16u64)
+    out.push_bytes(mh.view_of())
+    out.push_bytes(bh.view_of())
+    out.push_bytes(body)
+    out
+}
+
+priv fn test_many_answer() -> Vec<u8> {
+    let b = test_words([16u32, 2u32, 4u32, 9u32, 0u32, 2u32])
+    let names: [str; 2] = ["ab", "ż"]
+    let smalls: [u64; 2] = [5u64, 6u64]
+    let larges: [u64; 2] = [1099511627776u64, 2u64]
+    let i: u64 = 0
+    while i < 2u64 {
+        b.push_u32_le(16u32)
+        b.push_u32_le(0u32)
+        let s = names[i]
+        let units: Vec<u16> = []
+        for u in s.chars() {
+            units.push(u.to_u16())
+        }
+        for u in units {
+            b.push((u.to_u32() & 255u32).to_u8())
+            b.push(((u.to_u32() >> 8u32) & 255u32).to_u8())
+        }
+        for _ in 0..(8u64 - units.len() * 2u64) {
+            b.push(0u8)
+        }
+        b.push_u32_le(4u32)
+        b.push_u32_le(16u32)
+        b.push_u64_le(smalls[i])
+        b.push_u32_le(8u32)
+        b.push_u32_le(16u32)
+        b.push_u64_le(larges[i])
+        i += 1u64
+    }
+    test_answer(6u32, b.view_of())
+}
+
+test "performance counter parser extracts ids and survives every truncation or lying length" {
+    let many = test_many_answer()
+    let .Some(d) = read_perf(many.view_of(), [9u64, 4u64]) else {
+        assert false
+        return
+    }
+    assert d.at == 7000u64 && d.rows.len() == 2u64
+    assert d.rows[0].name == "ab" && d.rows[0].values[0] == 1099511627776u64 && d.rows[0].values[1] == 5u64
+    assert d.rows[1].name == "ż" && d.rows[1].values[0] == 2u64 && d.rows[1].values[1] == 6u64
+
+    let missing = read_perf(many.view_of(), [77u64]) ?? PerfData {}
+    assert missing.rows.len() == 2u64 && missing.rows[0].values[0] == 0u64
+
+    let one_body = test_words([16u32, 2u32, 26u32, 27u32, 8u32, 16u32, 500u32, 0u32, 4u32, 16u32, 90u32, 0u32])
+    let one = test_answer(2u32, one_body.view_of())
+    let .Some(o) = read_perf(one.view_of(), [26u64, 27u64]) else {
+        assert false
+        return
+    }
+    assert o.rows.len() == 1u64 && o.rows[0].values[0] == 500u64 && o.rows[0].values[1] == 90u64
+
+    let n = many.len()
+    for cut in 0..n {
+        let part = many.slice(0u64, cut)
+        assert read_perf(part.view_of(), [4u64]) is .None
+    }
+    let steps = (many.len() - 4u64) / 4u64
+    for i in 0..steps {
+        let b = many.slice(0u64, many.len())
+        let at = i * 4u64
+        b.put_u32_le(at, 0xffffffffu32)
+        let _ = read_perf(b.view_of(), [4u64, 9u64])
+    }
+}
+
+test "native process snapshot parser checks pointer bounds and reads times and memory" {
+    let base: u64 = 0x10000000u64
+    let b = Vec.filled<u8>(200u64, 0u8)
+    // Entry 0: NextEntryOffset=104 (<96 guard? use 112), use 112-byte entries and string at 120.
+    let b2 = Vec.filled<u8>(240u64, 0u8)
+    b2.put_u32_le(0u64, 112u32)
+    b2.put_u64_le(8u64, 4096u64) // memory
+    b2.put_u64_le(32u64, 500u64) // create time
+    b2.put_u64_le(40u64, 300u64) // kernel
+    b2.put_u64_le(48u64, 200u64) // user
+    let txt: [u16] = [65u16, 66u16, 67u16, 0u16]
+    let k: u64 = 0
+    while k < 4u64 {
+        b2.put_u16_le(120u64 + k * 2u64, txt[k])
+        k += 1u64
+    }
+    b2.put_u16_le(56u64, 6u16)
+    b2.put_u64_le(64u64, base + 120u64)
+    b2.put_u64_le(80u64, 42u64)
+    // Entry 1 at 112 with a bad string pointer -> empty name, still bounded and safe.
+    b2.put_u16_le(112u64 + 56u64, 40u16)
+    b2.put_u64_le(112u64 + 64u64, base + 1000u64)
+    b2.put_u64_le(112u64 + 80u64, 43u64)
+    let _ = b
+    let rows = parse_nt_procs(b2.view_of(), base)
+    assert rows.len() == 2u64
+    assert rows[0].pid == 42u64 && rows[0].name == "ABC" && rows[0].used == 500u64 && rows[0].memory == 4096u64
+    assert rows[1].pid == 43u64 && rows[1].name.is_empty()
+}
+
+test "process top ranking orders by cpu then memory and clamps process cpu deltas" {
+    assert process_cpu_fraction(0u64, 0u64, 0u64) == 0.0
+    assert process_cpu_fraction(10u64, 20u64, 100u64) == 0.0
+    assert process_cpu_fraction(80u64, 20u64, 100u64) == 0.6
+    assert process_cpu_fraction(300u64, 0u64, 100u64) == 1.0
+    let list: Vec<Process> = [
+        Process { name: "b", cpu: 0.2, memory: 50u64 },
+        Process { name: "a", cpu: 0.5, memory: 10u64 },
+        Process { name: "c", cpu: 0.5, memory: 30u64 },
+        Process { name: "d", cpu: 0.1, memory: 99u64 },
+        Process { name: "e", cpu: 0.2, memory: 70u64 },
+    ]
+    list.sort_by(process_cmp)
+    assert list[0].name == "c" && list[1].name == "a"
+    assert list[2].name == "e" && list[3].name == "b" && list[4].name == "d"
+}
+
+test "monitor defaults are external-constructible and read-only samples close cleanly" {
+    let plain = Monitor {}
+    assert plain.q_eng == 0u64 && plain.choice_has == false
+    let rdef = Reading {}
+    assert rdef.gpu == -1.0 && rdef.upload == 0u64 && rdef.processes.len() == 0u64
+    provide { std.Unsafe } {
+        provide { Counters } {
+            let m = Monitor {}
+            let r1 = m.sample()
+            assert r1.gpu >= -1.0 && r1.gpu <= 1.0
+            assert r1.processes.len() <= 8u64
+            for p in r1.processes {
+                assert p.cpu >= 0.0 && p.cpu <= 1.0
+            }
+            m.close()
+            m.close()
+            assert m.q_eng == 0u64 && m.q_mem == 0u64 && m.proc_buf == 0u64
+            let r2 = m.sample()
+            assert r2.gpu >= -1.0 && r2.gpu <= 1.0
+            assert r2.processes.len() <= 8u64
+            m.close()
+        }
+    }
+}

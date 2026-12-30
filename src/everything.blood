@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Asks Everything (1.4.1+) for files through its public WM_COPYDATA IPC, as described in
+// everything_ipc.h. Ported from Smooth at commit 1f8b2cc:
+// - crates/platform/src/files/everything.rs: `search`, `terms`, `request`, `parse`,
+//   `IS_DB_LOADED`/`QUERY2W`/`FULL_PATH_AND_NAME`/`DATE_MODIFIED_DESCENDING`, reply
+//   window/dwData/size checks, 1 MiB reply cap, 500 ms timeouts and bounded LIST2 parsing.
+// Smooth (including crates/platform) and this port are licensed GPL-3.0-only.
+namespace tidebar.filehits
+
+pub shareable extern service Everything {
+    priv fn find_window(cls: u64, title: u64) -> u64 = "FindWindowW";
+    priv fn send_timeout(hwnd: u64, msg: u32, w: u64, l: i64, flags: u32, ms: u32, mut result: u64) -> i64 = "SendMessageTimeoutW";
+    priv fn module_handle(file: u64) -> u64 = "GetModuleHandleW";
+    priv fn register_class(c: u64) -> u16 = "RegisterClassExW";
+    priv fn last_error() -> u32 = "GetLastError";
+    priv fn create_window(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    priv fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
+    priv fn def_window_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+    priv fn peek_message(msg: u64, hwnd: u64, min: u32, max: u32, remove: u32) -> i32 = "PeekMessageW";
+    priv fn msg_wait(count: u32, handles: u64, ms: u32, wake: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    priv fn tick() -> u64 = "GetTickCount64";
+    priv fn set_long(hwnd: u64, idx: i32, val: i64) -> i64 = "SetWindowLongPtrW";
+    priv fn get_long(hwnd: u64, idx: i32) -> i64 = "GetWindowLongPtrW";
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    @c_symbol("tb_everything_wndproc") priv fn wnd_proc_addr() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+priv const WM_USER: u32 = 0x0400u32
+priv const WM_COPYDATA: u32 = 0x004Au32
+priv const WM_NCCREATE: u32 = 0x0081u32
+priv const IS_DB_LOADED: u64 = 401u64
+priv const QUERY2W: u64 = 18u64
+priv const FULL_PATH_AND_NAME: u32 = 4u32
+priv const DATE_MODIFIED_DESCENDING: u32 = 14u32
+priv const TIMEOUT_MS: u32 = 500u32
+priv const MAX_REPLY_BYTES: u64 = 1048576u64
+priv const SMTO_FLAGS: u32 = 0x000Au32 // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+priv const HWND_MESSAGE_VALUE: u64 = 0xFFFFFFFFFFFFFFFDu64 // (HWND)-3
+priv const GWLP_USERDATA: i32 = -21i32
+priv const QS_SENDMESSAGE: u32 = 0x0040u32
+priv const MWMO_INPUTAVAILABLE: u32 = 0x0004u32
+priv const WAIT_OBJECT_0: u32 = 0u32
+priv const EVERYTHING_CLASS: str = "Tidebar.Everything"
+priv const SERVER_CLASS_1: str = "EVERYTHING_TASKBAR_NOTIFICATION"
+priv const SERVER_CLASS_2: str = "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"
+
+// Per-window state, owned through a thread-pinned std.hot box and referenced from GWLP_USERDATA.
+priv struct ReplyState {
+    sender: u64 = 0u64,
+    has_reply: bool = false,
+    data: Vec<u8> = [],
+}
+
+priv fn put16(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v.to_u16()) }
+
+// COPYDATASTRUCT metadata check from everything.rs `receive`: dwData is the reply window's
+// low 32 bits, lpData is non-null, cbData <= 1 MiB. Pure so synthetic headers can be tested.
+priv fn valid_reply_meta(hwnd: u64, dw_data: u64, cb_data: u32, lp_data: u64) -> bool {
+    dw_data == (hwnd & 0xFFFFFFFFu64) && lp_data != 0u64 && cb_data.to_u64() <= MAX_REPLY_BYTES
+}
+
+@c_fn("tb_everything_wndproc")
+fn everything_receive(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { Everything } {
+            if msg == WM_NCCREATE {
+                let raw_l = l.to_u64()
+                if raw_l != 0u64 {
+                    // CREATESTRUCTW.lpCreateParams (offset 0 on x64) carries the ReplyState box handle.
+                    let param = get64(raw_l)
+                    if param != 0u64 { let _ = Everything.set_long(hwnd, GWLP_USERDATA, param.to_i64()) }
+                }
+            } else if msg == WM_COPYDATA && l != 0i64 {
+                let raw_h = Everything.get_long(hwnd, GWLP_USERDATA)
+                if raw_h != 0i64 {
+                    let box_handle = raw_h.to_u64()
+                    let addr = l.to_u64()
+                    // COPYDATASTRUCT on x64: dwData (ULONG_PTR) at 0, cbData (DWORD) at 8, lpData at 16.
+                    let dw = get64(addr)
+                    let cb = get32(addr + 8u64)
+                    let lp_data = get64(addr + 16u64)
+                    if valid_reply_meta(hwnd, dw, cb, lp_data) {
+                        // Windows owns the buffer only for the duration of this call: copy it now.
+                        let n = cb.to_u64()
+                        let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+                        for i in 0u64..n {
+                            bytes.push(std.ffi.Ptr.from_raw<u8>(lp_data + i).read())
+                        }
+                        if std.hot.try_box_take<ReplyState>(box_handle) is .Some(st) {
+                            st.sender = w
+                            st.data = move bytes
+                            st.has_reply = true
+                            let _ = std.hot.try_box_put<ReplyState>(box_handle, move st)
+                        }
+                        return 1i64
+                    }
+                }
+            }
+            Everything.def_window_proc(hwnd, msg, w, l)
+        }
+    }
+}
+
+priv fn send_msg(hwnd: u64, msg: u32, w: u64, l: i64) -> bool needs { Everything } {
+    let result: u64 = 0u64
+    Everything.send_timeout(hwnd, msg, w, l, SMTO_FLAGS, TIMEOUT_MS, mut result) != 0i64 && result != 0u64
+}
+
+priv fn store_wide(p: u64, s: str) needs { std.Unsafe } {
+    let at = p
+    for c in s.chars() {
+        if c < 0x10000u32 {
+            put16(at, c)
+            at += 2u64
+        } else {
+            let v = c - 0x10000u32
+            put16(at, 0xD800u32 + (v >> 10u32))
+            put16(at + 2u64, 0xDC00u32 + (v & 0x3FFu32))
+            at += 4u64
+        }
+    }
+    put16(at, 0u32)
+}
+
+priv fn wide_alloc_bytes(s: str) -> u64 {
+    let units: u64 = 0u64
+    for c in s.chars() {
+        units += if c < 0x10000u32 { 1u64 } else { 2u64 }
+    }
+    (units + 1u64) * 2u64
+}
+
+// QUERY2W header is seven DWORDs (32-bit reply handles even on Win64) followed by UTF-16LE text.
+priv fn build_query(qbase: u64, hwnd: u64, filter: str, max: u64) -> u32 needs { std.Unsafe } {
+    let id32 = (hwnd & 0xFFFFFFFFu64).to_u32()
+    put32(qbase, id32)
+    put32(qbase + 4u64, id32)
+    put32(qbase + 8u64, 0u32)
+    put32(qbase + 12u64, 0u32)
+    put32(qbase + 16u64, max.to_u32())
+    put32(qbase + 20u64, FULL_PATH_AND_NAME)
+    put32(qbase + 24u64, DATE_MODIFIED_DESCENDING)
+    store_wide(qbase + 28u64, filter)
+    (28u64 + wide_alloc_bytes(filter)).to_u32()
+}
+
+priv fn find_loaded_server(m: u64) -> u64 needs { Everything } {
+    for cls in [m + 256u64, m + 384u64] {
+        let server = Everything.find_window(cls, 0u64)
+        if server != 0u64 && send_msg(server, WM_USER, IS_DB_LOADED, 0i64) { return server }
+    }
+    0u64
+}
+
+/// `None` means Everything is not running, does not answer, or sent an invalid reply;
+/// `.Some([])` is a real answer with no matches. Caller provides `Everything` and `std.Unsafe`.
+pub fn everything(query: str, limit: u64) -> Option<Vec<Hit>> needs { Everything, std.Unsafe } {
+    let filter0 = terms(query)
+    let prefix_bytes = if filter0.len() > MAX_REPLY_BYTES { 0u64 } else { wide_alloc_bytes(filter0) }
+    let box_need = prefix_bytes + 4096u64
+    let m = Everything.alloc(box_need)
+    if m == 0u64 { return .None }
+    defer Everything.free(m)
+    store_wide(m + 128u64, EVERYTHING_CLASS)
+    store_wide(m + 256u64, SERVER_CLASS_1)
+    store_wide(m + 384u64, SERVER_CLASS_2)
+
+    let server = find_loaded_server(m)
+    if server == 0u64 { return .None }
+
+    let instance = Everything.module_handle(0u64)
+    if instance == 0u64 { return .None }
+    for i in 0u64..10u64 { put64(m + i * 8u64, 0u64) }
+    put32(m, 80u32) // WNDCLASSEXW.cbSize
+    put64(m + 8u64, Everything.wnd_proc_addr().raw())
+    put64(m + 24u64, instance)
+    put64(m + 64u64, m + 128u64) // lpszClassName
+    if Everything.register_class(m) == 0u16 && Everything.last_error() != 1410u32 { return .None }
+
+    let state = ReplyState { sender: 0u64, has_reply: false, data: [] }
+    let box_handle = match std.hot.try_box_new<ReplyState>(move state) {
+        .Ok(b) => b,
+        .Err(_) => { return .None },
+    }
+    let h = Everything.create_window(0u32, m + 128u64, 0u64, 0u32, 0i32, 0i32, 0i32, 0i32, HWND_MESSAGE_VALUE, 0u64, instance, box_handle)
+    if h == 0u64 {
+        let _ = std.hot.try_box_drop<ReplyState>(box_handle)
+        return .None
+    }
+    let _ = Everything.set_long(h, GWLP_USERDATA, box_handle.to_i64())
+    defer {
+        let _ = Everything.set_long(h, GWLP_USERDATA, 0i64)
+        let _ = Everything.destroy_window(h)
+        let _ = std.hot.try_box_drop<ReplyState>(box_handle)
+    }
+    request(server, h, m, box_handle, query, limit)
+}
+
+priv fn request(server: u64, h: u64, m: u64, box_handle: u64, query: str, max: u64) -> Option<Vec<Hit>> needs { Everything, std.Unsafe } {
+    let filter = terms(query)
+    if filter.is_empty() || max == 0u64 {
+        let empty: Vec<Hit> = []
+        return .Some(empty)
+    }
+    for p in ["\\appdata\\", "\\start menu\\", "\\node_modules\\", "\\.git\\", "\\__pycache__\\"] {
+        filter.push(" !\"")
+        filter.push(p)
+        filter.push("\"")
+    }
+    if max > 4294967295u64 || filter.len() > MAX_REPLY_BYTES { return .None }
+    let filter_bytes = wide_alloc_bytes(filter)
+    if filter_bytes > MAX_REPLY_BYTES * 2u64 { return .None }
+
+    let qbase = m + 2048u64
+    let cb = build_query(qbase, h, filter, max)
+    let cd = m + 1024u64
+    // COPYDATASTRUCT: dwData = EVERYTHING_QUERY2W (18), cbData, lpData.
+    put64(cd, QUERY2W)
+    put32(cd + 8u64, cb)
+    put32(cd + 12u64, 0u32)
+    put64(cd + 16u64, qbase)
+    // Echo our reply window handle as wParam (query ID) and in reply dwData.
+    if !send_msg(server, WM_COPYDATA, h, cd.to_i64()) { return .None }
+
+    let deadline = Everything.tick() + TIMEOUT_MS.to_u64()
+    let msg_buf = m + 1088u64
+    while true {
+        // PeekMessageW dispatches sent messages (including WM_COPYDATA replies) before queue checks.
+        for j in 0u64..6u64 { put64(msg_buf + j * 8u64, 0u64) }
+        let _ = Everything.peek_message(msg_buf, h, 0u32, 0u32, 0u32)
+        if std.hot.try_box_take<ReplyState>(box_handle) is .Some(st) {
+            let has = st.has_reply
+            let sender = st.sender
+            let bytes = st.data.clone()
+            if has {
+                st.has_reply = false
+                st.data.clear()
+            }
+            let _ = std.hot.try_box_put<ReplyState>(box_handle, move st)
+            // Take (and clear) each streamed reply; accept only one sent by the server window.
+            if has && sender == server { return parse(bytes, max) }
+        }
+        let now = Everything.tick()
+        if now >= deadline { return .None }
+        let left64 = deadline - now
+        let left = if left64 > TIMEOUT_MS.to_u64() { TIMEOUT_MS } else { left64.to_u32() }
+        if Everything.msg_wait(0u32, 0u64, left, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) != WAIT_OBJECT_0 {
+            return .None
+        }
+    }
+    .None
+}
+
+// Everything treats separators and wildcards as search syntax, even inside quotes.
+priv fn terms(query: str) -> str {
+    if query.contains("\\") || query.contains("/") || query.contains("?") || query.contains("*") { return "" }
+    let parts: Vec<str> = []
+    for w in words(query) {
+        parts.push("\"${w}\"")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn dword(data: [u8], at: u64) -> Option<u32> {
+    let n = data.len()
+    if at > n || n - at < 4u64 { return .None }
+    .Some(data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32))
+}
+
+// Windows `Path::is_absolute`: drive root (C:\ or C:/) or UNC \\server\share, not \rootless.
+priv fn is_absolute_path(path: str) -> bool {
+    let n = path.len()
+    if n >= 3u64 {
+        let b0 = path.byte(0u64)
+        let alpha = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+        if alpha && path.byte(1u64) == 58u8 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8) { return true }
+    }
+    if n >= 5u64 {
+        let s0 = path.byte(0u64) == 92u8 || path.byte(0u64) == 47u8
+        let s1 = path.byte(1u64) == 92u8 || path.byte(1u64) == 47u8
+        if s0 && s1 {
+            let i = 2u64
+            let server_start = i
+            while i < n && path.byte(i) != 92u8 && path.byte(i) != 47u8 { i += 1u64 }
+            if i == server_start || i + 1u64 >= n { return false }
+            let share_start = i + 1u64
+            let j = share_start
+            while j < n && path.byte(j) != 92u8 && path.byte(j) != 47u8 { j += 1u64 }
+            return j > share_start
+        }
+    }
+    false
+}
+
+priv fn unc_share_end(path: str) -> u64 {
+    let n = path.len()
+    if n < 2u64 { return 0u64 }
+    if !(path.byte(0u64) == 92u8 || path.byte(0u64) == 47u8) || !(path.byte(1u64) == 92u8 || path.byte(1u64) == 47u8) { return 0u64 }
+    let i = 2u64
+    while i < n && path.byte(i) != 92u8 && path.byte(i) != 47u8 { i += 1u64 }
+    if i >= n { return 0u64 }
+    let share_start = i + 1u64
+    let j = share_start
+    while j < n && path.byte(j) != 92u8 && path.byte(j) != 47u8 { j += 1u64 }
+    j
+}
+
+// Windows `Path::file_name`: last component ignoring trailing separators; None at root/share root.
+priv fn file_name_of(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0u64 {
+        let b = path.byte(end - 1u64)
+        if b == 92u8 || b == 47u8 { end -= 1u64 } else { break }
+    }
+    let unc_end = unc_share_end(path)
+    if unc_end > 0u64 && end <= unc_end { return .None }
+    let i = end
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == 92u8 || b == 47u8 { break }
+        i -= 1u64
+    }
+    if i >= end { return .None }
+    let name = path[i..end]
+    if name == "." || name == ".." || name.contains(":") { return .None }
+    .Some(name.clone())
+}
+
+// Bounded LIST2 validation: five DWORDs, then (flags, byte offset) ITEM2 pairs, then
+// length-prefixed NUL-terminated UTF-16LE strings. Invalid UTF-16 skips only that entry.
+priv fn parse(data: [u8], max: u64) -> Option<Vec<Hit>> {
+    let .Some(count32) = dword(data, 4u64) else { return .None }
+    let count = count32.to_u64()
+    let .Some(flags) = dword(data, 12u64) else { return .None }
+    if count > max || flags != FULL_PATH_AND_NAME { return .None }
+    if data.len() < 20u64 { return .None }
+    let items_end = 20u64 + count * 8u64
+    if items_end > data.len() { return .None }
+
+    let out: Vec<Hit> = []
+    for i in 0u64..count {
+        let item_at = 20u64 + i * 8u64
+        let .Some(iflags) = dword(data, item_at) else { return .None }
+        let .Some(off32) = dword(data, item_at + 4u64) else { return .None }
+        let offset = off32.to_u64()
+        if offset < items_end || offset > data.len() || data.len() - offset < 4u64 { return .None }
+        let .Some(len32) = dword(data, offset) else { return .None }
+        let len = len32.to_u64()
+        let needed = (len + 1u64) * 2u64
+        if needed > data.len() - offset - 4u64 { return .None }
+        // Trailing NUL required, interior NUL forbidden.
+        for j in 0u64..=len {
+            let pos = offset + 4u64 + j * 2u64
+            let u = data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+            if j == len {
+                if u != 0u32 { return .None }
+            } else if u == 0u32 {
+                return .None
+            }
+        }
+        // Strict UTF-16 decode; a lone/unpaired surrogate skips just this entry.
+        let text = ""
+        let ok = true
+        let k: u64 = 0u64
+        while k < len {
+            let pos = offset + 4u64 + k * 2u64
+            let u = data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+            if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                if k + 1u64 >= len {
+                    ok = false
+                    break
+                }
+                let low_pos = pos + 2u64
+                let low = data[low_pos].to_u32() | (data[low_pos + 1u64].to_u32() << 8u32)
+                if low < 0xDC00u32 || low > 0xDFFFu32 {
+                    ok = false
+                    break
+                }
+                text.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+                k += 2u64
+            } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+                ok = false
+                break
+            } else {
+                text.push_scalar(u)
+                k += 1u64
+            }
+        }
+        if !ok { continue }
+        if !is_absolute_path(text) || !of_use(text) { continue }
+        let .Some(name) = file_name_of(text) else { continue }
+        out.push(Hit { name: name, path: text, folder: (iflags & 1u32) != 0u32 })
+    }
+    .Some(out)
+}

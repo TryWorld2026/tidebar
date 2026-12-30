@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.ocr
+
+priv fn set_le32(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = ((v >> 8) & 255).to_u8()
+    b[at + 2] = ((v >> 16) & 255).to_u8()
+    b[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+/// Synthetic bottom-up 24bpp DIB (BITMAPINFOHEADER) filled with solid BGR color.
+priv fn solid_dib24(w: u32, h: u32, b: u8, g: u8, r: u8) -> Vec<u8> {
+    let stride = ((w.to_u64() * 24 + 31) / 32) * 4
+    let bytes: Vec<u8> = Vec.filled(40 + stride * h.to_u64(), 0u8)
+    set_le32(mut bytes, 0, 40)
+    set_le32(mut bytes, 4, w)
+    set_le32(mut bytes, 8, h)
+    bytes[12] = 1
+    bytes[14] = 24
+    set_le32(mut bytes, 16, 0)
+    set_le32(mut bytes, 20, (stride * h.to_u64()).to_u32())
+    for row in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let p = 40 + row * stride + x * 3
+            bytes[p] = b
+            bytes[p + 1] = g
+            bytes[p + 2] = r
+        }
+    }
+    bytes
+}
+
+test "ocr: CJK ranges and line cleanup match upstream read_text" {
+    assert !is_cjk(0x2fff)
+    assert is_cjk(0x3000) && is_cjk(0x30ff)
+    assert !is_cjk(0x3100)
+    assert is_cjk(0x3400) && is_cjk(0x9fff)
+    assert !is_cjk(0xa000)
+    assert is_cjk(0xff00) && is_cjk(0xffef)
+    assert !is_cjk(0xfff0) && !is_cjk(97)
+
+    assert clean_line("  汉 字  ") == "汉字"
+    assert clean_line("中 a 文") == "中 a 文"
+    assert clean_line("中 文 abc") == "中文 abc"
+    assert clean_line("  English words  ") == "English words"
+
+    let lines: [str] = ["  汉 字 ", "", "   ", "ab cd", "日 本 語", "  Ａ Ｂ  "]
+    assert join_lines(lines) == "汉字\r\nab cd\r\n日本語\r\nＡＢ"
+    assert join_lines([]) == ""
+}
+
+test "ocr: recognize rejects non-image and malformed items without touching COM" {
+    provide { std.Unsafe } {
+        provide { Ocr } {
+            let text_item = tidebar.stash.Item { text: "not a picture", when: 0 }
+            assert recognize(text_item).is_none()
+
+            let empty_image = tidebar.stash.Item { text: "", when: 0, kind: .Image, image: [] }
+            assert recognize(empty_image).is_none()
+
+            // Non-empty image buffer with a broken DIB header fails at dib_preview.
+            let bad = tidebar.stash.Item { text: "", when: 0, kind: .Image, image: [1, 2, 3, 4, 5, 6, 7, 8] }
+            assert recognize(bad).is_none()
+        }
+    }
+}
+
+test "ocr: synthetic DIB preview produces exact BGRA8 dimensions and pixels" {
+    // Bottom-up 24bpp: first row in file is bottom row of image.
+    let dib = solid_dib24(40, 20, 30, 60, 90)
+    let .Some(p) = tidebar.stash.dib_preview(dib.view_of(), 16) else { assert false; return }
+    assert p.width == 16 && p.height == 8
+    assert p.bgra.len() == p.width * p.height * 4
+    assert p.bgra[0] == 30 && p.bgra[1] == 60 && p.bgra[2] == 90 && p.bgra[3] == 255
+    // Unscaled BGRA pixel byte count must match SoftwareBitmap Bgra8 stride math.
+    let .Some(full) = tidebar.stash.dib_preview(dib.view_of(), 2600) else { assert false; return }
+    assert full.width == 40 && full.height == 20 && full.bgra.len() == 40 * 20 * 4
+}
+
+test "ocr: IID words and wide/HSTRING UTF-16 conversions are exact" {
+    provide { std.Unsafe } {
+        provide { Ocr } {
+            let buf = Ocr.alloc(256)
+            assert buf != 0
+            write_iid(buf, T_OCR_STATICS)
+            assert load64(buf) == 0x354033845bffa85a && load64(buf + 8) == 0xa828d42091694099
+            // Raw bytes on little-endian memory are the canonical GUID byte order 5a a8 ff 5b ...
+            assert load32(buf).to_u64() == 0x5bffa85a
+            assert wide_ascii(buf + 32, 32, "OcrEngine") == 9
+            assert load16(buf + 32 + 18) == 0u16
+
+            // Build an HSTRING containing ASCII, CJK and a surrogate pair via WindowsCreateString.
+            let wbuf = buf + 64
+            let p = std.ffi.MutPtr.from_raw<u16>(wbuf)
+            p.write_at(0, 65u16)    // A
+            p.write_at(1, 27721u16) // 汉 U+6C49
+            p.write_at(2, 55358u16) // 🦀 U+1F980 high surrogate 0xD83E
+            p.write_at(3, 56704u16) // 🦀 low surrogate 0xDD80
+            store64(buf + 120, 0)
+            assert Ocr.create_string(wbuf, 4, buf + 120) >= 0
+            let h = load64(buf + 120)
+            assert h != 0
+            assert take_hstring(h) == "A汉🦀"
+            Ocr.free(buf)
+        }
+    }
+}
+
+test "ocr: synthetic blank DIB runs through SoftwareBitmap and RecognizeAsync when OCR is installed" {
+    provide { std.Unsafe } {
+        provide { Ocr } {
+            let hr_init = Ocr.ro_init(1)
+            defer { if hr_init >= 0 { Ocr.ro_uninit() } }
+            let scratch = Ocr.alloc(512)
+            let factory = get_factory(CLASS_OCR_ENGINE, T_OCR_STATICS, scratch, scratch + 128, 128)
+            assert factory != 0
+            // MaxImageDimension static (slot 6) works without depending on user profile fallback.
+            assert max_image_side(factory, scratch + 32) >= 64
+            let engine = create_engine(factory, scratch + 32)
+            release_com(factory)
+            if engine != 0 { release_com(engine) }
+            Ocr.free(scratch)
+
+            // Read-only check of OCR language availability; no files, network or clipboard touched.
+            assert ready()
+            let white = solid_dib24(64, 32, 255, 255, 255)
+            let item = tidebar.stash.Item { text: "", when: 0, kind: .Image, image: white }
+            let found = recognize(item)
+            assert found.is_some()
+        }
+    }
+}

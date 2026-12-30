@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure tests for the Smooth quick.rs port. No radio, power, privacy or desktop IO.
+namespace tidebar.main
+
+priv fn qtest_state() -> State {
+    let st = render_state(true)
+    st.panel = .Quick
+    st.night = .Some(true)
+    st.mode = 1
+    st.stats.battery_minutes = 312
+    st.radios.wifi = .Some(true)
+    st.radios.bluetooth = .Some(true)
+    st.radios.networks = [
+        tidebar.wlan.Wifi { ssid: "Other", signal: 90, connected: false, known: true },
+        tidebar.wlan.Wifi { ssid: "Lighthouse", signal: 82, connected: true, known: true }
+    ]
+    st.radios.paired = [
+        tidebar.radios.Bluetooth { name: "Disconnected", connected: false },
+        tidebar.radios.Bluetooth { name: "Mouse", connected: true }
+    ]
+    st.sound.device = "hp"
+    st.sound.devices = [
+        tidebar.mixer.Device { id: "spk", name: "Speakers", headphones: false },
+        tidebar.mixer.Device { id: "hp", name: "Headphones", headphones: true }
+    ]
+    st
+}
+
+priv fn qtest_hit(st: State, x: f32, y: f32) -> Act {
+    for spot in quick_spot_layout(st) {
+        if spot.r.contains(x, y) { return spot.act }
+    }
+    .None
+}
+
+priv fn qtest_pop(ch: std.sync.Channel<Command>) -> Command {
+    let .Ok(cmd) = ch.try_recv() else { return .Inspect(.Closed, 0) }
+    cmd
+}
+
+priv fn qtest_empty(ch: std.sync.Channel<Command>) -> bool {
+    ch.try_recv().is_err()
+}
+
+test "quick: four wide cards show live SSID, Bluetooth device, headphones and power mode" {
+    let st = qtest_state()
+    let cards = quick_cards(st)
+    assert cards.len() == 4
+    assert cards[0].title == "Wi-Fi" && cards[0].sub == "Lighthouse" && cards[0].on
+    assert cards[0].act == .RadioToggle(0) && cards[0].more == .Open(.Network)
+    assert cards[1].title == "Bluetooth" && cards[1].sub == "Mouse" && cards[1].on
+    assert cards[1].act == .RadioToggle(1) && cards[1].more == .Open(.Bluetooth)
+    assert cards[2].title == "声音" && cards[2].sub == "Headphones" && cards[2].on
+    assert cards[2].glyph == quick_glyph(0xe7f6) && cards[2].act == .Mute && cards[2].more == .Open(.Audio)
+    assert cards[3].title == "电源" && cards[3].sub == "平衡" && !cards[3].on
+    assert cards[3].glyph == quick_glyph(0xec4a) && cards[3].act == .Open(.Power)
+}
+
+test "quick: card states and unknown hardware fall back to detail pages" {
+    let st = qtest_state()
+    st.radios.wifi = .Some(false)
+    st.radios.bluetooth = .Some(false)
+    st.stats.muted = true
+    st.sound.device = "spk"
+    st.mode = 0
+    let off = quick_cards(st)
+    assert !off[0].on && off[0].sub == "关闭" && off[0].act == .RadioToggle(0)
+    assert !off[1].on && off[1].sub == "关闭" && off[1].act == .RadioToggle(1)
+    assert !off[2].on && off[2].sub == "Speakers" && off[2].glyph == quick_glyph(0xe7f5)
+    assert off[3].on && off[3].sub == "最佳能效" && off[3].glyph == quick_glyph(0xec0a)
+    assert quick_volume_glyph(st.stats) == quick_glyph(0xe74f)
+
+    st.radios.wifi = .None
+    st.radios.bluetooth = .None
+    st.stats.volume = -1
+    st.brightness = -1
+    st.mode = -1
+    st.sound.device = "missing"
+    st.plans = [tidebar.energy.Plan { name: "节能计划", active: true }]
+    let unknown = quick_cards(st)
+    assert unknown[0].act == .Open(.Network) && unknown[0].more == .Open(.Network)
+    assert unknown[1].act == .Open(.Bluetooth) && unknown[1].sub == "不可用"
+    assert unknown[2].act == .Open(.Audio) && unknown[2].sub == "无输出设备"
+    assert unknown[3].sub == "节能计划"
+    st.plans = []
+    assert quick_power_name(st) == "电源设置"
+    assert qtest_hit(st, 80.0, 47.0) == .Open(.Network)
+    assert qtest_hit(st, 260.0, 47.0) == .Open(.Bluetooth)
+    assert qtest_hit(st, 80.0, 110.0) == .Open(.Audio)
+    assert qtest_hit(st, 200.0, 179.0) == .Settings(5)
+    assert qtest_hit(st, 30.0, 227.0) == .Open(.Audio)
+}
+
+test "quick: eight tiles use Smooth glyphs labels and night state" {
+    let st = qtest_state()
+    let small = quick_small(st)
+    assert small.len() == 8
+    let labels = ["勿扰模式", "专注", "深色", "截图", "取色器", "夜间模式", "投屏", "辅助功能"]
+    for i in 0..8 {
+        assert small[i].label == labels[i]
+        assert small[i].act != .None
+    }
+    assert small[4].glyph == quick_glyph(0xef3c) && small[4].act == .PickColor
+    assert small[5].glyph == quick_glyph(0xf08c) && small[5].label == "夜间模式" && small[5].act == .Night
+    assert small[5].on == .Some(true)
+    st.night = .Some(false)
+    assert quick_small(st)[5].on == .Some(false)
+    st.night = .None
+    assert quick_small(st)[5].on == .None
+    st.dark = false
+    assert quick_small(st)[2].label == "浅色" && quick_small(st)[2].on == .Some(false)
+    st.timers.timer = .Some(tidebar.timer.Timer { total: 1500, focus: true })
+    assert quick_small(st)[1].on == .Some(true)
+}
+
+test "quick: battery estimate words glyphs and footer boxes stay clear" {
+    let st = qtest_state()
+    assert quick_battery_text(st.stats) == "78% · 5小时 12分"
+    assert quick_span_minutes(45) == "45分"
+    assert quick_span_minutes(65) == "1小时 5分"
+    assert quick_span_minutes(1500) == "1天 1小时"
+    assert quick_battery_glyph(st.stats) == quick_glyph(0xe858)
+    st.stats.battery_minutes = -1
+    st.stats.plugged = true
+    assert quick_battery_text(st.stats) == "78% · 已接通电源"
+    assert quick_battery_glyph(st.stats) == quick_glyph(0xe862)
+    st.stats.charging = true
+    assert quick_battery_text(st.stats) == "78% · 正在充电"
+    st.stats.plugged = false
+    st.stats.battery_saver = true
+    assert quick_battery_glyph(st.stats) == quick_glyph(0xe86b)
+    st.stats.battery_saver = false
+    st.stats.battery_minutes = 312
+    st.stats.battery = 100
+    st.stats.plugged = true
+    assert quick_battery_glyph(st.stats) == quick_glyph(0xea93)
+    st.stats.battery = -1
+    assert quick_battery_text(st.stats) == ""
+
+    let wide = quick_footer_boxes(400.0, true, true)
+    assert wide.bat_text.right() <= wide.mic_icon.x
+    assert wide.mic_icon.right() <= wide.mic_text.x
+    assert wide.mic_text.right() <= 250.0
+    assert wide.mic_text.w >= 0.0 && wide.mic_text.y >= 408.0 && wide.mic_text.bottom() <= 444.0
+    let only_bat = quick_footer_boxes(70.0, true, false)
+    assert only_bat.bat_text.right() <= 250.0
+    let only_mic = quick_footer_boxes(0.0, false, true)
+    assert only_mic.mic_icon.x == 16.0 && only_mic.mic_text.right() <= 250.0
+}
+
+test "quick: 384x460 spots never overlap and body vs arrow hit actions match Smooth" {
+    let st = qtest_state()
+    let (w, h) = panel_size(st, 1080.0)
+    assert w == 384.0 && h == 460.0
+    let spots = quick_spot_layout(st)
+    assert spots.len() == 23
+    for i in 0..spots.len() {
+        let r = spots[i].r
+        assert r.x >= 0.0 && r.y >= 0.0 && r.right() <= 384.0 && r.bottom() <= 444.0
+        for j in i+1..spots.len() {
+            let s = spots[j].r
+            assert !(r.x < s.right() && s.x < r.right() && r.y < s.bottom() && s.y < r.bottom())
+        }
+    }
+    assert qtest_hit(st, 147.0, 47.0) == .RadioToggle(0)
+    assert qtest_hit(st, 148.0, 47.0) == .Open(.Network)
+    assert qtest_hit(st, 260.0, 47.0) == .RadioToggle(1)
+    assert qtest_hit(st, 335.0, 47.0) == .Open(.Bluetooth)
+    assert qtest_hit(st, 80.0, 110.0) == .Mute
+    assert qtest_hit(st, 155.0, 110.0) == .Open(.Audio)
+    assert qtest_hit(st, 260.0, 110.0) == .Open(.Power)
+    assert qtest_hit(st, 200.0, 179.0) == .Brightness
+    assert qtest_hit(st, 30.0, 227.0) == .Mute
+    assert qtest_hit(st, 200.0, 227.0) == .Volume
+    assert qtest_hit(st, 349.0, 227.0) == .Open(.Audio)
+    assert qtest_hit(st, 57.0, 351.0) == .PickColor
+    assert qtest_hit(st, 147.0, 351.0) == .Night
+    assert qtest_hit(st, 237.0, 277.0) == .Theme
+    assert qtest_hit(st, 278.0, 426.0) == .Lock
+    assert qtest_hit(st, 314.0, 426.0) == .Open(.Preferences)
+    assert qtest_hit(st, 350.0, 426.0) == .Shutdown
+    assert qtest_hit(st, 150.0, 426.0) == .None
+    assert qtest_hit(st, 10.0, 426.0) == .None
+}
+
+test "quick_refresh: sends Audio Power and radio Inspect once until replies drain" {
+    let st = qtest_state()
+    let controls = std.sync.Channel.new<Command>(32)
+    let radios = std.sync.Channel.new<Command>(32)
+    defer { std.sync.Channel.release(move controls) }
+    defer { std.sync.Channel.release(move radios) }
+    quick_refresh(mut st, controls, radios)
+    assert st.mixer_pending == 1 && st.controls_pending == 1 && st.radio_pending == 2
+    assert (qtest_pop(controls) is .Inspect(.Audio, _))
+    assert (qtest_pop(controls) is .Inspect(.Power, _))
+    assert qtest_empty(controls)
+    assert (qtest_pop(radios) is .Inspect(.Network, _))
+    assert (qtest_pop(radios) is .Inspect(.Bluetooth, _))
+    assert qtest_empty(radios)
+
+    quick_refresh(mut st, controls, radios)
+    assert qtest_empty(controls) && qtest_empty(radios)
+    control_result(mut st, .Audio(tidebar.mixer.Sound {}, true), false)
+    control_result(mut st, .Power([], 1, true), false)
+    control_result(mut st, .Radios(tidebar.radios.Network { wifi: .Some(true) }, false, false, true), false)
+    control_result(mut st, .Radios(tidebar.radios.Network { bluetooth: .Some(true) }, true, false, true), false)
+    assert st.mixer_pending == 0 && st.controls_pending == 0 && st.radio_pending == 0
+
+    quick_refresh(mut st, controls, radios)
+    assert st.mixer_pending == 1 && st.controls_pending == 1 && st.radio_pending == 2
+    st.panel = .Home
+    quick_refresh(mut st, controls, radios)
+    assert st.mixer_pending == 1 && st.controls_pending == 1 && st.radio_pending == 2
+}
+
+test "quick_refresh: user RadioToggle is not blocked by refresh and stale inspect cannot roll back" {
+    let st = qtest_state()
+    let controls = std.sync.Channel.new<Command>(32)
+    let radios = std.sync.Channel.new<Command>(32)
+    defer { std.sync.Channel.release(move controls) }
+    defer { std.sync.Channel.release(move radios) }
+    quick_refresh(mut st, controls, radios)
+    let toggle = qtest_hit(st, 80.0, 47.0)
+    assert toggle == .RadioToggle(0)
+    control_action(mut st, radios, toggle, false, 0.0)
+    control_action(mut st, radios, .RadioToggle(1), false, 0.0)
+    assert st.changing_radio && st.radio_pending == 3
+    assert (qtest_pop(radios) is .Inspect(.Network, _))
+    assert (qtest_pop(radios) is .Inspect(.Bluetooth, _))
+    assert (qtest_pop(radios) is .Radio(0, false))
+    assert qtest_empty(radios)
+
+    st.radios.wifi = .Some(false)
+    control_result(mut st, .Radios(tidebar.radios.Network { wifi: .Some(true) }, false, false, true), false)
+    assert st.changing_radio && st.radios.wifi == .Some(false)
+    control_result(mut st, .Radios(tidebar.radios.Network { wifi: .Some(false) }, false, true, true), false)
+    assert !st.changing_radio && st.radios.wifi == .Some(false) && st.radio_pending == 1
+
+    control_action(mut st, radios, .RadioToggle(-1), false, 0.0)
+    assert qtest_empty(radios)
+}
+
+test "quick: offline render fixture carries Smooth synthetic sample only" {
+    let st = render_state(true)
+    assert render_page(mut st, "quick")
+    assert st.panel == .Quick
+    assert quick_battery_text(st.stats) == "78% · 5小时 12分"
+    let cards = quick_cards(st)
+    assert cards[0].sub == "Lighthouse" && cards[1].sub == "15% · Mouse"
+    assert cards[2].sub == "Headphones" && cards[3].sub == "平衡"
+}
+
+test "quick: bluetooth card subtitle follows Smooth lowest connected battery rule" {
+    let off = tidebar.radios.Network { bluetooth: .None }
+    assert quick_bt_card_sub(off) == "不可用"
+    off.bluetooth = .Some(false)
+    assert quick_bt_card_sub(off) == "关闭"
+    let on = tidebar.radios.Network {
+        bluetooth: .Some(true),
+        paired: [
+            tidebar.radios.Bluetooth { name: "Headphones", connected: true, battery: .Some(80u8), kind: .Headphones },
+            tidebar.radios.Bluetooth { name: "Mouse", connected: true, battery: .Some(15u8), kind: .Mouse },
+            tidebar.radios.Bluetooth { name: "Tiny", connected: false, battery: .Some(2u8), kind: .Keyboard }
+        ]
+    }
+    assert quick_bt_card_sub(on) == "15% · Mouse"
+    assert on.paired[0].kind == .Headphones
+
+    // Connected without battery has key 255 in Smooth, so a known battery beats it; ties keep the first.
+    let mixed = tidebar.radios.Network {
+        bluetooth: .Some(true),
+        paired: [
+            tidebar.radios.Bluetooth { name: "NoBat", connected: true },
+            tidebar.radios.Bluetooth { name: "Known", connected: true, battery: .Some(40u8) }
+        ]
+    }
+    assert quick_bt_card_sub(mixed) == "40% · Known"
+    mixed.paired[0].battery = .Some(40u8)
+    assert quick_bt_card_sub(mixed) == "40% · NoBat"
+
+    mixed.paired[0].battery = .None
+    mixed.paired[1].battery = .None
+    assert quick_bt_card_sub(mixed) == "NoBat"
+    mixed.paired[0].connected = false
+    mixed.paired[1].connected = false
+    assert quick_bt_card_sub(mixed) == "开启"
+}
+
+test "quick: bluetooth detail glyph and battery color match Smooth palette rules" {
+    assert bt_kind_glyph(.Other) == quick_glyph(0xe702)
+    assert bt_kind_glyph(.Headphones) == quick_glyph(0xe7f6)
+    assert bt_kind_glyph(.Speaker) == quick_glyph(0xe7f5)
+    assert bt_kind_glyph(.Keyboard) == quick_glyph(0xe765)
+    assert bt_kind_glyph(.Mouse) == quick_glyph(0xe962)
+    assert bt_kind_glyph(.Gamepad) == quick_glyph(0xe7fc)
+    assert bt_kind_glyph(.Phone) == quick_glyph(0xe8ea)
+
+    let c = tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(0x7aa2f7), 1.0)
+    assert bt_battery_color(0u8, c) == c.bad
+    assert bt_battery_color(10u8, c) == c.bad
+    assert bt_battery_color(11u8, c) == c.warn
+    assert bt_battery_color(20u8, c) == c.warn
+    assert bt_battery_color(21u8, c) == c.dim
+    assert bt_battery_color(100u8, c) == c.dim
+}
+
+test "quick: bluetooth offline render fixture carries kinds and batteries" {
+    let st = render_state(true)
+    assert render_page(mut st, "bluetooth")
+    assert st.panel == .Bluetooth
+    assert st.radios.bluetooth == .Some(true)
+    assert st.radios.paired.len() == 5u64
+    assert st.radios.paired[0].kind == .Headphones && st.radios.paired[0].battery == .Some(80u8)
+    assert st.radios.paired[1].kind == .Mouse && st.radios.paired[1].battery == .Some(15u8)
+    assert st.radios.paired[2].kind == .Speaker && st.radios.paired[2].battery.is_none() && !st.radios.paired[2].connected
+}

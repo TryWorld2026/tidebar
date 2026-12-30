@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure in-memory regression tests for platform_integration/scene UIA projection and drop
+// staging. Integrated with Smooth crates/shell/src/{drop,uia,win}.rs at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786 (GPL-3.0-only, fursonek and contributors).
+// No test here calls OLE RegisterDragDrop/RevokeDragDrop, touches the real clipboard, reads
+// or launches dropped paths, or creates/shows a real GUI window.
+namespace tidebar.main
+
+priv fn connect_test_state() -> State {
+    State {
+        motion: tidebar.motion.Motion.new(.Calm, .Normal, true),
+        dark: true,
+        name: "connect-test",
+        now: 4242,
+        today: tidebar.date.Date.new(2026, 12, 30),
+        day: tidebar.date.Date.new(2026, 12, 30),
+        minute: 0,
+        timers: tidebar.timer.TimerState.new(),
+        stats: tidebar.stats.Snapshot {
+            cpu: -1.0, memory: -1.0, disk: -1.0, mem_used: 0, mem_total: 0,
+            disk_used: 0, disk_total: 0, battery: -1, charging: false,
+            network: 0, volume: 0, muted: false
+        },
+        apps: [],
+        book: tidebar.agenda.Book.new(),
+        path: "",
+        prefs: tidebar.prefs.Prefs {},
+        config_path: "",
+        allow_media: false,
+        selection: (0u64, 0u64),
+        favorites: tidebar.favorites.Favorites {},
+        favorite_path: "",
+        draft: ""
+    }
+}
+
+test "connect: drop registration plan is idempotent and revokes synchronously on disable" {
+    assert plan_drop_sync(0, false, true) == .Accept
+    // In-flight or already-registered registration is never re-accepted.
+    assert plan_drop_sync(0, true, true) == .None
+    assert plan_drop_sync(77, false, true) == .None
+    assert plan_drop_sync(77, true, true) == .None
+    // Disable always revokes an existing handle immediately, never reuses it.
+    assert plan_drop_sync(77, false, false) == .Refuse(77)
+    assert plan_drop_sync(77, true, false) == .Refuse(77)
+    // After refusal (handle cleared to 0) repeated disable is a no-op.
+    assert plan_drop_sync(0, false, false) == .None
+}
+
+test "connect: drop message gate and drain accept only current enabled input window" {
+    assert connect_drop_message_for(1234, 1234)
+    assert !connect_drop_message_for(1235, 1234)
+    assert !connect_drop_message_for(0, 0)
+    assert !connect_drop_message_for(1234, 0)
+    // Early exits happen before touching window properties or OLE: pure in-memory checks.
+    provide { ConnectOs } {
+        assert connect_drain_drops(0, true).is_empty()
+        assert connect_drain_drops(1234, false).is_empty()
+    }
+}
+
+test "connect: drops stage into in-memory shelf only, honoring history switch and stash caps" {
+    let st = connect_test_state()
+    let secret = "拖入的秘密文本"
+    st.prefs.stash = false
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: [], text: secret.clone() })
+    assert st.shelf.items.is_empty()
+
+    st.prefs.stash = true
+    assert connect_stash_load(mut st, tidebar.incoming.Load { files: [], text: secret.clone() })
+    assert st.shelf.items.len() == 1
+    assert st.shelf.items[0].kind == .Text && st.shelf.items[0].text == secret
+    assert st.shelf.items[0].when == st.now
+
+    // Dedupe moves the same text to front instead of growing the shelf; never pastes/launches.
+    st.now = 4243
+    assert connect_stash_load(mut st, tidebar.incoming.Load { files: [], text: secret.clone() })
+    assert st.shelf.items.len() == 1 && st.shelf.items[0].when == 4243
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: [], text: "  \r\n\t " })
+    assert st.shelf.items.len() == 1
+
+    // Files take priority over text and become a Files item, never launched.
+    let paths: Vec<str> = ["C:\\Users\\Public\\a.txt", "D:\\目录\\b.md"]
+    assert connect_stash_load(mut st, tidebar.incoming.Load { files: paths.clone(), text: "ignore text" })
+    assert st.shelf.items.len() == 2
+    assert st.shelf.items[0].kind == .Files
+    assert st.shelf.items[0].files.len() == 2 && st.shelf.items[0].files[1] == "D:\\目录\\b.md"
+    assert st.shelf.items[0].text.is_empty()
+
+    // Malformed paths and over-limit file lists are rejected before touching the shelf.
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: [""], text: "" })
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: ["C:\\bad\0path"], text: "" })
+    let too_many: Vec<str> = []
+    for i in 0..(tidebar.stash.MOST_FILES + 1) { too_many.push("f${i}") }
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: too_many, text: "" })
+    assert st.shelf.items.len() == 2
+
+    // Shelf MAX_ITEMS cap still applies through insert_item.
+    for i in 0..(tidebar.stash.MAX_ITEMS + 10) {
+        let _ = connect_stash_load(mut st, tidebar.incoming.Load { files: [], text: "item-${i}" })
+    }
+    assert st.shelf.items.len() <= tidebar.stash.MAX_ITEMS
+
+    // Turning history off again rejects further staging and leaves existing shelf untouched.
+    st.prefs.stash = false
+    assert !connect_stash_load(mut st, tidebar.incoming.Load { files: paths, text: "" })
+}
+
+test "connect: UIA labels are semantic Chinese and never leak clipboard text or raw ids" {
+    assert act_a11y_name(.None).is_empty()
+    assert act_a11y_name(.Stash) == "开关剪贴板历史记录"
+    assert act_a11y_name(.Field(.Clips)).contains("剪贴板")
+    assert act_a11y_name(.Open(.Home)) == "打开主页"
+    assert act_a11y_name(.Lock).len() > 0
+    assert act_a11y_name(.Shutdown).len() > 0
+    assert act_a11y_name(.RecentToggle).len() > 0
+    assert act_a11y_name(.RecentOpen(12345)).len() > 0
+    assert !act_a11y_name(.CopyClip(12345678)).contains("12345678")
+    assert !act_a11y_name(.App(987654321)).contains("987654321")
+    assert !act_a11y_name(.CopyClip(1)).contains("机密")
+}
+
+test "connect: nodes_to_items preserves physical rects/focus, filters invalid and caps count" {
+    let nodes: Vec<A11yNode> = [
+        A11yNode { x: -1800, y: 20, w: 100, h: 30, act: .Open(.Home), focused: false },
+        A11yNode { x: 50, y: 60, w: 200, h: 40, act: .Field(.Clips), focused: true },
+        A11yNode { x: 0, y: 0, w: 50, h: 50, act: .None, focused: false },
+        A11yNode { x: 0, y: 0, w: 0, h: 20, act: .Open(.Home), focused: false },
+        A11yNode { x: 0, y: 0, w: 20, h: -4, act: .Open(.Home), focused: false },
+    ]
+    let items = nodes_to_items(nodes.view_of())
+    assert items.len() == 2
+    assert items[0].x == -1800 && items[0].y == 20 && items[0].w == 100 && items[0].h == 30
+    assert items[0].name == "打开主页" && !items[0].focused
+    assert items[1].focused && items[1].name.contains("剪贴板")
+
+    let many: Vec<A11yNode> = []
+    for i in 0..(CONNECT_MAX_A11Y_NODES + 64) {
+        many.push(A11yNode { x: i.to_i32(), y: 1, w: 10, h: 10, act: .Quit, focused: false })
+    }
+    assert nodes_to_items(many.view_of()).len() == CONNECT_MAX_A11Y_NODES
+}
+
+test "connect: spot_a11y_rect maps virtual multi-monitor origins, DPI and clipping" {
+    // Secondary-left desktop: input origin_x=-1920, primary monitor sits at client x=1920,
+    // so physical screen x = -1920 + (1920+100) + round(10*1.5) = 115 on primary.
+    let r1 = spot_a11y_rect(-1920, 0, 2020.0, 50.0, 600.0, 150.0, 1.5, tidebar.shapes.rect(10.0, 8.0, 40.0, 20.0))
+    let .Some(t1) = r1 else { assert false; return }
+    assert t1.0 == 115 && t1.1 == 62 && t1.2 == 60 && t1.3 == 30
+
+    // Clipping partially off-tile spot to tile logical bounds.
+    let r2 = spot_a11y_rect(-2560, -100, 10.0, 20.0, 600.0, 150.0, 1.0, tidebar.shapes.rect(-20.0, -10.0, 50.0, 40.0))
+    let .Some(t2) = r2 else { assert false; return }
+    assert t2.0 == -2550 && t2.1 == -80 && t2.2 == 30 && t2.3 == 30
+
+    // Reject fully outside tile or non-positive sizes.
+    assert spot_a11y_rect(-1920, 0, 0.0, 0.0, 600.0, 150.0, 1.0, tidebar.shapes.rect(600.0, 10.0, 20.0, 20.0)).is_none()
+    assert spot_a11y_rect(-1920, 0, 0.0, 0.0, 600.0, 150.0, 1.0, tidebar.shapes.rect(10.0, 10.0, 0.0, 20.0)).is_none()
+    assert spot_a11y_rect(-1920, 0, 0.0, 0.0, 0.0, 150.0, 1.0, tidebar.shapes.rect(10.0, 10.0, 20.0, 20.0)).is_none()
+}
+
+priv fn connect_test_scene(concealed: bool, visible: bool) -> Scene {
+    let tile = Tile {
+        kind: PILL,
+        glass: Glass { root: 0, content: 0, props: 0, values: [] },
+        visual: 0,
+        layer: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        outgoing: Layer { visual: 0, surface: 0, brush: 0, pixels: 0 },
+        rect: bounds(1920.0, 100.0, 600.0, 150.0, 10.0),
+        visible,
+        spots: [
+            Spot { r: tidebar.shapes.rect(10.0, 8.0, 40.0, 20.0), act: .Open(.Home) },
+            Spot { r: tidebar.shapes.rect(60.0, 8.0, 40.0, 20.0), act: .Field(.Clips) },
+            Spot { r: tidebar.shapes.rect(110.0, 8.0, 40.0, 20.0), act: .None },
+        ]
+    }
+    Scene {
+        tiles: [tile],
+        window: Pair { show: 0, input: 1, width: 1920, top: 0, bottom: 1080, scale: 1.5, origin_x: -1920, origin_y: 0, left: 1920 },
+        palette: tidebar.shapes.Palette.new(false, tidebar.shapes.rgb(0x7aa2f7), 1.0),
+        concealed,
+        start: 0
+    }
+}
+
+test "connect: scene_a11y_nodes skips hidden/concealed/non-action spots and tracks focus" {
+    let scene = connect_test_scene(false, true)
+    let out: Vec<A11yNode> = []
+    scene_a11y_nodes(scene, .Clips, mut out, CONNECT_MAX_A11Y_NODES)
+    assert out.len() == 2
+    assert out[0].x == 15 && out[0].y == 112 && out[0].w == 60 && out[0].h == 30
+    assert !out[0].focused
+    assert out[1].focused
+
+    let focused_home: Vec<A11yNode> = []
+    scene_a11y_nodes(scene, .Search, mut focused_home, CONNECT_MAX_A11Y_NODES)
+    // .Open(.Home) is not a text field: focus flag only marks .Field(f) matching st.field.
+    assert !focused_home[0].focused && !focused_home[1].focused
+
+    let hidden: Vec<A11yNode> = []
+    scene_a11y_nodes(connect_test_scene(true, true), .Clips, mut hidden, CONNECT_MAX_A11Y_NODES)
+    assert hidden.is_empty()
+    let invisible: Vec<A11yNode> = []
+    scene_a11y_nodes(connect_test_scene(false, false), .Clips, mut invisible, CONNECT_MAX_A11Y_NODES)
+    assert invisible.is_empty()
+    let limited: Vec<A11yNode> = []
+    scene_a11y_nodes(scene, .Clips, mut limited, 1)
+    assert limited.len() == 1
+}

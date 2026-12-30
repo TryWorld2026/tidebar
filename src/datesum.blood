@@ -1,0 +1,939 @@
+namespace tidebar.eventparse
+
+// Ported from Smooth `crates/core/src/quickadd.rs` (`Sum`, `sum`, `total`, `pointed`,
+// and the `day_at`/`date_at`/`month_at`/`day_number`/`date_in_one` helpers they call)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+//
+// Pure calendar arithmetic with no clock/IO/global locale state. Like `quickadd.blood`,
+// the locale `Words` sets are the deterministic union of `en`, `de`, `pl` and `zh-cn`,
+// so sums in English, German, Polish and Chinese share one pure entry point.
+
+@derive(Copy, Eq)
+pub enum Sum {
+    Day(tidebar.date.Date)
+    /// So many days lie between two of them (`abs_diff`, matching upstream).
+    Days(i64)
+}
+
+@derive(Copy)
+priv struct SumNum {
+    ok: bool = false
+    n: i64 = 0
+    sure: bool = false
+}
+
+@derive(Copy)
+priv struct SumMonthHit {
+    ok: bool = false
+    m: u8 = 0
+    n: u64 = 0
+    only: bool = false
+}
+
+@derive(Copy)
+priv struct SumOneDate {
+    ok: bool = false
+    has_y: bool = false
+    y: i64 = 0
+    m: i64 = 0
+    d: i64 = 0
+}
+
+@derive(Copy)
+priv struct SumWhen {
+    ok: bool = false
+    has_day: bool = false
+    day: tidebar.date.Date = tidebar.date.Date { y: 0, m: 0, d: 0 }
+}
+
+@derive(Copy)
+priv struct SumDateAt {
+    ok: bool = false
+    has_day: bool = false
+    day: tidebar.date.Date = tidebar.date.Date { y: 0, m: 0, d: 0 }
+    n: u64 = 0
+}
+
+@derive(Copy)
+priv struct SumDayAt {
+    found: bool = false
+    has_day: bool = false
+    day: tidebar.date.Date = tidebar.date.Date { y: 0, m: 0, d: 0 }
+    next: u64 = 0
+}
+
+@derive(Copy)
+priv struct SumAtDay {
+    ok: bool = false
+    day: tidebar.date.Date = tidebar.date.Date { y: 0, m: 0, d: 0 }
+    end: u64 = 0
+}
+
+priv fn sum_in_list(word: str, list: [str]) -> bool {
+    for p in list {
+        if p == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sum_has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_digit(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+// Rust `str::parse::<i32>()`: optional single `+`/`-`, ASCII digits, checked i32 range.
+priv fn sum_parse_i32(s: str) -> Option<i32> {
+    let len = s.len()
+    if len == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    let b0 = s.byte(0)
+    if b0 == 43 || b0 == 45 {
+        neg = b0 == 45
+        i = 1
+        if len == 1 {
+            return .None
+        }
+    }
+    let v: i64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        v = v * 10 + (b.to_i64() - 48)
+        if v > 2147483648 {
+            return .None
+        }
+        i += 1
+    }
+    if neg {
+        if v > 2147483648 {
+            return .None
+        }
+        return .Some((-v).to_i32())
+    }
+    if v > 2147483647 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn sum_clean_low(raw: str) -> str {
+    clean_low(raw).replace("\u{307}", "")
+}
+
+// `search::fold` codepoints on an already-lowercased string.
+priv fn sum_fold_str(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let mapped: u32 = match c {
+            0x105 | 0xE1 | 0xE0 | 0xE2 | 0xE4 | 0xE3 | 0xE5 | 0x103 | 0x1EA3 | 0x1EA1 | 0x1EB1 | 0x1EB3 | 0x1EB5 | 0x1EAF | 0x1EB7 | 0x1EA7 | 0x1EA9 | 0x1EAB | 0x1EA5 | 0x1EAD => 0x61
+            0x107 | 0xE7 | 0x10D => 0x63
+            0x10F | 0x111 => 0x64
+            0x119 | 0xE9 | 0xE8 | 0xEA | 0xEB | 0x11B | 0x1EBB | 0x1EBD | 0x1EB9 | 0x1EC1 | 0x1EC3 | 0x1EC5 | 0x1EBF | 0x1EC7 => 0x65
+            0x11F => 0x67
+            0xED | 0xEC | 0xEE | 0xEF | 0x131 | 0x1EC9 | 0x129 | 0x1ECB => 0x69
+            0x142 | 0x13E | 0x13A => 0x6C
+            0x144 | 0xF1 | 0x148 => 0x6E
+            0xF3 | 0xF2 | 0xF4 | 0xF6 | 0xF5 | 0xF8 | 0x151 | 0x1ECF | 0x1ECD | 0x1ED3 | 0x1ED5 | 0x1ED7 | 0x1ED1 | 0x1ED9 | 0x1A1 | 0x1EDD | 0x1EDF | 0x1EE1 | 0x1EDB | 0x1EE3 => 0x6F
+            0x159 | 0x155 => 0x72
+            0x15B | 0x161 | 0xDF | 0x219 | 0x15F => 0x73
+            0x165 | 0x21B | 0x163 => 0x74
+            0xFA | 0xF9 | 0xFB | 0xFC | 0x16F | 0x171 | 0x1EE7 | 0x169 | 0x1EE5 | 0x1B0 | 0x1EEB | 0x1EED | 0x1EEF | 0x1EE9 | 0x1EF1 => 0x75
+            0x17A | 0x17C | 0x17E => 0x7A
+            0xFD | 0xFF | 0x1EF3 | 0x1EF7 | 0x1EF9 | 0x1EF5 => 0x79
+            0x451 => 0x435
+            _ => c
+        }
+        std.text.push_scalar(mut out, mapped)
+    }
+    out
+}
+
+priv fn sum_valid_date(y: i64, m: i64, d: i64) -> Option<tidebar.date.Date> {
+    if y < -2147483648 || y > 2147483647 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let date = tidebar.date.Date { y: y.to_i32(), m: m.to_u8(), d: d.to_u8() }
+    if d > date.month_len().to_i64() {
+        return .None
+    }
+    .Some(date)
+}
+
+// Per-locale fields (`loc`: 0 = en, 1 = de, 2 = pl, 3 = zh-cn).
+priv fn sum_month_first(loc: u64) -> bool {
+    loc == 0 || loc == 3
+}
+
+priv fn sum_locale_joiners(loc: u64, word: str) -> bool {
+    match loc {
+        0 => sum_in_list(word, ["at", "on", "@"])
+        1 => sum_in_list(word, ["um", "am", "für"])
+        2 => sum_in_list(word, ["o", "w", "we", "na"])
+        _ => false
+    }
+}
+
+priv fn sum_locale_short(loc: u64, word: str) -> bool {
+    match loc {
+        0 => sum_in_list(word, ["mon", "tue", "tues", "wed", "thu", "thurs", "fri", "sat", "sun"])
+        1 => sum_in_list(word, ["mo", "di", "mi", "do", "fr", "sa", "so"])
+        2 => sum_in_list(word, ["pon", "wt", "śr", "czw", "pt", "sob", "nd"])
+        _ => false
+    }
+}
+
+priv fn sum_is_short(word: str) -> bool {
+    sum_in_list(word, ["mon", "tue", "tues", "wed", "thu", "thurs", "fri", "sat", "sun",
+        "mo", "di", "mi", "do", "fr", "sa", "so", "pon", "wt", "śr", "czw", "pt", "sob", "nd"])
+}
+
+priv fn sum_short_month_str(loc: u64, m: u64) -> str {
+    if loc == 0 {
+        return match m {
+            1 => "jan"
+            2 => "feb"
+            3 => "mar"
+            4 => "apr"
+            6 => "jun"
+            7 => "jul"
+            8 => "aug"
+            9 => "sep sept"
+            10 => "oct"
+            11 => "nov"
+            12 => "dec"
+            _ => ""
+        }
+    }
+    if loc == 1 {
+        return match m {
+            1 => "jan"
+            2 => "feb"
+            3 => "mär mrz"
+            4 => "apr"
+            6 => "jun"
+            7 => "jul"
+            8 => "aug"
+            9 => "sep sept"
+            10 => "okt"
+            11 => "nov"
+            12 => "dez"
+            _ => ""
+        }
+    }
+    ""
+}
+
+// `@months` (genitive/inflected form where a locale has one), lowercased.
+priv fn sum_gen_month(loc: u64, m: u64) -> str {
+    match loc {
+        0 => match m {
+            1 => "january"
+            2 => "february"
+            3 => "march"
+            4 => "april"
+            5 => "may"
+            6 => "june"
+            7 => "july"
+            8 => "august"
+            9 => "september"
+            10 => "october"
+            11 => "november"
+            _ => "december"
+        }
+        1 => match m {
+            1 => "januar"
+            2 => "februar"
+            3 => "märz"
+            4 => "april"
+            5 => "mai"
+            6 => "juni"
+            7 => "juli"
+            8 => "august"
+            9 => "september"
+            10 => "oktober"
+            11 => "november"
+            _ => "dezember"
+        }
+        2 => match m {
+            1 => "stycznia"
+            2 => "lutego"
+            3 => "marca"
+            4 => "kwietnia"
+            5 => "maja"
+            6 => "czerwca"
+            7 => "lipca"
+            8 => "sierpnia"
+            9 => "września"
+            10 => "października"
+            11 => "listopada"
+            _ => "grudnia"
+        }
+        _ => "${m}月"
+    }
+}
+
+// `@months_nominative`, lowercased.
+priv fn sum_nom_month(loc: u64, m: u64) -> str {
+    match loc {
+        2 => match m {
+            1 => "styczeń"
+            2 => "luty"
+            3 => "marzec"
+            4 => "kwiecień"
+            5 => "maj"
+            6 => "czerwiec"
+            7 => "lipiec"
+            8 => "sierpień"
+            9 => "wrzesień"
+            10 => "październik"
+            11 => "listopad"
+            _ => "grudzień"
+        }
+        _ => sum_gen_month(loc, m)
+    }
+}
+
+priv fn sum_near_phrase(kind: u8, low: Vec<str>, at: u64) -> u64 {
+    if kind == 0 {
+        return match_phrase(low, at, ["today", "tonight", "heute", "dzisiaj", "dziś", "dzis", "今天", "今日"])
+    }
+    if kind == 1 {
+        return match_phrase(low, at, ["tomorrow", "morgen", "jutro", "明天", "明日"])
+    }
+    match_phrase(low, at, ["day after tomorrow", "the day after tomorrow", "übermorgen", "uebermorgen", "pojutrze", "后天"])
+}
+
+priv fn sum_weekday_phrase(low: Vec<str>, at: u64, wd: u64) -> u64 {
+    match wd {
+        0 => match_phrase(low, at, ["monday", "mon", "this monday", "next monday", "this mon", "next mon", "montag", "mo", "poniedziałek", "poniedzialek", "pon", "ten poniedziałek", "ten poniedzialek", "星期一", "周一", "礼拜一"])
+        1 => match_phrase(low, at, ["tuesday", "tue", "tues", "this tuesday", "next tuesday", "this tue", "next tue", "dienstag", "di", "wtorek", "wt", "ten wtorek", "星期二", "周二", "礼拜二"])
+        2 => match_phrase(low, at, ["wednesday", "wed", "this wednesday", "next wednesday", "this wed", "next wed", "mittwoch", "mi", "środa", "środę", "sroda", "srode", "śr", "tę środę", "te srode", "星期三", "周三", "礼拜三"])
+        3 => match_phrase(low, at, ["thursday", "thu", "thurs", "this thursday", "next thursday", "this thu", "next thu", "donnerstag", "do", "czwartek", "czw", "ten czwartek", "星期四", "周四", "礼拜四"])
+        4 => match_phrase(low, at, ["friday", "fri", "this friday", "next friday", "this fri", "next fri", "freitag", "fr", "piątek", "piatek", "pt", "ten piątek", "ten piatek", "星期五", "周五", "礼拜五"])
+        5 => match_phrase(low, at, ["saturday", "sat", "this saturday", "next saturday", "this sat", "next sat", "samstag", "sonnabend", "sa", "sobota", "sobotę", "sobote", "sob", "tę sobotę", "te sobote", "星期六", "周六", "礼拜六"])
+        _ => match_phrase(low, at, ["sunday", "sun", "this sunday", "next sunday", "this sun", "next sun", "sonntag", "so", "niedziela", "niedzielę", "niedziele", "nd", "tę niedzielę", "te niedziele", "星期日", "星期天", "周日", "周天", "礼拜日", "礼拜天"])
+    }
+}
+
+priv fn sum_is_any_weekday_word(word: str) -> bool {
+    // `month_at` checks `low[at]` against exact entries of `w.days` (all lists, all locales).
+    sum_in_list(word, [
+        "monday", "mon", "this monday", "next monday", "this mon", "next mon",
+        "tuesday", "tue", "tues", "this tuesday", "next tuesday", "this tue", "next tue",
+        "wednesday", "wed", "this wednesday", "next wednesday", "this wed", "next wed",
+        "thursday", "thu", "thurs", "this thursday", "next thursday", "this thu", "next thu",
+        "friday", "fri", "this friday", "next friday", "this fri", "next fri",
+        "saturday", "sat", "this saturday", "next saturday", "this sat", "next sat",
+        "sunday", "sun", "this sunday", "next sunday", "this sun", "next sun",
+        "montag", "mo", "dienstag", "di", "mittwoch", "mi", "donnerstag", "do", "freitag", "fr",
+        "samstag", "sonnabend", "sa", "sonntag", "so",
+        "poniedziałek", "poniedzialek", "pon", "ten poniedziałek", "ten poniedzialek",
+        "wtorek", "wt", "ten wtorek", "środa", "środę", "sroda", "srode", "śr", "tę środę", "te srode",
+        "czwartek", "czw", "ten czwartek", "piątek", "piatek", "pt", "ten piątek", "ten piatek",
+        "sobota", "sobotę", "sobote", "sob", "tę sobotę", "te sobote",
+        "niedziela", "niedzielę", "niedziele", "nd", "tę niedzielę", "te niedziele",
+        "星期一", "周一", "礼拜一", "星期二", "周二", "礼拜二", "星期三", "周三", "礼拜三",
+        "星期四", "周四", "礼拜四", "星期五", "周五", "礼拜五", "星期六", "周六", "礼拜六",
+        "星期日", "星期天", "周日", "周天", "礼拜日", "礼拜天"
+    ])
+}
+
+priv fn sum_at_phrase_len(low: Vec<str>, at: u64) -> u64 {
+    match_phrase(low, at, ["at", "@", "um", "o"])
+}
+
+priv fn sum_ends_locale_joiner(low: Vec<str>, end: u64, loc: u64) -> bool {
+    if end == 0 || end > low.len() {
+        return false
+    }
+    sum_locale_joiners(loc, low[end - 1])
+}
+
+priv fn sum_global_joined(low: Vec<str>, at: u64) -> bool {
+    if at >= low.len() {
+        return false
+    }
+    for loc in 0..4 {
+        if sum_locale_short(loc, low[at]) && sum_ends_locale_joiner(low, at, loc) {
+            return true
+        }
+    }
+    false
+}
+
+// Smooth `quickadd::means_day` (short weekday meaning a day only in day positions).
+priv fn sum_means_day(low: Vec<str>, at: u64, n: u64, today: tidebar.date.Date) -> bool {
+    if sum_global_joined(low, at) {
+        return true
+    }
+    let rest = at + n
+    if at == 0 || low[at - 1] == "the" || rest > low.len() {
+        return false
+    }
+    if rest == low.len() {
+        return true
+    }
+    let tpos = rest + sum_at_phrase_len(low, rest)
+    let ts = scan_time(low, tpos, false)
+    if ts.kind == 1 {
+        return ts.next == low.len()
+    }
+    let ph = scan_plain_hour(low, rest, true, tpos > rest, false)
+    if ph.ok {
+        return ph.next == low.len()
+    }
+    false
+}
+
+// Turkish-style apostrophe endings on month tokens (`name` closure in `month_at`).
+priv fn sum_strip_apos(s: str) -> str {
+    let i1 = s.find("'") catch { NotFound { .. } => s.len() }
+    let i2 = s.find("’") catch { NotFound { .. } => s.len() }
+    let idx = std.num.min(i1, i2)
+    if idx == s.len() {
+        return s.clone()
+    }
+    let ap_len: u64 = if i1 <= i2 { 1 } else { 3 }
+    if idx + ap_len > s.len() {
+        return s.clone()
+    }
+    let end = s[idx + ap_len..]
+    if end == "s" || end == "ll" || end == "d" || end == "re" || end == "ve" {
+        return s.clone()
+    }
+    for c in end.chars() {
+        if !(c >= 97 && c <= 122 || c >= 128) {
+            return s.clone()
+        }
+    }
+    s[0..idx]
+}
+
+priv fn sum_fits_name(name: str, next: Vec<str>) -> u64 {
+    let words = name.split(" ")
+    let n = words.len()
+    if n == 0 || n > next.len() {
+        return 0
+    }
+    for k in 0..n {
+        if next[k] != words[k] {
+            return 0
+        }
+    }
+    n
+}
+
+// Smooth `quickadd::month_at` over the union locale set.
+priv fn sum_month_at(low: Vec<str>, at: u64, behind: bool) -> SumMonthHit {
+    if at >= low.len() || sum_is_any_weekday_word(low[at]) {
+        return SumMonthHit {}
+    }
+    let next: Vec<str> = []
+    let next_plain: Vec<str> = []
+    let cnt = std.num.min(2, low.len() - at)
+    for k in 0..cnt {
+        let w = sum_strip_apos(low[at + k])
+        next.push(w.clone())
+        next_plain.push(sum_fold_str(w))
+    }
+    let best = SumMonthHit {}
+    for loc in 0..4 {
+        for m in 1..=12 {
+            for sname in sum_short_month_str(loc, m).split(" ") {
+                if sname.is_empty() {
+                    continue
+                }
+                let n = sum_fits_name(sname, next)
+                if n == 0 && behind {
+                    n = sum_fits_name(sum_fold_str(sname), next_plain)
+                }
+                if n > 0 {
+                    sum_consider_month(mut best, m, n, false)
+                }
+            }
+            let gname = sum_gen_month(loc, m)
+            let nname = sum_nom_month(loc, m)
+            let inflected = gname != nname
+            let gn = sum_fits_name(gname, next)
+            let gfit = if gn > 0 { gn } else if behind { sum_fits_name(sum_fold_str(gname), next_plain) } else { 0 }
+            if gfit > 0 {
+                let only = !sum_has_digit(gname) && (inflected || !sum_month_first(loc))
+                sum_consider_month(mut best, m, gfit, only)
+            }
+            if nname != gname {
+                let nn = sum_fits_name(nname, next)
+                let nfit = if nn > 0 { nn } else if behind { sum_fits_name(sum_fold_str(nname), next_plain) } else { 0 }
+                if nfit > 0 {
+                    let only = !sum_has_digit(nname) && !sum_month_first(loc)
+                    sum_consider_month(mut best, m, nfit, only)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn sum_consider_month(mut best: SumMonthHit, m: u64, n: u64, only: bool) {
+    // `best.n == 0` means none found yet.
+    let better = best.n == 0 || n > best.n || (n == best.n && only && !best.only)
+    if better {
+        best.ok = true
+        best.m = m.to_u8()
+        best.n = n
+        best.only = only
+    }
+}
+
+priv fn sum_day_number(word: str) -> SumNum {
+    let d = lead_digits(word)
+    if d == 0 || d > 2 {
+        return SumNum {}
+    }
+    let n = digit_val(word[0..d])
+    if n < 1 || n > 31 {
+        return SumNum {}
+    }
+    let end = word[d..]
+    let sure = end == "st" || end == "nd" || end == "rd" || end == "th" || end == "日" || end == "号"
+    if sure || end.is_empty() || end == "." {
+        return SumNum { ok: true, n: n, sure: sure }
+    }
+    SumNum {}
+}
+
+// Smooth `quickadd::date_in_one` (ISO in one token, `M月D日`, `YYYY年M月D日`).
+priv fn sum_date_in_one(word: str) -> SumOneDate {
+    if word.len() == 10 {
+        if tidebar.date.Date.parse(word) is .Some(dt) {
+            return SumOneDate { ok: true, has_y: true, y: dt.y.to_i64(), m: dt.m.to_i64(), d: dt.d.to_i64() }
+        }
+    }
+    let has_y = false
+    let yv: i64 = 0
+    let rest = word
+    let p1 = word.find("年") catch { NotFound { .. } => word.len() }
+    let p2 = word.find("년") catch { NotFound { .. } => word.len() }
+    let py = std.num.min(p1, p2)
+    if py < word.len() {
+        if py != 4 {
+            return SumOneDate {}
+        }
+        let ypart = word[0..py]
+        if ypart.len() != 4 {
+            return SumOneDate {}
+        }
+        let parsed = sum_parse_i32(ypart)
+        if parsed is .Some(yval) {
+            has_y = true
+            yv = yval.to_i64()
+            rest = word[py + 3..]
+        } else {
+            return SumOneDate {}
+        }
+    }
+    for m in 1..=12 {
+        let mname = "${m}月"
+        if rest.starts_with(mname) {
+            let tail = rest[mname.len()..]
+            let dn = sum_day_number(tail)
+            if dn.ok && dn.sure {
+                let yy: i64 = if has_y { yv } else { 2028 }
+                if sum_valid_date(yy, m.to_i64(), dn.n) is .Some(_) {
+                    return SumOneDate { ok: true, has_y: has_y, y: yv, m: m.to_i64(), d: dn.n }
+                }
+            }
+        }
+    }
+    SumOneDate {}
+}
+
+priv fn sum_of_idx(low: Vec<str>, i: u64) -> u64 {
+    if i < low.len() && low[i] == "of" {
+        return i + 1
+    }
+    i
+}
+
+// Smooth `date_at`'s `year` closure (`Option<i64>`).
+priv fn sum_year_at(low: Vec<str>, i: u64) -> Option<i64> {
+    if i >= low.len() {
+        return .None
+    }
+    let w = low[i]
+    let best_suf: u64 = 0
+    for suf in ["r", "r.", "roku", "年", "년", "."] {
+        if suf.len() > best_suf && w.ends_with(suf) {
+            best_suf = suf.len()
+        }
+    }
+    let stem = if best_suf > 0 { w[0..w.len() - best_suf] } else { w }
+    if stem.len() != 4 {
+        return .None
+    }
+    if sum_parse_i32(stem) is .Some(yv) {
+        if yv >= 1900 && yv < 2200 {
+            return .Some(yv.to_i64())
+        }
+    }
+    .None
+}
+
+// Smooth `date_at`'s `when` closure -> outer Option (`ok`) of inner Option (`has_day`).
+priv fn sum_when(yopt: Option<i64>, m: i64, d: i64, today: tidebar.date.Date) -> SumWhen {
+    if yopt is .Some(yy) {
+        if sum_valid_date(yy, m, d) is .Some(dt) {
+            return SumWhen { ok: true, has_day: dt.days() >= today.days(), day: dt }
+        }
+        return SumWhen {}
+    }
+    let y0 = today.y.to_i64()
+    let y = y0
+    while y <= y0 + 8 {
+        if sum_valid_date(y, m, d) is .Some(dt) {
+            if dt.days() >= today.days() {
+                return SumWhen { ok: true, has_day: true, day: dt }
+            }
+        }
+        y += 1
+    }
+    SumWhen {}
+}
+
+priv fn sum_date_at(low: Vec<str>, at: u64, today: tidebar.date.Date, sure0: bool) -> SumDateAt {
+    if at >= low.len() {
+        return SumDateAt {}
+    }
+    if low[at] == "the" {
+        if at + 1 >= low.len() {
+            return SumDateAt {}
+        }
+        let dnum = sum_day_number(low[at + 1])
+        if !dnum.ok {
+            return SumDateAt {}
+        }
+        let sub = sum_date_at(low, at + 1, today, sure0)
+        if !sub.ok {
+            return SumDateAt {}
+        }
+        if at + 1 + sub.n == low.len() || dnum.sure {
+            return SumDateAt { ok: true, has_day: sub.has_day, day: sub.day, n: sub.n + 1 }
+        }
+        return SumDateAt {}
+    }
+    let first = sum_year_at(low, at)
+    let from = if first is .Some(_) { at + 1 } else { at }
+    let month_first = false
+    let yopt: Option<i64> = first
+    let m: i64 = 0
+    let d: i64 = 0
+    let end: u64 = from
+    let sure = sure0
+
+    let di = if from < low.len() { sum_date_in_one(low[from]) } else { SumOneDate {} }
+    if di.ok {
+        m = di.m
+        d = di.d
+        end = from + 1
+        sure = true
+        if first is .None && di.has_y {
+            yopt = .Some(di.y)
+        }
+    } else {
+        let dnum = if from < low.len() { sum_day_number(low[from]) } else { SumNum {} }
+        if dnum.ok {
+            let i = sum_of_idx(low, from + 1)
+            let mh = sum_month_at(low, i, true)
+            if !mh.ok {
+                return SumDateAt {}
+            }
+            m = mh.m.to_i64()
+            d = dnum.n
+            end = i + mh.n
+            if dnum.sure || i > from + 1 || mh.only {
+                sure = true
+            }
+        } else {
+            let mh = sum_month_at(low, from, false)
+            if !mh.ok || !(at == 0 || low[at - 1] != "the") || from + mh.n >= low.len() {
+                return SumDateAt {}
+            }
+            let word = low[from + mh.n]
+            let dn = sum_day_number(word)
+            if !dn.ok {
+                return SumDateAt {}
+            }
+            m = mh.m.to_i64()
+            d = dn.n
+            end = from + mh.n + 1
+            month_first = true
+            if dn.sure || word.ends_with(".") {
+                sure = true
+            }
+            if !dn.sure && end < low.len() {
+                let hour = match_phrase(low, end, ["am", "a.m.", "in the morning", "in the morning at", "morning at", "this morning at", "上午", "早上", "凌晨", "早晨"]) > 0
+                    || match_phrase(low, end, ["pm", "p.m.", "in the afternoon", "in the evening", "in the afternoon at", "in the evening at", "afternoon at", "evening at", "this afternoon at", "this evening at", "下午", "晚上", "傍晚", "中午"]) > 0
+                if hour && scan_time(low, end, false).kind != 1 {
+                    return SumDateAt {}
+                }
+            }
+        }
+    }
+
+    let of_end = sum_of_idx(low, end)
+    let last_opt: Option<i64> = if yopt is .None { sum_year_at(low, of_end) } else { .None }
+    if last_opt is .Some(_) {
+        end = of_end + 1
+        if end < low.len() && sum_in_list(low[end], ["r", "r.", "roku"]) {
+            end += 1
+        }
+    }
+    let yfinal: Option<i64> = if yopt is .Some(yy) { .Some(yy) } else { last_opt }
+    let w = sum_when(yfinal, m, d, today)
+    if !w.ok {
+        return SumDateAt {}
+    }
+    if w.has_day {
+        let wn = sum_weekday_phrase(low, end, w.day.weekday())
+        if wn > 0 {
+            end += wn
+            sure = true
+        }
+    }
+
+    let time_behind = false
+    let at_pos = end + sum_at_phrase_len(low, end)
+    if scan_time(low, at_pos, false).kind == 1 {
+        time_behind = true
+    }
+    let time_before = false
+    let bn: u64 = 1
+    while bn <= 3 && bn <= at {
+        let ts = scan_time(low, at - bn, false)
+        if ts.kind == 1 && ts.next == at {
+            time_before = true
+        }
+        bn += 1
+    }
+    let joined_here = false
+    for loc in 0..4 {
+        if sum_ends_locale_joiner(low, at, loc) && (sum_month_first(loc) || !month_first) {
+            joined_here = true
+        }
+    }
+    let meant = sure || (yfinal is .Some(_)) || at == 0 || end == low.len() || time_behind || joined_here || time_before
+    if meant {
+        return SumDateAt { ok: true, has_day: w.has_day, day: w.day, n: end - at }
+    }
+    SumDateAt {}
+}
+
+priv fn sum_weekday_day(today: tidebar.date.Date, wd: u64) -> tidebar.date.Date {
+    let ahead = (wd.to_i64() - today.weekday().to_i64() + 7) % 7
+    today.add(if ahead == 0 { 7 } else { ahead })
+}
+
+// Smooth `quickadd::day_at`: `next` = `at + token_span`, `has_day` = inner `Option<Date>`,
+// `found` = outer `Option` (here true whenever a candidate matched).
+priv fn sum_day_at(low: Vec<str>, at: u64, today: tidebar.date.Date) -> SumDayAt {
+    let out = SumDayAt { day: today, next: at }
+    let best_span: u64 = 0
+    let has_cand = false
+    let c_has_day = false
+    let c_day = today
+
+    for kind in 0..3 {
+        let pn = sum_near_phrase(kind.to_u8(), low, at)
+        if pn > 0 && (!has_cand || pn >= best_span) {
+            has_cand = true
+            best_span = pn
+            c_has_day = true
+            c_day = today.add(kind.to_i64())
+        }
+    }
+
+    for wd in 0..7 {
+        let n = sum_weekday_phrase(low, at, wd)
+        if n == 0 {
+            continue
+        }
+        let short = sum_is_short(low[at])
+        let next = at + n // `date_joiners` is empty for all supported locales
+        let dc = sum_date_at(low, next, today, true)
+        let matched_date = false
+        if dc.ok {
+            if !short || (dc.has_day && dc.day.weekday() == wd) || sum_global_joined(low, at) {
+                matched_date = true
+                let span = next + dc.n - at
+                if !has_cand || span >= best_span {
+                    has_cand = true
+                    best_span = span
+                    c_has_day = dc.has_day
+                    c_day = dc.day
+                }
+            }
+        }
+        if !matched_date {
+            if short && !sum_means_day(low, at, n, today) {
+                continue
+            }
+            let span = n
+            if !has_cand || span >= best_span {
+                has_cand = true
+                best_span = span
+                c_has_day = true
+                c_day = sum_weekday_day(today, wd)
+            }
+        }
+    }
+
+    let da = sum_date_at(low, at, today, false)
+    if da.ok && (!has_cand || da.n >= best_span) {
+        has_cand = true
+        best_span = da.n
+        c_has_day = da.has_day
+        c_day = da.day
+    }
+
+    if has_cand {
+        return SumDayAt { found: true, has_day: c_has_day, day: c_day, next: at + best_span }
+    }
+    out
+}
+
+priv fn sum_pointed(word: str, today: tidebar.date.Date) -> Option<tidebar.date.Date> {
+    let short = word.ends_with(".")
+    let body = if short { word[0..word.len() - 1] } else { word }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == 46 {
+            parts.push(body[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(body[start..].clone())
+
+    if parts.len() == 2 && short {
+        let .Some(d) = sum_parse_i32(parts[0]) else { return .None }
+        let .Some(m) = sum_parse_i32(parts[1]) else { return .None }
+        if m < 1 || m > 12 || d < 1 || d > 31 {
+            return .None
+        }
+        let y0 = today.y.to_i64()
+        let y = y0
+        while y <= y0 + 8 {
+            if sum_valid_date(y, m.to_i64(), d.to_i64()) is .Some(dt) {
+                if dt.days() >= today.days() {
+                    return .Some(dt)
+                }
+            }
+            y += 1
+        }
+        return .None
+    }
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(a) = sum_parse_i32(parts[0]) else { return .None }
+    let .Some(b) = sum_parse_i32(parts[1]) else { return .None }
+    let .Some(c) = sum_parse_i32(parts[2]) else { return .None }
+    if a >= 1900 && a < 2200 {
+        return sum_valid_pointed(a.to_i64(), b.to_i64(), c.to_i64())
+    }
+    if c >= 1900 && c < 2200 {
+        return sum_valid_pointed(c.to_i64(), b.to_i64(), a.to_i64())
+    }
+    .None
+}
+
+priv fn sum_valid_pointed(y: i64, m: i64, d: i64) -> Option<tidebar.date.Date> {
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    sum_valid_date(y, m, d)
+}
+
+priv fn sum_day_of(low: Vec<str>, at: u64, today: tidebar.date.Date) -> SumAtDay {
+    if at >= low.len() {
+        return SumAtDay {}
+    }
+    if tidebar.date.Date.parse(low[at]) is .Some(dt) {
+        return SumAtDay { ok: true, day: dt, end: at + 1 }
+    }
+    if sum_pointed(low[at], today) is .Some(dt) {
+        return SumAtDay { ok: true, day: dt, end: at + 1 }
+    }
+    let ds = sum_day_at(low, at, today)
+    if ds.found && ds.has_day {
+        return SumAtDay { ok: true, day: ds.day, end: ds.next }
+    }
+    SumAtDay {}
+}
+
+// `rest` is digits + `unit`; accepted unit words are upstream `""|"d"|"day"|"days"`
+// plus the union locales' `day|days` forms (`Tag|Tage`, `dzień|dni`, `{} 天` -> `天`).
+priv fn sum_unit_ok(unit: str) -> bool {
+    unit == "" || unit == "d" || unit == "day" || unit == "days"
+        || unit == "tag" || unit == "tage" || unit == "dzień" || unit == "dni" || unit == "天"
+}
+
+/// `today + 90`, `friday - 2 days`, `24.12. - today`, `今天+90天`.
+/// Pure port of Smooth `quickadd::sum` (`total`); `Days` is the non-negative day gap.
+pub fn sum(text: str, today: tidebar.date.Date) -> Option<Sum> {
+    let norm = tidebar.quickadd.narrow(text).replace("+", " + ")
+    let low: Vec<str> = []
+    for raw in whitespace_split(norm) {
+        low.push(sum_clean_low(raw))
+    }
+    let from_hit = sum_day_of(low, 0, today)
+    if !from_hit.ok || from_hit.end >= low.len() {
+        return .None
+    }
+    let at = from_hit.end
+    let from = from_hit.day
+    let op = low[at]
+    let sign: i64 = if op == "+" { 1 } else if op == "-" || op == "\u{2013}" || op == "\u{2212}" { -1 } else { return .None }
+
+    let rest = std.text.join(low.slice(at + 1, low.len()), "")
+    let digits_len = lead_digits(rest)
+    if digits_len > 0 {
+        let n_str = rest[0..digits_len]
+        let unit = rest[digits_len..]
+        let nv: i64 = 0
+        let n_ok = for i in 0..n_str.len() {
+            nv = nv * 10 + (n_str.byte(i).to_i64() - 48)
+            if nv >= 1_000_000 {
+                break false
+            }
+        } else {
+            true
+        }
+        if n_ok && nv < 1_000_000 && sum_unit_ok(unit) {
+            let delta = from.add(sign * nv)
+            // Avoid constructing out-of-range civil years on extreme `today` values.
+            return .Some(Sum.Day(delta))
+        }
+    }
+
+    if sign >= 0 {
+        return .None
+    }
+    let to_hit = sum_day_of(low, at + 1, today)
+    if !to_hit.ok || to_hit.end != low.len() {
+        return .None
+    }
+    let diff = from.days() - to_hit.day.days()
+    .Some(Sum.Days(if diff < 0 { -diff } else { diff }))
+}

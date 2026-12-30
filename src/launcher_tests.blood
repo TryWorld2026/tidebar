@@ -1,0 +1,129 @@
+namespace tidebar.launcher
+
+priv fn sta_begin() -> bool needs { Launcher } {
+    // Match the single-threaded apartment used by catalog_worker.
+    let hr = Launcher.ro_init(0u32)
+    hr == 0i32 || hr == 1i32
+}
+
+priv fn sta_end(balance: bool) needs { Launcher } {
+    if balance { Launcher.ro_uninit() }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+test "native catalog and icons enumerate real start apps" {
+    provide { std.Unsafe } {
+        provide { Launcher } {
+            let bal = sta_begin()
+            defer sta_end(bal)
+            // Real read-only probe count from AppsFolder + Programs walk, checked against intrinsic invariants.
+            let entries = catalog()
+            assert entries.len() > 0u64
+            let seen: Map<str, bool> = Map.new<str, bool>()
+            let with_target = 0u64
+            for e in entries {
+                assert !e.name.is_empty()
+                assert !e.path.is_empty()
+                assert !has_nul(e.name)
+                assert !has_nul(e.path)
+                assert !has_nul(e.target)
+                assert !has_nul(e.app_id)
+                if !e.target.is_empty() { with_target += 1u64 }
+                if e.path.starts_with("shell:AppsFolder\\") { assert e.path.len() > 18u64 }
+                let key = ascii_lower(e.path)
+                assert !seen.contains(key)
+                seen.insert(key, true)
+            }
+            // PKEY_Link_TargetParsingPath yields real targets without trailing NUL corruption.
+            assert with_target > 0u64
+
+            for e in entries {
+                let h = icon(e, 48u32)
+                if h != 0u64 { release(h) }
+            }
+            release(0u64)
+            // A missing icon returns 0 without crashing; px = 0 defaults cleanly.
+            assert icon(Entry { name: "missing", path: "Z:\\tidebar-missing-test-98765\\none.exe" }, 32u32) == 0u64
+            let first = entries[0].clone()
+            let zero_px = icon(Entry { name: first.name, path: first.path }, 0u32)
+            if zero_px != 0u64 { release(zero_px) }
+            // Never launch anything in tests: only the guarded empty-path path is exercised.
+            assert !open(Entry { name: "empty", path: "" })
+
+            // Real search on this Windows catalog, by exe/parse-id stem and localized name.
+            let r_notepad = search(entries, "Notepad")
+            assert !r_notepad.is_empty()
+            for i in r_notepad { assert i < entries.len() }
+            assert !search(entries, "Calculator").is_empty()
+            assert !search(entries, "记事本").is_empty()
+        }
+    }
+}
+
+test "search ranks by name initials program and accents" {
+    let entries: [Entry; 4] = [
+        Entry { name: "Visual Studio Code", path: "C:\\Tools\\Code.exe" },
+        Entry { name: "Notepad", path: "C:\\Windows\\System32\\notepad.exe" },
+        Entry { name: "Calculator", path: "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App" },
+        Entry { name: "Café Settings", path: "shell:AppsFolder\\Contoso.Cafe!App" },
+    ]
+    let r1 = search(entries, "notepad")
+    assert !r1.is_empty() && r1[0] == 1u64
+    let r2 = search(entries, "vsc")
+    assert !r2.is_empty() && r2[0] == 0u64
+    let r3 = search(entries, "calc")
+    assert !r3.is_empty() && r3[0] == 2u64
+    let r4 = search(entries, "cafe")
+    assert !r4.is_empty() && r4[0] == 3u64
+    let r5 = search(entries, "notepd")
+    assert !r5.is_empty() && r5[0] == 1u64
+    assert search(entries, "zzzznope").is_empty()
+    assert search(entries, "").len() == 4u64
+    let all = search(entries, "  ")
+    assert all.len() == 4u64
+    for i in 0u64..4u64 { assert all[i] == i }
+    // Multi-word: every word must match somewhere.
+    let multi = search(entries, "studio code")
+    assert multi.len() == 1u64 && multi[0] == 0u64
+    assert search(entries, "studio notepad").is_empty()
+    // Program file name match (Smooth program_score).
+    let prog = search(entries, "code.exe")
+    assert !prog.is_empty() && prog[0] == 0u64
+}
+
+test "search matches appsfolder id stem, link target stem and multibyte paths safely" {
+    let entries: [Entry; 4] = [
+        Entry { name: "记事本", path: "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", app_id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" },
+        // Callers omitting app_id still get parse-id matching derived from path.
+        Entry { name: "Localized Calc", path: "shell:AppsFolder\\Microsoft.WindowsCalculator!App" },
+        Entry { name: "My Shortcut", path: "C:\\Links\\My Shortcut.lnk", target: "C:\\Windows\\System32\\notepad.exe" },
+        Entry { name: "Rocket", path: "C:\\工具\\🚀记事本.exe" },
+    ]
+    // AppsFolder parse id stem and full stem!App id.
+    assert !search(entries, "notepad").is_empty()
+    assert !search(entries, "Microsoft.WindowsNotepad").is_empty()
+    let by_stem_id = search(entries, "Microsoft.WindowsNotepad!App")
+    assert !by_stem_id.is_empty()
+    assert !search(entries, "WindowsCalculator").is_empty()
+    // PKEY_Link_TargetParsingPath exe stem and full exe name match a .lnk entry.
+    let by_target = search(entries, "notepad.exe")
+    assert by_target.contains(2u64)
+    assert search(entries, "my shortcut").contains(2u64)
+
+    // Byte-prefix slices that land inside a multi-byte character must not trap.
+    let long_path = Entry { name: "工具", path: "C:\\工具\\记事本与计算器.exe" }
+    let one: [Entry; 1] = [long_path]
+    for q in ["a", "ab", "abc", "abcd", "abce", "abcdef", "记", "记事", "记🚀"] {
+        let _ = search(one, q)
+        let _ = search(entries, q)
+    }
+    // A prefix query whose byte length lands exactly on a char boundary still matches.
+    assert search(entries, "🚀").contains(3u64)
+    assert search(entries, "记事").contains(0u64)
+}

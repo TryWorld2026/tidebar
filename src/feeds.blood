@@ -1,0 +1,853 @@
+namespace tidebar.feeds
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/core/src/feeds.rs`: `Town`, `town_names`, `towns`, `Sky`, `sky`, `Hour`, `Day`,
+//   `Weather` (`hours`, `sun`), `moment`, `weather`, `air`, `air_level`, `calendar`,
+//   `calendar_file`, `github_user`, `contributions`, `vdf`.
+// - `crates/core/src/search.rs`: `plain` (for accent-blind town name matching) and `encode`
+//   (percent-encoding of Open-Meteo geocoding queries).
+// - `crates/core/src/toast.rs`: `decode` (percent-decoding of `file:///` calendar links).
+// - `crates/shell/src/jobs.rs`: `weather`, `towns`, `github` URL construction, input validation
+//   and result handling (`forecast`, `github`, `resolve_towns`). No worker threads, global
+//   turn counters, filesystem caches or GUI messages here: `main` owns job/GUI orchestration.
+// Original authors: fursonek and contributors. Smooth and this port are GPL-3.0-only.
+
+/// A geocoded town (`feeds::Town`).
+@derive(Eq)
+pub struct Town {
+    pub name: str = ""
+    pub area: str = ""
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+}
+
+/// Coarse sky condition mapped from WMO weather codes (`feeds::Sky`).
+@derive(Copy, Eq)
+pub enum Sky {
+    Clear
+    Partly
+    Cloudy
+    Fog
+    Rain
+    Snow
+    Storm
+}
+
+/// WMO weather code to `Sky` (`feeds::sky`). Codes 95+ are storms; unknown codes fall back to `Cloudy`.
+pub fn sky(code: i64) -> Sky {
+    if code == 0 || code == 1 { return Sky.Clear }
+    if code == 2 { return Sky.Partly }
+    if code == 45 || code == 48 { return Sky.Fog }
+    if (code >= 51 && code <= 67) || (code >= 80 && code <= 82) { return Sky.Rain }
+    if (code >= 71 && code <= 77) || code == 85 || code == 86 { return Sky.Snow }
+    if code >= 95 { return Sky.Storm }
+    Sky.Cloudy
+}
+
+/// One hour of forecast (`feeds::Hour`). All times are those of the town.
+@derive(Copy, Eq)
+pub struct Hour {
+    pub date: tidebar.date.Date = tidebar.date.Date { y: 1970, m: 1, d: 1 }
+    pub hour: u8 = 0
+    pub temp: f32 = 0.0
+    pub sky: Sky = Sky.Clear
+    /// Precipitation probability, percent.
+    pub rain: f32 = 0.0
+    pub light: bool = false
+}
+
+/// One day of forecast (`feeds::Day`).
+@derive(Copy, Eq)
+pub struct Day {
+    pub date: tidebar.date.Date = tidebar.date.Date { y: 1970, m: 1, d: 1 }
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+    pub sky: Sky = Sky.Clear
+    pub rain: f32 = 0.0
+    pub uv: Option<f32> = .None
+    /// Sunrise and sunset in minutes after midnight (`0..1440`); near the poles (or invalid) `.None`.
+    pub sun: Option<(i64, i64)> = .None
+}
+
+/// Weather for a resolved town (`feeds::Weather`, with explicit town/code fields for UI).
+/// `at` is `(local date, minutes after midnight)` in the town's timezone.
+/// - `temp`, `feels`, `wind`, `humidity`: current temperature (°C), apparent temperature (°C),
+///   wind speed (km/h), relative humidity (%).
+/// - `sky` and `code` (`weather_code`): sky class and raw current WMO weather code.
+/// - `day`: whether it is daytime (`is_day != 0`).
+/// - `air`: `[european_aqi, us_aqi]` when air quality was fetched and parsed.
+/// - `town`/`name`, `area`, `lat`, `lon`: resolved geocoding identity (`area` is upstream `region` joined with country; both `town` and `name` hold the town name).
+priv fn default_moment() -> (tidebar.date.Date, i64) {
+    (tidebar.date.Date { y: 1970, m: 1, d: 1 }, 0)
+}
+
+@derive(Eq)
+pub struct Weather {
+    pub at: (tidebar.date.Date, i64) = default_moment()
+    pub temp: f32 = 0.0
+    pub feels: f32 = 0.0
+    pub wind: f32 = 0.0
+    pub humidity: f32 = 0.0
+    pub sky: Sky = Sky.Clear
+    pub code: i64 = 0
+    pub day: bool = true
+    pub air: Option<[f32; 2]> = .None
+    pub hours: Vec<Hour> = []
+    pub days: Vec<Day> = []
+    pub town: str = ""
+    pub name: str = ""
+    pub area: str = ""
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+}
+
+/// Seven hours of a day: of today the next ones every second hour by the clock, other days every 3rd hour after midnight.
+/// `day` indexes `w.days`; an out-of-range index uses today's rule like upstream's `_` arm. (`Weather.hours`.)
+pub fn Weather.hours(w: Weather, day: u64) -> Vec<Hour> {
+    let out: Vec<Hour> = []
+    let now_h = w.at.1 / 60
+    if day < w.days.len() && w.days[day].date.days() > w.at.0.days() {
+        let d = w.days[day].date.days()
+        for h in w.hours {
+            if h.date.days() == d && h.hour > 0u8 && h.hour % 3u8 == 0u8 {
+                out.push(h)
+            }
+        }
+        return out
+    }
+    for h in w.hours {
+        if out.len() >= 7 {
+            break
+        }
+        let hd = h.date.days()
+        let after = hd > w.at.0.days() || (hd == w.at.0.days() && h.hour.to_i64() >= now_h)
+        if after && h.hour.to_i64() % 2 == now_h % 2 {
+            out.push(h)
+        }
+    }
+    out
+}
+
+/// What the sun does next, and when (minutes after midnight): `.Some((true, minutes))` for sunrise,
+/// `.Some((false, minutes))` for sunset. (`Weather.sun`.)
+pub fn Weather.sun(w: Weather) -> Option<(bool, i64)> {
+    let i: u64 = 0
+    while i < w.days.len() && w.days[i].date.days() < w.at.0.days() {
+        i += 1
+    }
+    if i >= w.days.len() {
+        return .None
+    }
+    let .Some((rise, set)) = w.days[i].sun else { return .None }
+    if w.at.1 < rise {
+        return .Some((true, rise))
+    }
+    if w.at.1 < set {
+        return .Some((false, set))
+    }
+    if i + 1 >= w.days.len() {
+        return .None
+    }
+    let .Some((next_rise, _)) = w.days[i + 1].sun else { return .None }
+    .Some((true, next_rise))
+}
+
+priv fn fold_char(c: std.text.Char) -> u32 {
+    let cu: u32 = c
+    if cu < 128u32 {
+        if cu >= 65u32 && cu <= 90u32 { return cu + 32u32 }
+        return cu
+    }
+    let low: u32 = std.text.lower_char(c)
+    match low {
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ả' | 'ạ' => 'a',
+        'ằ' | 'ẳ' | 'ẵ' | 'ắ' | 'ặ' | 'ầ' | 'ẩ' | 'ẫ' | 'ấ' | 'ậ' => 'a',
+        'ć' | 'ç' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
+        'ğ' => 'g',
+        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ł' | 'ľ' | 'ĺ' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ỏ' | 'ọ' => 'o',
+        'ồ' | 'ổ' | 'ỗ' | 'ố' | 'ộ' | 'ơ' | 'ờ' | 'ở' | 'ỡ' | 'ớ' | 'ợ' => 'o',
+        'ř' | 'ŕ' => 'r',
+        'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
+        'ť' | 'ț' | 'ţ' => 't',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ủ' | 'ũ' | 'ụ' => 'u',
+        'ư' | 'ừ' | 'ử' | 'ữ' | 'ứ' | 'ự' => 'u',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'ё' => 'е',
+        _ => low,
+    }
+}
+
+/// Accent-blind lowercase string (`search::plain`), so `Đà Nẵng` and `Da Nang` compare alike.
+priv fn plain(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 0x300u32 && u <= 0x36Fu32 {
+            continue
+        }
+        if u == 0xDFu32 || u == 0x1E9Eu32 {
+            std.text.push_scalar(mut out, 115u32)
+            std.text.push_scalar(mut out, 115u32)
+        } else if u == 0xE6u32 || u == 0xC6u32 {
+            std.text.push_scalar(mut out, 97u32)
+            std.text.push_scalar(mut out, 101u32)
+        } else if u == 0x153u32 || u == 0x152u32 {
+            std.text.push_scalar(mut out, 111u32)
+            std.text.push_scalar(mut out, 101u32)
+        } else if u >= 65u32 && u <= 90u32 {
+            std.text.push_scalar(mut out, u + 32u32)
+        } else {
+            std.text.push_scalar(mut out, fold_char(c))
+        }
+    }
+    out
+}
+
+/// What to ask Open-Meteo for a typed town (`feeds::town_names`): whitespace-normalized input,
+/// then (if no comma was typed) up to three variants with a comma before 1..3 trailing region words.
+pub fn town_names(typed: str) -> Vec<str> {
+    let words = std.text.split_whitespace(typed)
+    let n = words.len()
+    let base = std.num.min(if n > 0 { n - 1 } else { 0 }, 3)
+    let apart: u64 = if typed.contains(",") { 0 } else { base }
+    let out: Vec<str> = [std.text.join(words, " ")]
+    let k: u64 = 1
+    while k <= apart {
+        let town = std.text.join(words.slice(0, n - k), " ")
+        let tail_part = std.text.join(words.slice(n - k, n), " ")
+        out.push("${town}, ${tail_part}")
+        k += 1
+    }
+    out
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn arr_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() {
+        return .None
+    }
+    try {
+        .Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    let .Some(f) = opt_field(v, key) else { return "" }
+    f.as_str() ?? ""
+}
+
+priv fn field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(f) = opt_field(v, key) else { return .None }
+    f.as_f64()
+}
+
+priv fn arr_i64(obj: std.json.Value, key: str, i: u64) -> Option<i64> {
+    let .Some(a) = opt_field(obj, key) else { return .None }
+    let .Some(v) = arr_at(a, i) else { return .None }
+    v.as_i64()
+}
+
+priv fn arr_f64(obj: std.json.Value, key: str, i: u64) -> Option<f64> {
+    let .Some(a) = opt_field(obj, key) else { return .None }
+    let .Some(v) = arr_at(a, i) else { return .None }
+    v.as_f64()
+}
+
+priv fn arr_f32_opt(obj: std.json.Value, key: str, i: u64) -> Option<f32> {
+    let .Some(x) = arr_f64(obj, key, i) else { return .None }
+    .Some(x.to_f32())
+}
+
+priv struct RankedTown {
+    town: Town
+    not_place: bool
+    other_name: bool
+    pop: u64
+    index: u64
+}
+
+priv fn rank_bool(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+priv fn ranked_cmp(a: RankedTown, b: RankedTown) -> std.Ordering {
+    let p = rank_bool(a.not_place).cmp(rank_bool(b.not_place))
+    if p != std.Ordering.Equal { return p }
+    let n = rank_bool(a.other_name).cmp(rank_bool(b.other_name))
+    if n != std.Ordering.Equal { return n }
+    // Reverse(population): larger population first.
+    let pop = b.pop.cmp(a.pop)
+    if pop != std.Ordering.Equal { return pop }
+    a.index.cmp(b.index)
+}
+
+/// Open-Meteo geocoding answer (`feeds::towns`): real places (`feature_code` empty or `PPL*`) first,
+/// then exact (accent-blind) name matches, then larger population. Stable.
+pub fn towns(json: str, typed: str) -> Vec<Town> {
+    let out: Vec<Town> = []
+    let root = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return out
+    }
+    let .Some(results) = opt_field(root, "results") else { return out }
+    if !results.is_array() {
+        return out
+    }
+    let comma_idx = std.text.find(typed, ",") catch {
+        std.NotFound { .. } => typed.len()
+    }
+    let typed_name = typed[0..comma_idx].trim()
+    let name = plain(typed_name)
+    let ranked: Vec<RankedTown> = []
+    for i in 0..results.len() {
+        let .Some(t) = arr_at(results, i) else { continue }
+        if !t.is_object() {
+            continue
+        }
+        let .Some(lat) = field_f64(t, "latitude") else { continue }
+        let .Some(lon) = field_f64(t, "longitude") else { continue }
+        let tname = field_str(t, "name")
+        let admin1 = field_str(t, "admin1")
+        let country = field_str(t, "country")
+        let regions: Vec<str> = []
+        if !admin1.is_empty() { regions.push(admin1) }
+        if !country.is_empty() { regions.push(country) }
+        let kind = field_str(t, "feature_code")
+        let place = kind.is_empty() || kind.starts_with("PPL")
+        let pop = match opt_field(t, "population") {
+            .Some(pv) => pv.as_u64() ?? 0,
+            .None => 0,
+        }
+        let other_name = plain(tname) != name
+        ranked.push(RankedTown {
+            town: Town { name: tname, area: std.text.join(regions, ", "), lat: lat, lon: lon },
+            not_place: !place,
+            other_name: other_name,
+            pop: pop,
+            index: i,
+        })
+    }
+    ranked.sort_by(ranked_cmp)
+    for r in ranked {
+        out.push(r.town.clone())
+    }
+    out
+}
+
+/// `2026-12-24T11:15` -> `(Date, minutes after midnight)` (`feeds::moment`).
+priv fn moment(v: std.json.Value) -> Option<(tidebar.date.Date, i64)> {
+    let .Some(s) = v.as_str() else { return .None }
+    let tp = std.text.find(s, "T") catch {
+        std.NotFound { .. } => return .None
+    }
+    let day_s = s[0..tp].clone()
+    let time_s = s[(tp + 1)..].clone()
+    let cp = std.text.find(time_s, ":") catch {
+        std.NotFound { .. } => return .None
+    }
+    let hs = time_s[0..cp].clone()
+    let ms_full = time_s[(cp + 1)..].clone()
+    if ms_full.len() < 2 || !std.text.is_char_boundary(ms_full, 2) {
+        return .None
+    }
+    let h = std.num.parse_i64(hs) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let m = std.num.parse_i64(ms_full[0..2]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if h < 0 || h >= 24 || m < 0 || m >= 60 {
+        return .None
+    }
+    let .Some(d) = tidebar.date.Date.parse(day_s) else { return .None }
+    .Some((d, h * 60 + m))
+}
+
+priv fn arr_moment_of(obj: std.json.Value, key: str, i: u64, date: tidebar.date.Date) -> Option<i64> {
+    let .Some(a) = opt_field(obj, key) else { return .None }
+    let .Some(v) = arr_at(a, i) else { return .None }
+    let .Some((md, mins)) = moment(v) else { return .None }
+    if md.days() != date.days() {
+        return .None
+    }
+    .Some(mins)
+}
+
+/// Parses Open-Meteo forecast JSON (`feeds::weather`). Missing/non-numeric current observations
+/// return `.None` (a missing reading is never shown as a fake 0°). Hours/days missing required
+/// observations or timestamps are skipped individually (`filter_map` semantics). Optional
+/// `precipitation_probability`, `uv_index_max`, `is_day`, sunrise/sunset default like upstream.
+pub fn weather(json: str) -> Option<Weather> {
+    let root = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(c) = opt_field(root, "current") else { return .None }
+    let .Some(ht) = opt_field(c, "time") else { return .None }
+    let .Some(at) = moment(ht) else { return .None }
+    let .Some(temp_v) = opt_field(c, "temperature_2m") else { return .None }
+    let .Some(temp) = temp_v.as_f64() else { return .None }
+    let .Some(feels_v) = opt_field(c, "apparent_temperature") else { return .None }
+    let .Some(feels) = feels_v.as_f64() else { return .None }
+    let .Some(wind_v) = opt_field(c, "wind_speed_10m") else { return .None }
+    let .Some(wind) = wind_v.as_f64() else { return .None }
+    let .Some(hum_v) = opt_field(c, "relative_humidity_2m") else { return .None }
+    let .Some(hum) = hum_v.as_f64() else { return .None }
+    let .Some(sky_v) = opt_field(c, "weather_code") else { return .None }
+    let .Some(sky_code) = sky_v.as_i64() else { return .None }
+    let is_day = match opt_field(c, "is_day") {
+        .Some(dv) => dv.as_i64() != .Some(0),
+        .None => true,
+    }
+    let .Some(h) = opt_field(root, "hourly") else { return .None }
+    let .Some(d) = opt_field(root, "daily") else { return .None }
+    let .Some(hta) = opt_field(h, "time") else { return .None }
+    let .Some(dta) = opt_field(d, "time") else { return .None }
+    if !hta.is_array() || !dta.is_array() {
+        return .None
+    }
+
+    let hours: Vec<Hour> = []
+    for i in 0..hta.len() {
+        let .Some(tv) = arr_at(hta, i) else { continue }
+        let .Some((date, m)) = moment(tv) else { continue }
+        let .Some(hcode) = arr_i64(h, "weather_code", i) else { continue }
+        let .Some(htemp) = arr_f64(h, "temperature_2m", i) else { continue }
+        let rain = arr_f64(h, "precipitation_probability", i) ?? 0.0
+        let light = arr_i64(h, "is_day", i) != .Some(0)
+        hours.push(Hour {
+            date: date,
+            hour: (m / 60).to_u8(),
+            temp: htemp.to_f32(),
+            sky: sky(hcode),
+            rain: rain.to_f32(),
+            light: light,
+        })
+    }
+
+    let days: Vec<Day> = []
+    for i in 0..dta.len() {
+        let .Some(tv) = arr_at(dta, i) else { continue }
+        let .Some(ds) = tv.as_str() else { continue }
+        let .Some(date) = tidebar.date.Date.parse(ds) else { continue }
+        let .Some(dcode) = arr_i64(d, "weather_code", i) else { continue }
+        let rise = arr_moment_of(d, "sunrise", i, date)
+        let set = arr_moment_of(d, "sunset", i, date)
+        let sun: Option<(i64, i64)> = match (rise, set) {
+            (.Some(r), .Some(s)) => if r < s { .Some((r, s)) } else { .None },
+            _ => .None,
+        }
+        let low = (arr_f64(d, "temperature_2m_min", i) ?? 0.0).to_f32()
+        let high = (arr_f64(d, "temperature_2m_max", i) ?? 0.0).to_f32()
+        let rain = (arr_f64(d, "precipitation_probability_max", i) ?? 0.0).to_f32()
+        days.push(Day {
+            date: date,
+            low: low,
+            high: high,
+            sky: sky(dcode),
+            rain: rain,
+            uv: arr_f32_opt(d, "uv_index_max", i),
+            sun: sun,
+        })
+    }
+
+    .Some(Weather {
+        at: at,
+        temp: temp.to_f32(),
+        feels: feels.to_f32(),
+        wind: wind.to_f32(),
+        humidity: hum.to_f32(),
+        sky: sky(sky_code),
+        code: sky_code,
+        day: is_day,
+        air: .None,
+        hours: hours,
+        days: days,
+        town: "",
+        name: "",
+        area: "",
+        lat: 0.0,
+        lon: 0.0,
+    })
+}
+
+/// How clean the air is: `[european_aqi, us_aqi]` (`feeds::air`).
+pub fn air(json: str) -> Option<[f32; 2]> {
+    let root = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(c) = opt_field(root, "current") else { return .None }
+    let .Some(ev) = opt_field(c, "european_aqi") else { return .None }
+    let .Some(eu) = ev.as_f64() else { return .None }
+    let .Some(uv) = opt_field(c, "us_aqi") else { return .None }
+    let .Some(us) = uv.as_f64() else { return .None }
+    .Some([eu.to_f32(), us.to_f32()])
+}
+
+/// Air quality level from 0 (good) to 3 (very poor), strictly above each threshold (`feeds::air_level`).
+pub fn air_level(index: f32, american: bool) -> u64 {
+    if american {
+        let n: u64 = 0
+        if index > 50.0 { n += 1 }
+        if index > 100.0 { n += 1 }
+        if index > 150.0 { n += 1 }
+        return n
+    }
+    let n: u64 = 0
+    if index > 40.0 { n += 1 }
+    if index > 60.0 { n += 1 }
+    if index > 80.0 { n += 1 }
+    n
+}
+
+/// The address to fetch a calendar from (`feeds::calendar`): `https`, `webcal`, `webcals` (case-insensitive)
+/// with non-empty rest -> `https://<rest>`.
+pub fn calendar(typed: str) -> Option<str> {
+    let t = typed.trim()
+    let sep = std.text.find(t, "://") catch {
+        std.NotFound { .. } => return .None
+    }
+    let scheme = t[0..sep].clone()
+    let rest = t[(sep + 3)..].clone()
+    let secure = std.text.eq_ignore_ascii_case(scheme, "https") || std.text.eq_ignore_ascii_case(scheme, "webcal") || std.text.eq_ignore_ascii_case(scheme, "webcals")
+    if !secure || rest.is_empty() {
+        return .None
+    }
+    .Some("https://${rest}")
+}
+
+/// A local `.ics` calendar file as an absolute path (`feeds::calendar_file`): accepts bare or quoted
+/// paths and `file:///` links (tries percent-decoded path first, then the literal path). Only existing
+/// non-directory files with `.ics` extension qualify. Uses local file metadata only, no network.
+pub fn calendar_file(typed: str) -> Option<str> needs { Web } {
+    let t = typed.trim()
+    let start: u64 = 0
+    while start < t.len() && t.byte(start) == '"' {
+        start += 1
+    }
+    let end_idx = t.len()
+    while end_idx > start && t.byte(end_idx - 1) == '"' {
+        end_idx -= 1
+    }
+    let raw = t[start..end_idx].clone()
+    if raw.starts_with("file:///") {
+        let sub = raw[8..].clone()
+        let decoded = decode_percent(sub)
+        if local_calendar_path(decoded) is .Some(found) {
+            return .Some(found)
+        }
+        return local_calendar_path(sub)
+    }
+    local_calendar_path(raw)
+}
+
+/// A username, @mention or pasted GitHub profile address (`feeds::github_user`).
+pub fn github_user(text: str) -> str {
+    let end_cut = text.len()
+    let q = std.text.find(text, "?") catch { std.NotFound { .. } => end_cut }
+    let h = std.text.find(text, "#") catch { std.NotFound { .. } => end_cut }
+    let cut = std.num.min(q, h)
+    let s = text[0..cut].clone()
+    let stop = s.len()
+    while stop > 0 && s.byte(stop - 1) == '/' {
+        stop -= 1
+    }
+    let body = s[0..stop].clone()
+    let i = body.len()
+    while i > 0 {
+        let b = body.byte(i - 1)
+        if b == '/' || b == '@' {
+            return body[i..].clone()
+        }
+        i -= 1
+    }
+    body.clone()
+}
+
+priv fn html_attr(tag: str, key: str) -> Option<str> {
+    let needle = "${key}=\""
+    let at = std.text.find(tag, needle) catch {
+        std.NotFound { .. } => return .None
+    }
+    let from = at + needle.len()
+    if from > tag.len() {
+        return .None
+    }
+    let rest = tag[from..].clone()
+    let end = std.text.find(rest, "\"") catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(rest[0..end].clone())
+}
+
+priv fn before_gt(s: str) -> str {
+    let at = std.text.find(s, ">") catch {
+        std.NotFound { .. } => return s.clone()
+    }
+    s[0..at].clone()
+}
+
+priv fn contrib_cmp(a: (tidebar.date.Date, u8, u32), b: (tidebar.date.Date, u8, u32)) -> std.Ordering {
+    let d = a.0.days().cmp(b.0.days())
+    if d != std.Ordering.Equal { return d }
+    let l = a.1.cmp(b.1)
+    if l != std.Ordering.Equal { return l }
+    a.2.cmp(b.2)
+}
+
+/// The public contributions calendar of a GitHub profile: `(date, level 0-4, count)`, oldest first (`feeds::contributions`).
+pub fn contributions(html: str) -> Vec<(tidebar.date.Date, u8, u32)> {
+    let counts: Map<str, u32> = Map.new<str, u32>()
+    let tips = html.split("<tool-tip")
+    for i in 1..tips.len() {
+        let t = tips[i]
+        let tag = before_gt(t)
+        let id = html_attr(tag, "for")
+        let gt1 = std.text.find(t, ">") catch {
+            std.NotFound { .. } => continue
+        }
+        let after = t[(gt1 + 1)..].clone()
+        let gt2 = std.text.find(after, ">") catch {
+            std.NotFound { .. } => after.len()
+        }
+        let text = after[0..gt2].clone()
+        let .Some(raw_id) = id else { continue }
+        let trimmed = std.text.trim_start(text)
+        let space = std.text.find(trimmed, " ") catch {
+            std.NotFound { .. } => trimmed.len()
+        }
+        let token = trimmed[0..space].clone()
+        let digits = token.replace(",", "")
+        let n = std.num.parse_u32(digits) catch {
+            std.Malformed { .. } => 0u32
+            std.Overflow { .. } => 0u32
+        }
+        counts.insert(raw_id, n)
+    }
+
+    let out: Vec<(tidebar.date.Date, u8, u32)> = []
+    let cells = html.split("<td")
+    for i in 1..cells.len() {
+        let tag = before_gt(cells[i])
+        let .Some(ds) = html_attr(tag, "data-date") else { continue }
+        let .Some(date) = tidebar.date.Date.parse(ds) else { continue }
+        let .Some(ls) = html_attr(tag, "data-level") else { continue }
+        let level = std.num.parse_u8(ls) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let n: u32 = if html_attr(tag, "id") is .Some(cid) {
+            counts.lookup(cid) ?? 0u32
+        } else {
+            0u32
+        }
+        out.push((date, level, n))
+    }
+    out.sort_by(contrib_cmp)
+    out
+}
+
+priv fn find_quote(line: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < line.len() {
+        if line.byte(i) == 34u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn quoted_at(line: str, start: u64) -> Option<(str, u64)> {
+    let .Some(q0) = find_quote(line, start) else { return .None }
+    let pos: u64 = q0 + 1
+    let out = std.bytes.Bytes.new()
+    while pos < line.len() {
+        let c = line.byte(pos)
+        if c == 34u8 {
+            let s = std.text.from_utf8_lossy(out.view_of())
+            return .Some((s, pos + 1))
+        }
+        if c == 92u8 {
+            pos += 1
+            if pos >= line.len() {
+                return .None
+            }
+            let c2 = line.byte(pos)
+            if c2 == 34u8 || c2 == 92u8 {
+                out.push_byte(c2)
+            } else {
+                out.push_byte(92u8)
+                out.push_byte(c2)
+            }
+            pos += 1
+        } else {
+            out.push_byte(c)
+            pos += 1
+        }
+    }
+    .None
+}
+
+
+/// `"key" "value"` pairs anywhere in a Valve KeyValues file (`feeds::vdf`), case-insensitive key match.
+/// Escapes `\"` and `\\` unescape; other `\x` sequences keep their backslash, like upstream.
+pub fn vdf(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10u8 {
+            pos += 1
+        }
+        let line_end = if pos > start && text.byte(pos - 1) == 13u8 { pos - 1 } else { pos }
+        let line = text[start..line_end]
+        if quoted_at(line, 0) is .Some((k, next)) {
+            if quoted_at(line, next) is .Some((v, _)) {
+                if std.text.eq_ignore_ascii_case(k, key) {
+                    out.push(v)
+                }
+            }
+        }
+        if pos < n {
+            pos += 1
+        }
+    }
+    out
+}
+
+/// Percent-encoding (`search::encode`): ASCII alphanumerics and `-_.~` stay literal, other bytes `%XX` uppercase hex. Pure.
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Open-Meteo geocoding URL used by Smooth `jobs::towns`. Pure.
+pub fn towns_url(name: str, lang: str) -> str {
+    "https://geocoding-api.open-meteo.com/v1/search?count=50&language=${lang}&name=${url_encode(name)}"
+}
+
+/// Open-Meteo forecast URL used by Smooth `jobs::weather` (lat/lon formatted to 3 decimals). Pure.
+pub fn weather_url(lat: f64, lon: f64) -> str {
+    "https://api.open-meteo.com/v1/forecast?latitude=${std.text.fmt_f64_fixed(lat, 3)}&longitude=${std.text.fmt_f64_fixed(lon, 3)}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&timezone=auto&forecast_days=7"
+}
+
+/// Open-Meteo air-quality URL used by Smooth `jobs::weather` (lat/lon to 3 decimals). Pure.
+pub fn air_url(lat: f64, lon: f64) -> str {
+    "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${std.text.fmt_f64_fixed(lat, 3)}&longitude=${std.text.fmt_f64_fixed(lon, 3)}&current=european_aqi,us_aqi"
+}
+
+/// Resolves a place query through Open-Meteo geocoding (`jobs::towns`): tries `town_names` in order,
+/// returns the first non-empty ranked town list, else `[]`. Language defaults to English (`"en"`).
+pub fn resolve_towns(name: str) -> Vec<Town> needs { Web, std.Unsafe } {
+    for candidate in town_names(name) {
+        let url = towns_url(candidate, "en")
+        if get_up_to(url, WEB_LIMIT) is .Some(json) {
+            let found = towns(json, candidate)
+            if !found.is_empty() {
+                return found
+            }
+        }
+    }
+    []
+}
+
+/// Fetches weather (and optional air quality) for a resolved `Town` (`jobs::weather`).
+/// Air failure leaves `w.air == .None` and never discards good forecast data.
+pub fn weather_for(t: Town, want_air: bool) -> Option<Weather> needs { Web, std.Unsafe } {
+    let json = get_up_to(weather_url(t.lat, t.lon), WEB_LIMIT) ?? return .None
+    let w = weather(json) ?? return .None
+    w.town = t.name.clone()
+    w.name = t.name.clone()
+    w.area = t.area.clone()
+    w.lat = t.lat
+    w.lon = t.lon
+    if want_air {
+        if get_up_to(air_url(t.lat, t.lon), WEB_LIMIT) is .Some(aj) {
+            w.air = air(aj)
+        }
+    }
+    .Some(w)
+}
+
+/// Resolves `place` via Open-Meteo geocoding, then fetches its forecast (and air quality).
+/// Returns `.None` when no town matches or forecast fetch/parse fails for the top candidates.
+pub fn forecast(place: str) -> Option<Weather> needs { Web, std.Unsafe } {
+    let found = resolve_towns(place)
+    if found.is_empty() {
+        return .None
+    }
+    let limit = std.num.min(found.len(), 3)
+    for i in 0..limit {
+        if weather_for(found[i], true) is .Some(w) {
+            return .Some(w)
+        }
+    }
+    .None
+}
+
+/// Whether `name` is acceptable for the public GitHub contributions endpoint (`jobs::github` check). Pure.
+pub fn valid_github_user(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for c in name.chars() {
+        let u: u32 = c
+        let ok = (u >= 65u32 && u <= 90u32) || (u >= 97u32 && u <= 122u32) || (u >= 48u32 && u <= 57u32) || u == 45u32
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Public GitHub contributions calendar URL (`jobs::github`). Pure.
+pub fn github_url(user: str) -> str {
+    "https://github.com/users/${user}/contributions"
+}
+
+/// Fetches a user's public GitHub contribution calendar (`jobs::github` + `feeds::contributions`),
+/// oldest first `(date, level, count)`. Accepts a username, `@mention`, or pasted profile URL.
+/// Invalid usernames or failed fetches return `[]` (no request is made for invalid input).
+pub fn github(user: str) -> Vec<(tidebar.date.Date, u8, u32)> needs { Web, std.Unsafe } {
+    let name = github_user(user.trim())
+    if !valid_github_user(name) {
+        return []
+    }
+    let .Some(html) = get_up_to(github_url(name), WEB_LIMIT) else { return [] }
+    contributions(html)
+}

@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows power plans and power mode slider (efficiency / balanced / performance).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/power.rs: `Plan`, `active_plan()` (`PowerGetActiveScheme` + `LocalFree`), `plans()`
+///   (`PowerEnumerate` with `ACCESS_SCHEME` 16 and `PowerReadFriendlyName`), `mode()` (`has_modes` via
+///   `PowerReadACValueIndex` `GUID_POWERSCHEME_PERSONALITY` = 2 under `NO_SUBGROUP_GUID`, plus `modes()` pair chosen
+///   from user-configured AC/DC mode (selected by `GetSystemPowerStatus` AC line status), actual overlay or effective
+///   overlay with `PowerSetActiveOverlayScheme` as write partner), `set_mode` (0 Efficiency GUID, 1 zeroed GUID,
+///   2 Best overlay GUID; `Better` and `Best` both read as performance 2).
+/// - `powrprof.dll` is loaded via `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` and every entry point resolved
+///   through `GetProcAddress` (exactly like Smooth's `powrprof()` helper, so undocumented/overlay exports and
+///   `powrprof.lib` linker availability are not an issue). The library reference is balanced with `FreeLibrary`
+///   on every return path after all pointers are used.
+/// - `Plan.id` is the lowercase canonical GUID string `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. `select(index)` uses
+///   `index.id` with `PowerSetActiveScheme`, returning true only when it returns `ERROR_SUCCESS` (0).
+/// - Callers run on any thread (these are plain Win32 calls, no COM apartment needed). Tests NEVER invoke
+///   `select` or `set_mode` against the machine; only pure helpers and read-only `plans`/`mode` are tested.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.energy
+
+pub shareable extern service Power {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn load_lib(name: u64, file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    priv fn free_lib(h: u64) -> i32 = "FreeLibrary";
+    priv fn proc_addr(h: u64, name: u64) -> u64 = "GetProcAddress";
+    priv fn local_free(h: u64) -> u64 = "LocalFree";
+    priv fn power_status(p: u64) -> i32 = "GetSystemPowerStatus";
+    @indirect priv fn call1u(f: u64, a: u64) -> i32;
+    @indirect priv fn call2u(f: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call5u(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect priv fn call6u(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, x: u64) -> i32;
+    @indirect priv fn call7u(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, x: u64, y: u64) -> i32;
+}
+
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800u32
+priv const ACCESS_SCHEME: u64 = 16u64
+
+// Overlay / power-mode GUIDs (little-endian in-memory u64 words).
+priv const EFF_LO: u64 = 0x4f9d2547961cc777u64
+priv const EFF_HI: u64 = 0x7a8a1b18867d7481u64
+priv const BETTER_LO: u64 = 0x431d7c973af9b8d9u64
+priv const BETTER_HI: u64 = 0x9f43eabfa83478adu64
+priv const BEST_LO: u64 = 0x4f4245a0ded574b5u64
+priv const BEST_HI: u64 = 0x38c2095c34463787u64
+
+// NO_SUBGROUP_GUID {FEA3413E-7E05-4911-9A71-700331F1C294}, GUID_POWERSCHEME_PERSONALITY {245D8541-...}.
+priv const NOSUB_LO: u64 = 0x49117e05fea3413eu64
+priv const NOSUB_HI: u64 = 0x94c2f1310370719au64
+priv const PERS_LO: u64 = 0x44223943245d8541u64
+priv const PERS_HI: u64 = 0xb779f684a71325b0u64
+
+@derive(Copy)
+priv struct GuidPair {
+    lo: u64,
+    hi: u64,
+}
+
+pub struct Plan {
+    pub name: str = "",
+    pub active: bool = false,
+    pub id: str = "",
+}
+
+// --- Pure helpers (unit-tested without side effects) ---
+
+priv fn mode_of_words(lo: u64, hi: u64) -> i32 {
+    if lo == EFF_LO && hi == EFF_HI { return 0i32 }
+    if (lo == BEST_LO && hi == BEST_HI) || (lo == BETTER_LO && hi == BETTER_HI) { return 2i32 }
+    1i32
+}
+
+priv fn mode_words(mode: i32) -> GuidPair {
+    if mode == 0i32 { return GuidPair { lo: EFF_LO, hi: EFF_HI } }
+    if mode == 2i32 { return GuidPair { lo: BEST_LO, hi: BEST_HI } }
+    GuidPair { lo: 0u64, hi: 0u64 } // Balanced uses the zero overlay GUID, as in Smooth `set_mode`.
+}
+
+priv fn valid_mode(mode: i32) -> bool {
+    mode >= 0i32 && mode <= 2i32
+}
+
+/// Smooth `has_modes`: personality value 2 means balanced (the only kind that exposes power modes).
+priv fn has_modes_kind(kind: u32) -> bool {
+    kind == 2u32
+}
+
+/// Smooth `ac_plugged().unwrap_or(true)`: `ACLineStatus == 0` is battery; 1 (AC) or unknown (255) defaults to AC.
+priv fn plugged_for_mode(ac_line: u32) -> bool {
+    ac_line != 0u32
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u64() }
+    255u64
+}
+
+priv fn hex_digit(v: u64) -> u32 {
+    let n = v & 0xFu64
+    if n < 10u64 { (48u64 + n).to_u32() } else { (87u64 + n).to_u32() }
+}
+
+priv fn hex2(b: u64) -> str {
+    let s = ""
+    s.push_scalar(hex_digit(b >> 4u64))
+    s.push_scalar(hex_digit(b & 0xFu64))
+    s
+}
+
+/// Canonical lowercase GUID string from two little-endian in-memory u64 words.
+priv fn format_guid(lo: u64, hi: u64) -> str {
+    let l0 = lo & 0xffu64
+    let l1 = (lo >> 8u64) & 0xffu64
+    let l2 = (lo >> 16u64) & 0xffu64
+    let l3 = (lo >> 24u64) & 0xffu64
+    let l4 = (lo >> 32u64) & 0xffu64
+    let l5 = (lo >> 40u64) & 0xffu64
+    let l6 = (lo >> 48u64) & 0xffu64
+    let l7 = (lo >> 56u64) & 0xffu64
+    let h0 = hi & 0xffu64
+    let h1 = (hi >> 8u64) & 0xffu64
+    let h2 = (hi >> 16u64) & 0xffu64
+    let h3 = (hi >> 24u64) & 0xffu64
+    let h4 = (hi >> 32u64) & 0xffu64
+    let h5 = (hi >> 40u64) & 0xffu64
+    let h6 = (hi >> 48u64) & 0xffu64
+    let h7 = (hi >> 56u64) & 0xffu64
+    "${hex2(l3)}${hex2(l2)}${hex2(l1)}${hex2(l0)}-${hex2(l5)}${hex2(l4)}-${hex2(l7)}${hex2(l6)}-${hex2(h0)}${hex2(h1)}-${hex2(h2)}${hex2(h3)}${hex2(h4)}${hex2(h5)}${hex2(h6)}${hex2(h7)}"
+}
+
+/// Parse a canonical GUID (optional `{...}`, case-insensitive hex) into little-endian memory u64 words.
+priv fn parse_guid(s: str, mut out: GuidPair) -> bool {
+    let body: str = if s.starts_with("{") || s.ends_with("}") {
+        if !s.starts_with("{") || !s.ends_with("}") || s.len() < 2u64 { return false }
+        s[1u64..s.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+    if body.len() != 36u64 { return false }
+    if body.byte(8u64) != 45u8 || body.byte(13u64) != 45u8 || body.byte(18u64) != 45u8 || body.byte(23u64) != 45u8 { return false }
+
+    // Collect the 32 hex digits into two big-endian u64 accumulators (16 digits = 8 string-order bytes each).
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let nibbles: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < 36u64 {
+        if pos != 8u64 && pos != 13u64 && pos != 18u64 && pos != 23u64 {
+            let v = hex_val(body.byte(pos))
+            if v == 255u64 { return false }
+            if nibbles < 16u64 {
+                w0 = w0 * 16u64 + v
+            } else {
+                w1 = w1 * 16u64 + v
+            }
+            nibbles += 1u64
+        }
+        pos += 1u64
+    }
+    if nibbles != 32u64 { return false }
+
+    let r0 = (w0 >> 56u64) & 0xffu64
+    let r1 = (w0 >> 48u64) & 0xffu64
+    let r2 = (w0 >> 40u64) & 0xffu64
+    let r3 = (w0 >> 32u64) & 0xffu64
+    let r4 = (w0 >> 24u64) & 0xffu64
+    let r5 = (w0 >> 16u64) & 0xffu64
+    let r6 = (w0 >> 8u64) & 0xffu64
+    let r7 = w0 & 0xffu64
+    let r8 = (w1 >> 56u64) & 0xffu64
+    let r9 = (w1 >> 48u64) & 0xffu64
+    let r10 = (w1 >> 40u64) & 0xffu64
+    let r11 = (w1 >> 32u64) & 0xffu64
+    let r12 = (w1 >> 24u64) & 0xffu64
+    let r13 = (w1 >> 16u64) & 0xffu64
+    let r14 = (w1 >> 8u64) & 0xffu64
+    let r15 = w1 & 0xffu64
+
+    out.lo = r3 | (r2 << 8u64) | (r1 << 16u64) | (r0 << 24u64) | (r5 << 32u64) | (r4 << 40u64) | (r7 << 48u64) | (r6 << 56u64)
+    // Memory bytes 8..15 of a GUID are identical to string-order bytes r8..r15.
+    out.hi = r8 | (r9 << 8u64) | (r10 << 16u64) | (r11 << 24u64) | (r12 << 32u64) | (r13 << 40u64) | (r14 << 48u64) | (r15 << 56u64)
+    true
+}
+
+// --- Unsafe memory and DLL helpers ---
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+
+priv fn zero_bytes(p: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        store64(p + i, 0u64)
+        i += 8u64
+    }
+}
+
+priv fn utf16_ptr(p: u64, max_units: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    if p == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < max_units {
+        let u = load16(p + i * 2u64).to_u32()
+        if u == 0u32 { break }
+        i += 1u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i < max_units {
+            let low = load16(p + i * 2u64).to_u32()
+            if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) * 1024u32) + (low - 0xDC00u32))
+                i += 1u64
+            } else {
+                out.push_scalar(0xFFFDu32)
+            }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+priv fn write_ascii(p: u64, s: str) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(p).write(0u8)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        std.ffi.MutPtr.from_raw<u8>(p + i).write(s.byte(i))
+        i += 1u64
+    }
+    std.ffi.MutPtr.from_raw<u8>(p + n).write(0u8)
+}
+
+priv fn write_wide_ascii(p: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        store16(p + i * 2u64, s.byte(i).to_u16())
+        i += 1u64
+    }
+    store16(p + n * 2u64, 0u16)
+}
+
+/// Load `powrprof.dll` from System32 (fallback normal search); caller balances non-zero handle with `FreeLibrary`.
+priv fn powrprof_handle() -> u64 needs { Power, std.Unsafe } {
+    let buf = Power.alloc(64u64)
+    if buf == 0u64 { return 0u64 }
+    defer Power.free(buf)
+    write_wide_ascii(buf, "powrprof.dll")
+    let h = Power.load_lib(buf, 0u64, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if h != 0u64 { return h }
+    Power.load_lib(buf, 0u64, 0u32)
+}
+
+/// Resolve an export of `powrprof` handle `h` (ASCII string scratch written at `scratch + 256`).
+priv fn proc_by_name(h: u64, name: str, scratch: u64) -> u64 needs { Power, std.Unsafe } {
+    if h == 0u64 { return 0u64 }
+    write_ascii(scratch + 256u64, name)
+    Power.proc_addr(h, scratch + 256u64)
+}
+
+/// `PowerGetActiveScheme`: copies active scheme GUID (16 bytes) into `g_out` and calls `LocalFree` on the allocation.
+priv fn active_plan_into(h: u64, g_out: u64, scratch: u64) -> bool needs { Power, std.Unsafe } {
+    let f = proc_by_name(h, "PowerGetActiveScheme", scratch)
+    if f == 0u64 { return false }
+    store64(scratch + 32u64, 0u64)
+    let rc = Power.call2u(f, 0u64, scratch + 32u64)
+    let p = load64(scratch + 32u64)
+    if rc != 0i32 || p == 0u64 {
+        if p != 0u64 { Power.local_free(p) }
+        return false
+    }
+    store64(g_out, load64(p))
+    store64(g_out + 8u64, load64(p + 8u64))
+    Power.local_free(p)
+    true
+}
+
+/// Smooth `has_modes(plan)`: initial `kind = 2`, `PowerReadACValueIndex` result ignored, check `kind == 2`.
+priv fn has_modes_guid(h: u64, plan_ptr: u64, scratch: u64) -> bool needs { Power, std.Unsafe } {
+    store32(scratch + 16u64, 2u32)
+    let f = proc_by_name(h, "PowerReadACValueIndex", scratch)
+    if f != 0u64 {
+        store64(scratch + 64u64, NOSUB_LO)
+        store64(scratch + 72u64, NOSUB_HI)
+        store64(scratch + 80u64, PERS_LO)
+        store64(scratch + 88u64, PERS_HI)
+        Power.call5u(f, 0u64, plan_ptr, scratch + 64u64, scratch + 80u64, scratch + 16u64)
+    }
+    has_modes_kind(load32(scratch + 16u64))
+}
+
+/// Smooth `modes()` write function (`PowerSetActiveOverlayScheme` or `PowerSetUserConfigured{AC,DC}PowerMode`).
+/// Returns `GuidPair` of `get` and `set` function pointers in `lo` and `hi` (0 when unavailable).
+priv fn mode_functions(h: u64, scratch: u64) -> GuidPair needs { Power, std.Unsafe } {
+    let ac = true
+    store32(scratch + 120u64, 0u32)
+    if Power.power_status(scratch + 120u64) != 0i32 {
+        ac = plugged_for_mode(load32(scratch + 120u64) & 0xffu32)
+    }
+    let get_own = if ac { proc_by_name(h, "PowerGetUserConfiguredACPowerMode", scratch) } else { proc_by_name(h, "PowerGetUserConfiguredDCPowerMode", scratch) }
+    let set_own = if ac { proc_by_name(h, "PowerSetUserConfiguredACPowerMode", scratch) } else { proc_by_name(h, "PowerSetUserConfiguredDCPowerMode", scratch) }
+    if get_own != 0u64 && set_own != 0u64 { return GuidPair { lo: get_own, hi: set_own } }
+
+    let set_overlay = proc_by_name(h, "PowerSetActiveOverlayScheme", scratch)
+    let get_actual = proc_by_name(h, "PowerGetActualOverlayScheme", scratch)
+    if get_actual != 0u64 && set_overlay != 0u64 { return GuidPair { lo: get_actual, hi: set_overlay } }
+
+    let get_eff = proc_by_name(h, "PowerGetEffectiveOverlayScheme", scratch)
+    if get_eff != 0u64 && set_overlay != 0u64 { return GuidPair { lo: get_eff, hi: set_overlay } }
+    GuidPair { lo: 0u64, hi: 0u64 }
+}
+
+// --- Public API ---
+
+/// All power schemes from `PowerEnumerate(ACCESS_SCHEME)` with friendly name, active flag and GUID string `id`.
+pub fn plans() -> Vec<Plan> needs { Power, std.Unsafe } {
+    let out: Vec<Plan> = []
+    let scratch = Power.alloc(2048u64)
+    if scratch == 0u64 { return out }
+    defer Power.free(scratch)
+    let h = powrprof_handle()
+    if h == 0u64 { return out }
+    defer Power.free_lib(h)
+
+    let active_ptr = scratch + 96u64
+    let has_active = active_plan_into(h, active_ptr, scratch)
+    let enum_f = proc_by_name(h, "PowerEnumerate", scratch)
+    let name_f = proc_by_name(h, "PowerReadFriendlyName", scratch)
+    if enum_f == 0u64 || name_f == 0u64 { return out }
+
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let g_ptr = scratch + 128u64
+        store32(scratch + 16u64, 16u32)
+        // PowerEnumerate(None, None, None, ACCESS_SCHEME, i, &mut g, &mut 16)
+        let rc = Power.call7u(enum_f, 0u64, 0u64, 0u64, ACCESS_SCHEME, i, g_ptr, scratch + 16u64)
+        if rc != 0i32 { break }
+
+        zero_bytes(scratch + 512u64, 512u64)
+        store32(scratch + 16u64, 512u32)
+        // PowerReadFriendlyName(None, &g, None, None, buf, &mut 512)
+        let rc_n = Power.call6u(name_f, 0u64, g_ptr, 0u64, 0u64, scratch + 512u64, scratch + 16u64)
+        if rc_n == 0i32 {
+            let name = utf16_ptr(scratch + 512u64, 256u64)
+            let is_active = has_active && load64(g_ptr) == load64(active_ptr) && load64(g_ptr + 8u64) == load64(active_ptr + 8u64)
+            out.push(Plan { name: name, active: is_active, id: format_guid(load64(g_ptr), load64(g_ptr + 8u64)) })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Switch the active power plan to `index.id` via `PowerSetActiveScheme`. Returns true on `ERROR_SUCCESS` (0).
+/// Not invoked by tests.
+pub fn select(index: Plan) -> bool needs { Power, std.Unsafe } {
+    let pair = GuidPair { lo: 0u64, hi: 0u64 }
+    if !parse_guid(index.id, mut pair) { return false }
+    let scratch = Power.alloc(512u64)
+    if scratch == 0u64 { return false }
+    defer Power.free(scratch)
+    let h = powrprof_handle()
+    if h == 0u64 { return false }
+    defer Power.free_lib(h)
+
+    let f = proc_by_name(h, "PowerSetActiveScheme", scratch)
+    if f == 0u64 { return false }
+    store64(scratch + 32u64, pair.lo)
+    store64(scratch + 40u64, pair.hi)
+    Power.call2u(f, 0u64, scratch + 32u64) == 0i32
+}
+
+/// Windows power mode slider: `-1` unavailable (or active plan has no modes), `0` efficiency, `1` balanced, `2` performance.
+pub fn mode() -> i32 needs { Power, std.Unsafe } {
+    let scratch = Power.alloc(512u64)
+    if scratch == 0u64 { return -1i32 }
+    defer Power.free(scratch)
+    let h = powrprof_handle()
+    if h == 0u64 { return -1i32 }
+    defer Power.free_lib(h)
+
+    let active_ptr = scratch + 96u64
+    if active_plan_into(h, active_ptr, scratch) && !has_modes_guid(h, active_ptr, scratch) { return -1i32 }
+    let fns = mode_functions(h, scratch)
+    if fns.lo == 0u64 { return -1i32 }
+    store64(scratch + 48u64, 0u64)
+    store64(scratch + 56u64, 0u64)
+    if Power.call1u(fns.lo, scratch + 48u64) != 0i32 { return -1i32 }
+    mode_of_words(load64(scratch + 48u64), load64(scratch + 56u64))
+}
+
+/// Set the Windows power mode slider: `0` efficiency, `1` balanced (zeroed GUID), `2` performance (Best GUID).
+/// Returns false for out-of-range `mode`, missing mode API, or non-zero `DWORD` result. Never called by tests.
+pub fn set_mode(mode: i32) -> bool needs { Power, std.Unsafe } {
+    if !valid_mode(mode) { return false }
+    let scratch = Power.alloc(512u64)
+    if scratch == 0u64 { return false }
+    defer Power.free(scratch)
+    let h = powrprof_handle()
+    if h == 0u64 { return false }
+    defer Power.free_lib(h)
+
+    let fns = mode_functions(h, scratch)
+    if fns.hi == 0u64 { return false }
+    let g = mode_words(mode)
+    store64(scratch + 48u64, g.lo)
+    store64(scratch + 56u64, g.hi)
+    Power.call1u(fns.hi, scratch + 48u64) == 0i32
+}

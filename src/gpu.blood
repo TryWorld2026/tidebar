@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// GPU counter-name, engine-load, and card-choice rules ported from Smooth `smooth/crates/core/src/gpu.rs`
+/// and `smooth/crates/platform/src/gpu.rs` (Smooth commit 1f8b2cc, https://github.com/fursonek/smooth), GPL-3.0-only.
+namespace tidebar.perf
+
+priv fn hex_u32(s: str) -> Option<u64> {
+    if !s.starts_with("0x") || s.len() <= 2u64 { return .None }
+    let v: u64 = 0
+    let i: u64 = 2
+    while i < s.len() {
+        let b = s.byte(i)
+        let d = if b >= 48u8 && b <= 57u8 {
+            b.to_u64() - 48u64
+        } else if b >= 97u8 && b <= 102u8 {
+            b.to_u64() - 87u64
+        } else if b >= 65u8 && b <= 70u8 {
+            b.to_u64() - 55u64
+        } else {
+            return .None
+        }
+        if (v >> 28u32) != 0u64 { return .None }
+        v = (v << 4u32) | d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn dec_u32(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = b.to_u64() - 48u64
+        if v > 429496729u64 { return .None }
+        v = v * 10u64 + d
+        if v > 4294967295u64 { return .None }
+        i += 1
+    }
+    .Some(v)
+}
+
+/// GPU memory instance `luid_0x..._0x..._phys_0` -> LUID packed as `(high << 32) | low` (Smooth `card`).
+priv fn memory_card(name: str) -> Option<u64> {
+    if !name.starts_with("luid_") { return .None }
+    let parts = name.split("_")
+    if parts.len() < 5u64 || parts[0] != "luid" || parts[3] != "phys" { return .None }
+    let .Some(hi) = hex_u32(parts[1]) else { return .None }
+    let .Some(lo) = hex_u32(parts[2]) else { return .None }
+    let .Some(part) = dec_u32(parts[4]) else { return .None }
+    .Some((hi << 32u32) | lo)
+}
+
+/// `pid_1328_luid_0x..._0x..._phys_0_eng_13_engtype_...` -> `(pid, card_id, (part << 16) | engine)`.
+priv fn engine_part(name: str) -> Option<(u64, u64, u64)> {
+    if !name.starts_with("pid_") { return .None }
+    let parts = name.split("_")
+    if parts.len() < 9u64 || parts[2] != "luid" || parts[5] != "phys" || parts[7] != "eng" { return .None }
+    let .Some(pid) = dec_u32(parts[1]) else { return .None }
+    let .Some(hi) = hex_u32(parts[3]) else { return .None }
+    let .Some(lo) = hex_u32(parts[4]) else { return .None }
+    let .Some(part) = dec_u32(parts[6]) else { return .None }
+    let .Some(eng) = dec_u32(parts[8]) else { return .None }
+    .Some((pid, (hi << 32u32) | lo, (part << 16u32) | eng))
+}
+
+/// Delta engine busy shares from `(pid, card, engine_key, running_time_100ns)` snapshots.
+/// Returns `(card, engine_key, share)` entries for engines that advanced between readings.
+priv fn engine_shares(
+    at: u64,
+    prev_at: u64,
+    prev: [(u64, u64, u64, u64)],
+    all: [(u64, u64, u64, u64)]
+) -> Vec<(u64, u64, f32)> {
+    let out: Vec<(u64, u64, f32)> = []
+    let time = if at > prev_at { at - prev_at } else { 0u64 }
+    if time == 0u64 { return out }
+    for row in all {
+        let found = false
+        let was: u64 = 0
+        for p in prev {
+            if p.0 == row.0 && p.1 == row.1 && p.2 == row.2 {
+                found = true
+                was = p.3
+                break
+            }
+        }
+        if found {
+            let delta = if row.3 >= was { row.3 - was } else { 0u64 }
+            if delta > 0u64 {
+                out.push((row.1, row.2, delta.to_f32() / time.to_f32()))
+            }
+        }
+    }
+    out
+}
+
+/// Smooth `Load.card`: sum each engine's process shares, then take the busiest engine (0..1).
+priv fn card_load(shares: [(u64, u64, f32)], card: u64) -> f32 {
+    let seen: Vec<u64> = []
+    let best: f32 = 0.0
+    for s in shares {
+        if s.0 != card || seen.contains(s.1) { continue }
+        seen.push(s.1)
+        let sum: f32 = 0.0
+        for w in shares {
+            if w.0 == card && w.1 == s.1 { sum += w.2 }
+        }
+        if sum > best { best = sum }
+    }
+    if best > 1.0 { 1.0 } else if best < 0.0 { 0.0 } else { best }
+}
+
+priv fn usual_at(ids: [u64], vals: [f32], id: u64) -> Option<f32> {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id { return .Some(vals[i]) }
+        i += 1
+    }
+    .None
+}
+
+/// Smooth `Choice.next`: sticky GPU selection with EMA usual load so a sleeping iGPU is not woken.
+/// Returns `(new_ids, new_usual, chosen_id, has_chosen)`.
+priv fn choice_pick(
+    cards: [(u64, f32)],
+    old_ids: [u64],
+    old_usual: [f32],
+    old_now: u64,
+    old_has: bool
+) -> (Vec<u64>, Vec<f32>, u64, bool) {
+    let ids: Vec<u64> = []
+    let usual: Vec<f32> = []
+    for c in cards {
+        let prior = usual_at(old_ids, old_usual, c.0) ?? c.1
+        ids.push(c.0)
+        usual.push(if old_ids.len() == 0u64 { c.1 } else { prior * 0.7 + c.1 * 0.3 })
+    }
+    if ids.is_empty() { return (ids, usual, 0u64, false) }
+    let best_id = ids[0]
+    let best_v = usual[0]
+    let i: u64 = 1
+    while i < ids.len() {
+        if usual[i] > best_v {
+            best_id = ids[i]
+            best_v = usual[i]
+        }
+        i += 1
+    }
+    let chosen = best_id
+    if old_has {
+        if usual_at(ids, usual, old_now) is .Some(cur_v) {
+            let limit = if cur_v < 0.01 { 0.01 } else { cur_v + 0.1 }
+            if best_v < limit { chosen = old_now }
+        }
+    }
+    (ids, usual, chosen, true)
+}

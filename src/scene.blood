@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/{overlay,surface}.rs. Only repaint dirty surfaces.
+namespace tidebar.main
+
+priv const ALL_TILES: u32 = 0xffe
+
+priv fn bit(kind: i32) -> u32 { 1u32 << kind.to_u32() }
+
+priv struct Tile {
+    kind: i32, glass: Glass, visual: u64, layer: Layer, outgoing: Layer, rect: BoxRect,
+    icon_root: u64 = 0, icons: Vec<Picture> = [],
+    spots: Vec<Spot> = [], visible: bool = false, opened: Panel = .Closed
+}
+
+priv struct Scene {
+    tiles: Vec<Tile>, window: Pair, palette: tidebar.shapes.Palette,
+    upright: bool = false, concealed: bool = false, outside_since: i64 = 0,
+    measured: Option<Metrics> = .None,
+    start: u64, hot: Act = .None, active: Panel = .Closed
+}
+
+priv fn make_scene(mut s: Scope, g: Gfx, window: Pair, st: State) -> Scene needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let palette = tidebar.shapes.Palette.new(st.dark, tidebar.shapes.rgb(st.prefs.accent), st.prefs.opacity)
+    let edge = bar_edge(st.prefs)
+    let shadow = make_shadow(mut s, g, window.scale, palette, edge)?
+    let tiles: Vec<Tile> = []
+    // Optional bar islands keep one tile each and toggle via `found`, so settings switches do
+    // not rebuild every glass window and never create duplicate tiles on later renders.
+    for kind in [DISK, MEMORY, CPU, STATUS, APPS, PILL, DESKTOP, FLYOUT, BAR_AI, BAR_GITHUB, BAR_WALLPAPER] {
+        if kind == DESKTOP && !st.prefs.show_desktop { continue }
+        if kind == FLYOUT && !st.prefs.peek && !st.prefs.floating && !edge.upright() { continue }
+        let rect = bounds(-100.0, -100.0, 1.0, 1.0, 0.5)
+        let glass = make_glass(mut s, g, window, palette, shadow, rect)?
+        let visual = s.query(glass.root, IID_IVisual)?
+        set(visual, 19, 0)?
+        let layer = make_layer(mut s, g, glass.content, 1.0, 1.0)?
+        let outgoing = make_layer(mut s, g, glass.content, 1.0, 1.0)?
+        check(Win.scalar(slot(outgoing.visual, 23), outgoing.visual, 0.0), "hide old page")?
+        // Keep the edge of the page still while the glass grows inwards.
+        let offset = if st.prefs.top { "Vector3((g.w-this.Target.Size.X)/2,0,0)" } else { "Vector3((g.w-this.Target.Size.X)/2,g.h-this.Target.Size.Y,0)" }
+        for page in [layer, outgoing] {
+            bind(mut s, g, page.visual, "Offset", glass.props, offset)?
+        }
+        let icon_root = if kind == APPS { picture_group(mut s, g, glass, st.prefs.top)? } else { 0u64 }
+        tiles.push(Tile { kind, glass, visual, layer, outgoing, rect, icon_root })
+    }
+    Scene { tiles, window, palette, upright: edge.upright(), start: Desktop.now() }
+}
+
+priv fn tween(mut s: Scope, g: Gfx, visual: u64, key: str, from: f32, to: f32, duration: f32, delay: f32) needs { Win, std.Unsafe } fails { NativeError } {
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    let animation = s.get(g.compositor, 20)?
+    let timing = s.query(animation, IID_IKeyFrameAnimation)?
+    set(timing, 9, (duration * 10000000.0).to_u64())?
+    if delay > 0.0 { set(timing, 7, (delay * 10000000.0).to_u64())? }
+    check(Win.frame(slot(animation, 6), animation, 0.0, from), "content start")?
+    check(Win.frame(slot(animation, 6), animation, 1.0, to), "content end")?
+    start_animation(mut s, visual, key, animation)?
+}
+
+priv fn transition(mut tile: Tile, mut s: Scope, g: Gfx, r: BoxRect, motion: tidebar.motion.Motion, top: bool) needs { Win, std.Unsafe } fails { NativeError } {
+    let prev = tile.layer
+    tile.layer = tile.outgoing
+    tile.outgoing = prev
+    let v = tile.layer.visual
+    check(Win.scalar(slot(v, 23), v, 0.0), "hide incoming content")?
+    if motion.reduced {
+        check(Win.scalar(slot(prev.visual, 23), prev.visual, 0.0), "hide outgoing content")?
+        check(Win.scalar(slot(v, 23), v, 1.0), "show incoming content")?
+        tween(mut s, g, prev.visual, "Opacity", 0.0, 0.0, 0.001, 0.0)?
+        tween(mut s, g, v, "Opacity", 1.0, 1.0, 0.001, 0.0)?
+        for key in ["Scale.X", "Scale.Y"] { tween(mut s, g, v, key, 1.0, 1.0, 0.001, 0.0)? }
+        return
+    }
+    let time = motion.content_in()
+    let out = motion.content_out()
+    tween(mut s, g, prev.visual, "Opacity", 1.0, 0.0, out, 0.0)?
+    tween(mut s, g, v, "Opacity", 0.0, 1.0, time, out * 0.5)?
+    set(v, 13, triplet(s.m, r.w * 0.5, if top { 0.0 } else { r.h }, 0.0))?
+    for key in ["Scale.X", "Scale.Y"] {
+        tween(mut s, g, v, key, 0.95, 1.0, time * 3.0, 0.0)?
+    }
+}
+
+priv fn physical(window: Pair, place: tidebar.layout.Placed, height: f32, radius: f32, edge: tidebar.layout.Edge, hidden: bool) -> BoxRect {
+    let k = window.scale
+    let margin = if hidden { -height-48.0 } else if place.kind == PILL { 8.0f32 } else { 11.0f32 }
+    let seat = tidebar.layout.Seat { at: place.x, len: place.w, off: margin, deep: height }
+    let rect = edge.place((window.width.to_f32()/k, (window.bottom-window.top).to_f32()/k), seat)
+    bounds(window.left.to_f32()+std.f32.round(rect.x*k), window.top.to_f32()+std.f32.round(rect.y*k), std.f32.round(rect.w*k), std.f32.round(rect.h*k), radius*k)
+}
+
+priv fn panel_box(window: Pair, edge: tidebar.layout.Edge, place: tidebar.layout.Placed, w: f32, h: f32, center: bool) -> BoxRect {
+    let k = window.scale
+    let screen = (window.width.to_f32()/k, (window.bottom-window.top).to_f32()/k)
+    let (length, depth) = edge.turn((w,h))
+    let (along, across) = edge.turn(screen)
+    let at = if center { (along-length)*0.5 } else { std.f32.clamp(place.x-length*0.5, 8.0, along-length-8.0) }
+    let off = if center { (across-depth)*0.5 } else { 70.0 }
+    let r = edge.place(screen, tidebar.layout.Seat { at, len: length, off, deep: depth })
+    bounds(window.left.to_f32()+std.f32.round(r.x*k), window.top.to_f32()+std.f32.round(r.y*k), std.f32.round(w*k), std.f32.round(h*k), 28.0*k)
+}
+
+priv fn input_region(hwnd: u64, screens: [Scene]) needs { Desktop } fails { NativeError } {
+    let total = Desktop.rect(0, 0, 0, 0)
+    if total == 0 { fail system_error("CreateRectRgn") }
+    errdefer { let _ = Desktop.delete(total) }
+    for screen in screens {
+        if screen.concealed { continue }
+        for tile in screen.tiles {
+            if !tile.visible { continue }
+            let r = tile.rect
+            let d = (r.r * 2.0).to_i32()
+            let part = Desktop.round_rect(r.x.to_i32(), r.y.to_i32(), (r.x+r.w).to_i32()+1, (r.y+r.h).to_i32()+1, d, d)
+            if part == 0 { fail system_error("CreateRoundRectRgn") }
+            let result = Desktop.combine(total, total, part, 2)
+            let _ = Desktop.delete(part)
+            if result == 0 { fail system_error("CombineRgn") }
+        }
+    }
+    // Windows takes ownership of the combined HRGN only on success.
+    if Desktop.window_region(hwnd, total, 0) == 0 { fail system_error("SetWindowRgn") }
+}
+
+priv fn inside(scene: Scene, x: f32, y: f32) -> bool {
+    for tile in scene.tiles {
+        let r = tile.rect
+        if tile.visible && x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h { return true }
+    }
+    false
+}
+
+priv fn target(scene: Scene, x: f32, y: f32) -> (Act, f32) {
+    if scene.concealed { return (.None, 0.0) }
+    for tile in scene.tiles {
+        if !tile.visible { continue }
+        let r = tile.rect
+        if x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h { continue }
+        let dx = (x - r.x) / scene.window.scale
+        let dy = (y - r.y) / scene.window.scale
+        for spot in tile.spots {
+            if spot.r.contains(dx, dy) { return (spot.act, (dx - spot.r.x) / spot.r.w) }
+        }
+    }
+    (.None, 0.0)
+}
+
+/// Pure projection of a tile-local interactive spot into physical screen pixels for UIA.
+/// `tile_x`/`tile_y` are input-client coordinates (`tile.rect`); `origin_x`/`origin_y` are the
+/// physical screen position of the input HWND's top-left corner. Spots are clipped to the
+/// visible tile bounds and half-open/non-positive rectangles are rejected.
+priv fn spot_a11y_rect(origin_x: i32, origin_y: i32, tile_x: f32, tile_y: f32, tile_w: f32, tile_h: f32, scale: f32, spot: tidebar.shapes.Rect) -> Option<(i32, i32, i32, i32)> {
+    if tile_w <= 0.0 || tile_h <= 0.0 || spot.w <= 0.0 || spot.h <= 0.0 { return .None }
+    let k = if scale > 0.0 { scale } else { 1.0 }
+    let local_w = tile_w / k
+    let local_h = tile_h / k
+    let left = std.f32.max(0.0, spot.x)
+    let top = std.f32.max(0.0, spot.y)
+    let right = std.f32.min(local_w, spot.x + spot.w)
+    let bottom = std.f32.min(local_h, spot.y + spot.h)
+    if right <= left || bottom <= top { return .None }
+    let x = std.f32.round(origin_x.to_f32() + tile_x + left * k).to_i32()
+    let y = std.f32.round(origin_y.to_f32() + tile_y + top * k).to_i32()
+    let w = std.f32.round((right - left) * k).to_i32()
+    let h = std.f32.round((bottom - top) * k).to_i32()
+    if w <= 0 || h <= 0 { return .None }
+    .Some((x, y, w, h))
+}
+
+/// Collects the currently drawn, interactive spots of one visible screen scene into `out`
+/// (physical screen coordinates, keyboard focus from `field`, never concealed/offscreen tiles).
+/// Only Copy structs are appended — no strings or COM snapshots are built here.
+priv fn scene_a11y_nodes(scene: Scene, field: Field, mut out: Vec<A11yNode>, limit: u64) {
+    if scene.concealed { return }
+    let origin_x = scene.window.origin_x
+    let origin_y = scene.window.origin_y
+    let scale = if scene.window.scale > 0.0 { scene.window.scale } else { 1.0 }
+    for tile in scene.tiles {
+        if out.len() >= limit { return }
+        if !tile.visible { continue }
+        for spot in tile.spots {
+            if out.len() >= limit { return }
+            if spot.act == .None { continue }
+            let .Some(rect) = spot_a11y_rect(origin_x, origin_y, tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h, scale, spot.r) else { continue }
+            let focused = match spot.act {
+                .Field(f) => field != .None && f == field
+                _ => false
+            }
+            out.push(A11yNode { x: rect.0, y: rect.1, w: rect.2, h: rect.3, act: spot.act, focused })
+        }
+    }
+}
+
+priv fn render(mut scene: Scene, mut s: Scope, g: Gfx, mut st: State, repaint: u32) -> bool needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let window = scene.window
+    let scale = window.scale
+    let width = window.width.to_f32() / scale
+    st.screen_width = width
+    let room = window.room()
+    let q = if repaint & (bit(PILL) | bit(STATUS) | bit(DISK)) == 0 && scene.measured is .Some(last) {
+        last
+    } else {
+        let measured = metrics(s.m, g.writer, st)
+        scene.measured = .Some(measured)
+        measured
+    }
+    let (panel_w, panel_h) = panel_size(st, room)
+    let edge = bar_edge(st.prefs)
+    let center = st.panel == .Switcher || st.panel is .Welcome(_)
+    let floating = !center && (st.prefs.floating || edge.upright() || st.panel == .Peek)
+    let across = if edge.upright() { (window.bottom-window.top).to_f32()/scale } else { width }
+    let panel_width = std.f32.min(panel_w, width - if floating && edge.upright() { 78.0 } else { 16.0 })
+    let places = arrange(mut st, q, across, if floating || center { 0.0 } else { panel_width })
+    if floating && st.panel != .Closed {
+        let middle = across / 2.0
+        for item in places {
+            if item.kind != owner(st.panel) { continue }
+            middle = item.x + item.w/2.0
+            if st.panel == .Peek {
+                for index in 0..st.shown {
+                    if st.dock[index].key == st.group { middle = item.x + 68.0 + 42.0*index.to_f32() }
+                }
+            }
+        }
+        places.push(tidebar.layout.Placed { kind: FLYOUT, x: middle, w: panel_width })
+    }
+    let now = (Desktop.now() - scene.start).to_f32() / 1000.0
+    let changed = false
+    let closing = scene.active != .Closed && st.panel == .Closed
+    let motion = if closing { st.motion.retreat() } else { st.motion.panel() }
+    for tile in mut scene.tiles {
+        let found = false
+        for place in places {
+            if tile.kind != place.kind || (center && tile.kind != owner(st.panel)) { continue }
+            found = true
+            let opened = if tile.kind == FLYOUT || (!floating && owner(st.panel) == tile.kind) { st.panel } else { Panel.Closed }
+            let height = if opened != .Closed { panel_h } else if place.kind == PILL { 46.0f32 } else { 40.0f32 }
+            let radius = if opened == .Closed { height * 0.5 } else if tile.kind <= CPU { 24.0f32 } else { 28.0f32 }
+            let rect = if center || tile.kind == FLYOUT {
+                panel_box(window, edge, place, panel_width, height, center)
+            } else {
+                physical(window, place, height, radius, edge, scene.concealed)
+            }
+            let moved = !tile.visible || rect != tile.rect
+            let switching = tile.opened != opened
+            let resized = !tile.visible || tile.rect.w != rect.w || tile.rect.h != rect.h
+            if switching && tile.visible { transition(mut tile, mut s, g, rect, st.motion, st.prefs.top)? }
+            if moved || switching {
+                tile.glass.move_to(mut s, g, rect, now, if tile.visible { motion } else { .None })?
+                tile.layer.resize(s.m, rect.w, rect.h)?
+                tile.rect = rect
+                changed = true
+            }
+            let dirty = repaint & bit(tile.kind) != 0 || switching || resized || (tile.kind == FLYOUT && repaint & bit(owner(st.panel)) != 0)
+            if scene.hot != st.hot {
+                for spot in tile.spots {
+                    if spot.act == scene.hot || spot.act == st.hot { dirty = true; break }
+                }
+            }
+            if dirty {
+                let mark = s.refs.len()
+                let p = tile.layer.begin(mut s, g, scale, rect.w/scale, rect.h/scale, scene.palette)?
+                let ui = Ui { p, hot: st.hot }
+                if opened == .Closed { bar(mut ui, tile.kind, st, q) } else { panel(mut ui, st) }
+                tile.spots = ui.spots
+                tile.layer.end()?
+                s.rewind(mark)
+            }
+            if tile.kind == APPS && dirty {
+                set(tile.icon_root, 19, if opened == .Closed && !scene.upright { 1 } else { 0 })?
+                if opened == .Closed && !scene.upright { pictures(mut tile, mut s, g, st, scene.palette, scale, now)? }
+            }
+            tile.opened = opened
+            break
+        }
+        if found != tile.visible {
+            set(tile.visual, 19, if found { 1 } else { 0 })?
+            tile.visible = found
+            changed = true
+        }
+    }
+    scene.hot = st.hot
+    scene.active = st.panel
+    changed
+}

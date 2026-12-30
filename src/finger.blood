@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth `crates/core/src/finger.rs` at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786. Smooth by fursonek and contributors
+// and this port are licensed GPL-3.0-only (see LICENSE).
+//
+// A finger on a touch screen. Unlike a pointer it is not there before it presses,
+// it trembles, and the same movement can mean scrolling or dragging. What it means
+// is decided once, and does not change until it lifts.
+//
+// Clock convention (pure model, no clocks or OS calls in this module):
+// `now` arguments, `Finger.at` and `HOLD`/`STOPPED` are integer milliseconds on the
+// caller's monotonic clock (`Instant`/`Duration` in Rust, e.g. `GetTickCount64`).
+// Pass `HOLD` ms to the hold timer after `Finger.down`; when it fires and
+// `f.resting()` still holds, show the right-button menu and call `f.spend()` if one
+// opened. Cancel that timer once `f.resting()` becomes false or on lift/lost.
+
+namespace tidebar.finger
+
+/// How long a finger rests before it means the right mouse button, in milliseconds.
+pub const HOLD: i64 = 500
+/// Travel that is still a tap, in units of the interface.
+priv const TREMBLE: f32 = 10.0
+/// A finger that has rested this long (ms) before it lifts has stopped the list.
+priv const STOPPED: i64 = 80
+/// Nobody follows a list that goes faster, in units per second.
+priv const FASTEST: f32 = 5000.0
+
+/// What is under the finger.
+@derive(Copy, Eq)
+pub enum Under {
+    /// A slider, which follows a finger sideways.
+    Slider
+    /// The bar: its icons and islands do too, but there is nothing to scroll.
+    Bar
+    /// An upright bar, where they follow it up and down.
+    Column
+    Page
+    /// A list that was still on its way. The finger stops it and presses nothing.
+    Moving
+}
+
+@derive(Copy, Eq)
+priv enum Doing {
+    Resting
+    Dragging
+    Scrolling
+    /// Nothing more comes of it.
+    Spent
+}
+
+@derive(Copy, Eq)
+pub enum Step {
+    Nothing
+    /// Take hold where the finger came down, then follow it.
+    Take
+    Follow
+    /// The list moves by this much; positive shows what is further down.
+    Scroll(f32)
+}
+
+@derive(Copy, Eq)
+pub enum Lift {
+    Nothing
+    Tap
+    /// What was dragged is let go.
+    Drop
+    /// The list goes on with this speed, in units per second.
+    Push(f32)
+}
+
+@derive(Copy)
+pub struct Finger {
+    from: (f32, f32)
+    under: Under
+    doing: Doing
+    y: f32
+    at: i64
+    /// Units per second, smoothed.
+    speed: f32
+}
+
+/// A finger coming down at `at` (interface units) on `under` at monotonic `now` (ms).
+pub fn Finger.down(under: Under, at: (f32, f32), now: i64) -> Finger {
+    Finger { from: at, under: under, doing: Doing.Resting, y: at.1, at: now, speed: 0.0 }
+}
+
+/// It has neither moved nor become anything else.
+pub fn Finger.resting(f: Finger) -> bool {
+    f.doing == Doing.Resting
+}
+
+pub fn Finger.dragging(f: Finger) -> bool {
+    f.doing == Doing.Dragging
+}
+
+/// It has done its work, such as opening a menu; lifting it means nothing.
+pub fn Finger.spend(mut f: Finger) {
+    f.doing = Doing.Spent
+}
+
+pub fn Finger.moved(mut f: Finger, at: (f32, f32), now: i64) -> Step {
+    match f.doing {
+        .Spent => Step.Nothing
+        .Dragging => Step.Follow
+        .Resting => {
+            let dx = at.0 - f.from.0
+            let dy = at.1 - f.from.1
+            if std.f32.hypot(dx, dy) <= TREMBLE { return Step.Nothing }
+            // The list starts to move from here, without a jump.
+            f.y = at.1
+            f.at = now
+            let sideways = std.f32.abs(dx) > std.f32.abs(dy)
+            f.doing = match f.under {
+                .Slider => if sideways { Doing.Dragging } else { Doing.Scrolling }
+                .Bar => if sideways { Doing.Dragging } else { Doing.Spent }
+                .Column => if sideways { Doing.Spent } else { Doing.Dragging }
+                .Page | .Moving => if sideways { Doing.Spent } else { Doing.Scrolling }
+            }
+            if f.dragging() { Step.Take } else { Step.Nothing }
+        }
+        .Scrolling => {
+            // Several reports can come at the same time. The next one makes up for it.
+            let gone = now - f.at
+            let elapsed = if gone > 0 { gone } else { 0 }
+            let time = elapsed.to_f32() / 1000.0
+            if time < 0.0005 { return Step.Nothing }
+            let by = f.y - at.1
+            f.speed += (by / time - f.speed) * 0.5
+            f.y = at.1
+            f.at = now
+            Step.Scroll(by)
+        }
+    }
+}
+
+pub fn Finger.lift(f: Finger, now: i64) -> Lift {
+    let gone = now - f.at
+    let elapsed = if gone > 0 { gone } else { 0 }
+    match f.doing {
+        .Resting if f.under != Under.Moving => Lift.Tap
+        .Dragging => Lift.Drop
+        .Scrolling if elapsed < STOPPED => Lift.Push(std.f32.clamp(f.speed, -FASTEST, FASTEST))
+        _ => Lift.Nothing
+    }
+}

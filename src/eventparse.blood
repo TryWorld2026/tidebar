@@ -1,0 +1,852 @@
+namespace tidebar.eventparse
+
+// Ported from Smooth `crates/core/src/quickadd.rs` (`parse`/`read`, `Time`, `time_at`,
+// `plain_hour`, `day_at`, `apart`, `bare`) and `crates/core/src/lang/{en,zh-cn}.txt`
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth core and Tidebar are GPL-3.0-only.
+//
+// Pure Chinese + English subset for Tidebar quick-add:
+// - No clock/IO/global locale state. Fullwidth letters/digits are normalized via
+//   `tidebar.quickadd.narrow`; Chinese date/time prefixes are split off leading CJK runs.
+// - Explicit relative days (today/tomorrow/后天/weekdays) are relative to `today`;
+//   `selected` is only the default day when text names a time but no day/date.
+// - Returns `.None` when neither a date nor a time is found, on an explicit invalid time,
+//   or when nothing but date/time/joiner tokens remain as the title.
+
+/// A parsed quick-add calendar event. `minutes` is minutes after midnight (`0..=1439`).
+@derive(Eq)
+pub struct Event {
+    pub day: tidebar.date.Date
+    pub minutes: Option<i64>
+    pub title: str
+}
+
+@derive(Copy)
+priv struct HalfHit {
+    found: bool = false
+    pm: bool = false
+    n: u64 = 0
+}
+
+@derive(Copy)
+priv struct HalfMark {
+    len: u64 = 0
+    pm: bool = false
+}
+
+@derive(Copy)
+priv struct ClockTok {
+    ok: bool = false
+    h: i64 = 0
+    m: i64 = 0
+    has_m: bool = false
+    open: bool = false
+    pm_set: bool = false
+    pm: bool = false
+    sure: bool = false
+    dotted: bool = false
+}
+
+@derive(Copy)
+priv struct TimeScan {
+    kind: u8 = 0 // 0 = not a time, 1 = valid time, 2 = invalid time-shaped token
+    mins: i64 = 0
+    next: u64 = 0
+    dotted: bool = false
+}
+
+@derive(Copy)
+priv struct PlainScan {
+    ok: bool = false
+    mins: i64 = 0
+    next: u64 = 0
+}
+
+@derive(Copy)
+priv struct DayScan {
+    found: bool = false
+    day: tidebar.date.Date = tidebar.date.Date { y: 0, m: 0, d: 0 }
+    next: u64 = 0
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn lead_digits(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn all_digits(s: str) -> bool {
+    !s.is_empty() && lead_digits(s) == s.len()
+}
+
+priv fn digit_val(s: str) -> i64 {
+    let v: i64 = 0
+    for i in 0..s.len() {
+        v = v * 10 + (s.byte(i).to_i64() - 48)
+    }
+    v
+}
+
+// 1..=2 ASCII digits only; -1 otherwise.
+priv fn small_num(s: str) -> i64 {
+    if s.is_empty() || s.len() > 2 || lead_digits(s) != s.len() {
+        return -1
+    }
+    digit_val(s)
+}
+
+// Smooth `quickadd::bare`: strip surrounding signs while keeping `p.m.` and `3.`.
+priv fn bare(word: str) -> str {
+    let a: u64 = 0
+    let b = word.len()
+    while a < b && (word.byte(a) == 44 || word.byte(a) == 59) {
+        a += 1
+    }
+    while b > a && (word.byte(b - 1) == 44 || word.byte(b - 1) == 59) {
+        b -= 1
+    }
+    if a + 1 < b && word.byte(a) == 64 && is_digit(word.byte(a + 1)) {
+        a += 1
+    }
+    let e = b
+    while e > a && (word.byte(e - 1) == 46 || word.byte(e - 1) == 33 || word.byte(e - 1) == 63) {
+        e -= 1
+    }
+    if b > a && word.byte(b - 1) == 46 {
+        let stem = word[a..e]
+        if stem.contains(".") || all_digits(stem) {
+            return word[a..b]
+        }
+    }
+    word[a..e]
+}
+
+priv fn clean_low(raw: str) -> str {
+    let l = std.text.lower(raw)
+    bare(l).clone()
+}
+
+priv fn has_path_char(s: str) -> bool {
+    s.contains("/") || s.contains("\\")
+}
+
+// How many tokens from `at` match one phrase in `phrases` (longest phrase wins).
+priv fn match_phrase(low: Vec<str>, at: u64, phrases: [str]) -> u64 {
+    let best: u64 = 0
+    for p in phrases {
+        let words = p.split(" ")
+        let n = words.len()
+        if n <= best || at + n > low.len() {
+            continue
+        }
+        let fits = for k in 0..n {
+            if low[at + k] != words[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if fits {
+            best = n
+        }
+    }
+    best
+}
+
+priv fn match_half(low: Vec<str>, at: u64) -> HalfHit {
+    if at >= low.len() {
+        return HalfHit {}
+    }
+    let pm_n = match_phrase(low, at, ["in the afternoon", "in the evening", "p.m.", "pm", "下午", "晚上", "傍晚", "中午"])
+    let am_n = match_phrase(low, at, ["in the morning", "a.m.", "am", "上午", "早上", "凌晨", "早晨"])
+    if pm_n == 0 && am_n == 0 {
+        return HalfHit {}
+    }
+    if pm_n >= am_n {
+        return HalfHit { found: true, pm: true, n: pm_n }
+    }
+    HalfHit { found: true, pm: false, n: am_n }
+}
+
+// Chinese half-day prefix inside an attached token such as `下午3点`.
+priv fn zh_half_prefix(s: str) -> HalfMark {
+    for p in ["上午", "早上", "凌晨", "早晨"] {
+        if s.starts_with(p) {
+            return HalfMark { len: p.len(), pm: false }
+        }
+    }
+    for p in ["下午", "晚上", "傍晚", "中午"] {
+        if s.starts_with(p) {
+            return HalfMark { len: p.len(), pm: true }
+        }
+    }
+    HalfMark {}
+}
+
+// Single token clock form: `15:30`, `3.30`, `3pm`, `下午3点半`, `3点30分`, `12时`.
+priv fn parse_clock_tok(orig: str) -> ClockTok {
+    let t = orig
+    let out = ClockTok {}
+    let hmark = zh_half_prefix(t)
+    if hmark.len > 0 {
+        t = t[hmark.len..]
+        out.pm_set = true
+        out.pm = hmark.pm
+    }
+    for suf in ["p.m.", "a.m.", "pm", "am"] {
+        if t.ends_with(suf) {
+            if !out.pm_set {
+                out.pm_set = true
+                out.pm = suf == "p.m." || suf == "pm"
+            }
+            t = t[0..t.len() - suf.len()]
+            break
+        }
+    }
+    let d = lead_digits(t)
+    if d == 0 || d > 2 {
+        out.ok = false
+        return out
+    }
+    out.h = digit_val(t[0..d])
+    let rest = t[d..]
+    out.sure = out.pm_set
+    if rest.is_empty() {
+        out.ok = true
+        return out
+    }
+    out.sure = true
+    if rest.starts_with(":") || rest.starts_with(".") {
+        let ms = rest[1..]
+        if ms.len() != 2 || !all_digits(ms) {
+            out.ok = false
+            return out
+        }
+        out.ok = true
+        out.has_m = true
+        out.m = digit_val(ms)
+        out.dotted = rest.starts_with(".") && !out.pm_set
+        return out
+    }
+    let adv: u64 = if rest.starts_with("点钟") { 6 } else if rest.starts_with("点") || rest.starts_with("时") { 3 } else { 0 }
+    if adv > 0 {
+        let mrest = rest[adv..]
+        if mrest.is_empty() {
+            out.ok = true
+            out.open = true
+            return out
+        }
+        if mrest == "半" {
+            out.ok = true
+            out.has_m = true
+            out.m = 30
+            return out
+        }
+        let mlen: u64 = if mrest.ends_with("分钟") { 6 } else if mrest.ends_with("分") { 3 } else { 0 }
+        if mlen > 0 {
+            let v = small_num(mrest[0..mrest.len() - mlen])
+            if v >= 0 {
+                out.ok = true
+                out.has_m = true
+                out.m = v
+                return out
+            }
+        }
+    }
+    out.ok = false
+    out
+}
+
+// Minute word after an open `点`/`时`: `半`, `30`, `30分`, `30分钟`. -1 if not one.
+priv fn minute_word(s: str) -> i64 {
+    if s == "半" {
+        return 30
+    }
+    let mlen: u64 = if s.ends_with("分钟") { 6 } else if s.ends_with("分") { 3 } else { 0 }
+    if mlen > 0 {
+        return small_num(s[0..s.len() - mlen])
+    }
+    small_num(s)
+}
+
+priv fn scan_time(low: Vec<str>, at: u64, has_tonight: bool) -> TimeScan {
+    if at >= low.len() || has_path_char(low[at]) {
+        return TimeScan { next: at }
+    }
+    let before = match_half(low, at)
+    let start = if before.found { at + before.n } else { at }
+    if start >= low.len() || has_path_char(low[start]) {
+        return TimeScan { next: at }
+    }
+    let ct = parse_clock_tok(low[start])
+    let before_ok = before.found && ct.ok && ct.sure
+    let s = if before.found && !before_ok { at } else { start }
+    let c = if s == start { ct } else { parse_clock_tok(low[s]) }
+    if !c.ok {
+        return TimeScan { next: at }
+    }
+    let b_ok = before_ok
+    // Open minutes after a bare `点`/`时` (`下午3点 30分` or `3点 半`).
+    let open_m: i64 = c.m
+    let open_has: bool = c.has_m
+    let base_end: u64 = s + 1
+    if c.open && !c.has_m && base_end < low.len() && !has_path_char(low[base_end]) {
+        let mv = minute_word(low[base_end])
+        if mv >= 0 {
+            if mv >= 60 {
+                return TimeScan { kind: 2, next: base_end + 1 }
+            }
+            open_m = mv
+            open_has = true
+            base_end += 1
+        }
+    }
+    let after = if !b_ok && !c.pm_set { match_half(low, base_end) } else { HalfHit {} }
+    let last = base_end + after.n
+    let pm_known = c.pm_set || b_ok || after.found
+    if !c.sure && !pm_known {
+        return TimeScan { next: at }
+    }
+    let m = if open_has { open_m } else { 0 }
+    if m >= 60 {
+        return TimeScan { kind: 2, next: last }
+    }
+    let pm_val = if c.pm_set { c.pm } else if b_ok { before.pm } else { after.found && after.pm }
+    if pm_known {
+        if c.h < 1 || c.h > 12 {
+            return TimeScan { kind: 2, next: last }
+        }
+        let h24 = (if c.h == 12 { 0 } else { c.h }) + (if pm_val { 12 } else { 0 })
+        return TimeScan { kind: 1, mins: h24 * 60 + m, next: last, dotted: c.dotted && !pm_known }
+    }
+    if c.h < 0 || c.h >= 24 {
+        return TimeScan { kind: 2, next: last }
+    }
+    let h24 = if has_tonight && c.h >= 5 && c.h <= 11 { c.h + 12 } else { c.h }
+    TimeScan { kind: 1, mins: h24 * 60 + m, next: last, dotted: c.dotted }
+}
+
+// An hour that only its place makes one: `at 5`, `tomorrow 9`, `at noon`.
+priv fn scan_plain_hour(low: Vec<str>, at: u64, beside_day: bool, after_at: bool, has_tonight: bool) -> PlainScan {
+    if at >= low.len() || !(beside_day || after_at) || has_path_char(low[at]) {
+        return PlainScan { next: at }
+    }
+    let prev_at: u64 = if after_at { 2 } else { 1 }
+    if at >= prev_at {
+        let p = low[at - prev_at]
+        if p == "-" || p == "from" {
+            return PlainScan { next: at }
+        }
+    }
+    let w = low[at]
+    if w == "noon" {
+        return PlainScan { ok: true, mins: 720, next: at + 1 }
+    }
+    let e = w.len()
+    while e > 0 && w.byte(e - 1) == 46 {
+        e -= 1
+    }
+    let h = small_num(w[0..e])
+    if h < 0 || h >= 24 {
+        return PlainScan { next: at }
+    }
+    if at + 1 < low.len() {
+        return PlainScan { next: at }
+    }
+    let h24 = if has_tonight && h >= 5 && h <= 11 {
+        h + 12
+    } else if h >= 1 && h <= 6 && !w.starts_with("0") {
+        h + 12
+    } else {
+        h
+    }
+    PlainScan { ok: true, mins: h24 * 60, next: at + 1 }
+}
+
+priv fn weekday_full(low: Vec<str>, at: u64, wd: u64) -> u64 {
+    match wd {
+        0 => match_phrase(low, at, ["monday", "星期一", "周一", "礼拜一"])
+        1 => match_phrase(low, at, ["tuesday", "星期二", "周二", "礼拜二"])
+        2 => match_phrase(low, at, ["wednesday", "星期三", "周三", "礼拜三"])
+        3 => match_phrase(low, at, ["thursday", "星期四", "周四", "礼拜四"])
+        4 => match_phrase(low, at, ["friday", "星期五", "周五", "礼拜五"])
+        5 => match_phrase(low, at, ["saturday", "星期六", "周六", "礼拜六"])
+        _ => match_phrase(low, at, ["sunday", "星期日", "星期天", "周日", "周天", "礼拜日", "礼拜天"])
+    }
+}
+
+priv fn weekday_short(low: Vec<str>, at: u64, wd: u64) -> u64 {
+    match wd {
+        0 => match_phrase(low, at, ["mon"])
+        1 => match_phrase(low, at, ["tue", "tues"])
+        2 => match_phrase(low, at, ["wed"])
+        3 => match_phrase(low, at, ["thu", "thurs"])
+        4 => match_phrase(low, at, ["fri"])
+        5 => match_phrase(low, at, ["sat"])
+        _ => match_phrase(low, at, ["sun"])
+    }
+}
+
+priv fn weekday_day(today: tidebar.date.Date, wd: u64) -> tidebar.date.Date {
+    let ahead = (wd.to_i64() - today.weekday().to_i64() + 7) % 7
+    today.add(if ahead == 0 { 7 } else { ahead })
+}
+
+// Short English weekday forms (`sat`, `mon`) only where a day is meant.
+priv fn short_means_day(low: Vec<str>, at: u64, n: u64, has_tonight: bool) -> bool {
+    if at == 0 {
+        return false
+    }
+    let prev = low[at - 1]
+    if prev == "on" || prev == "at" || prev == "@" || prev == "this" || prev == "next" {
+        return true
+    }
+    if prev == "the" {
+        return false
+    }
+    let rest = at + n
+    if rest == low.len() {
+        return true
+    }
+    let tpos = if low[rest] == "at" || low[rest] == "@" { rest + 1 } else { rest }
+    if tpos < low.len() {
+        let ts = scan_time(low, tpos, has_tonight)
+        if ts.kind == 1 && ts.next == low.len() {
+            return true
+        }
+        let ph = scan_plain_hour(low, tpos, false, true, has_tonight)
+        if ph.ok && ph.next == low.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn checked_day(y: i64, m: i64, d: i64) -> Option<tidebar.date.Date> {
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let date = tidebar.date.Date { y: y.to_i32(), m: m.to_u8(), d: d.to_u8() }
+    if d > date.month_len().to_i64() {
+        return .None
+    }
+    .Some(date)
+}
+
+// Next occurrence (today or later) of a yearless month/day, like Smooth `when`.
+priv fn next_month_day(m: i64, d: i64, today: tidebar.date.Date) -> Option<tidebar.date.Date> {
+    let y: i32 = today.y
+    while y <= today.y + 8 {
+        if checked_day(y.to_i64(), m, d) is .Some(date) {
+            if date.days() >= today.days() {
+                return .Some(date)
+            }
+        }
+        y += 1
+    }
+    .None
+}
+
+// `YYYY-MM-DD`, `M月D日`/`M月D号`, `YYYY年M月D日`.
+priv fn date_token(s: str, today: tidebar.date.Date) -> Option<tidebar.date.Date> {
+    if s.len() == 10 && s.byte(4) == 45 && s.byte(7) == 45 {
+        if all_digits(s[0..4]) && all_digits(s[5..7]) && all_digits(s[8..10]) {
+            return tidebar.date.Date.parse(s)
+        }
+        return .None
+    }
+    if !s.contains("月") {
+        return .None
+    }
+    let y_parts = s.split("年")
+    if y_parts.len() == 2 {
+        if y_parts[0].len() != 4 || !all_digits(y_parts[0]) {
+            return .None
+        }
+        let mp = y_parts[1].split("月")
+        if mp.len() != 2 {
+            return .None
+        }
+        let tail = mp[1]
+        if !tail.ends_with("日") && !tail.ends_with("号") {
+            return .None
+        }
+        return checked_day(digit_val(y_parts[0]), small_num(mp[0]), small_num(tail[0..tail.len() - 3]))
+    }
+    if y_parts.len() != 1 {
+        return .None
+    }
+    let mp = s.split("月")
+    if mp.len() != 2 {
+        return .None
+    }
+    let tail = mp[1]
+    if !tail.ends_with("日") && !tail.ends_with("号") {
+        return .None
+    }
+    let m = small_num(mp[0])
+    let d = small_num(tail[0..tail.len() - 3])
+    if m < 1 || d < 1 {
+        return .None
+    }
+    next_month_day(m, d, today)
+}
+
+priv fn scan_day(low: Vec<str>, at: u64, today: tidebar.date.Date, has_tonight: bool) -> DayScan {
+    if at >= low.len() || has_path_char(low[at]) {
+        return DayScan { next: at }
+    }
+    let best_n: u64 = 0
+    let best_day = today
+    let found = false
+    // Near days relative to `today` (Smooth `w.today`, `w.tomorrow`, `w.after_tomorrow`).
+    let tomorrow_n = match_phrase(low, at, ["the day after tomorrow", "day after tomorrow", "后天"])
+    if tomorrow_n > best_n {
+        best_n = tomorrow_n
+        best_day = today.add(2)
+        found = true
+    }
+    let tmr_n = match_phrase(low, at, ["tomorrow", "明天", "明日"])
+    if tmr_n > best_n {
+        best_n = tmr_n
+        best_day = today.add(1)
+        found = true
+    }
+    let today_n = match_phrase(low, at, ["today", "tonight", "今天", "今日", "今晚"])
+    if today_n > best_n {
+        best_n = today_n
+        best_day = today
+        found = true
+    }
+    // Weekdays (relative to `today`; same weekday rolls to next week like Smooth).
+    for wd in 0..7 {
+        let fn_n = weekday_full(low, at, wd)
+        if fn_n > 0 && fn_n > best_n {
+            best_n = fn_n
+            best_day = weekday_day(today, wd)
+            found = true
+        }
+        let sn = weekday_short(low, at, wd)
+        if sn > 0 && sn > best_n && short_means_day(low, at, sn, has_tonight) {
+            best_n = sn
+            best_day = weekday_day(today, wd)
+            found = true
+        }
+        if (low[at] == "next" || low[at] == "this") && at + 1 < low.len() {
+            let pfn = weekday_full(low, at + 1, wd)
+            if pfn > 0 && 1 + pfn > best_n {
+                best_n = 1 + pfn
+                best_day = weekday_day(today, wd)
+                found = true
+            }
+        }
+    }
+    if found {
+        return DayScan { found: true, day: best_day, next: at + best_n }
+    }
+    if date_token(low[at], today) is .Some(d) {
+        return DayScan { found: true, day: d, next: at + 1 }
+    }
+    DayScan { next: at }
+}
+
+priv fn longest_prefix(s: str, phrases: [str]) -> u64 {
+    let best: u64 = 0
+    for p in phrases {
+        if p.len() > best && s.starts_with(p) {
+            best = p.len()
+        }
+    }
+    best
+}
+
+// Byte length of Chinese date prefix (`YYYY年M月D日`, `M月D号`) at start of `s`, 0 if none.
+// Every slice offset is reached only past matched ASCII digits or matched CJK words.
+priv fn zh_date_prefix_len(s: str) -> u64 {
+    let d0 = lead_digits(s)
+    if d0 == 4 {
+        let after_y = s[4..]
+        if !after_y.starts_with("年") {
+            return 0
+        }
+        let rest = after_y[3..]
+        let d1 = lead_digits(rest)
+        if d1 >= 1 && d1 <= 2 && rest[d1..].starts_with("月") {
+            let r2 = rest[d1 + 3..]
+            let d2 = lead_digits(r2)
+            if d2 >= 1 && d2 <= 2 {
+                let tail = r2[d2..]
+                if tail.starts_with("日") || tail.starts_with("号") {
+                    return 4 + 3 + d1 + 3 + d2 + 3
+                }
+            }
+        }
+        return 0
+    }
+    if d0 >= 1 && d0 <= 2 && s[d0..].starts_with("月") {
+        let r2 = s[d0 + 3..]
+        let d2 = lead_digits(r2)
+        if d2 >= 1 && d2 <= 2 {
+            let tail = r2[d2..]
+            if tail.starts_with("日") || tail.starts_with("号") {
+                return d0 + 3 + d2 + 3
+            }
+        }
+    }
+    0
+}
+
+// Byte length of a Chinese/colon time-shaped prefix at start of `s`, 0 if none.
+// Shape only: range validation is done by `scan_time` so invalid times surface as `.None`.
+priv fn time_prefix_len(s: str) -> u64 {
+    let hm = zh_half_prefix(s)
+    let base = hm.len
+    let rest = s[base..]
+    let d = lead_digits(rest)
+    if d < 1 || d > 2 {
+        return 0
+    }
+    if rest[d..].starts_with(":") {
+        let mstart = d + 1
+        // Check the two bytes directly: `mstart + 2` need not be a UTF-8 boundary after non-ASCII.
+        if rest.len() >= mstart + 2 && is_digit(rest.byte(mstart)) && is_digit(rest.byte(mstart + 1)) {
+            let end = mstart + 2
+            if end < rest.len() && (is_digit(rest.byte(end)) || rest.byte(end) == 58) {
+                return 0
+            }
+            return base + end
+        }
+        return 0
+    }
+    let tail0 = rest[d..]
+    let adv: u64 = if tail0.starts_with("点钟") { 6 } else if tail0.starts_with("点") || tail0.starts_with("时") { 3 } else { 0 }
+    if adv == 0 {
+        return 0
+    }
+    let after = base + d + adv
+    let tail = s[after..]
+    if tail.starts_with("半") {
+        return after + 3
+    }
+    let md = lead_digits(tail)
+    if md >= 1 && md <= 2 {
+        let mt = tail[md..]
+        if mt.starts_with("分钟") {
+            return after + md + 6
+        }
+        if mt.starts_with("分") {
+            return after + md + 3
+        }
+    }
+    base + d + adv
+}
+
+// Smooth `quickadd::apart` for Chinese: split leading day/date/time phrases off a CJK run,
+// e.g. `明天下午3点开会` -> [`明天`, `下午3点`, `开会`].
+priv fn apart_chunk(chunk: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = chunk
+    while !rest.is_empty() {
+        let day_len = longest_prefix(rest, [
+            "今天", "今日", "今晚", "明天", "明日", "后天",
+            "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "星期天",
+            "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天",
+            "礼拜一", "礼拜二", "礼拜三", "礼拜四", "礼拜五", "礼拜六", "礼拜日", "礼拜天"
+        ])
+        let piece_len = if day_len > 0 { day_len } else { zh_date_prefix_len(rest) }
+        let end = if piece_len > 0 { piece_len } else { time_prefix_len(rest) }
+        if end == 0 {
+            out.push(rest.clone())
+            break
+        }
+        out.push(rest[0..end].clone())
+        rest = rest[end..]
+        if rest.len() > 3 && rest.starts_with("的") {
+            rest = rest[3..]
+        }
+    }
+    out
+}
+
+priv fn whitespace_split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !cur.is_empty() {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_char(mut cur, c)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn is_time_joiner(s: str) -> bool {
+    s == "at" || s == "@" || s == "on"
+}
+
+priv fn drop_joiners(mut words: Vec<u64>, low: Vec<str>) {
+    while !words.is_empty() && is_time_joiner(low[words[words.len() - 1]]) {
+        let _ = words.pop() catch { NotFound { .. } => 0 }
+    }
+}
+
+priv fn trim_title(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b {
+        let c = s.byte(a)
+        if c == 32 || c == 9 || c == 44 || c == 59 {
+            a += 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let c = s.byte(b - 1)
+        if c == 32 || c == 9 || c == 44 || c == 59 {
+            b -= 1
+        } else {
+            break
+        }
+    }
+    s[a..b].clone()
+}
+
+/// Parses a Chinese/English quick-add event title, day and optional time (`quickadd::parse`).
+/// Explicit relative days and weekdays count from `today`; `selected` is the default day when
+/// the text names a time but no date. All date arithmetic goes through `tidebar.date.Date`.
+pub fn parse(text: str, today: tidebar.date.Date, selected: tidebar.date.Date) -> Option<Event> {
+    let norm = tidebar.quickadd.narrow(text)
+    let raws: Vec<str> = []
+    for chunk in whitespace_split(norm) {
+        for piece in apart_chunk(chunk) {
+            raws.push(piece.clone())
+        }
+    }
+    if raws.is_empty() {
+        return .None
+    }
+    let low: Vec<str> = []
+    let is_tonight = false
+    for r in raws {
+        let l = clean_low(r)
+        if l == "tonight" || l == "今晚" {
+            is_tonight = true
+        }
+        low.push(l)
+    }
+    let has_tonight = is_tonight
+    let day_opt: Option<tidebar.date.Date> = .None
+    let min_opt: Option<i64> = .None
+    let words: Vec<u64> = []
+    let after_day = false
+    let maybe_pos: i64 = -1 // index into `words` of a dotted price-like time candidate
+    let maybe_tok: i64 = -1 // token index of that dotted candidate
+    let maybe_min: i64 = 0
+    let n = low.len()
+    let i: u64 = 0
+    while i < n {
+        let beside_day = after_day
+        after_day = false
+        if min_opt is .None {
+            if low[i] == "at" || low[i] == "@" {
+                let ts = scan_time(low, i + 1, has_tonight)
+                if ts.kind == 2 {
+                    return .None
+                }
+                if ts.kind == 1 && !(ts.dotted && !beside_day) {
+                    min_opt = .Some(ts.mins)
+                    drop_joiners(mut words, low)
+                    i = ts.next
+                    continue
+                }
+                let ph = scan_plain_hour(low, i + 1, beside_day, true, has_tonight)
+                if ph.ok {
+                    min_opt = .Some(ph.mins)
+                    drop_joiners(mut words, low)
+                    i = ph.next
+                    continue
+                }
+            }
+            let ts = scan_time(low, i, has_tonight)
+            if ts.kind == 2 {
+                return .None
+            }
+            if ts.kind == 1 {
+                if ts.dotted && !beside_day {
+                    maybe_pos = words.len().to_i64()
+                    maybe_tok = i.to_i64()
+                    maybe_min = ts.mins
+                    words.push(i)
+                    i = ts.next
+                    continue
+                }
+                min_opt = .Some(ts.mins)
+                drop_joiners(mut words, low)
+                i = ts.next
+                continue
+            }
+            if beside_day {
+                let ph = scan_plain_hour(low, i, true, false, has_tonight)
+                if ph.ok && ph.next == n {
+                    min_opt = .Some(ph.mins)
+                    drop_joiners(mut words, low)
+                    i = ph.next
+                    continue
+                }
+            }
+        }
+        if day_opt is .None {
+            if low[i] == "on" {
+                let ds = scan_day(low, i + 1, today, has_tonight)
+                if ds.found {
+                    day_opt = .Some(ds.day)
+                    after_day = true
+                    drop_joiners(mut words, low)
+                    i = ds.next
+                    continue
+                }
+            }
+            let ds = scan_day(low, i, today, has_tonight)
+            if ds.found {
+                day_opt = .Some(ds.day)
+                after_day = true
+                if min_opt is .None && maybe_pos >= 0 && maybe_tok + 1 == i.to_i64() && maybe_pos + 1 == words.len().to_i64() {
+                    min_opt = .Some(maybe_min)
+                    let _ = words.pop() catch { NotFound { .. } => 0 }
+                }
+                drop_joiners(mut words, low)
+                i = ds.next
+                continue
+            }
+        }
+        words.push(i)
+        i += 1
+    }
+    if day_opt is .None && min_opt is .None {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for idx in words {
+        parts.push(raws[idx].clone())
+    }
+    let joined = std.text.join(parts, " ")
+    let title = trim_title(joined)
+    if title.is_empty() {
+        return .None
+    }
+    .Some(Event { day: day_opt.unwrap_or(selected), minutes: min_opt, title: title })
+}

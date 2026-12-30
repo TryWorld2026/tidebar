@@ -1,0 +1,1353 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Windows 11 Wi-Fi / Bluetooth radios, paired Bluetooth devices, mobile hotspot and saved VPN profiles
+/// (pure Blood FFI and raw WinRT COM vtables, no shell/Rust/C bridge).
+/// Ported from Smooth at commit 1f8b2cc (https://github.com/fursonek/smooth), license GPL-3.0-only:
+/// - smooth/crates/platform/src/net.rs: `radios()` (`Radio::GetRadiosAsync`), `sends()` (`State == RadioState::On`),
+///   `power()` (`RequestAccessAsync` then `SetStateAsync` per `RadioKind`: WiFi = 1, Bluetooth = 3),
+///   `status()`-side `on(kind)` (first radio of that kind, `None` when absent or unreadable),
+///   `sorts()` / `paired()` (classic + BLE `GetDeviceSelectorFromPairingState(true)` via
+///   `BluetoothDeviceStatics2` / `BluetoothLEDeviceStatics2`, `DeviceInformationStatics::FindAllAsyncAqsFilterAndAdditionalProperties`
+///   with `System.Devices.Aep.IsConnected`, `System.Devices.Aep.ContainerId`,
+///   `System.Devices.Aep.Bluetooth.Cod.Major`/`Minor` (`IReference<UInt16>`),
+///   `System.Devices.Aep.Bluetooth.Le.Appearance` (`IReference<UInt16>`),
+///   `IDeviceInformation::Name`/`Properties`), and `levels()` (`IDeviceInformationStatics2` slot 8
+///   `FindAllAsyncWithKindAqsFilterAndAdditionalProperties`, `DeviceInformationKind::Device` = 3, AQS
+///   `System.Devices.DeviceInstanceId:~<"BTH"`, properties `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`
+///   (`IReference<UInt8>`) and `System.Devices.ContainerId`).
+/// - smooth/crates/platform/src/headset.rs: `ends()` read-only MMDevice sound endpoints (`eAll` = 2,
+///   `DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED` = 1 | 8 = 9, `STGM_READ` = 0, `DEVPKEY_Device_ContainerId`
+///   `8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C` pid 2 via `IPropertyStore::GetValue` + `PropVariantToGUID`,
+///   `IMMDevice::GetState` == `DEVICE_STATE_ACTIVE` = 1). Never `Activate`, never `KsProperty`, never connect.
+/// - smooth/crates/core/src/bluetooth.rs: `kind()`, `devices()` merge (container + unique same-name cross-sort,
+///   sound `audio`/`connected` override, container/name-prefix battery attribution only to connected devices with
+///   `percent <= 100`, sorted by `(!connected, name.to_lowercase())`) and `rings()` (3 lowest-battery connected devices).
+/// - smooth/crates/platform/src/hotspot.rs: `manager()` (`NetworkInformation::GetInternetConnectionProfile` ->
+///   `NetworkOperatorTetheringManagerStatics2::CreateFromConnectionProfile`), `get()` (`TetheringOperationalState`
+///   Off = 2 -> Some(false), On = 1 / InTransition = 3 -> Some(true), otherwise None), `switch()` (`StartTetheringAsync` /
+///   `StopTetheringAsync` -> `INetworkOperatorTetheringOperationResult::Status` == `TetheringOperationStatus::Success` = 0).
+/// - smooth/crates/platform/src/vpn.rs: `list()` (`VpnManagementAgent::GetProfilesAsync` -> `IVectorView<IVpnProfile>`,
+///   `ProfileName`, `ConnectionStatus` on `IVpnNativeProfile2` or `IVpnPlugInProfile2` == `Connected` = 2) and `switch()`
+///   (`ConnectProfileAsync` / `DisconnectProfileAsync` on the exact-name saved profile, result == `VpnManagementErrorStatus::Ok` = 0).
+/// - Never scans Wi-Fi networks, never enumerates nearby/discoverable machines, never touches credentials/secrets.
+///   `toggle` returns false on radio access denial (`RadioAccessStatus != Allowed` = 1), missing radio or failed status.
+///   `switch_vpn` only invokes Windows' saved-profile management API (OS-managed UI/consent); never reads or passes passwords.
+///   All async waits are bounded and cancel timed-out operations so an MTA caller cannot block forever.
+///   Vtable slots and GUIDs verified against `windows` crate 0.62.2, `windows-collections` 0.3.2,
+///   `windows-core` 0.62.2 SHA-1 `IReference` IID derivation and Windows SDK 10.0.26100.0 headers.
+///   Caller thread is MTA (each public entry also ensures MTA via CoInitializeEx and balances S_OK/S_FALSE).
+///   Tests are pure only and never invoke radio, enumeration or switch side effects.
+/// This file is distributed under GPL-3.0-only (see LICENSE).
+namespace tidebar.radios
+
+pub shareable extern service Radio {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn co_init(mode: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninit() = "CoUninitialize";
+    priv fn create_string(text: u64, count: u32, out: u64) -> i32 = "WindowsCreateString";
+    priv fn delete_string(h: u64) -> i32 = "WindowsDeleteString";
+    priv fn raw_string(h: u64, len_out: u64) -> u64 = "WindowsGetStringRawBuffer";
+    priv fn activation_factory(name: u64, iid: u64, out: u64) -> i32 = "RoGetActivationFactory";
+    priv fn activate(name: u64, out: u64) -> i32 = "RoActivateInstance";
+    priv fn co_create(clsid: u64, outer: u64, ctx: u32, iid: u64, out: u64) -> i32 = "CoCreateInstance";
+    priv fn prop_clear(pv: u64) -> i32 = "PropVariantClear";
+    priv fn pv_guid(pv: u64, out: u64) -> i32 = "PropVariantToGUID";
+    priv fn sleep(ms: u32) = "Sleep";
+    priv fn tick_ms() -> u64 = "GetTickCount64";
+    @indirect priv fn call0(f: u64, obj: u64) -> i32;
+    @indirect priv fn call1(f: u64, obj: u64, a: u64) -> i32;
+    @indirect priv fn call2(f: u64, obj: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(f: u64, obj: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(f: u64, obj: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+}
+
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    Other,
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Phone,
+}
+
+pub struct Bluetooth {
+    pub name: str = "",
+    pub connected: bool = false,
+    pub battery: Option<u8> = .None,
+    pub kind: DeviceKind = .Other,
+    pub container_lo: u64 = 0u64,
+    pub container_hi: u64 = 0u64,
+    pub audio: bool = false,
+}
+
+pub struct Vpn {
+    pub name: str = "",
+    pub connected: bool = false,
+}
+
+pub struct Network {
+    pub wifi: Option<bool> = .None,
+    pub bluetooth: Option<bool> = .None,
+    pub hotspot: Option<bool> = .None,
+    pub networks: Vec<tidebar.wlan.Wifi> = [],
+    pub paired: Vec<Bluetooth> = [],
+    pub vpns: Vec<Vpn> = [],
+}
+
+priv const ASYNC_STARTED: u32 = 0u32
+priv const ASYNC_COMPLETED: u32 = 1u32
+
+priv const KIND_WIFI: i32 = 1i32
+priv const KIND_BLUETOOTH: i32 = 3i32
+priv const STATE_ON: i32 = 1i32
+priv const RADIO_ACCESS_ALLOWED: i32 = 1i32
+priv const TETHER_OFF: i32 = 2i32
+priv const TETHER_ON: i32 = 1i32
+priv const TETHER_IN_TRANSITION: i32 = 3i32
+priv const TETHER_OP_SUCCESS: i32 = 0i32
+priv const VPN_CONNECTED: i32 = 2i32
+priv const VPN_ERR_OK: i32 = 0i32
+
+// Bounded waits (ms). Radio access and VPN/hotspot switches may show OS-managed consent UI.
+priv const RADIOS_TIMEOUT_MS: u64 = 2000u64
+priv const PAIRED_TIMEOUT_MS: u64 = 3000u64
+priv const LEVELS_TIMEOUT_MS: u64 = 3000u64
+priv const VPN_LIST_TIMEOUT_MS: u64 = 3000u64
+priv const RADIO_ACCESS_TIMEOUT_MS: u64 = 10000u64
+priv const RADIO_SET_TIMEOUT_MS: u64 = 5000u64
+priv const HOTSPOT_SWITCH_TIMEOUT_MS: u64 = 15000u64
+priv const VPN_SWITCH_TIMEOUT_MS: u64 = 20000u64
+priv const POLL_INTERVAL_MS: u32 = 4u32
+priv const MAX_ITEMS: u32 = 1024u32
+
+// Non-generic interface GUIDs (little-endian u64 pairs from canonical UUID text).
+priv const IID_IACTIVATION_FACTORY_LO: u64 = 0x35u64
+priv const IID_IACTIVATION_FACTORY_HI: u64 = 0x46000000000000c0u64
+priv const IID_ASYNC_INFO_LO: u64 = 0x36u64
+priv const IID_ASYNC_INFO_HI: u64 = 0x46000000000000c0u64
+
+priv const IID_IRADIO_STATICS_LO: u64 = 0x46ae67cb5fb6a12eu64
+priv const IID_IRADIO_STATICS_HI: u64 = 0xf4ef869f9165e9aau64
+priv const IID_IBT_STATICS2_LO: u64 = 0x44774e14c29e8e2fu64
+priv const IID_IBT_STATICS2_HI: u64 = 0xce7e5b7eb4b81baau64
+priv const IID_IBLE_STATICS2_LO: u64 = 0x43e83bac5f12c06bu64
+priv const IID_IBLE_STATICS2_HI: u64 = 0xc241bd71325616adu64
+priv const IID_DEVINFO_STATICS_LO: u64 = 0x4a783a46c17f100eu64
+priv const IID_DEVINFO_STATICS_HI: u64 = 0x9073b9c99d761380u64
+// IDeviceInformationStatics2 = 493b4f34-a84f-45fd-9167-15d1cb1bd1f9.
+priv const IID_DEVINFO_STATICS2_LO: u64 = 0x45fda84f493b4f34u64
+priv const IID_DEVINFO_STATICS2_HI: u64 = 0xf9d11bcbd1156791u64
+priv const IID_NETINFO_STATICS_LO: u64 = 0x4165950d5074f851u64
+priv const IID_NETINFO_STATICS_HI: u64 = 0xea1e48195636159cu64
+priv const IID_TETHER_STATICS2_LO: u64 = 0x49e735f05b235412u64
+priv const IID_TETHER_STATICS2_HI: u64 = 0x42aafb78d216089bu64
+priv const IID_TETHER_MGR_LO: u64 = 0x4d980e86d45a8da0u64
+priv const IID_TETHER_MGR_HI: u64 = 0xd364b7d470dda48bu64
+priv const IID_TETHER_RESULT_LO: u64 = 0x476d01baebd203a1u64
+priv const IID_TETHER_RESULT_HI: u64 = 0xcf8c8123dbfb3b4u64
+priv const IID_VPN_AGENT_LO: u64 = 0x4abea5c4193696cdu64
+priv const IID_VPN_AGENT_HI: u64 = 0x343ecbe45b782b85u64
+priv const IID_VPN_NATIVE2_LO: u64 = 0x4ac7cdb50fec2467u64
+priv const IID_VPN_NATIVE2_HI: u64 = 0x8276c45efb0aa3b5u64
+priv const IID_VPN_PLUGIN2_LO: u64 = 0x4ad6cf94611c4892u64
+priv const IID_VPN_PLUGIN2_HI: u64 = 0x5e5634fff40099bau64
+
+// Generic pinterface GUIDs computed by WinRT SHA-1 signature algorithm (windows-core 0.62.2):
+// IReference<bool> = 3c00fd60-2950-5939-a21a-2d12c5a01b8a (also in SDK headers),
+// IReference<UInt8> = e5198cc8-2873-55f5-b0a1-84ff9e4aad62 (also in SDK headers),
+// IReference<UInt16> = 5ab7d2c3-6b62-5e71-a4b6-2d49c4f238fd,
+// IReference<GUID>, IVector<HSTRING>, IIterable<HSTRING>.
+priv const IID_REF_BOOL_LO: u64 = 0x593929503c00fd60u64
+priv const IID_REF_BOOL_HI: u64 = 0x8a1ba0c5122d1aa2u64
+priv const IID_REF_U8_LO: u64 = 0x55f52873e5198cc8u64
+priv const IID_REF_U8_HI: u64 = 0x62ad4a9eff84a1b0u64
+priv const IID_REF_U16_LO: u64 = 0x5e716b625ab7d2c3u64
+priv const IID_REF_U16_HI: u64 = 0xfd38f2c4492db6a4u64
+priv const IID_REF_GUID_LO: u64 = 0x51f9632c7d50f649u64
+priv const IID_REF_GUID_HI: u64 = 0xea33894249ee9a84u64
+priv const IID_VEC_HSTRING_LO: u64 = 0x532e4b5698b9acc1u64
+priv const IID_VEC_HSTRING_HI: u64 = 0x90ca1c29d50373acu64
+priv const IID_ITER_HSTRING_LO: u64 = 0x5a0b3bfce2fcc7c1u64
+priv const IID_ITER_HSTRING_HI: u64 = 0x7ecbd169e772b0b2u64
+
+priv const CLS_RADIOS: str = "Windows.Devices.Radios.Radio"
+priv const CLS_BT: str = "Windows.Devices.Bluetooth.BluetoothDevice"
+priv const CLS_BLE: str = "Windows.Devices.Bluetooth.BluetoothLEDevice"
+priv const CLS_DEVINFO: str = "Windows.Devices.Enumeration.DeviceInformation"
+priv const CLS_NETINFO: str = "Windows.Networking.Connectivity.NetworkInformation"
+priv const CLS_TETHER: str = "Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager"
+priv const CLS_VPN_AGENT: str = "Windows.Networking.Vpn.VpnManagementAgent"
+priv const CLS_DETAIL_VECTOR: str = "Windows.Foundation.Collections.Detail.Vector"
+
+priv const PROP_CONNECTED: str = "System.Devices.Aep.IsConnected"
+priv const PROP_CONTAINER: str = "System.Devices.Aep.ContainerId"
+priv const PROP_COD_MAJOR: str = "System.Devices.Aep.Bluetooth.Cod.Major"
+priv const PROP_COD_MINOR: str = "System.Devices.Aep.Bluetooth.Cod.Minor"
+priv const PROP_APPEARANCE: str = "System.Devices.Aep.Bluetooth.Le.Appearance"
+priv const PROP_CONTAINER_DEVICE: str = "System.Devices.ContainerId"
+priv const PROP_BATTERY: str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
+priv const AQS_BTH_DEVICES: str = "System.Devices.DeviceInstanceId:~<\"BTH\""
+priv const DEVICE_INFORMATION_KIND_DEVICE: u64 = 3u64
+
+// MMDeviceEnumerator (BCDE0395-E52F-467C-8E3D-C4579291692E) / IMMDeviceEnumerator
+// (A95664D2-9614-4F35-A746-DE8DB63617E6), and DEVPKEY_Device_ContainerId
+// (8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C, pid 2) from SDK devpkey.h.
+priv const CLSID_MMENUM_LO: u64 = 0x467ce52fbcde0395u64
+priv const CLSID_MMENUM_HI: u64 = 0x2e69919257c43d8eu64
+priv const IID_MMENUM_LO: u64 = 0x4f359614a95664d2u64
+priv const IID_MMENUM_HI: u64 = 0xe61736b68dde46a7u64
+priv const FMTID_CONTAINER_LO: u64 = 0x48273f8a8c7ed206u64
+priv const FMTID_CONTAINER_HI: u64 = 0x6cfcae1f9eaeabb3u64
+priv const PID_CONTAINER: u32 = 2u32
+priv const E_ALL: u64 = 2u64
+priv const ENDPOINT_STATE_ACTIVE_OR_UNPLUGGED: u64 = 9u64
+priv const ENDPOINT_STATE_ACTIVE: u32 = 1u32
+priv const STGM_READ: u64 = 0u64
+priv const CLSCTX_ALL: u32 = 0x17u32
+
+// --- Pure policy/mapping helpers (unit tested without calling OS side effects) ---
+
+priv fn radio_kind_for_toggle(kind: i32) -> i32 {
+    if kind == 0i32 { KIND_WIFI } else if kind == 1i32 { KIND_BLUETOOTH } else { 0i32 }
+}
+
+priv fn radio_on_state(state: i32) -> bool { state == STATE_ON }
+
+priv fn tether_on_state(state: i32) -> Option<bool> {
+    if state == TETHER_OFF { return .Some(false) }
+    if state == TETHER_ON || state == TETHER_IN_TRANSITION { return .Some(true) }
+    .None
+}
+
+priv fn tether_op_ok(status: i32) -> bool { status == TETHER_OP_SUCCESS }
+priv fn vpn_connected_status(status: i32) -> bool { status == VPN_CONNECTED }
+priv fn vpn_switch_ok(status: i32) -> bool { status == VPN_ERR_OK }
+
+priv struct PairItem {
+    name: str,
+    connected: bool,
+    lo: u64,
+    hi: u64,
+    le: bool,
+    kind: DeviceKind = .Other,
+}
+
+priv struct Level {
+    name: str = "",
+    lo: u64 = 0u64,
+    hi: u64 = 0u64,
+    percent: u8 = 0u8,
+}
+
+@derive(Copy)
+priv struct SoundEnd {
+    lo: u64,
+    hi: u64,
+    open: bool,
+}
+
+@derive(Copy)
+priv struct Way {
+    lo: u64,
+    hi: u64,
+    le: bool,
+}
+
+priv struct BtGroup {
+    name: str,
+    connected: bool,
+    kind: DeviceKind,
+    battery: Option<u8>,
+    lo: u64,
+    hi: u64,
+    audio: bool,
+    active: bool,
+    ways: Vec<Way>,
+}
+
+/// Smooth `bluetooth::kind(class, appearance)`.
+priv fn kind_of(class: Option<(u16, u16)>, appearance: Option<u16>) -> DeviceKind {
+    if class is .Some(c) {
+        let major = c.0
+        let minor = c.1.to_u32()
+        if major == 2u16 { return .Phone }
+        if major == 4u16 {
+            if minor == 5u32 || minor == 7u32 || minor == 8u32 || minor == 10u32 { return .Speaker }
+            return .Headphones
+        }
+        if major == 5u16 {
+            if (minor & 0x10u32) != 0u32 { return .Keyboard }
+            if (minor & 0x20u32) != 0u32 { return .Mouse }
+            let sub = minor & 0xfu32
+            if sub == 1u32 || sub == 2u32 { return .Gamepad }
+        }
+    }
+    let a: u32 = if appearance is .Some(v) { v.to_u32() } else { 0u32 }
+    if a >= 0x40u32 && a <= 0x7fu32 { return .Phone }
+    if a == 0x3c1u32 { return .Keyboard }
+    if a == 0x3c2u32 { return .Mouse }
+    if a == 0x3c3u32 || a == 0x3c4u32 { return .Gamepad }
+    if a >= 0x840u32 && a <= 0x87fu32 { return .Speaker }
+    if a >= 0x940u32 && a <= 0x97fu32 { return .Headphones }
+    .Other
+}
+
+priv fn can_join_ways(ways: [Way], lo: u64, hi: u64, le: bool) -> bool {
+    let has_cid = lo != 0u64 || hi != 0u64
+    let same = false
+    let le_found = false
+    let i: u64 = 0u64
+    while i < ways.len() {
+        if has_cid && ways[i].lo == lo && ways[i].hi == hi { same = true }
+        if ways[i].le == le { le_found = true }
+        i += 1u64
+    }
+    same && !le_found
+}
+
+priv fn group_has_container(ways: [Way], lo: u64, hi: u64) -> bool {
+    if lo == 0u64 && hi == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < ways.len() {
+        if ways[i].lo == lo && ways[i].hi == hi { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Smooth `bluetooth.rs` `devices(paired, levels, sound)`. Pure and deterministic; never touches the OS.
+priv fn devices(paired: [PairItem], levels: [Level], sound: [SoundEnd]) -> Vec<Bluetooth> {
+    let gs: Vec<BtGroup> = []
+    for p in paired {
+        if p.name.is_empty() { continue }
+        let matched = -1i64
+        let idx: u64 = 0u64
+        for g in gs {
+            if matched < 0i64 && can_join_ways(g.ways, p.lo, p.hi, p.le) { matched = idx.to_i64() }
+            idx += 1u64
+        }
+        if matched >= 0i64 {
+            let k = matched.to_u64()
+            gs[k].connected = gs[k].connected || p.connected
+            if gs[k].kind == .Other { gs[k].kind = p.kind }
+            gs[k].ways.push(Way { lo: p.lo, hi: p.hi, le: p.le })
+        } else {
+            gs.push(BtGroup {
+                name: p.name.clone(),
+                connected: p.connected,
+                kind: p.kind,
+                battery: .None,
+                lo: 0u64,
+                hi: 0u64,
+                audio: false,
+                active: true,
+                ways: [Way { lo: p.lo, hi: p.hi, le: p.le }],
+            })
+        }
+    }
+
+    // Smooth fallback: first same-name singleton in index order must be j > i of the other sort
+    // and be the only other same-name singleton (`same.next()` then `same.next().is_none()`).
+    let i: u64 = 0u64
+    while i < gs.len() {
+        if gs[i].active && gs[i].ways.len() == 1u64 {
+            let first_j: i64 = -1i64
+            let extra = false
+            let j: u64 = 0u64
+            while j < gs.len() {
+                if j != i && gs[j].active && gs[j].ways.len() == 1u64 && gs[j].name == gs[i].name {
+                    if first_j < 0i64 { first_j = j.to_i64() } else { extra = true }
+                }
+                j += 1u64
+            }
+            if first_j >= 0i64 && !extra {
+                let j = first_j.to_u64()
+                if j > i && gs[j].ways[0].le != gs[i].ways[0].le {
+                    gs[i].connected = gs[i].connected || gs[j].connected
+                    if gs[i].kind == .Other { gs[i].kind = gs[j].kind }
+                    gs[i].ways.push(gs[j].ways[0])
+                    gs[j].active = false
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Sound endpoints decide audio presence, container preference and audio connection state.
+    let i: u64 = 0u64
+    while i < gs.len() {
+        if gs[i].active {
+            let has_num = false
+            let num_lo: u64 = 0u64
+            let num_hi: u64 = 0u64
+            let wi: u64 = 0u64
+            while wi < gs[i].ways.len() {
+                let wlo = gs[i].ways[wi].lo
+                let whi = gs[i].ways[wi].hi
+                if !has_num && (wlo != 0u64 || whi != 0u64) {
+                    has_num = true
+                    num_lo = wlo
+                    num_hi = whi
+                }
+                wi += 1u64
+            }
+            let end_count: u64 = 0u64
+            let any_open = false
+            let end_lo: u64 = 0u64
+            let end_hi: u64 = 0u64
+            let si: u64 = 0u64
+            while si < sound.len() {
+                let elo = sound[si].lo
+                let ehi = sound[si].hi
+                let in_nums = false
+                let wj: u64 = 0u64
+                while wj < gs[i].ways.len() {
+                    let wlo = gs[i].ways[wj].lo
+                    let whi = gs[i].ways[wj].hi
+                    if (wlo != 0u64 || whi != 0u64) && wlo == elo && whi == ehi { in_nums = true }
+                    wj += 1u64
+                }
+                if in_nums {
+                    if end_count == 0u64 {
+                        end_lo = elo
+                        end_hi = ehi
+                    }
+                    end_count += 1u64
+                    any_open = any_open || sound[si].open
+                }
+                si += 1u64
+            }
+            gs[i].audio = end_count > 0u64
+            if gs[i].audio {
+                gs[i].connected = any_open
+                gs[i].lo = end_lo
+                gs[i].hi = end_hi
+            } else if has_num {
+                gs[i].lo = num_lo
+                gs[i].hi = num_hi
+            } else {
+                gs[i].lo = 0u64
+                gs[i].hi = 0u64
+            }
+        }
+        i += 1u64
+    }
+
+    // Battery attribution: exact container among ways first, otherwise unique longest name prefix
+    // among connected devices with no battery yet; only assigned to connected devices.
+    let li: u64 = 0u64
+    while li < levels.len() {
+        if levels[li].percent > 100u8 {
+            li += 1u64
+            continue
+        }
+        let llo = levels[li].lo
+        let lhi = levels[li].hi
+        let lname = levels[li].name.clone()
+        let at: i64 = -1i64
+        let g: u64 = 0u64
+        while g < gs.len() {
+            if at < 0i64 && gs[g].active && group_has_container(gs[g].ways, llo, lhi) { at = g.to_i64() }
+            g += 1u64
+        }
+        if at < 0i64 {
+            let longest: i64 = -1i64
+            let best_count: u64 = 0u64
+            let best_idx: u64 = 0u64
+            let best_no_battery = false
+            let g: u64 = 0u64
+            while g < gs.len() {
+                if gs[g].active && gs[g].connected && lname.starts_with(gs[g].name) {
+                    let nl = gs[g].name.len().to_i64()
+                    if nl > longest {
+                        longest = nl
+                        best_count = 1u64
+                        best_idx = g
+                        best_no_battery = gs[g].battery.is_none()
+                    } else if nl == longest {
+                        best_count += 1u64
+                    }
+                }
+                g += 1u64
+            }
+            if best_count == 1u64 && best_no_battery { at = best_idx.to_i64() }
+        }
+        if at >= 0i64 {
+            let target = at.to_u64()
+            if gs[target].active && gs[target].connected { gs[target].battery = .Some(levels[li].percent) }
+        }
+        li += 1u64
+    }
+
+    let out: Vec<Bluetooth> = []
+    for g in gs {
+        if g.active {
+            out.push(Bluetooth {
+                name: g.name.clone(),
+                connected: g.connected,
+                battery: g.battery,
+                kind: g.kind,
+                container_lo: g.lo,
+                container_hi: g.hi,
+                audio: g.audio,
+            })
+        }
+    }
+    out.sort_by(bt_order)
+    out
+}
+
+priv fn merge_paired(items: [PairItem]) -> Vec<Bluetooth> {
+    devices(items, [], [])
+}
+
+@derive(Copy)
+priv struct RingItem {
+    idx: u64,
+    level: u8,
+    active: bool,
+}
+
+/// Upstream `rings()` indices into `devices`: connected with battery, keep at most 3 lowest,
+/// removing the last fullest on ties like Rust `max_by_key`.
+priv fn ring_indices(devices: [Bluetooth]) -> Vec<u64> {
+    let all: Vec<RingItem> = []
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < devices.len() {
+        if devices[i].connected && devices[i].battery is .Some(level) {
+            all.push(RingItem { idx: i, level: level, active: true })
+            count += 1u64
+        }
+        i += 1u64
+    }
+    while count > 3u64 {
+        let fullest: u64 = 0u64
+        let found = false
+        let k: u64 = 0u64
+        while k < all.len() {
+            if all[k].active && (!found || all[k].level >= all[fullest].level) {
+                fullest = k
+                found = true
+            }
+            k += 1u64
+        }
+        all[fullest].active = false
+        count -= 1u64
+    }
+    let out: Vec<u64> = []
+    for item in all {
+        if item.active { out.push(item.idx) }
+    }
+    out
+}
+
+priv fn bt_order(a: Bluetooth, b: Bluetooth) -> std.Ordering {
+    if a.connected != b.connected {
+        return if a.connected { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    a.name.lower().cmp(b.name.lower())
+}
+
+// --- Memory / WinRT ABI helpers ---
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load8(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read().to_u32() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    load64(load64(obj) + index * 8u64)
+}
+
+priv fn release_com(obj: u64) needs { Radio, std.Unsafe } {
+    if obj != 0u64 { let _ = Radio.call0(slot(obj, 2u64), obj) }
+}
+
+priv fn finish_get(hr: i32, scratch_out: u64) -> u64 needs { Radio, std.Unsafe } {
+    let out = load64(scratch_out)
+    if hr < 0i32 || out == 0u64 {
+        release_com(out)
+        return 0u64
+    }
+    out
+}
+
+priv fn get_obj(obj: u64, index: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch + 16u64, 0u64)
+    let hr = Radio.call1(slot(obj, index), obj, scratch + 16u64)
+    finish_get(hr, scratch + 16u64)
+}
+
+priv fn query_iid(obj: u64, lo: u64, hi: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Radio.call2(slot(obj, 0u64), obj, scratch, scratch + 16u64)
+    finish_get(hr, scratch + 16u64)
+}
+
+priv fn wide_into(p: u64, cap_units: u64, s: str) -> u32 needs { std.Unsafe } {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if n + 1u64 >= cap_units { break }
+        if c < 65536u32 {
+            store16(p + n * 2u64, c.to_u16())
+            n += 1u64
+        } else {
+            if n + 2u64 >= cap_units { break }
+            let code = c - 65536u32
+            store16(p + n * 2u64, (0xd800u32 + (code >> 10u32)).to_u16())
+            n += 1u64
+            store16(p + n * 2u64, (0xdc00u32 + (code & 1023u32)).to_u16())
+            n += 1u64
+        }
+    }
+    store16(p + n * 2u64, 0u16)
+    n.to_u32()
+}
+
+priv fn make_hstring(value: str, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    let bytes = Radio.alloc((value.len() + 2u64) * 2u64)
+    if bytes == 0u64 { return 0u64 }
+    defer Radio.free(bytes)
+    let count = wide_into(bytes, value.len() + 2u64, value)
+    store64(scratch + 32u64, 0u64)
+    let hr = Radio.create_string(bytes, count, scratch + 32u64)
+    if hr < 0i32 { return 0u64 }
+    load64(scratch + 32u64)
+}
+
+/// Convert an owned WinRT HSTRING to Blood `str` and delete the HSTRING handle once.
+priv fn take_hstring(h: u64) -> str needs { Radio, std.Unsafe } {
+    if h == 0u64 { return "" }
+    defer Radio.delete_string(h)
+    let lenp = Radio.alloc(8u64)
+    if lenp == 0u64 { return "" }
+    defer Radio.free(lenp)
+    store32(lenp, 0u32)
+    let raw = Radio.raw_string(h, lenp)
+    let n = load32(lenp).to_u64()
+    if raw == 0u64 || n == 0u64 { return "" }
+
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        let unit = load16(raw + i * 2u64).to_u32()
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1u64 < n {
+            let next = load16(raw + (i + 1u64) * 2u64).to_u32()
+            if next >= 56320u32 && next <= 57343u32 {
+                let cp = 65536u32 + ((unit - 55296u32) * 1024u32) + (next - 56320u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+            } else {
+                std.text.push_scalar(mut out, 65533u32)
+                i += 1u64
+            }
+        } else {
+            if unit >= 55296u32 && unit <= 57343u32 {
+                std.text.push_scalar(mut out, 65533u32)
+            } else {
+                std.text.push_scalar(mut out, unit)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn get_string(obj: u64, index: u64, scratch: u64) -> str needs { Radio, std.Unsafe } {
+    store64(scratch + 24u64, 0u64)
+    let hr = Radio.call1(slot(obj, index), obj, scratch + 24u64)
+    let h = load64(scratch + 24u64)
+    if hr < 0i32 {
+        if h != 0u64 { Radio.delete_string(h) }
+        return ""
+    }
+    take_hstring(h)
+}
+
+priv fn factory_for(class_name: str, lo: u64, hi: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    let hname = make_hstring(class_name, scratch)
+    if hname == 0u64 { return 0u64 }
+    defer Radio.delete_string(hname)
+    store64(scratch, lo)
+    store64(scratch + 8u64, hi)
+    store64(scratch + 16u64, 0u64)
+    let hr = Radio.activation_factory(hname, scratch, scratch + 16u64)
+    finish_get(hr, scratch + 16u64)
+}
+
+priv fn activate_iid(class_name: str, lo: u64, hi: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    let hname = make_hstring(class_name, scratch)
+    if hname == 0u64 { return 0u64 }
+    defer Radio.delete_string(hname)
+    store64(scratch + 16u64, 0u64)
+    let hr = Radio.activate(hname, scratch + 16u64)
+    let raw = finish_get(hr, scratch + 16u64)
+    if raw == 0u64 { return 0u64 }
+    let out = query_iid(raw, lo, hi, scratch)
+    release_com(raw)
+    out
+}
+
+priv fn wait_async(info: u64, timeout_ms: u64, scratch: u64) -> i32 needs { Radio, std.Unsafe } {
+    let start = Radio.tick_ms()
+    let max_rounds = timeout_ms / 2u64 + 4u64
+    loop (round: u64 = 0u64) {
+        store32(scratch + 24u64, ASYNC_STARTED)
+        let hr = Radio.call1(slot(info, 7u64), info, scratch + 24u64)
+        if hr < 0i32 { break -1i32 }
+        let status = load32(scratch + 24u64)
+        if status != ASYNC_STARTED { break status.to_i32() }
+        let elapsed = Radio.tick_ms() - start
+        if elapsed >= timeout_ms || round >= max_rounds {
+            store32(scratch + 24u64, ASYNC_STARTED)
+            let hr2 = Radio.call1(slot(info, 7u64), info, scratch + 24u64)
+            if hr2 >= 0i32 && load32(scratch + 24u64) == ASYNC_COMPLETED { break 1i32 }
+            break 0i32
+        }
+        Radio.sleep(POLL_INTERVAL_MS)
+        continue(round + 1u64)
+    }
+}
+
+priv fn finish_async(async_op: u64, info: u64, cancel: bool) needs { Radio, std.Unsafe } {
+    if info != 0u64 {
+        if cancel { let _ = Radio.call0(slot(info, 9u64), info) }
+        let _ = Radio.call0(slot(info, 10u64), info)
+        release_com(info)
+    }
+    release_com(async_op)
+}
+
+/// Await `IAsyncOperation<T>`; on success run `GetResults` (slot 8) BEFORE `IAsyncInfo.Close`, returning owned out ptr.
+/// Scalar `T` (4-byte enum or 1-byte bool) is stored raw at `out_ptr` and result handle is 1 on success; object `T`
+/// returns owned interface pointer (0 on failure). Consumes `async_op` in every case.
+priv fn await_object(async_op: u64, timeout_ms: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if async_op == 0u64 { return 0u64 }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return 0u64
+    }
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return 0u64
+    }
+    store64(scratch + 24u64, 0u64)
+    let hr = Radio.call1(slot(async_op, 8u64), async_op, scratch + 24u64)
+    let result = load64(scratch + 24u64)
+    finish_async(async_op, info, false)
+    if hr < 0i32 || result == 0u64 {
+        release_com(result)
+        return 0u64
+    }
+    result
+}
+
+priv fn await_i32(async_op: u64, timeout_ms: u64, scratch: u64) -> i32 needs { Radio, std.Unsafe } {
+    if async_op == 0u64 { return -1i32 }
+    let info = query_iid(async_op, IID_ASYNC_INFO_LO, IID_ASYNC_INFO_HI, scratch)
+    if info == 0u64 {
+        release_com(async_op)
+        return -1i32
+    }
+    let status = wait_async(info, timeout_ms, scratch)
+    if status != 1i32 {
+        finish_async(async_op, info, status == 0i32)
+        return -1i32
+    }
+    store32(scratch + 24u64, 0xffffffffu32)
+    let hr = Radio.call1(slot(async_op, 8u64), async_op, scratch + 24u64)
+    let value = load32(scratch + 24u64).to_i32()
+    finish_async(async_op, info, false)
+    if hr < 0i32 { return -1i32 }
+    value
+}
+
+priv fn view_size(view: u64, scratch: u64) -> u32 needs { Radio, std.Unsafe } {
+    if view == 0u64 { return 0u32 }
+    store32(scratch + 24u64, 0u32)
+    let hr = Radio.call1(slot(view, 7u64), view, scratch + 24u64)
+    if hr < 0i32 { return 0u32 }
+    let n = load32(scratch + 24u64)
+    if n > MAX_ITEMS { MAX_ITEMS } else { n }
+}
+
+priv fn view_at(view: u64, index: u32, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if view == 0u64 { return 0u64 }
+    store64(scratch + 24u64, 0u64)
+    let hr = Radio.call2(slot(view, 6u64), view, index.to_u64(), scratch + 24u64)
+    finish_get(hr, scratch + 24u64)
+}
+
+// --- Radios (Windows.Devices.Radios) ---
+
+priv fn radios_view(scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    let fac = factory_for(CLS_RADIOS, IID_IRADIO_STATICS_LO, IID_IRADIO_STATICS_HI, scratch)
+    if fac == 0u64 { return 0u64 }
+    defer release_com(fac)
+    let op = get_obj(fac, 6u64, scratch)
+    let view = await_object(op, RADIOS_TIMEOUT_MS, scratch)
+    if view == 0u64 { return 0u64 }
+    // GetResults of IAsyncOperation<IVectorView<Radio>> is already the IVectorView<Radio> interface pointer.
+    view
+}
+
+priv fn read_radios(scratch: u64) -> Network needs { Radio, std.Unsafe } {
+    let out = Network {}
+    let view = radios_view(scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+    let got_wifi = false
+    let got_bt = false
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        let r = view_at(view, i.to_u32(), scratch)
+        if r == 0u64 { continue }
+        store32(scratch + 24u64, 0u32)
+        store32(scratch + 28u64, 0u32)
+        let hr_k = Radio.call1(slot(r, 11u64), r, scratch + 24u64)
+        let hr_s = Radio.call1(slot(r, 9u64), r, scratch + 28u64)
+        if hr_k >= 0i32 && hr_s >= 0i32 {
+            let kind = load32(scratch + 24u64).to_i32()
+            let on = radio_on_state(load32(scratch + 28u64).to_i32())
+            if kind == KIND_WIFI && !got_wifi {
+                out.wifi = .Some(on)
+                got_wifi = true
+            } else if kind == KIND_BLUETOOTH && !got_bt {
+                out.bluetooth = .Some(on)
+                got_bt = true
+            }
+        }
+        release_com(r)
+    }
+    out
+}
+
+priv fn toggle_radio(kind: i32, on: bool, scratch: u64) -> bool needs { Radio, std.Unsafe } {
+    let rk = radio_kind_for_toggle(kind)
+    if rk == 0i32 { return false }
+    let fac = factory_for(CLS_RADIOS, IID_IRADIO_STATICS_LO, IID_IRADIO_STATICS_HI, scratch)
+    if fac == 0u64 { return false }
+    defer release_com(fac)
+
+    // Radio.RequestAccessAsync (slot 9) -> IAsyncOperation<RadioAccessStatus> (Allowed = 1).
+    let access_op = get_obj(fac, 9u64, scratch)
+    let access = await_i32(access_op, RADIO_ACCESS_TIMEOUT_MS, scratch)
+    if access != RADIO_ACCESS_ALLOWED { return false }
+
+    let view = radios_view(scratch)
+    if view == 0u64 { return false }
+    defer release_com(view)
+    let found = false
+    let all_ok = true
+    let state_arg: u64 = if on { 1u64 } else { 2u64 }
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        let r = view_at(view, i.to_u32(), scratch)
+        if r == 0u64 { continue }
+        store32(scratch + 28u64, 0u32)
+        let hr_k = Radio.call1(slot(r, 11u64), r, scratch + 28u64)
+        if hr_k >= 0i32 && load32(scratch + 28u64).to_i32() == rk {
+            found = true
+            // IRadio.SetStateAsync (slot 6) -> IAsyncOperation<RadioAccessStatus>.
+            store64(scratch + 24u64, 0u64)
+            let hr_op = Radio.call2(slot(r, 6u64), r, state_arg, scratch + 24u64)
+            let op = finish_get(hr_op, scratch + 24u64)
+            let set_status = await_i32(op, RADIO_SET_TIMEOUT_MS, scratch)
+            if set_status != RADIO_ACCESS_ALLOWED { all_ok = false }
+        }
+        release_com(r)
+    }
+    found && all_ok
+}
+
+// --- Mobile hotspot (NetworkOperatorTetheringManager) ---
+
+priv fn tether_manager(scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    let net_fac = factory_for(CLS_NETINFO, IID_NETINFO_STATICS_LO, IID_NETINFO_STATICS_HI, scratch)
+    if net_fac == 0u64 { return 0u64 }
+    // INetworkInformationStatics.GetInternetConnectionProfile (slot 7).
+    let profile = get_obj(net_fac, 7u64, scratch)
+    release_com(net_fac)
+    if profile == 0u64 { return 0u64 }
+
+    let t_fac = factory_for(CLS_TETHER, IID_TETHER_STATICS2_LO, IID_TETHER_STATICS2_HI, scratch)
+    if t_fac == 0u64 {
+        release_com(profile)
+        return 0u64
+    }
+    store64(scratch + 24u64, 0u64)
+    // INetworkOperatorTetheringManagerStatics2.CreateFromConnectionProfile (slot 7).
+    let hr = Radio.call2(slot(t_fac, 7u64), t_fac, profile, scratch + 24u64)
+    let raw_mgr = finish_get(hr, scratch + 24u64)
+    release_com(t_fac)
+    release_com(profile)
+    if raw_mgr == 0u64 { return 0u64 }
+    let mgr = query_iid(raw_mgr, IID_TETHER_MGR_LO, IID_TETHER_MGR_HI, scratch)
+    release_com(raw_mgr)
+    mgr
+}
+
+priv fn read_hotspot(scratch: u64) -> Option<bool> needs { Radio, std.Unsafe } {
+    let mgr = tether_manager(scratch)
+    if mgr == 0u64 { return .None }
+    defer release_com(mgr)
+    // INetworkOperatorTetheringManager.TetheringOperationalState (slot 8).
+    store32(scratch + 24u64, 0u32)
+    let hr = Radio.call1(slot(mgr, 8u64), mgr, scratch + 24u64)
+    if hr < 0i32 { return .None }
+    tether_on_state(load32(scratch + 24u64).to_i32())
+}
+
+priv fn toggle_hotspot(on: bool, scratch: u64) -> bool needs { Radio, std.Unsafe } {
+    let mgr = tether_manager(scratch)
+    if mgr == 0u64 { return false }
+    defer release_com(mgr)
+    let slot_start: u64 = if on { 11u64 } else { 12u64 }
+    let op = get_obj(mgr, slot_start, scratch)
+    let result = await_object(op, HOTSPOT_SWITCH_TIMEOUT_MS, scratch)
+    if result == 0u64 { return false }
+    defer release_com(result)
+    let res = query_iid(result, IID_TETHER_RESULT_LO, IID_TETHER_RESULT_HI, scratch)
+    if res == 0u64 { return false }
+    defer release_com(res)
+    // INetworkOperatorTetheringOperationResult.Status (slot 6).
+    store32(scratch + 24u64, 0xffffffffu32)
+    let hr = Radio.call1(slot(res, 6u64), res, scratch + 24u64)
+    if hr < 0i32 { return false }
+    tether_op_ok(load32(scratch + 24u64).to_i32())
+}
+
+// --- Paired Bluetooth devices (read-only OS enumeration; never contacts devices) ---
+
+priv fn make_prop_iter(keys: [str], scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    // Windows.Foundation.Collections.Detail.Vector -> IVector<HSTRING> -> IIterable<HSTRING>.
+    let fac = factory_for(CLS_DETAIL_VECTOR, IID_IACTIVATION_FACTORY_LO, IID_IACTIVATION_FACTORY_HI, scratch)
+    if fac == 0u64 { return 0u64 }
+    // IActivationFactory.ActivateInstance (slot 6).
+    let raw = get_obj(fac, 6u64, scratch)
+    release_com(fac)
+    if raw == 0u64 { return 0u64 }
+    let vec = query_iid(raw, IID_VEC_HSTRING_LO, IID_VEC_HSTRING_HI, scratch)
+    release_com(raw)
+    if vec == 0u64 { return 0u64 }
+
+    for k in keys {
+        let hk = make_hstring(k, scratch)
+        if hk == 0u64 {
+            release_com(vec)
+            return 0u64
+        }
+        // IVector<HSTRING>.Append (slot 13).
+        let hr = Radio.call1(slot(vec, 13u64), vec, hk)
+        Radio.delete_string(hk)
+        if hr < 0i32 {
+            release_com(vec)
+            return 0u64
+        }
+    }
+    let iter = query_iid(vec, IID_ITER_HSTRING_LO, IID_ITER_HSTRING_HI, scratch)
+    release_com(vec)
+    iter
+}
+
+priv fn lookup_ref(props: u64, key: str, lo: u64, hi: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if props == 0u64 { return 0u64 }
+    let hk = make_hstring(key, scratch)
+    if hk == 0u64 { return 0u64 }
+    store64(scratch + 24u64, 0u64)
+    // IMapView<HSTRING, IInspectable>.Lookup (slot 6); HSTRING passed by value handle.
+    let hr = Radio.call2(slot(props, 6u64), props, hk, scratch + 24u64)
+    Radio.delete_string(hk)
+    let boxed = finish_get(hr, scratch + 24u64)
+    if boxed == 0u64 { return 0u64 }
+    let refr = query_iid(boxed, lo, hi, scratch)
+    release_com(boxed)
+    refr
+}
+
+priv fn prop_connected(props: u64, scratch: u64) -> bool needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, PROP_CONNECTED, IID_REF_BOOL_LO, IID_REF_BOOL_HI, scratch)
+    if r == 0u64 { return false }
+    defer release_com(r)
+    store32(scratch + 24u64, 0u32)
+    // IReference<bool>.Value (slot 6).
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 24u64)
+    hr >= 0i32 && load8(scratch + 24u64) != 0u32
+}
+
+priv fn prop_container(props: u64, key: str, scratch: u64) -> (u64, u64) needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_GUID_LO, IID_REF_GUID_HI, scratch)
+    if r == 0u64 { return (0u64, 0u64) }
+    defer release_com(r)
+    store64(scratch + 40u64, 0u64)
+    store64(scratch + 48u64, 0u64)
+    // IReference<GUID>.Value (slot 6) writes 16-byte GUID.
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
+    if hr < 0i32 { return (0u64, 0u64) }
+    (load64(scratch + 40u64), load64(scratch + 48u64))
+}
+
+priv fn prop_u16(props: u64, key: str, scratch: u64) -> Option<u16> needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_U16_LO, IID_REF_U16_HI, scratch)
+    if r == 0u64 { return .None }
+    defer release_com(r)
+    store32(scratch + 40u64, 0u32)
+    // IReference<UInt16>.Value (slot 6) writes 2 bytes.
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
+    if hr < 0i32 { return .None }
+    .Some(load16(scratch + 40u64))
+}
+
+priv fn prop_u8(props: u64, key: str, scratch: u64) -> Option<u8> needs { Radio, std.Unsafe } {
+    let r = lookup_ref(props, key, IID_REF_U8_LO, IID_REF_U8_HI, scratch)
+    if r == 0u64 { return .None }
+    defer release_com(r)
+    store32(scratch + 40u64, 0u32)
+    // IReference<UInt8>.Value (slot 6) writes 1 byte.
+    let hr = Radio.call1(slot(r, 6u64), r, scratch + 40u64)
+    if hr < 0i32 { return .None }
+    .Some(load8(scratch + 40u64).to_u8())
+}
+
+priv fn pair_of(d: u64, le: bool, scratch: u64) -> Option<PairItem> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    let name = get_string(d, 7u64, scratch)
+    if name.is_empty() { return .None }
+    let props = get_obj(d, 11u64, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+    let connected = prop_connected(props, scratch)
+    let cid = prop_container(props, PROP_CONTAINER, scratch)
+    let major = prop_u16(props, PROP_COD_MAJOR, scratch)
+    let minor = prop_u16(props, PROP_COD_MINOR, scratch)
+    let appearance = prop_u16(props, PROP_APPEARANCE, scratch)
+    let class: Option<(u16, u16)> = .None
+    if major is .Some(mj) {
+        if minor is .Some(mn) { class = .Some((mj, mn)) }
+    }
+    .Some(PairItem {
+        name,
+        connected,
+        lo: cid.0,
+        hi: cid.1,
+        le,
+        kind: kind_of(class, appearance),
+    })
+}
+
+priv fn le_and_sort(le: bool, sel_obj: u64, di_statics: u64, iter: u64, mut out_items: Vec<PairItem>, scratch: u64) needs { Radio, std.Unsafe } {
+    if sel_obj == 0u64 || di_statics == 0u64 { return }
+    store64(scratch + 24u64, 0u64)
+    // IBluetoothDeviceStatics2 / IBluetoothLEDeviceStatics2.GetDeviceSelectorFromPairingState (slot 6).
+    let hr_sel = Radio.call2(slot(sel_obj, 6u64), sel_obj, if le { 1u64 } else { 0u64 }, scratch + 24u64)
+    if hr_sel < 0i32 || load64(scratch + 24u64) == 0u64 { return }
+    let hsel = load64(scratch + 24u64)
+    defer Radio.delete_string(hsel)
+
+    // IDeviceInformationStatics.FindAllAsyncAqsFilterAndAdditionalProperties (slot 11).
+    store64(scratch + 32u64, 0u64)
+    let hr_op = if iter != 0u64 {
+        Radio.call3(slot(di_statics, 11u64), di_statics, hsel, iter, scratch + 32u64)
+    } else {
+        // Fallback if Detail.Vector is unavailable: FindAllAsyncAqsFilter (slot 10).
+        Radio.call2(slot(di_statics, 10u64), di_statics, hsel, scratch + 32u64)
+    }
+    let async_op = finish_get(hr_op, scratch + 32u64)
+    let view = await_object(async_op, PAIRED_TIMEOUT_MS, scratch)
+    if view == 0u64 { return }
+    defer release_com(view)
+
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        // DeviceInformationCollection is IVectorView<DeviceInformation>; GetAt item default vtable is IDeviceInformation.
+        let d = view_at(view, i.to_u32(), scratch)
+        if d == 0u64 { continue }
+        let item = pair_of(d, le, scratch)
+        if item is .Some(p) { out_items.push(p) }
+    }
+}
+
+priv fn level_of(d: u64, scratch: u64) -> Option<Level> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    let props = get_obj(d, 11u64, scratch)
+    if props == 0u64 { return .None }
+    defer release_com(props)
+    let pct = prop_u8(props, PROP_BATTERY, scratch)
+    let .Some(percent) = pct else { return .None }
+    let name = get_string(d, 7u64, scratch)
+    let cid = prop_container(props, PROP_CONTAINER_DEVICE, scratch)
+    .Some(Level { name, lo: cid.0, hi: cid.1, percent })
+}
+
+/// Smooth `levels()`: read-only PnP device properties, never contacts a device.
+priv fn read_levels(di2: u64, scratch: u64) -> Vec<Level> needs { Radio, std.Unsafe } {
+    let out: Vec<Level> = []
+    if di2 == 0u64 { return out }
+    let keys: [str] = [PROP_BATTERY, PROP_CONTAINER_DEVICE]
+    let iter = make_prop_iter(keys, scratch)
+    if iter == 0u64 { return out }
+    defer release_com(iter)
+
+    let hfilter = make_hstring(AQS_BTH_DEVICES, scratch)
+    if hfilter == 0u64 { return out }
+    defer Radio.delete_string(hfilter)
+
+    // IDeviceInformationStatics2.FindAllAsyncWithKindAqsFilterAndAdditionalProperties (slot 8, verified in SDK and windows-rs).
+    store64(scratch + 32u64, 0u64)
+    let hr_op = Radio.call4(slot(di2, 8u64), di2, hfilter, iter, DEVICE_INFORMATION_KIND_DEVICE, scratch + 32u64)
+    let async_op = finish_get(hr_op, scratch + 32u64)
+    let view = await_object(async_op, LEVELS_TIMEOUT_MS, scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        let lv = level_of(view_at(view, i.to_u32(), scratch), scratch)
+        if lv is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// One IMMDevice endpoint: container GUID, state == ACTIVE. Consumes and releases `d`; never activates or connects.
+priv fn sound_end_of(d: u64, mem: u64) -> Option<SoundEnd> needs { Radio, std.Unsafe } {
+    if d == 0u64 { return .None }
+    defer release_com(d)
+    store32(mem + 40u64, 0u32)
+    // IMMDevice.GetState (slot 6).
+    if Radio.call1(slot(d, 6u64), d, mem + 40u64) < 0i32 { return .None }
+    let open = load32(mem + 40u64) == ENDPOINT_STATE_ACTIVE
+
+    // IMMDevice.OpenPropertyStore (slot 4), STGM_READ = 0.
+    store64(mem + 32u64, 0u64)
+    let hr_store = Radio.call2(slot(d, 4u64), d, STGM_READ, mem + 32u64)
+    let store = finish_get(hr_store, mem + 32u64)
+    if store == 0u64 { return .None }
+    defer release_com(store)
+
+    // PROPERTYKEY is 16-byte GUID followed by u32 pid (20 bytes); PROPVARIANT is 24 bytes 8-byte-aligned.
+    store64(mem + 64u64, FMTID_CONTAINER_LO)
+    store64(mem + 72u64, FMTID_CONTAINER_HI)
+    store32(mem + 80u64, PID_CONTAINER)
+    store64(mem + 96u64, 0u64)
+    store64(mem + 104u64, 0u64)
+    store64(mem + 112u64, 0u64)
+    // IPropertyStore.GetValue (slot 5).
+    let hr_val = Radio.call2(slot(store, 5u64), store, mem + 64u64, mem + 96u64)
+    let hr_guid = if hr_val >= 0i32 { Radio.pv_guid(mem + 96u64, mem + 128u64) } else { -1i32 }
+    let _ = Radio.prop_clear(mem + 96u64)
+    if hr_guid < 0i32 { return .None }
+    .Some(SoundEnd { lo: load64(mem + 128u64), hi: load64(mem + 136u64), open })
+}
+
+/// Smooth `headset::ends()` without `IDeviceTopology`/driver IDs: read-only MMDevice enumeration.
+priv fn read_sound_endpoints() -> Vec<SoundEnd> needs { Radio, std.Unsafe } {
+    let out: Vec<SoundEnd> = []
+    let mem = Radio.alloc(256u64)
+    if mem == 0u64 { return out }
+    defer Radio.free(mem)
+
+    store64(mem, CLSID_MMENUM_LO)
+    store64(mem + 8u64, CLSID_MMENUM_HI)
+    store64(mem + 16u64, IID_MMENUM_LO)
+    store64(mem + 24u64, IID_MMENUM_HI)
+    store64(mem + 32u64, 0u64)
+    let hr_co = Radio.co_create(mem, 0u64, CLSCTX_ALL, mem + 16u64, mem + 32u64)
+    let en = finish_get(hr_co, mem + 32u64)
+    if en == 0u64 { return out }
+    defer release_com(en)
+
+    // IMMDeviceEnumerator.EnumAudioEndpoints (slot 3): eAll = 2, ACTIVE | UNPLUGGED = 1 | 8 = 9.
+    store64(mem + 32u64, 0u64)
+    let hr_e = Radio.call3(slot(en, 3u64), en, E_ALL, ENDPOINT_STATE_ACTIVE_OR_UNPLUGGED, mem + 32u64)
+    let coll = finish_get(hr_e, mem + 32u64)
+    if coll == 0u64 { return out }
+    defer release_com(coll)
+
+    store32(mem + 40u64, 0u32)
+    // IMMDeviceCollection.GetCount (slot 3) / Item (slot 4).
+    if Radio.call1(slot(coll, 3u64), coll, mem + 40u64) < 0i32 { return out }
+    let raw_count = load32(mem + 40u64)
+    let count = if raw_count > MAX_ITEMS { MAX_ITEMS } else { raw_count }.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        store64(mem + 32u64, 0u64)
+        let hr_item = Radio.call2(slot(coll, 4u64), coll, i, mem + 32u64)
+        let end = sound_end_of(finish_get(hr_item, mem + 32u64), mem)
+        if end is .Some(s) { out.push(s) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn paired_devices(scratch: u64) -> Vec<Bluetooth> needs { Radio, std.Unsafe } {
+    let items: Vec<PairItem> = []
+    let bt_fac = factory_for(CLS_BT, IID_IBT_STATICS2_LO, IID_IBT_STATICS2_HI, scratch)
+    let ble_fac = factory_for(CLS_BLE, IID_IBLE_STATICS2_LO, IID_IBLE_STATICS2_HI, scratch)
+    let di_fac = factory_for(CLS_DEVINFO, IID_DEVINFO_STATICS_LO, IID_DEVINFO_STATICS_HI, scratch)
+    let di2 = query_iid(di_fac, IID_DEVINFO_STATICS2_LO, IID_DEVINFO_STATICS2_HI, scratch)
+    let keys: [str] = [PROP_CONNECTED, PROP_CONTAINER, PROP_COD_MAJOR, PROP_COD_MINOR, PROP_APPEARANCE]
+    let iter = make_prop_iter(keys, scratch)
+
+    // IBluetoothDeviceStatics2 itself is returned by factory_for; pass directly to GetDeviceSelectorFromPairingState.
+    le_and_sort(false, bt_fac, di_fac, iter, mut items, scratch)
+    le_and_sort(true, ble_fac, di_fac, iter, mut items, scratch)
+
+    let has_connected = false
+    for p in items {
+        if p.connected { has_connected = true }
+    }
+    let levels: Vec<Level> = if has_connected { read_levels(di2, scratch) } else { [] }
+    let sound = read_sound_endpoints()
+
+    if di2 != 0u64 { release_com(di2) }
+    if iter != 0u64 { release_com(iter) }
+    if di_fac != 0u64 { release_com(di_fac) }
+    if ble_fac != 0u64 { release_com(ble_fac) }
+    if bt_fac != 0u64 { release_com(bt_fac) }
+    devices(items, levels, sound)
+}
+
+// --- VPN (Windows.Networking.Vpn) ---
+
+priv fn vpn_agent(scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    activate_iid(CLS_VPN_AGENT, IID_VPN_AGENT_LO, IID_VPN_AGENT_HI, scratch)
+}
+
+priv fn vpn_profiles_view(agent: u64, timeout_ms: u64, scratch: u64) -> u64 needs { Radio, std.Unsafe } {
+    if agent == 0u64 { return 0u64 }
+    // IVpnManagementAgent.GetProfilesAsync (slot 10).
+    let op = get_obj(agent, 10u64, scratch)
+    await_object(op, timeout_ms, scratch)
+}
+
+priv fn vpn_status_of(profile: u64, scratch: u64) -> i32 needs { Radio, std.Unsafe } {
+    let native = query_iid(profile, IID_VPN_NATIVE2_LO, IID_VPN_NATIVE2_HI, scratch)
+    if native != 0u64 {
+        store32(scratch + 24u64, 0xffffffffu32)
+        // IVpnNativeProfile2.ConnectionStatus (slot 8).
+        let hr = Radio.call1(slot(native, 8u64), native, scratch + 24u64)
+        release_com(native)
+        if hr >= 0i32 { return load32(scratch + 24u64).to_i32() }
+        return -1i32
+    }
+    let plugin = query_iid(profile, IID_VPN_PLUGIN2_LO, IID_VPN_PLUGIN2_HI, scratch)
+    if plugin != 0u64 {
+        store32(scratch + 24u64, 0xffffffffu32)
+        // IVpnPlugInProfile2.ConnectionStatus (slot 8).
+        let hr = Radio.call1(slot(plugin, 8u64), plugin, scratch + 24u64)
+        release_com(plugin)
+        if hr >= 0i32 { return load32(scratch + 24u64).to_i32() }
+    }
+    -1i32
+}
+
+priv fn vpn_list(scratch: u64) -> Vec<Vpn> needs { Radio, std.Unsafe } {
+    let out: Vec<Vpn> = []
+    let agent = vpn_agent(scratch)
+    if agent == 0u64 { return out }
+    defer release_com(agent)
+    let view = vpn_profiles_view(agent, VPN_LIST_TIMEOUT_MS, scratch)
+    if view == 0u64 { return out }
+    defer release_com(view)
+
+    let n = view_size(view, scratch).to_u64()
+    for i in 0..n {
+        let p = view_at(view, i.to_u32(), scratch)
+        if p == 0u64 { continue }
+        // IVpnProfile.ProfileName (slot 6).
+        let name = get_string(p, 6u64, scratch)
+        let st = vpn_status_of(p, scratch)
+        release_com(p)
+        out.push(Vpn { name, connected: vpn_connected_status(st) })
+    }
+    out
+}
+
+// --- Public API ---
+
+/// Read radio state plus only the device list needed by the open page.
+/// `None` for a radio/hotspot means absent or unreadable by Windows; never scans nearby networks and never touches secrets.
+pub fn read(bluetooth: bool) -> Network needs { Radio, std.Unsafe } {
+    let scratch = Radio.alloc(512u64)
+    if scratch == 0u64 { return Network {} }
+    defer Radio.free(scratch)
+    let entered = Radio.co_init(0u32)
+    defer { if entered >= 0i32 { Radio.co_uninit() } }
+
+    let out = read_radios(scratch)
+    if bluetooth {
+        out.paired = paired_devices(scratch)
+    } else {
+        out.hotspot = read_hotspot(scratch)
+        out.vpns = vpn_list(scratch)
+    }
+    out
+}
+
+/// User-initiated switch: kind 0 = Wi-Fi radio, 1 = Bluetooth radio, 2 = mobile hotspot.
+/// Radio toggles require `RadioAccessStatus::Allowed` from both `RequestAccessAsync` and every matching `SetStateAsync`
+/// and at least one matching radio; returns false on denial, unsupported/absent radio or failure.
+pub fn toggle(kind: i32, on: bool) -> bool needs { Radio, std.Unsafe } {
+    if kind < 0i32 || kind > 2i32 { return false }
+    let scratch = Radio.alloc(512u64)
+    if scratch == 0u64 { return false }
+    defer Radio.free(scratch)
+    let entered = Radio.co_init(0u32)
+    defer { if entered >= 0i32 { Radio.co_uninit() } }
+    if kind == 2i32 { return toggle_hotspot(on, scratch) }
+    toggle_radio(kind, on, scratch)
+}
+
+/// Connect or disconnect the saved Windows VPN profile with exact `name` using Windows' saved-profile management
+/// API (OS-managed UI/consent; never touches stored credentials). Returns true on `VpnManagementErrorStatus::Ok`.
+pub fn switch_vpn(name: str, on: bool) -> bool needs { Radio, std.Unsafe } {
+    if name.is_empty() { return false }
+    let scratch = Radio.alloc(512u64)
+    if scratch == 0u64 { return false }
+    defer Radio.free(scratch)
+    let entered = Radio.co_init(0u32)
+    defer { if entered >= 0i32 { Radio.co_uninit() } }
+
+    let agent = vpn_agent(scratch)
+    if agent == 0u64 { return false }
+    defer release_com(agent)
+    let view = vpn_profiles_view(agent, VPN_LIST_TIMEOUT_MS, scratch)
+    if view == 0u64 { return false }
+    defer release_com(view)
+
+    let n = view_size(view, scratch).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let p = view_at(view, i.to_u32(), scratch)
+        if p != 0u64 {
+            let pname = get_string(p, 6u64, scratch)
+            if pname == name {
+                // IVpnManagementAgent.ConnectProfileAsync (slot 12) / DisconnectProfileAsync (slot 14).
+                let op_slot: u64 = if on { 12u64 } else { 14u64 }
+                store64(scratch + 24u64, 0u64)
+                let hr_op = Radio.call2(slot(agent, op_slot), agent, p, scratch + 24u64)
+                let op = finish_get(hr_op, scratch + 24u64)
+                release_com(p)
+                let st = await_i32(op, VPN_SWITCH_TIMEOUT_MS, scratch)
+                return vpn_switch_ok(st)
+            }
+            release_com(p)
+        }
+        i += 1u64
+    }
+    false
+}

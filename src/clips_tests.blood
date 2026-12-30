@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Synthetic pure tests for src/clips.blood (Smooth crates/shell/src/views/clips.rs and
+// crates/core/src/stash.rs at commit 1f8b2cc, GPL-3.0-only).
+// Only in-memory `State` fixtures: never touches the live clipboard, disk, URL launcher
+// or opens any overlay window. `clip_open_link` and `copy_item` are never invoked here.
+namespace tidebar.main
+
+priv fn clip_test_state(items: Vec<(str, bool)>) -> State {
+    let shelf = tidebar.stash.Shelf {}
+    let i: u64 = 0
+    for pair in items {
+        shelf.items.push(tidebar.stash.Item { text: pair.0.clone(), pinned: pair.1, when: 1_000_000 - i.to_i64() * 1000 })
+        i += 1
+    }
+    let st = test_state([], "")
+    st.shelf = shelf
+    st.panel = .Clips
+    st.field = .Clips
+    st.prefs.stash = true
+    st.now = 1_000_000
+    st
+}
+
+priv fn clip_assert_revealed(st: State) {
+    let count = st.clip_results.len()
+    assert count > 0
+    let pos = clip_chosen_pos(st.clip_results, st.chosen)
+    assert pos < count
+    assert st.clip_results[pos] == (st.chosen ?? 0)
+    let rows = clip_view_rows(564.0)
+    let max_first = if count > rows { count - rows } else { 0u64 }
+    assert st.scroll <= max_first
+    let off = clip_top_offset(st.scroll, clip_pins(st))
+    let y = clip_row_y(pos, clip_pins(st))
+    assert y >= off - 0.01
+    assert y + CLIP_ROW <= off + 440.0 + 0.01
+    // Simulated per-dirty-frame main loop sync (`start.scroll` with `by == 0`) must be a no-op.
+    let local = st.clone()
+    let chosen_before = st.chosen
+    let scroll_before = st.scroll
+    scroll(mut local, 0, 1080.0)
+    assert local.chosen == chosen_before && local.scroll == scroll_before
+}
+
+test "clips: keyboard selection across group boundaries is never clipped by headers" {
+    let items: Vec<(str, bool)> = [
+        ("p0", true), ("p1", true), ("p2", true), ("p3", true),
+        ("u0", false), ("u1", false), ("u2", false), ("u3", false), ("u4", false),
+        ("u5", false), ("u6", false), ("u7", false), ("u8", false), ("u9", false),
+        ("u10", false), ("u11", false), ("u12", false)
+    ]
+    let st = clip_test_state(items)
+    navigate(mut st, .Clips)
+    assert st.clip_results.len() == items.len()
+    assert st.tab == 0
+    st.chosen = .Some(st.clip_results[0])
+    clip_reveal(mut st)
+    clip_assert_revealed(st)
+    // Down through both headers and all 18 ordinals, never jumping or losing chosen item identity.
+    for k in 1..items.len() {
+        choose_clip(mut st, 1)
+        assert (st.chosen ?? 0) == st.clip_results[k]
+        clip_assert_revealed(st)
+    }
+    choose_clip(mut st, 1)
+    assert (st.chosen ?? 0) == st.clip_results[items.len() - 1]
+    for k in 1..items.len() {
+        choose_clip(mut st, -1)
+        assert (st.chosen ?? 0) == st.clip_results[items.len() - 1 - k]
+        clip_assert_revealed(st)
+    }
+    // Page-sized steps also stay inside the visible viewport.
+    choose_clip(mut st, CLIP_PAGE.to_i64())
+    clip_assert_revealed(st)
+    choose_clip(mut st, -(CLIP_PAGE.to_i64()))
+    clip_assert_revealed(st)
+}
+
+test "clips: delete, pin and clear act on local shelf only and keep pinned order" {
+    let st = clip_test_state([("A", false), ("B", true), ("C", false), ("D", true), ("E", false)])
+    navigate(mut st, .Clips)
+    // Original indices pinned-first: B(1), D(3), then A(0), C(2), E(4).
+    assert st.clip_results.len() == 5 && st.clip_results[0] == 1 && st.clip_results[2] == 0
+    clip_pin_or_remove(mut st, 3, true) // delete shelf index 3 ("D")
+    assert st.shelf.items.len() == 4
+    assert st.clip_results.len() == 4
+    for it in st.shelf.items { assert it.text != "D" }
+    assert st.shelf.items[3].text == "E"
+    assert st.clip_results.contains((st.chosen ?? 0))
+
+    // Pin toggle on original shelf index 0 moves it into the pinned prefix in ordinal space.
+    clip_pin_or_remove(mut st, 0, false)
+    assert st.shelf.items[0].pinned
+    assert st.clip_results[0] == 0
+    assert st.chosen == .Some(0)
+
+    // Clear drops ONLY non-pinned items and keeps pinned relative order.
+    clip_clear_unpinned(mut st)
+    assert st.shelf.items.len() == 2
+    assert st.shelf.items[0].text == "A" && st.shelf.items[0].pinned
+    assert st.shelf.items[1].text == "B" && st.shelf.items[1].pinned
+    assert st.clip_results.len() == 2 && st.chosen == .Some(0)
+
+    // Out-of-range index is a no-op.
+    clip_pin_or_remove(mut st, 999, true)
+    assert st.shelf.items.len() == 2
+}
+
+test "clips: clear when nothing pinned left leaves clean empty state without peek" {
+    let st = clip_test_state([("A", false), ("B", false)])
+    navigate(mut st, .Clips)
+    st.whole = true
+    clip_clear_unpinned(mut st)
+    assert st.shelf.items.is_empty() && st.clip_results.is_empty()
+    assert st.chosen.is_none() && st.scroll == 0 && !st.whole
+    // Clear with all items pinned is also safe and keeps everything.
+    tidebar.stash.insert(mut st.shelf, "keep", st.now)
+    st.shelf.items[0].pinned = true
+    filter_clips(mut st)
+    clip_clear_unpinned(mut st)
+    assert st.shelf.items.len() == 1 && st.clip_results.len() == 1
+}
+
+test "clips: clip_rows fits only complete 56-DIP rows" {
+    assert clip_rows(440.0) == 7
+    assert clip_rows(392.0) == 7
+    assert clip_rows(391.9) == 6
+    assert clip_rows(56.0) == 1
+    assert clip_rows(55.9) == 0
+    assert clip_rows(0.0) == 0
+    assert clip_rows(-100.0) == 0
+    assert clip_view_rows(564.0) == 7
+}
+
+test "clips: clip_indices returns original shelf indices pinned first and folds accents" {
+    let st = clip_test_state([
+        ("Hello World", false),
+        ("pinned Rust notes", true),
+        ("hello again", false),
+        ("HEX #FF8800", false),
+        ("older kept note", true),
+    ])
+    let all = clip_indices(st)
+    assert all.len() == 5
+    assert all[0] == 1 && all[1] == 4
+    assert all[2] == 0 && all[3] == 2 && all[4] == 3
+
+    let q = st.clone()
+    q.draft = "PINNED"
+    let p = clip_indices(q)
+    assert p.len() == 1 && p[0] == 1
+    q.draft = "hello"
+    let h = clip_indices(q)
+    assert h.len() == 2 && h[0] == 0 && h[1] == 2
+    q.draft = "world"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 0
+    q.draft = "  \n\t "
+    assert clip_indices(q).len() == 5
+}
+
+test "clips: multi-word search, unicode fold and FAR character cap" {
+    let st = clip_test_state([
+        ("Alpha beta gamma", false),
+        ("gamma then ALPHA", true),
+        ("Café déjà vu", false),
+        ("Rust crab", true),
+    ])
+    let q = st.clone()
+    q.draft = "ALPHA GAMMA"
+    let both = clip_indices(q)
+    assert both.len() == 2 && both[0] == 1 && both[1] == 0
+    q.draft = "café déjà"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 2
+    q.draft = "不存在的词"
+    assert clip_indices(q).is_empty()
+
+    let long_text = "${std.text.repeat("汉", 21000)} needle"
+    let s3 = clip_test_state([(long_text, false)])
+    s3.draft = "needle"
+    assert clip_indices(s3).is_empty()
+    s3.draft = "汉"
+    assert clip_indices(s3)[0] == 0
+}
+
+test "clips: sort filters and sort switching keep query draft and reset peek/scroll" {
+    let st = clip_test_state([])
+    st.shelf.items = [
+        tidebar.stash.Item { text: "alpha note", when: 100 },
+        tidebar.stash.Item { text: "", kind: .Files, files: ["C:\\pics\\sunset.png"], when: 101 },
+        tidebar.stash.Item { text: "", kind: .Files, files: ["C:\\docs\\notes.txt"], when: 102 },
+        tidebar.stash.Item { text: "", kind: .Image, image: make_test_dib(2, 2), width: 2, height: 2, when: 103 },
+        tidebar.stash.Item { text: "482913", code_from: "Messages", when: 104 },
+        tidebar.stash.Item { text: "pinned alpha", pinned: true, when: 105 },
+    ]
+    st.now = 1000
+    filter_clips(mut st)
+    assert st.clip_sort == 0 && st.tab == 0
+
+    // Sort 1 Pictures includes Image and picture-Files face; Sort 2 Texts includes Code; Sort 3 Files only Files.
+    st.clip_sort = 1
+    assert clip_indices(st).len() == 2
+    st.clip_sort = 2
+    assert clip_indices(st).len() == 3
+    st.clip_sort = 3
+    assert clip_indices(st).len() == 2
+    st.clip_sort = 0
+
+    // Switch to Texts via Act::ClipSort: leaves peek, keeps draft, selects newest unpinned and resets scroll.
+    st.whole = true
+    st.scroll = 2
+    clip_set_sort(mut st, 2)
+    assert st.clip_sort == 2 && st.tab == 0 && !st.whole
+    assert st.clip_results.len() == 3
+    assert st.chosen == .Some(st.clip_results[clip_pins(st)])
+    assert st.clip_results[0] == 5 // pinned text first
+    clip_assert_revealed(st)
+
+    // Typing a query keeps current sort and draft, never resets sort to All on empty results.
+    st.draft = "不存在的词xyz"
+    filter_clips(mut st)
+    assert st.clip_sort == 2 && st.chosen.is_none() && st.clip_results.is_empty()
+    st.draft = "alpha"
+    filter_clips(mut st)
+    assert st.clip_sort == 2 && st.draft == "alpha" && st.clip_results.len() == 2
+    clip_assert_revealed(st)
+
+    // Switching to sort with zero matches clears peek and selection safely.
+    st.draft = "482913"
+    filter_clips(mut st)
+    assert st.clip_results.len() == 1
+    st.whole = true
+    clip_set_sort(mut st, 3) // Files sort with "482913" -> 0
+    assert st.clip_sort == 3 && st.tab == 0 && st.clip_results.is_empty() && st.chosen.is_none() && !st.whole
+}
+
+test "clips: clip_chosen_pos resolves shelf index or falls back to ordinal 0" {
+    let indices: Vec<u64> = [7, 3, 12]
+    assert clip_chosen_pos(indices, .None) == 0
+    assert clip_chosen_pos(indices, .Some(12)) == 2
+    assert clip_chosen_pos(indices, .Some(3)) == 1
+    assert clip_chosen_pos(indices, .Some(99)) == 0
+    let empty: Vec<u64> = []
+    assert clip_chosen_pos(empty, .Some(3)) == 0
+}
+
+test "clips: title, line, about and ago follow Smooth text semantics" {
+    assert clip_title("  https://www.Example.com/  ") == "Example.com"
+    assert clip_title("HTTPS://WWW.Example.com/Path/?") == "WWW.Example.com/Path/?" // trim_start_matches("www.") is case-sensitive upstream
+    assert clip_title("https://www.www.example.com///") == "example.com"
+    assert clip_title("http://example.com/path?q=1") == "example.com/path?q=1"
+    assert clip_site(clip_title("https://rust-lang.org/learn?x=1")) == "rust-lang.org"
+    assert clip_site("a?b") == "a"
+    let long_url = "https://example.com/${std.text.repeat("a", 2000)}"
+    assert clip_title(long_url).len() <= 480
+    assert clip_line("  one\n\ttwo\r\n  three  ") == "one two three"
+
+    let para = std.text.repeat("字 ", 260).trim()
+    let line = clip_line(para)
+    assert clip_char_count(line, 1000) <= CLIP_LINE_CHARS
+    assert !line.contains("  ")
+    assert clip_char_count(clip_line("字"), 10) == 1
+
+    assert clip_about("short text") == ""
+    assert clip_about("a b c") == ""
+    assert clip_about(std.text.repeat("汉", 60)) == ""
+    assert clip_about("${std.text.repeat("汉", 61)}   ") == "61 个字符"
+    assert clip_about("https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+
+    assert clip_ago(1_000_000, 1_000_000) == "现在"
+    assert clip_ago(1_000_000, 941_000) == "现在"
+    assert clip_ago(1_000_000, 940_000) == "1 分钟"
+    assert clip_ago(1_000_000, 910_000) == "1 分钟"
+    assert clip_ago(1_000_000, 880_000) == "2 分钟"
+    assert clip_ago(10_000_000, 10_000_000 - 2 * 3600 * 1000) == "2 小时"
+    assert clip_ago(10_000_000, 10_000_000 - 3 * 86400 * 1000) == "3 天"
+    assert clip_ago(500, 1000) == "现在"
+}
+
+test "clips: hex colour parsing and link detection reject near misses" {
+    assert clip_is_link("https://example.com")
+    assert clip_is_link("HTTPS://Example.com")
+    assert !clip_is_link("http://a b")
+    assert !clip_is_link("ftp://example.com")
+    assert !clip_is_link("https://ab")
+    assert clip_is_link("https://a.c")
+
+    if clip_hex_color("#ff8800") is .Some(col) {
+        assert std.f32.round(col.r * 255.0) == 255.0
+        assert std.f32.round(col.g * 255.0) == 136.0
+        assert std.f32.round(col.b * 255.0) == 0.0
+    } else {
+        assert false
+    }
+    assert clip_hex_color("#FF8800").is_some()
+    assert clip_hex_color(" #12ab34\n").is_some()
+    assert clip_hex_color("#fff").is_none()
+    assert clip_hex_color("#gg8800").is_none()
+    assert clip_hex_color("#ff880012").is_none()
+}
+
+test "clips: URL validation and selected link only accept clean http/https URLs" {
+    assert clip_safe_link("https://example.com/path?a=1#b")
+    assert clip_safe_link("http://localhost:8080/x")
+    assert !clip_safe_link("https://")
+    assert !clip_safe_link("http://a")
+    assert !clip_safe_link("ftp://example.com/file")
+    assert !clip_safe_link("javascript:alert(1)")
+    assert !clip_safe_link("https://exa\"mple.com/x")
+    assert !clip_safe_link("https://exa\\mple.com/x")
+    assert !clip_safe_link("https://example.com/a b")
+    assert !clip_safe_link("https://example.com/\u{0007}ring")
+    assert !clip_safe_link("https://example.com/\nnext")
+
+    let st = clip_test_state([("  https://example.com/docs  ", false), ("plain text", false)])
+    filter_clips(mut st)
+    assert clip_item_url(st, 0) == "https://example.com/docs"
+    assert clip_item_url(st, 1) == ""
+    assert clip_item_url(st, 999) == ""
+    assert clip_item_url(clip_test_state([("javascript:alert(1)", false)]), 0) == ""
+}
+
+priv fn make_test_dib(w: u32, h: u32) -> Vec<u8> {
+    let n = 40 + w.to_u64() * h.to_u64() * 4
+    let b: Vec<u8> = Vec.filled(n, 0u8)
+    b[0] = 40
+    b[4] = w.to_u8()
+    b[8] = h.to_u8()
+    b[12] = 1
+    b[14] = 32
+    b
+}
+
+test "clips: item titles, about metadata and spaced codes follow Smooth" {
+    let one = tidebar.stash.Item { text: "", when: 1, kind: .Files, files: ["C:\\Users\\张三\\Documents\\报告 终稿.txt"] }
+    assert clip_item_title(one) == "报告 终稿.txt"
+    assert clip_item_about(one) == "Documents"
+
+    let many = tidebar.stash.Item { text: "", when: 1, kind: .Files, files: [
+        "D:\\工作/2026/方案A.pdf",
+        "D:\\工作/2026/方案B.pdf",
+        "D:\\工作/2026/方案C.pdf"
+    ] }
+    assert clip_item_title(many) == "方案A.pdf +2"
+    assert clip_item_about(many) == "2026"
+
+    assert clip_base("C:\\foo\\bar\\") == "bar"
+    assert clip_base("no-slash.txt") == "no-slash.txt"
+    assert clip_parent_name("C:\\foo\\bar.txt") == "foo"
+    assert clip_parent_name("root.txt").is_empty()
+
+    let img = tidebar.stash.Item { text: "", when: 1, kind: .Image, image: make_test_dib(64, 48), image_format: tidebar.stash.CF_DIB, width: 64, height: 48 }
+    assert clip_item_title(img) == "图片"
+    assert clip_item_about(img) == "64 × 48"
+    let shot = tidebar.stash.Item { text: "", when: 1, kind: .Image, shot: true, width: 3840, height: 2400 }
+    assert clip_item_title(shot) == "截图"
+
+    let code = tidebar.stash.Item { text: "482913", code_from: "Messages", when: 1 }
+    assert clip_item_title(code) == "482 913"
+    assert clip_item_about(code) == "验证码来源 Messages"
+    assert clip_title("482913") == "482913" // plain text digits are not spaced like login codes
+}
+
+test "clips: search spans files, picture words, colour words and link words" {
+    let st = clip_test_state([("普通文本", false)])
+    st.shelf.items.push(tidebar.stash.Item { text: "", when: 1, kind: .Files, files: ["C:\\资料\\季度财报.xlsx", "C:\\资料\\README.md"] })
+    st.shelf.items.push(tidebar.stash.Item { text: "", when: 2, kind: .Files, pinned: true, files: ["D:\\资料\\季度预算.xlsx"] })
+    st.shelf.items.push(tidebar.stash.Item { text: "", when: 3, kind: .Image, image: make_test_dib(2, 2), width: 2, height: 2 })
+    st.shelf.items.push(tidebar.stash.Item { text: "#2f7cf6", when: 4 })
+
+    let all = clip_indices(st)
+    assert all.len() == 5 && all[0] == 2
+
+    let q = st.clone()
+    q.draft = "财报"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 1
+    q.draft = "季度 预算"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 2
+    q.draft = "图片"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 3
+    q.draft = "picture"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 3
+    q.draft = "颜色"
+    assert clip_indices(q).len() == 1 && clip_indices(q)[0] == 4
+}
+
+test "clips: regression - clip_title and clip_prefix_ci never cut UTF-8 or invert slices" {
+    // More than 118 leading www. labels push start_pos beyond 480 while len > 480.
+    let many_www = "https://${std.text.repeat("www.", 120)}example.com/path/"
+    let t1 = clip_title(many_www)
+    assert t1 == "" || t1.starts_with("example")
+    let all_www = "https://${std.text.repeat("www.", 150)}///"
+    assert clip_title(all_www) == ""
+    let mixed = "https://${std.text.repeat("www.", 119)}€中文.example.com"
+    assert clip_title(mixed).len() <= 480
+
+    // Multibyte scalar immediately after scheme and near the 480-byte cap.
+    assert clip_title("https://€€example.com/") == "€€example.com"
+    assert clip_title("https://中文例子.com/路径") == "中文例子.com/路径"
+    assert clip_title("https://www.€") == "€"
+    let near_cap = "https://example.com/${std.text.repeat("€", 200)}"
+    let capped = clip_title(near_cap)
+    assert capped.len() <= 480
+    let rebuilt = ""
+    for ch in capped.chars() { rebuilt.push_scalar(ch) }
+    assert rebuilt == capped
+
+    assert clip_prefix_ci("https://€中文.com", "HTTPS://")
+    assert clip_prefix_ci("HTTP://中文", "http://")
+    assert !clip_prefix_ci("ht€ps://example.com", "https://")
+    assert !clip_prefix_ci("h", "https://")
+    assert clip_prefix_ci("€", "€")
+    assert clip_prefix_ci("€a", "€A")
+}
+
+test "clips: regression - clip_sort is independent from Home st.tab and Home draft" {
+    let st = clip_test_state([("alpha note", false), ("beta", false)])
+    st.shelf.items.push(tidebar.stash.Item { text: "", kind: .Files, files: ["C:/a.txt"], when: 99 })
+    st.tab = 2
+    st.field = .None
+    st.draft = "alpha"
+    navigate(mut st, .Clips)
+    assert st.panel == .Clips && st.tab == 2 && st.clip_sort == 0
+    assert st.draft == "" && st.field == .Clips
+    assert st.clip_results.len() == 3
+
+    clip_set_sort(mut st, 3)
+    assert st.clip_sort == 3 && st.tab == 2
+    assert st.clip_results.len() == 1 && st.shelf.items[st.clip_results[0]].kind == .Files
+
+    st.draft = "alpha"
+    assert clip_indices(st).len() == 0 // Files sort ignores "alpha note" text
+    st.clip_sort = 0
+    st.draft = "alpha"
+    assert clip_indices(st).len() == 1 // Clips field draft filters to matching text
+    let home_st = st.clone()
+    home_st.panel = .Home
+    home_st.field = .None
+    home_st.draft = "alpha"
+    assert clip_indices(home_st).len() == 3
+
+    navigate(mut st, .Home)
+    assert st.tab == 2 && st.panel == .Home
+    navigate(mut st, .Clips)
+    assert st.clip_sort == 0 && st.tab == 2 && st.clip_results.len() == 3
+}
+
+test "clips: regression - Space peek and Esc restore-before-close semantics" {
+    let empty = clip_test_state([])
+    clip_toggle_peek(mut empty)
+    assert !empty.whole
+
+    let st = clip_test_state([("https://example.com/path", false), ("note", false)])
+    navigate(mut st, .Clips)
+    assert !st.whole && st.draft.is_empty()
+    clip_toggle_peek(mut st)
+    assert st.whole
+    assert clip_escape(mut st)
+    assert !st.whole && st.panel == .Clips
+    assert !clip_escape(mut st)
+    st.whole = true
+    st.panel = .Home
+    assert !clip_escape(mut st)
+}
+
+test "clips: regression - keyboard guards and pure Act labels for UIA" {
+    let st = clip_test_state([("one", false), ("two", false), ("three", false)])
+    navigate(mut st, .Clips)
+    st.draft = "abc"
+    st.selection = (3, 3)
+    assert clip_del_key_allowed(st)
+    st.selection = (0, 1)
+    assert !clip_del_key_allowed(st)
+    st.selection = (1, 1)
+    assert !clip_del_key_allowed(st)
+    st.selection = (0, 0)
+    st.draft = ""
+    assert clip_del_key_allowed(st)
+
+    assert clip_nav_step(0, 38) == -1 && clip_nav_step(0, 40) == 1
+    assert clip_nav_step(0, 37) == -1 && clip_nav_step(0, 39) == 1
+    assert clip_nav_step(1, 33) == -(CLIP_COLS.to_i64() * CLIP_PAGE.to_i64())
+    assert clip_nav_step(1, 34) == CLIP_COLS.to_i64() * CLIP_PAGE.to_i64()
+
+    let acts: Vec<Act> = [.ClipSort(0), .ClipSort(1), .ClipSort(2), .ClipSort(3), .ClipClear, .ClipPaste(987654), .ClipOpenLink(987654), .ClipPeek]
+    for act in acts {
+        let name = act_a11y_name(act)
+        assert !name.is_empty()
+        assert !name.contains("987654")
+    }
+    assert act_a11y_name(.ClipSort(0)) != act_a11y_name(.ClipSort(1))
+}

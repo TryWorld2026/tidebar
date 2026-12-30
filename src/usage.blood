@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage
+
+// Ported from Smooth `crates/core/src/usage.rs` (and its `saved.rs` / `money.rs` helpers)
+// at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+//
+// Pure, local quota data model and formats for user-selected offline export fixtures.
+// No filesystem, environment, credential, or network access is performed here, and only
+// quota fields are copied out of parsed JSON (never tokens, keys, paths, or auth blobs).
+//
+// Differences from Rust `usage.rs`:
+// - `Window.used` is a fraction in `0.0..=1.0` (Rust stores per cent `0..100`).
+// - `Window.reset` corresponds to Rust's `Window.resets_at` (Unix seconds, 0 when unknown).
+// - `parse(text, now)` takes the current Unix time `now` (used for readings without a
+//   timestamp and for `claude_app` window expiry) and uses `"local"` as the `own` source id.
+
+const SECS_PER_MIN: f64 = 60.0
+const WEEK_SECS: i64 = 7 * tidebar.date.DAY
+const SESSION_SECS: i64 = 5 * 3600
+
+/// An amount of money (or credits), with an uppercased ISO code or short unit label.
+pub struct Money {
+    pub amount: f64 = 0.0
+    pub unit: str = ""
+}
+
+/// One rate/usage window. `used` is the used share in `0..=1`, `reset` Unix seconds (0 unknown).
+pub struct Window {
+    pub label: str = ""
+    pub used: f32 = 0.0
+    pub reset: i64 = 0
+    pub length: i64 = 0
+    pub worth: Option<Money> = .None
+}
+
+/// Which single window represents a plan when summarising it.
+@derive(Copy)
+pub enum Number {
+    Fullest
+    Session
+    Week
+}
+
+/// One account's quota reading.
+pub struct Plan {
+    pub name: str = ""
+    pub windows: Vec<Window> = []
+    /// Stable identity within a reading source (`claude`, `codex`, `local#<name>`, ...).
+    pub id: str = ""
+    pub maker: str = ""
+    pub balance: Option<Money> = .None
+    /// Unix seconds when the numbers were written / observed.
+    pub seen: i64 = 0
+    /// Remaining manual limit-reset credits, if reported.
+    pub spare: u32 = 0
+}
+
+/// The window as of `now`: once its reset time has passed nothing is used.
+pub fn Window.current(w: Window, now: i64) -> Window {
+    let over = w.reset > 0 && now >= w.reset
+    Window {
+        label: w.label.clone()
+        used: if over { 0.0 } else { w.used }
+        reset: w.reset
+        length: w.length
+        worth: w.worth.clone()
+    }
+}
+
+/// How much of the window's time has gone by (0..1), if its reset is still ahead within `length`.
+pub fn Window.gone(w: Window, now: i64) -> Option<f32> {
+    let left = w.reset - now
+    if w.length > 0 && left > 0 && left <= w.length {
+        return .Some(1.0 - left.to_f32() / w.length.to_f32())
+    }
+    .None
+}
+
+/// The window that best represents the plan (`Session` shortest, `Week` closest to 7 days,
+/// `Fullest` highest usage), preferring whole-plan windows (empty label) over per-model ones.
+pub fn Plan.main(p: Plan, which: Number, now: i64) -> Option<Window> {
+    let has_whole = false
+    for w in p.windows {
+        if w.label.is_empty() {
+            has_whole = true
+        }
+    }
+    let found = false
+    let best = Window {}
+    for w in p.windows {
+        if has_whole && !w.label.is_empty() {
+            continue
+        }
+        let cur = w.current(now)
+        if !found {
+            best = cur.clone()
+            found = true
+            continue
+        }
+        match which {
+            .Fullest => {
+                if cur.used >= best.used { best = cur }
+            }
+            .Session => {
+                if cur.length < best.length { best = cur }
+            }
+            .Week => {
+                if (cur.length - WEEK_SECS).abs() < (best.length - WEEK_SECS).abs() {
+                    best = cur
+                }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if !v.is_array() || i >= v.len() {
+        return .None
+    }
+    try {
+        .Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = field(v, key) else { return .None }
+    x.as_str()
+}
+
+priv fn nonempty_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = text_field(v, key) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn value_num(x: std.json.Value) -> Option<f64> {
+    if x.as_f64() is .Some(n) {
+        return if std.f64.is_finite(n) { .Some(n) } else { .None }
+    }
+    if x.as_str() is .Some(s) {
+        let n = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => return .None
+        }
+        if std.f64.is_finite(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+// Like Rust `num`: the first key present in the object wins, and only its value is converted.
+priv fn num1(v: std.json.Value, a: str) -> Option<f64> {
+    let .Some(x) = field(v, a) else { return .None }
+    value_num(x)
+}
+
+priv fn num2(v: std.json.Value, a: str, b: str) -> Option<f64> {
+    if field(v, a) is .Some(x) {
+        return value_num(x)
+    }
+    if field(v, b) is .Some(x) {
+        return value_num(x)
+    }
+    .None
+}
+
+priv fn num3(v: std.json.Value, a: str, b: str, c: str) -> Option<f64> {
+    if field(v, a) is .Some(x) {
+        return value_num(x)
+    }
+    if field(v, b) is .Some(x) {
+        return value_num(x)
+    }
+    if field(v, c) is .Some(x) {
+        return value_num(x)
+    }
+    .None
+}
+
+// Finite after narrowing to f32 (`1e100` is finite in f64 but overflows f32).
+priv fn as_f32(n: Option<f64>) -> Option<f32> {
+    let .Some(v) = n else { return .None }
+    let f = v.to_f32()
+    if std.f32.is_finite(f) { .Some(f) } else { .None }
+}
+
+priv fn secs(n: f64) -> i64 {
+    std.num.clamp(n, 0.0, 1e11).to_i64()
+}
+
+priv fn length_of(minutes: Option<f64>) -> i64 {
+    secs((minutes ?? 0.0) * SECS_PER_MIN)
+}
+
+priv fn part(s: str, a: u64, b: u64) -> Option<i64> {
+    if b > s.len() || !std.text.is_char_boundary(s, a) || !std.text.is_char_boundary(s, b) {
+        return .None
+    }
+    let n = std.num.parse_i64(s[a..b]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+// Unix seconds from a number (milliseconds when > 1e11) or `2026-12-26T17:50:51.000Z` style string.
+priv fn moment(v: std.json.Value) -> Option<i64> {
+    if v.is_number() {
+        let .Some(n) = v.as_f64() else { return .None }
+        return .Some(secs(if n > 1e11 { n / 1000.0 } else { n }))
+    }
+    let .Some(s) = v.as_str() else { return .None }
+    if s.len() < 10 || !std.text.is_char_boundary(s, 10) {
+        return .None
+    }
+    let .Some(day) = tidebar.date.Date.parse(s[0..10]) else { return .None }
+    let t = day.days() * tidebar.date.DAY
+    if s.len() > 10 {
+        let seconds: i64 = 0
+        if s.len() > 16 && s.byte(16) == 58 {
+            let .Some(sec) = part(s, 17, 19) else { return .None }
+            seconds = sec
+        }
+        let .Some(hh) = part(s, 11, 13) else { return .None }
+        let .Some(mm) = part(s, 14, 16) else { return .None }
+        t += hh * 3600 + mm * 60 + seconds
+    }
+    if s.len() > 19 {
+        let i = s.len() - 6
+        if std.text.is_char_boundary(s, i) {
+            let z = s[i..s.len()]
+            if (z.byte(0) == 43 || z.byte(0) == 45) && z.byte(3) == 58 {
+                let .Some(zh) = part(z, 1, 3) else { return .None }
+                let .Some(zm) = part(z, 4, 6) else { return .None }
+                let away = zh * 3600 + zm * 60
+                t -= if z.byte(0) == 45 { -away } else { away }
+            }
+        }
+    }
+    .Some(t)
+}
+
+priv fn moment_field(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = field(v, key) else { return .None }
+    moment(x)
+}
+
+priv fn money_new(amount: f64, unit: str) -> Option<Money> {
+    if !(amount.abs() < 1e10) {
+        return .None
+    }
+    let u = unit.trim()
+    let code = u.len() == 3
+    if code {
+        for i in 0..u.len() {
+            let b = u.byte(i)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+                code = false
+                break
+            }
+        }
+    }
+    if code {
+        return .Some(Money { amount: amount, unit: std.text.ascii_upper_str(u) })
+    }
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < u.len() && count < 12 {
+        end += 1
+        while end < u.len() && !std.text.is_char_boundary(u, end) {
+            end += 1
+        }
+        count += 1
+    }
+    .Some(Money { amount: amount, unit: u[0..end].clone() })
+}
+
+priv fn money_read(v: std.json.Value, key: str) -> Option<Money> {
+    let .Some(raw) = field(v, key) else { return .None }
+    if raw.is_object() {
+        let .Some(amount) = num1(raw, "amount") else { return .None }
+        return money_new(amount, text_field(raw, "currency") ?? "")
+    }
+    let .Some(amount) = num1(v, key) else { return .None }
+    money_new(amount, text_field(v, "currency") ?? "")
+}
+
+priv fn capital(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let b0 = s.byte(0)
+    if b0 >= 97 && b0 <= 122 {
+        let out = ""
+        std.text.push_byte(mut out, b0 - 32)
+        out.push(s[1..s.len()])
+        return out
+    }
+    s.clone()
+}
+
+/// What Claude Code passes to a status line command on stdin.
+pub fn claude(json: str, seen: i64) -> Option<Plan> {
+    let .Some(v) = parse_json(json) else { return .None }
+    let .Some(limits) = field(v, "rate_limits") else { return .None }
+    let windows: Vec<Window> = []
+    for pair in [( "five_hour", SESSION_SECS), ("seven_day", WEEK_SECS)] {
+        if field(limits, pair.0) is .Some(w) {
+            if as_f32(num1(w, "used_percentage")) is .Some(pct) {
+                if num1(w, "resets_at") is .Some(reset_at) {
+                    windows.push(Window {
+                        label: ""
+                        used: std.num.clamp(pct / 100.0, 0.0, 1.0)
+                        reset: secs(reset_at)
+                        length: pair.1
+                    })
+                }
+            }
+        }
+    }
+    if windows.is_empty() {
+        return .None
+    }
+    .Some(Plan { name: "Claude", id: "claude", maker: "Claude", windows: windows, seen: seen })
+}
+
+/// Like `claude`, for another named account (`claude_of("work", ...)` -> id `claude:work`).
+pub fn claude_of(account: str, json: str, seen: i64) -> Option<Plan> {
+    let .Some(p) = claude(json, seen) else { return .None }
+    if account.is_empty() {
+        return .Some(p)
+    }
+    let id = "claude:"
+    id.push(account)
+    let name = "Claude "
+    name.push(account)
+    .Some(Plan {
+        name: name
+        id: id
+        maker: p.maker.clone()
+        windows: p.windows
+        seen: p.seen
+    })
+}
+
+/// The history the Claude app keeps of plan limits: newest sample `t` (milliseconds) with `u`.
+pub fn claude_app(json: str, now: i64) -> Option<Plan> {
+    let .Some(v) = parse_json(json) else { return .None }
+    let .Some(samples) = field(v, "samples") else { return .None }
+    if !samples.is_array() {
+        return .None
+    }
+    let found = false
+    let best_t: i64 = 0
+    let last_u: std.json.Value = .Null
+    for i in 0..samples.len() {
+        let .Some(s) = at(samples, i) else { continue }
+        let .Some(tv) = num1(s, "t") else { continue }
+        let .Some(u) = field(s, "u") else { continue }
+        let t = secs(tv / 1000.0)
+        // Rust `max_by_key` keeps the last maximum on ties.
+        if !found || t >= best_t {
+            found = true
+            best_t = t
+            last_u = u
+        }
+    }
+    if !found {
+        return .None
+    }
+    let seen = best_t
+    let windows: Vec<Window> = []
+    for pair in [("fh", SESSION_SECS), ("sd", WEEK_SECS)] {
+        if num1(last_u, pair.0) is .Some(n) {
+            let pct = std.num.clamp(n, 0.0, 100.0)
+            let expired = now >= seen + pair.1
+            windows.push(Window {
+                label: ""
+                used: if expired { 0.0 } else { (pct / 100.0).to_f32() }
+                reset: 0
+                length: pair.1
+            })
+        }
+    }
+    if windows.is_empty() {
+        return .None
+    }
+    .Some(Plan { name: "Claude", id: "claude", maker: "Claude", windows: windows, seen: seen })
+}
+
+priv fn string_field_ne(v: std.json.Value, key: str, want: str) -> bool {
+    if field(v, key) is .Some(x) {
+        if !x.is_str() {
+            return false
+        }
+        if x.as_str() is .Some(s) {
+            return s == want
+        }
+        return false
+    }
+    true
+}
+
+priv fn codex_line(line: str, fallback_seen: i64) -> Option<Plan> {
+    let .Some(v) = parse_json(line) else { return .None }
+    if !string_field_ne(v, "type", "event_msg") {
+        return .None
+    }
+    if field(v, "payload") is .Some(payload) {
+        if !string_field_ne(payload, "type", "token_count") {
+            return .None
+        }
+    }
+    let limits_opt: Option<std.json.Value> = .None
+    if field(v, "payload") is .Some(payload) {
+        limits_opt = field(payload, "rate_limits")
+    }
+    if limits_opt.is_none() {
+        limits_opt = field(v, "rate_limits")
+    }
+    let .Some(limits) = limits_opt else { return .None }
+    if field(limits, "limit_id") is .Some(lv) {
+        if lv.is_str() {
+            let .Some(id) = lv.as_str() else { return .None }
+            if !id.is_empty() && id != "codex" {
+                return .None
+            }
+        }
+    }
+    let line_seen = moment_field(v, "timestamp") ?? fallback_seen
+    let windows: Vec<Window> = []
+    for k in ["primary", "secondary"] {
+        let .Some(w) = field(limits, k) else { continue }
+        if !w.is_object() {
+            continue
+        }
+        let default_len: i64 = if k == "primary" { SESSION_SECS } else { WEEK_SECS }
+        let long = if num1(w, "window_minutes") is .Some(m) { length_of(.Some(m)) } else { default_len }
+        let resets_at: i64 = 0
+        if num3(w, "resets_at", "resetsAt", "reset_at") is .Some(r) {
+            resets_at = secs(r)
+        } else if num1(w, "resets_in_seconds") is .Some(rel) {
+            resets_at = line_seen + secs(rel)
+        }
+        let .Some(pct) = as_f32(num2(w, "used_percent", "usedPercent")) else { return .None }
+        windows.push(Window {
+            label: ""
+            used: std.num.clamp(pct / 100.0, 0.0, 1.0)
+            reset: resets_at
+            length: long
+        })
+    }
+    if windows.is_empty() {
+        return .None
+    }
+    .Some(Plan { name: "Codex", id: "codex", maker: "Codex", windows: windows, seen: line_seen })
+}
+
+/// The last limits recorded in a Codex session export (one JSON object per line).
+pub fn codex(jsonl: str, seen: i64) -> Option<Plan> {
+    let lines = jsonl.lines()
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i]
+        if !line.contains("rate_limits") {
+            continue
+        }
+        if codex_line(line, seen) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn t3_label(label: str) -> str {
+    if label == "Session" || label == "Weekly" || label == "Monthly" || label == "Overall" {
+        return ""
+    }
+    label.clone()
+}
+
+/// One of the provider state files T3 Code keeps (`usageLimits.windows`).
+pub fn t3(json: str) -> Option<Plan> {
+    let .Some(v) = parse_json(json) else { return .None }
+    if field(v, "enabled") is .Some(ev) {
+        if ev.as_bool() is .Some(b) {
+            if !b {
+                return .None
+            }
+        }
+    }
+    let .Some(limits) = field(v, "usageLimits") else { return .None }
+    let .Some(arr) = field(limits, "windows") else { return .None }
+    if !arr.is_array() {
+        return .None
+    }
+    let windows: Vec<Window> = []
+    for i in 0..arr.len() {
+        let .Some(w) = at(arr, i) else { continue }
+        let .Some(pct) = as_f32(num1(w, "usedPercent")) else { continue }
+        windows.push(Window {
+            label: t3_label(text_field(w, "label") ?? "")
+            used: std.num.clamp(pct / 100.0, 0.0, 1.0)
+            reset: moment_field(w, "resetsAt") ?? 0
+            length: length_of(num1(w, "windowDurationMins"))
+        })
+    }
+    let driver = text_field(v, "driver") ?? ""
+    let instance = text_field(v, "instanceId") ?? ""
+    let maker = capital(driver)
+    if driver == "claudeAgent" {
+        maker = "Claude"
+    } else if driver == "opencode" {
+        maker = "OpenCode"
+    }
+    let id = instance.clone()
+    if instance == "claudeAgent" {
+        id = "claude"
+    } else if instance.is_empty() {
+        id = driver.clone()
+    }
+    if windows.is_empty() || id.is_empty() {
+        return .None
+    }
+    let spare: u32 = 0
+    if field(limits, "resetCredits") is .Some(credits) {
+        if field(credits, "availableCount") is .Some(cnt) {
+            if cnt.as_u64() is .Some(n) {
+                spare = std.num.min(n, 4_294_967_295).to_u32()
+            }
+        }
+    }
+    let display = text_field(v, "displayName") ?? ""
+    .Some(Plan {
+        name: if display.is_empty() { maker.clone() } else { display }
+        id: id
+        maker: maker
+        windows: windows
+        seen: moment_field(limits, "checkedAt") ?? 0
+        spare: spare
+    })
+}
+
+priv fn win_len_cmp(a: Window, b: Window) -> std.Ordering {
+    if a.length < b.length {
+        .Less
+    } else if a.length > b.length {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn antigravity_group(g: std.json.Value, from: str, seen: i64) -> Option<Plan> {
+    let .Some(name) = nonempty_field(g, "name") else { return .None }
+    let .Some(buckets) = field(g, "buckets") else { return .None }
+    if !buckets.is_array() {
+        return .None
+    }
+    let windows: Vec<Window> = []
+    for i in 0..buckets.len() {
+        let .Some(b) = at(buckets, i) else { continue }
+        let .Some(rem) = num1(b, "remaining_fraction") else { continue }
+        let wname = text_field(b, "window") ?? ""
+        let length: i64 = 0
+        if wname == "5h" {
+            length = SESSION_SECS
+        } else if wname == "weekly" {
+            length = WEEK_SECS
+        }
+        let pct = std.num.clamp(100.0 - rem * 100.0, 0.0, 100.0)
+        windows.push(Window {
+            label: ""
+            used: (pct / 100.0).to_f32()
+            reset: moment_field(b, "reset_time") ?? 0
+            length: length
+        })
+    }
+    if windows.is_empty() {
+        return .None
+    }
+    windows.sort_by(win_len_cmp)
+    .Some(Plan { name: name.clone(), id: join3(from, "#", name), maker: "Antigravity", windows: windows, seen: seen })
+}
+
+priv fn saved_plans(v: std.json.Value, from: str, seen: i64) -> Option<Vec<Plan>> {
+    let out: Vec<Plan> = []
+    if field(v, "balance_infos") is .Some(purses) {
+        if purses.is_array() {
+            for i in 0..purses.len() {
+                let .Some(b) = at(purses, i) else { continue }
+                let .Some(amount) = num1(b, "total_balance") else { continue }
+                let .Some(currency) = text_field(b, "currency") else { continue }
+                if money_new(amount, currency) is .Some(m) {
+                    let unit = m.unit.clone()
+                    out.push(Plan {
+                        name: "DeepSeek"
+                        id: join3(from, "#DeepSeek ", unit)
+                        maker: "DeepSeek"
+                        balance: .Some(m)
+                        seen: seen
+                    })
+                }
+            }
+            return .Some(out)
+        }
+    }
+    if field(v, "command") is .Some(cmd) {
+        if field(cmd, "data") is .Some(data) {
+            if field(data, "groups") is .Some(groups) {
+                if groups.is_array() {
+                    for i in 0..groups.len() {
+                        let .Some(g) = at(groups, i) else { continue }
+                        if antigravity_group(g, from, seen) is .Some(p) {
+                            out.push(p)
+                        }
+                    }
+                    return .Some(out)
+                }
+            }
+        }
+    }
+    if field(v, "data") is .Some(d) {
+        if num1(d, "total_credits") is .Some(credits) {
+            if num1(d, "total_usage") is .Some(used) {
+                if money_new(credits - used, "USD") is .Some(m) {
+                    out.push(Plan {
+                        name: "OpenRouter"
+                        id: join3(from, "#", "OpenRouter USD")
+                        maker: "OpenRouter"
+                        balance: .Some(m)
+                        seen: seen
+                    })
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn join3(a: str, b: str, c: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out.push(c)
+    out
+}
+
+priv fn own_window(w: std.json.Value) -> Option<Window> {
+    let denom: f64 = 100.0
+    let of_val: Option<f64> = .None
+    if num1(w, "of") is .Some(o) {
+        if o > 0.0 {
+            of_val = .Some(o)
+            denom = o
+        }
+    }
+    let .Some(u) = num1(w, "used") else { return .None }
+    let worth: Option<Money> = .None
+    if of_val is .Some(total) {
+        if text_field(w, "currency") is .Some(cur) {
+            worth = money_new(total, cur)
+        }
+    }
+    .Some(Window {
+        label: text_field(w, "label") ?? ""
+        used: std.num.clamp(u / denom, 0.0, 1.0).to_f32()
+        reset: moment_field(w, "resets_at") ?? 0
+        length: length_of(num1(w, "minutes"))
+        worth: worth
+    })
+}
+
+priv fn own_plan(v: std.json.Value, from: str, seen: i64) -> Option<Plan> {
+    let .Some(name) = nonempty_field(v, "name") else { return .None }
+    let windows: Vec<Window> = []
+    if field(v, "windows") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(w) = at(arr, i) else { continue }
+                if own_window(w) is .Some(win) {
+                    windows.push(win)
+                }
+            }
+        }
+    }
+    let balance = money_read(v, "balance")
+    if windows.is_empty() && balance.is_none() {
+        return .None
+    }
+    .Some(Plan {
+        name: name.clone()
+        id: join3(from, "#", name)
+        maker: nonempty_field(v, "maker") ?? name
+        windows: windows
+        balance: balance
+        seen: moment_field(v, "seen") ?? seen
+    })
+}
+
+/// Numbers written down by hand or exported by scripts: T3 Code format, DeepSeek balances,
+/// Antigravity `agy usage --json` groups, OpenRouter credits, or one account / array / `accounts`.
+pub fn own(json: str, from: str, seen: i64) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    if t3(json) is .Some(p) {
+        out.push(p)
+        return out
+    }
+    let .Some(v) = parse_json(json) else { return out }
+    if saved_plans(v, from, seen) is .Some(saved) {
+        for p in saved {
+            out.push(p.clone())
+        }
+        return out
+    }
+    let target = v.clone()
+    if field(v, "accounts") is .Some(av) {
+        target = av
+    }
+    if target.is_array() {
+        for i in 0..target.len() {
+            let .Some(el) = at(target, i) else { continue }
+            if own_plan(el, from, seen) is .Some(p) {
+                out.push(p)
+            }
+        }
+    } else if own_plan(target, from, seen) is .Some(p) {
+        out.push(p)
+    }
+    out
+}
+
+/// Try supported offline quota formats in turn (Claude status line, Claude app history,
+/// Codex session JSONL, then `own` which also recognises T3 Code and saved service exports).
+/// `now` is Unix seconds. Malformed input returns an empty vector, never partial garbage.
+pub fn parse(text: str, now: i64) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    if claude(text, now) is .Some(p) {
+        out.push(p)
+        return out
+    }
+    if claude_app(text, now) is .Some(p) {
+        out.push(p)
+        return out
+    }
+    if codex(text, now) is .Some(p) {
+        out.push(p)
+        return out
+    }
+    own(text, "local", now)
+}
+
+priv fn reset_from(old: Vec<Window>, seen: i64, label: str, length: i64) -> i64 {
+    for w in old {
+        if w.label == label && w.length == length && w.reset > seen {
+            return w.reset
+        }
+    }
+    0
+}
+
+// Same account read more than once: keep newest numbers in order of first sight; carry over
+// a reset time from an older reading only if it was still in the future at the newer reading.
+pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for p in all {
+        let oi: i64 = -1
+        for i in 0..out.len() {
+            if out[i].id == p.id {
+                oi = i.to_i64()
+                break
+            }
+        }
+        if oi < 0 {
+            out.push(p.clone())
+            continue
+        }
+        let idx = oi.to_u64()
+        let old_windows = if p.seen > out[idx].seen { out[idx].windows.clone() } else { p.windows.clone() }
+        if p.seen > out[idx].seen {
+            out[idx] = p.clone()
+        }
+        for j in 0..out[idx].windows.len() {
+            if out[idx].windows[j].reset == 0 {
+                let seen_now = out[idx].seen
+                let label_now = out[idx].windows[j].label.clone()
+                let len_now = out[idx].windows[j].length
+                out[idx].windows[j].reset = reset_from(old_windows, seen_now, label_now, len_now)
+            }
+        }
+    }
+    out
+}
+
+priv fn maker_rank(makers: Vec<str>, maker: str) -> u64 {
+    if maker == "Claude" {
+        return 0
+    }
+    if maker == "Codex" {
+        return 1
+    }
+    for i in 0..makers.len() {
+        if makers[i] == maker {
+            return 2 + i
+        }
+    }
+    2
+}
+
+priv fn rank_pair_cmp(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    if a.0 < b.0 {
+        return .Less
+    }
+    if a.0 > b.0 {
+        return .Greater
+    }
+    if a.1 < b.1 { .Less } else { .Greater }
+}
+
+/// Claude and Codex first, accounts of one service together, otherwise first-sighting order.
+pub fn in_order(all: Vec<Plan>) -> Vec<Plan> {
+    let makers: Vec<str> = []
+    for p in all {
+        makers.push(p.maker.clone())
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        pairs.push((maker_rank(makers, all[i].maker), i))
+    }
+    pairs.sort_by(rank_pair_cmp)
+    let out: Vec<Plan> = []
+    for pair in pairs {
+        out.push(all[pair.1].clone())
+    }
+    out
+}

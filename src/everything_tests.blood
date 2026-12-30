@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure synthetic-byte tests for Smooth `files/everything.rs` port (no Everything process,
+// window, disk or network access).
+namespace tidebar.filehits
+
+priv fn push_u16s(mut v: Vec<u8>, units: [u32]) {
+    for u in units { v.push_u16_le(u.to_u16()) }
+}
+
+priv fn push_field(mut v: Vec<u8>, path: str) {
+    let w = to_wide(path)
+    let len = w.len() - 1u64
+    v.push_u32_le(len.to_u32())
+    for u in w { v.push_u16_le(u) }
+}
+
+priv fn build_list2(paths: [str], dirs: [bool]) -> Vec<u8> {
+    let count = paths.len()
+    let offset = 20u64 + count * 8u64
+    let offsets: Vec<u64> = []
+    for p in paths {
+        offsets.push(offset)
+        offset += 4u64 + wide_alloc_bytes(p)
+    }
+    let out: Vec<u8> = []
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(4u32) // FULL_PATH_AND_NAME
+    out.push_u32_le(14u32)
+    for i in 0u64..count {
+        let d = if dirs[i] { 1u32 } else { 0u32 }
+        out.push_u32_le(d)
+        out.push_u32_le(offsets[i].to_u32())
+    }
+    for p in paths { push_field(mut out, p) }
+    out
+}
+
+test "everything terms reject separators and wildcards" {
+    assert terms("report 2026") == "\"report\" \"2026\""
+    for q in ["report 2026\\", "report/", "report 202?", "report*"] {
+        assert terms(q) == ""
+    }
+    assert terms("  \"alpha\" beta:1 (gamma)  ") == "\"alpha\" \"beta1\" \"gamma\""
+    assert terms("") == ""
+    assert terms("   \t ") == ""
+}
+
+test "everything copydata metadata validation" {
+    let hwnd: u64 = 0x123456789ABCu64
+    let dw = hwnd & 0xFFFFFFFFu64
+    assert valid_reply_meta(hwnd, dw, 0u32, 0x1000u64)
+    assert valid_reply_meta(hwnd, dw, 1048576u32, 0x1000u64)
+    assert !valid_reply_meta(hwnd, dw, 1048577u32, 0x1000u64)
+    assert !valid_reply_meta(hwnd, dw, 16u32, 0u64)
+    assert !valid_reply_meta(hwnd, dw + 1u64, 16u32, 0x1000u64)
+    assert !valid_reply_meta(hwnd, dw | 0x100000000u64, 16u32, 0x1000u64)
+}
+
+test "everything parse skips only the entry with invalid utf16" {
+    let data: Vec<u8> = []
+    for d in [2u32, 2u32, 0u32, 4u32, 14u32, 0u32, 36u32, 0u32, 50u32] { data.push_u32_le(d) }
+    // Two four-unit names, each with a DWORD length and a trailing NUL.
+    data.push_u32_le(4u32)
+    push_u16s(mut data, [67u32, 58u32, 92u32, 0xD800u32, 0u32])
+    data.push_u32_le(4u32)
+    push_u16s(mut data, [67u32, 58u32, 92u32, 120u32, 0u32])
+    let .Some(hits) = parse(data, 2u64) else {
+        assert false
+        return
+    }
+    assert hits.len() == 1u64
+    assert hits[0].name == "x"
+    assert hits[0].path == "C:\\x"
+    assert !hits[0].folder
+
+    // A lone low surrogate likewise skips only its own entry.
+    let d2: Vec<u8> = []
+    for d in [2u32, 2u32, 0u32, 4u32, 14u32, 0u32, 36u32, 0u32, 50u32] { d2.push_u32_le(d) }
+    d2.push_u32_le(4u32)
+    push_u16s(mut d2, [67u32, 58u32, 92u32, 0xDC00u32, 0u32])
+    d2.push_u32_le(4u32)
+    push_u16s(mut d2, [67u32, 58u32, 92u32, 121u32, 0u32])
+    let .Some(h2) = parse(d2, 2u64) else {
+        assert false
+        return
+    }
+    assert h2.len() == 1u64
+    assert h2[0].path == "C:\\y"
+}
+
+test "everything empty is a reply but missing data is not" {
+    let empty: Vec<u8> = []
+    for d in [0u32, 0u32, 0u32, 4u32, 14u32] { empty.push_u32_le(d) }
+    let .Some(hits) = parse(empty, 8u64) else {
+        assert false
+        return
+    }
+    assert hits.len() == 0u64
+    assert parse(empty[0u64..19u64], 8u64).is_none()
+    assert parse(empty, 0u64).is_some()
+}
+
+test "everything reads unicode and checks limits before offsets" {
+    let path = "C:\\Zdjęcia\\Łódź"
+    let w = to_wide(path)
+    let data: Vec<u8> = []
+    let hdr: [u32; 8] = [1u32, 1u32, 0u32, 4u32, 14u32, 1u32, 28u32, (w.len() - 1u64).to_u32()]
+    for d in hdr { data.push_u32_le(d) }
+    for u in w { data.push_u16_le(u) }
+    let .Some(hits) = parse(data, 1u64) else {
+        assert false
+        return
+    }
+    assert hits.len() == 1u64
+    assert hits[0].name == "Łódź"
+    assert hits[0].path == path
+    assert hits[0].folder
+    assert parse(data, 0u64).is_none()
+    for n in 0u64..data.len() {
+        assert parse(data[0u64..n], 1u64).is_none()
+    }
+    let k: u64 = 24u64
+    while k < 28u64 {
+        data[k] = 0xFFu8
+        k += 1u64
+    }
+    assert parse(data, 1u64).is_none()
+}
+
+test "everything supplementary unicode and malformed strings" {
+    let emoji_path = "C:\\pics\\😀.txt"
+    let good = build_list2([emoji_path], [false])
+    let .Some(hits) = parse(good, 4u64) else {
+        assert false
+        return
+    }
+    assert hits.len() == 1u64
+    assert hits[0].name == "😀.txt"
+    assert hits[0].path == "C:\\pics\\😀.txt"
+    assert !hits[0].folder
+
+    // Interior NUL is a whole-reply error, not a skipped entry.
+    let nul_data = build_list2(["C:\\ab"], [false])
+    // Item string starts at offset 28 + 4; put NUL in first character.
+    nul_data[32] = 0u8
+    nul_data[33] = 0u8
+    assert parse(nul_data, 4u64).is_none()
+
+    // Missing trailing NUL terminator is rejected.
+    let nonterm = build_list2(["C:\\ab"], [false])
+    let last = nonterm.len() - 2u64
+    nonterm[last] = 120u8
+    nonterm[last + 1u64] = 0u8
+    assert parse(nonterm, 4u64).is_none()
+
+    // Offset inside the item table is rejected.
+    let bad_off = build_list2(["C:\\ab"], [false])
+    bad_off[24] = 20u8
+    bad_off[25] = 0u8
+    bad_off[26] = 0u8
+    bad_off[27] = 0u8
+    assert parse(bad_off, 4u64).is_none()
+
+    // Huge declared string length is rejected without reading out of bounds.
+    let huge_len = build_list2(["C:\\ab"], [false])
+    huge_len[28] = 0xFFu8
+    huge_len[29] = 0xFFu8
+    huge_len[30] = 0xFFu8
+    huge_len[31] = 0x7Fu8
+    assert parse(huge_len, 4u64).is_none()
+
+    // Wrong flags, truncated item table, and count > max.
+    let wrong_flags = build_list2(["C:\\ab"], [false])
+    wrong_flags[12] = 2u8
+    assert parse(wrong_flags, 4u64).is_none()
+    let two_hdr: Vec<u8> = []
+    for d in [2u32, 2u32, 0u32, 4u32, 14u32] { two_hdr.push_u32_le(d) }
+    assert parse(two_hdr, 8u64).is_none()
+    assert parse(good, 0u64).is_none()
+}
+
+test "everything filters non-absolute excluded and root paths" {
+    let paths: [str; 13] = [
+        "C:\\Users\\me\\report.txt",
+        "C:\\Users\\me\\AppData\\Local\\Temp\\secret.txt",
+        "C:\\proj\\node_modules\\pkg\\index.js",
+        "C:\\work\\.git\\config",
+        "D:\\TOOLS\\__pycache__\\x.pyc",
+        "C:\\ProgramData\\Start Menu\\x.lnk",
+        "\\rooted\\no\\drive.txt",
+        "relative\\file.txt",
+        "C:\\",
+        "C:\\dir\\trailing\\",
+        "\\\\server\\share\\docs\\a.txt",
+        "\\\\server\\share",
+        "C:\\keep\\folder"
+    ]
+    let dirs: [bool; 13] = [false, false, false, false, false, false, false, false, false, false, false, false, true]
+    let data = build_list2(paths, dirs)
+    let .Some(hits) = parse(data, 13u64) else {
+        assert false
+        return
+    }
+    assert hits.len() == 4u64
+    assert hits[0].name == "report.txt"
+    assert hits[0].path == "C:\\Users\\me\\report.txt"
+    assert hits[1].name == "trailing"
+    assert hits[1].path == "C:\\dir\\trailing\\"
+    assert hits[2].name == "a.txt"
+    assert hits[2].path == "\\\\server\\share\\docs\\a.txt"
+    assert hits[3].name == "folder"
+    assert hits[3].folder
+}
+
+test "everything path and filename predicates match windows rules" {
+    assert is_absolute_path("C:\\a")
+    assert is_absolute_path("c:/a")
+    assert is_absolute_path("\\\\srv\\share\\x")
+    assert is_absolute_path("\\\\srv\\share")
+    assert !is_absolute_path("\\a\\b")
+    assert !is_absolute_path("C:a")
+    assert !is_absolute_path("\\\\srv")
+    assert file_name_of("C:\\").is_none()
+    assert file_name_of("C:\\foo\\bar.txt").is_some()
+}

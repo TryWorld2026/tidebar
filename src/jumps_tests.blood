@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for Smooth jumps port (GPL-3.0-only; Smooth authors fursonek and contributors).
+// Uses synthetic in-memory ShellLink COM objects and isolated TempDir fixtures ONLY:
+// never reads the user's real AppData/jump-list history, never launches links, never logs paths.
+namespace tidebar.jumps
+
+/// Runs `parse` with COM entered on the same native call scope as every `CoCreateInstance`.
+priv fn parse_com(b: [u8]) -> Vec<Group> needs { Destinations, std.Unsafe } {
+    let entered = Destinations.co_init(0u64, COINIT_MULTITHREADED)
+    defer {
+        if entered >= 0i32 { Destinations.co_uninit() }
+    }
+    parse(b)
+}
+
+priv fn alloc_wide(s: str) -> u64 needs { Destinations, std.Unsafe } {
+    let n: u64 = 0u64
+    for ch in s.chars() { n += if ch < 0x10000u32 { 1u64 } else { 2u64 } }
+    let p = Destinations.alloc((n + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    for ch in s.chars() {
+        if ch < 0x10000u32 {
+            store16(p + i * 2u64, ch.to_u16())
+            i += 1u64
+        } else {
+            let v = ch - 0x10000u32
+            store16(p + i * 2u64, (0xD800u32 + (v >> 10u32)).to_u16())
+            store16(p + i * 2u64 + 2u64, (0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            i += 2u64
+        }
+    }
+    store16(p + i * 2u64, 0u16)
+    p
+}
+
+/// Creates a real in-proc `ShellLink` COM object with `exe`, `args` and `System.Title` = `label`
+/// and returns its `IPersistStream.Save` bytes. Pure COM serialization; never resolves or runs it.
+priv fn make_link_bytes(exe: str, args: str, label: str) -> Vec<u8> needs { Destinations, std.Unsafe } {
+    let out: Vec<u8> = []
+    let entered = Destinations.co_init(0u64, COINIT_MULTITHREADED)
+    defer {
+        if entered >= 0i32 { Destinations.co_uninit() }
+    }
+
+    let scratch = Destinations.alloc(512u64)
+    if scratch == 0u64 { return out }
+    defer Destinations.free(scratch)
+
+    write_guid(scratch + 32u64, CLSID_SHELL_LINK_LO, CLSID_SHELL_LINK_HI)
+    write_guid(scratch + 48u64, IID_ISHELLLINKW_LO, IID_ISHELLLINKW_HI)
+    store64(scratch + 64u64, 0u64)
+    let hr = Destinations.co_create(scratch + 32u64, 0u64, CLSCTX_INPROC_SERVER, scratch + 48u64, scratch + 64u64)
+    let l = load64(scratch + 64u64)
+    if hr < 0i32 || l == 0u64 {
+        if l != 0u64 { release_com(l) }
+        return out
+    }
+    defer release_com(l)
+
+    let exe_w = alloc_wide(exe)
+    if exe_w == 0u64 { return out }
+    let hr_sp = Destinations.call1(slot(l, 20u64), l, exe_w) // IShellLinkW.SetPath
+    Destinations.free(exe_w)
+    if hr_sp < 0i32 { return out }
+
+    let args_w = alloc_wide(args)
+    if args_w == 0u64 { return out }
+    let hr_sa = Destinations.call1(slot(l, 11u64), l, args_w) // IShellLinkW.SetArguments
+    Destinations.free(args_w)
+    if hr_sa < 0i32 { return out }
+
+    let props = query_iid(l, IID_IPROPERTYSTORE_LO, IID_IPROPERTYSTORE_HI, scratch)
+    if props == 0u64 { return out }
+    defer release_com(props)
+
+    write_guid(scratch + 128u64, TITLE_FMTID_LO, TITLE_FMTID_HI)
+    store32(scratch + 144u64, TITLE_PID)
+    zero_bytes(scratch + 160u64, 32u64)
+    let title_w = alloc_wide(label)
+    if title_w == 0u64 { return out }
+    store16(scratch + 160u64, 31u16) // VT_LPWSTR; PropVariantClear releases title_w
+    store64(scratch + 168u64, title_w)
+    let hr_sv = Destinations.call2(slot(props, 6u64), props, scratch + 128u64, scratch + 160u64) // SetValue
+    Destinations.prop_clear(scratch + 160u64)
+    if hr_sv < 0i32 { return out }
+    if Destinations.call0(slot(props, 7u64), props) < 0i32 { return out } // Commit
+
+    let ps = query_iid(l, IID_IPERSISTSTREAM_LO, IID_IPERSISTSTREAM_HI, scratch)
+    if ps == 0u64 { return out }
+    defer release_com(ps)
+
+    let dummy: Vec<u8> = [0u8]
+    let m = Destinations.mem_stream(dummy, 0u32)
+    if m == 0u64 { return out }
+    defer release_com(m)
+
+    if Destinations.call2(slot(ps, 6u64), ps, m, 1u64) < 0i32 { return out } // IPersistStream.Save
+    if Destinations.call3(slot(m, 5u64), m, 0u64, 2u64, scratch) < 0i32 { return out } // Seek(0, END)
+    let total = load64(scratch)
+    if total == 0u64 || total > 1_048_576u64 { return out }
+    if Destinations.call3(slot(m, 5u64), m, 0u64, 0u64, 0u64) < 0i32 { return out } // Seek(0, SET)
+
+    let buf = Destinations.alloc(total)
+    if buf == 0u64 { return out }
+    defer Destinations.free(buf)
+    store32(scratch, 0u32)
+    let hr_rd = Destinations.call3(slot(m, 3u64), m, buf, total, scratch) // IStream.Read
+    let n = load32(scratch).to_u64()
+    if hr_rd < 0i32 { return out }
+    for i in 0..n {
+        out.push(std.ffi.Ptr.from_raw<u8>(buf + i).read())
+    }
+    out
+}
+
+priv fn shell_link_class() -> Vec<u8> {
+    let c: Vec<u8> = [1, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]
+    c
+}
+
+priv fn push_text_field(mut b: std.bytes.Bytes, s: str) {
+    let units: Vec<u16> = []
+    for ch in s.chars() {
+        if ch < 0x10000u32 {
+            units.push(ch.to_u16())
+        } else {
+            let v = ch - 0x10000u32
+            units.push((0xD800u32 + (v >> 10u32)).to_u16())
+            units.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    b.push_u16_le(units.len().to_u16())
+    for i in 0..units.len() { b.push_u16_le(units[i]) }
+}
+
+/// Same fixture layout as upstream `platform/src/jumps.rs` test `reads_groups_of_shortcuts`.
+priv fn upstream_container() -> Vec<u8> needs { Destinations, std.Unsafe } {
+    let link = make_link_bytes("C:\\Windows\\explorer.exe", "--folder x", "Project [SSH: box]")
+    let cls = shell_link_class()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(0u32)
+    // Group 0: kind 1 (Recent/Frequent kept by Windows), count field 2 -> 0 shortcuts here.
+    b.push_u32_le(1u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(GROUP_END)
+    // Group 1: kind 2 (tasks), 1 shortcut.
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_bytes(cls)
+    b.push_bytes(link)
+    b.push_u32_le(GROUP_END)
+    // Group 2: kind 0 titled "Recent", 2 shortcuts.
+    b.push_u32_le(0u32)
+    push_text_field(mut b, "Recent")
+    b.push_u32_le(2u32)
+    b.push_bytes(cls)
+    b.push_bytes(link)
+    b.push_bytes(cls)
+    b.push_bytes(link)
+    b.push_u32_le(GROUP_END)
+    b.into_vec()
+}
+
+priv fn upstream_want() -> Vec<Group> {
+    let j = Jump { label: "Project [SSH: box]", exe: "C:\\Windows\\explorer.exe", args: "--folder x" }
+    let out: Vec<Group> = [
+        Group { title: "", jumps: [] },
+        Group { title: "", jumps: [j.clone()] },
+        Group { title: "Recent", jumps: [j.clone(), j.clone()] },
+    ]
+    out
+}
+
+test "jumps: file_name matches Windows CRC-64 vectors" {
+    assert file_name("Microsoft.VisualStudioCode") == "1ced32d74a95c7bc.customDestinations-ms"
+    assert file_name("chrome") == "5d696d521de238c3.customDestinations-ms"
+    assert file_name("CHROME") == "5d696d521de238c3.customDestinations-ms"
+    assert file_name("") == "ffffffffffffffff.customDestinations-ms"
+    assert file_name("chrome").ends_with(".customDestinations-ms")
+}
+
+priv fn labeled_group(title: str, labels: [str]) -> Group {
+    let jumps: Vec<Jump> = []
+    for i in 0..labels.len() {
+        jumps.push(Jump { label: labels[i].clone(), exe: "C:\\fake.exe", args: labels[i].clone() })
+    }
+    Group { title: title.clone(), jumps: move jumps }
+}
+
+test "jumps: fit matches upstream order, budget and known-task filtering" {
+    let all: Vec<Group> = [
+        labeled_group("", ["New Window", "Agents"]),
+        labeled_group("Recent", ["a", "", "New window", "b", "c"]),
+        labeled_group("More", ["d"]),
+    ]
+    let known: [str] = ["New window"]
+    let want: Vec<Group> = [
+        labeled_group("", ["Agents"]),
+        labeled_group("Recent", ["a", "New window", "b"]),
+    ]
+    assert fit(all, 4u64, known) == want
+    assert fit(all, 0u64, []).is_empty()
+    assert fit([], 10u64, known).is_empty()
+
+    // Untitled groups lose every label in `known` (case-insensitive) and are omitted when nothing is left.
+    let only_known: Vec<Group> = [labeled_group("", ["new window", "NEW WINDOW"]), labeled_group("Tasks", ["New window"])]
+    let filtered = fit(only_known, 20u64, known)
+    assert filtered == [labeled_group("Tasks", ["New window"])]
+    assert filtered[0].jumps[0].args == "New window"
+}
+
+test "jumps: parse groups of ShellLink shortcuts matches upstream" {
+    provide { std.Unsafe } {
+        provide { Destinations } {
+            let file = upstream_container()
+            assert parse_com(file) == upstream_want()
+
+            // Changing one byte of the second group's ShellLink CLSID stops there, pushing partial group.
+            let other = file.clone()
+            other[32] = other[32] ^ 1u8
+            assert parse_com(other) == [Group { title: "", jumps: [] }, Group { title: "", jumps: [] }]
+
+            // Cut off at representative boundaries plus exhaustive header/first-group cuts: never more groups.
+            for cut in 0..file.len() {
+                if cut > 200u64 && cut < file.len() - 64u64 && cut % 97u64 != 0u64 { continue }
+                let part = file.slice(0u64, cut)
+                assert parse_com(part).len() <= 3u64
+            }
+            assert parse_com([]).is_empty()
+        }
+    }
+}
+
+test "jumps: parse handles separator links, versions, unknown kinds and end markers like upstream" {
+    provide { std.Unsafe } {
+        provide { Destinations } {
+            let real = make_link_bytes("C:\\Windows\\notepad.exe", "a.txt", "Note")
+            let sep = make_link_bytes("", "", "separator")
+            assert !real.is_empty() && !sep.is_empty()
+            let cls = shell_link_class()
+
+            // Group kind 2 (tasks) with [real, sep, real]: sep has empty exe so it is skipped, group kept.
+            let b1 = std.bytes.Bytes.new()
+            b1.push_u32_le(2u32)
+            b1.push_u32_le(1u32)
+            b1.push_u32_le(0u32)
+            b1.push_u32_le(2u32)
+            b1.push_u32_le(3u32)
+            b1.push_bytes(cls)
+            b1.push_bytes(real)
+            b1.push_bytes(cls)
+            b1.push_bytes(sep)
+            b1.push_bytes(cls)
+            b1.push_bytes(real)
+            b1.push_u32_le(GROUP_END)
+            let f1 = b1.into_vec()
+            let j = Jump { label: "Note", exe: "C:\\Windows\\notepad.exe", args: "a.txt" }
+            assert parse_com(f1) == [Group { title: "", jumps: [j.clone(), j.clone()] }]
+
+            // Wrong version -> nothing.
+            let bad_ver = f1.clone()
+            bad_ver[0] = 3u8
+            assert parse_com(bad_ver).is_empty()
+
+            // Unknown group kind after a good group: returns earlier groups, not the unknown group.
+            let b2 = std.bytes.Bytes.new()
+            b2.push_bytes(f1)
+            b2.push_u32_le(7u32) // kind 7 is invalid
+            b2.push_u32_le(0u32)
+            b2.push_u32_le(GROUP_END)
+            let f2 = b2.into_vec()
+            // Header says n_groups = 2 so group 2 (kind 7) is reached and rejected.
+            f2[4] = 2u8
+            assert parse_com(f2) == [Group { title: "", jumps: [j.clone(), j.clone()] }]
+
+            // Corrupted end marker after a group with items keeps that group and stops later groups.
+            let bad_end = f2.clone()
+            let end_pos = f2.len() - 16u64
+            bad_end[end_pos] = bad_end[end_pos] ^ 0xFFu8
+            assert parse_com(bad_end) == [Group { title: "", jumps: [j.clone(), j.clone()] }]
+
+            // Non-ShellLink class is rejected before CoCreateInstance and yields current partial group.
+            let b3 = std.bytes.Bytes.new()
+            b3.push_u32_le(2u32)
+            b3.push_u32_le(1u32)
+            b3.push_u32_le(0u32)
+            b3.push_u32_le(2u32)
+            b3.push_u32_le(1u32)
+            b3.push_u64_le(0x4242424242424242u64)
+            b3.push_u64_le(0x4242424242424242u64)
+            assert parse_com(b3.into_vec()) == [Group { title: "", jumps: [] }]
+        }
+    }
+}
+
+test "jumps: read uses supplied appdata, Windows filename and strict size cap" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { Destinations } {
+                std.sys.Fs.make_dir_all("build/tidebar-jumps-tests")?
+                let base = std.sys.Fs.resolve("build/tidebar-jumps-tests")?
+                let tmp = std.r#test.TempDir.new_in(base, "jumps")?
+                defer std.r#test.TempDir.close(move tmp)?
+
+                let appdata = tmp.path()
+                let aumid = "Contoso.SampleApp!App"
+                let rel_dir = "Microsoft\\Windows\\Recent\\CustomDestinations"
+                let dir = std.path.join_in(std.path.host_flavor(), appdata, rel_dir)
+                std.sys.Fs.make_dir_all(dir)?
+                let fname = file_name(aumid)
+                let full_path = std.path.join_in(std.path.host_flavor(), dir, fname)
+                assert fname == file_name(aumid.lower())
+
+                // Missing file -> nothing. Blank appdata -> nothing (never relative cwd).
+                assert read(appdata, aumid).is_empty()
+                assert read("", aumid).is_empty()
+
+                let fixture = upstream_container()
+                let want = upstream_want()
+                std.sys.Fs.write(full_path, fixture)?
+                assert read(appdata, aumid) == want
+                assert read(appdata, "Contoso.Other!App").is_empty()
+
+                // Empty file -> nothing.
+                let empty_path = std.path.join_in(std.path.host_flavor(), dir, file_name("Empty.App"))
+                std.sys.Fs.write(empty_path, [])?
+                assert read(appdata, "Empty.App").is_empty()
+
+                // Truncated file on disk returns partial prefix and never traps.
+                std.sys.Fs.write(full_path, fixture.slice(0u64, 40u64))?
+                assert read(appdata, aumid).len() <= 3u64
+
+                // Strictly < 4 MiB: max-1 padded valid file parses (trailing bytes ignored after n groups);
+                // exact 4 MiB and larger are refused.
+                let padded = Vec.filled(MAX_FILE_BYTES - 1u64, 0u8)
+                for i in 0..fixture.len() { padded[i] = fixture[i] }
+                std.sys.Fs.write(full_path, padded)?
+                assert read(appdata, aumid) == want
+
+                let exact_cap = Vec.filled(MAX_FILE_BYTES, 0u8)
+                std.sys.Fs.write(full_path, exact_cap)?
+                assert read(appdata, aumid).is_empty()
+
+                std.sys.Fs.write(full_path, Vec.filled(MAX_FILE_BYTES + 1u64, 0u8))?
+                assert read(appdata, aumid).is_empty()
+            }
+        }
+    }
+}

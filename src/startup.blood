@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - crates/shell/src/install.rs: `autostart`, `set_autostart` (HKCU Run + Task Manager's
+//   StartupApproved switch, quoted current executable command line).
+// - crates/platform/src/util.rs: `reg_u32`, `reg_bytes`, `reg_text`, `AppsUseLightTheme` theme read.
+// - crates/core/src/removal.rs: `split` command-line program extraction semantics.
+// Original Smooth authors: fursonek and contributors. Smooth and Tidebar are GPL-3.0-only.
+//
+// Tidebar uses its own namespaced HKCU value name `Tidebar.Blood` and never reads/writes other
+// programs' Run or StartupApproved values. `set` is only for explicit user action from main;
+// tests only exercise pure helpers and read-only `enabled`/`dark` queries.
+namespace tidebar.startup
+
+pub shareable extern service Login {
+    fn reg_get_value(hkey: u64, @ptr subkey: [u16], @ptr value: [u16], flags: u32, mut kind: u32, @ptr mut data: [u8], mut size: u32) -> u32 = "RegGetValueW"
+    fn reg_set_value(hkey: u64, @ptr subkey: [u16], @ptr value: [u16], kind: u32, @ptr data: [u8], size: u32) -> u32 = "RegSetKeyValueW"
+    fn reg_delete_key_value(hkey: u64, @ptr subkey: [u16], @ptr value: [u16]) -> u32 = "RegDeleteKeyValueW"
+    fn module_file_name(module: u64, @ptr mut path: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn file_attrs(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+}
+
+priv const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001
+priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const PERSONALIZE_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+priv const VALUE_NAME: str = "Tidebar.Blood"
+priv const THEME_VALUE: str = "AppsUseLightTheme"
+
+// RRF_RT_* flags for RegGetValueW; REG_SZ / REG_DWORD / REG_BINARY type tags.
+priv const RRF_RT_REG_BINARY: u32 = 0x0008
+priv const RRF_RT_REG_SZ: u32 = 0x0002
+priv const RRF_RT_REG_DWORD: u32 = 0x0010
+priv const REG_SZ: u32 = 1
+priv const REG_DWORD: u32 = 4
+
+priv const ERROR_SUCCESS: u32 = 0
+priv const ERROR_FILE_NOT_FOUND: u32 = 2
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+
+// Windows registry string cap we accept; 32767 UTF-16 code units plus NUL = 65536 bytes.
+priv const MAX_VALUE_UNITS: u64 = 32767
+priv const MAX_REG_BYTES: u64 = 65536
+priv const MAX_EXE_BUFFER: u64 = 32768
+
+priv struct RegData {
+    kind: u32
+    size: u64
+}
+
+priv fn wide_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for c: u32 in s.chars() {
+        if c < 0x10000u32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn wide_z(s: str) -> Vec<u16> {
+    let out = wide_units(s)
+    out.push(0u16)
+    out
+}
+
+/// Decode UTF-16 code units up to the first NUL; unpaired surrogates become U+FFFD.
+priv fn decode_units(units: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                out.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 { out.push_scalar(0xFFFDu32) } else { out.push_scalar(u) }
+        i += 1
+    }
+    out
+}
+
+/// Encode a string as UTF-16LE bytes including the terminating NUL (REG_SZ byte payload).
+priv fn utf16_le_bytes(s: str) -> Vec<u8> {
+    let units = wide_units(s)
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2 + 2)
+    for u in units {
+        let v = u.to_u32()
+        out.push(v.to_u8())
+        out.push((v >> 8u32).to_u8())
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+/// Validate a REG_SZ byte buffer of `size` bytes and decode it up to the first NUL.
+/// Rejects empty/odd byte lengths, lengths past the slice or cap, and overlong strings.
+priv fn reg_sz_text(bytes: [u8], size: u64) -> Option<str> {
+    if size < 2 || size % 2 != 0 || size > bytes.len() || size > MAX_REG_BYTES {
+        return .None
+    }
+    let count = size / 2
+    if count > MAX_VALUE_UNITS { return .None }
+    let units: Vec<u16> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        units.push((bytes[2 * i].to_u32() + bytes[2 * i + 1].to_u32() * 256u32).to_u16())
+        i += 1
+    }
+    .Some(decode_units(units.view_of()))
+}
+
+/// Quote an executable path for a HKCU Run REG_SZ value. Rejects blank paths, embedded
+/// NUL or quote characters, and strings over the registry command cap. Trailing backslashes
+/// are doubled so CommandLineToArgvW never treats the closing quote as escaped.
+priv fn quote_command(path: str) -> Option<str> {
+    if path.trim().is_empty() { return .None }
+    let cps: Vec<u32> = []
+    for c: u32 in path.chars() {
+        if c == 0u32 || c == 34u32 { return .None }
+        cps.push(c)
+    }
+    if cps.len() + 2 > MAX_VALUE_UNITS { return .None }
+    let out = ""
+    out.push_byte(34u8)
+    let trailing: u64 = 0
+    let n = cps.len()
+    while n > 0 && cps[n - 1] == 92u32 {
+        trailing += 1
+        n -= 1
+    }
+    let i: u64 = 0
+    while i < cps.len() {
+        std.text.push_scalar(mut out, cps[i])
+        i += 1
+    }
+    i = 0
+    while i < trailing {
+        out.push_byte(92u8)
+        i += 1
+    }
+    out.push_byte(34u8)
+    .Some(out)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    b
+}
+
+priv fn ends_program_ext(s: str) -> bool {
+    let exts = [".exe", ".cmd", ".bat", ".com"]
+    for e in exts {
+        if s.len() >= e.len() {
+            let base = s.len() - e.len()
+            let ok = true
+            let i: u64 = 0
+            while i < e.len() {
+                if ascii_lower_byte(s.byte(base + i)) != ascii_lower_byte(e.byte(i)) {
+                    ok = false
+                    break
+                }
+                i += 1
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+/// Extract the program path from a Run command line (quoted first token, or first token
+/// up to an `.exe`/`.cmd`/`.bat`/`.com` suffix, else the first whitespace token).
+priv fn command_program(entry: str) -> Option<str> {
+    let line = entry.trim()
+    if line.is_empty() { return .None }
+    let n = line.len()
+    if line.byte(0) == 34u8 {
+        let end: u64 = 1
+        while end < n && line.byte(end) != 34u8 { end += 1 }
+        if end >= n { return .None }
+        let p = line[1..end].trim()
+        if p.is_empty() { return .None }
+        return .Some(p.clone())
+    }
+    let first_space: u64 = n
+    let whole: u64 = n
+    let found_whole = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if first_space == n { first_space = i }
+            if !found_whole && ends_program_ext(line[0..i]) {
+                whole = i
+                found_whole = true
+            }
+        }
+        i += 1
+    }
+    let stop = if found_whole { whole } else { first_space }
+    let p = line[0..stop].trim()
+    if p.is_empty() { return .None }
+    .Some(p.clone())
+}
+
+/// Whether `GetModuleFileNameW`'s return length and buffer describe a complete path.
+priv fn exe_path_from_units(units: [u16], length: u64, capacity: u64) -> Option<str> {
+    if capacity == 0 || length == 0 || length >= capacity || length > units.len() || length > MAX_VALUE_UNITS {
+        return .None
+    }
+    let slice: [u16] = units[0..length]
+    for u in slice {
+        if u == 0u16 { return .None }
+    }
+    let path = decode_units(slice)
+    if path.trim().is_empty() { return .None }
+    .Some(path)
+}
+
+/// `AppsUseLightTheme` is a REG_DWORD where 0 means dark (and non-zero means light).
+priv fn dark_from_light_value(bytes: [u8], size: u64) -> bool {
+    if size != 4 || bytes.len() < 4 { return false }
+    let v = bytes[0].to_u32() | (bytes[1].to_u32() << 8u32) | (bytes[2].to_u32() << 16u32) | (bytes[3].to_u32() << 24u32)
+    v == 0u32
+}
+
+/// Task Manager's StartupApproved first byte has bit 0 set when the user disabled the entry.
+priv fn task_manager_disabled(bytes: [u8]) -> bool {
+    bytes.len() > 0 && (bytes[0] & 1u8) != 0
+}
+
+priv fn read_value(subkey: str, name: str, flags: u32, mut buf: Vec<u8>) -> Option<RegData> needs { Login } {
+    let sub = wide_z(subkey)
+    let val = wide_z(name)
+    let kind: u32 = 0
+    let size: u32 = buf.len().to_u32()
+    let status = Login.reg_get_value(HKEY_CURRENT_USER, sub.view_of(), val.view_of(), flags, mut kind, mut buf[..], mut size)
+    if status != ERROR_SUCCESS || size.to_u64() > buf.len() { return .None }
+    .Some(RegData { kind: kind, size: size.to_u64() })
+}
+
+priv fn delete_value(subkey: str, name: str) -> u32 needs { Login } {
+    let sub = wide_z(subkey)
+    let val = wide_z(name)
+    // Only our single namespaced value under the key is ever deleted.
+    Login.reg_delete_key_value(HKEY_CURRENT_USER, sub.view_of(), val.view_of())
+}
+
+priv fn current_exe_path() -> Option<str> needs { Login } {
+    let cap: u64 = 1024
+    while cap <= MAX_EXE_BUFFER {
+        let buf: Vec<u16> = Vec.filled(cap, 0u16)
+        let n = Login.module_file_name(0u64, mut buf[..], cap.to_u32()).to_u64()
+        if n == 0 { return .None }
+        if n < cap {
+            return exe_path_from_units(buf.view_of(), n, cap)
+        }
+        cap *= 2
+    }
+    .None
+}
+
+priv fn file_exists(program: str) -> bool needs { Login } {
+    let w = wide_z(program)
+    let attrs = Login.file_attrs(w.view_of())
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+/// Whether Tidebar starts at user logon: our namespaced HKCU Run value is present,
+/// points to an existing executable file, and Task Manager has not disabled it.
+pub fn enabled() -> bool needs { Login, std.Unsafe } {
+    let approved_buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let ap_opt = read_value(APPROVED_KEY, VALUE_NAME, RRF_RT_REG_BINARY, mut approved_buf)
+    if ap_opt is .Some(ap) {
+        if task_manager_disabled(approved_buf[0..ap.size]) {
+            return false
+        }
+    }
+    let run_buf: Vec<u8> = Vec.filled(MAX_REG_BYTES, 0u8)
+    let .Some(rv) = read_value(RUN_KEY, VALUE_NAME, RRF_RT_REG_SZ, mut run_buf) else { return false }
+    if rv.kind != REG_SZ && rv.kind != 2 { return false }
+    let .Some(entry) = reg_sz_text(run_buf.view_of(), rv.size) else { return false }
+    let .Some(program) = command_program(entry) else { return false }
+    file_exists(program)
+}
+
+/// Set only Tidebar’s Run entry. The Task Manager override is read-only.
+/// Never called by tests — main wires this to an explicit user toggle.
+pub fn set(on: bool) -> bool needs { Login, std.Unsafe } {
+    if on {
+        let .Some(path) = current_exe_path() else { return false }
+        let .Some(command) = quote_command(path) else { return false }
+        let payload = utf16_le_bytes(command)
+        if payload.len() > MAX_REG_BYTES { return false }
+        let val = wide_z(VALUE_NAME)
+        let key = wide_z(RUN_KEY)
+        let status = Login.reg_set_value(HKEY_CURRENT_USER, key.view_of(), val.view_of(), REG_SZ, payload.view_of(), payload.len().to_u32())
+        return status == ERROR_SUCCESS
+    }
+    let status = delete_value(RUN_KEY, VALUE_NAME)
+    status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
+}
+
+/// Whether apps use the dark theme (`HKCU\...\Themes\Personalize\AppsUseLightTheme == 0`).
+/// Returns false when the value is missing or not a REG_DWORD (upstream `== Some(0)`).
+pub fn dark() -> bool needs { Login, std.Unsafe } {
+    let buf: Vec<u8> = Vec.filled(8, 0u8)
+    let .Some(d) = read_value(PERSONALIZE_KEY, THEME_VALUE, RRF_RT_REG_DWORD, mut buf) else { return false }
+    if d.kind != REG_DWORD { return false }
+    dark_from_light_value(buf.view_of(), d.size)
+}

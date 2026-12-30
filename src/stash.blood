@@ -1,691 +1,774 @@
 namespace tidebar.stash
 
-// PRD-ID: C-09, X-05
-// Pure Stash shelf model (panel_id 14): up to 60 entries of files, folders, image paths or
-// text snippets, with kind classification from a path/snippet, dedupe-to-newest, pin (pinned
-// entries sort above the rest), remove / clear-unpinned, oldest-unpinned eviction, drag
-// payload text (path for file kinds, text for snippets) and JSON persistence.
+// Local, opt-in, session-only text clipboard stash. Off by default (see `tidebar.prefs.Prefs.stash`),
+// kept only in caller-owned memory: nothing is written to disk or sent over the network.
+// The UI subscribes only while enabled. Deduplicate WM_CLIPBOARDUPDATE
+// with the sequence number and a fallback for unavailable notifications.
 //
-// Storage order is oldest first and newest last, so `stash_order` is a linear reverse pass
-// (pinned block first). Ids start at 1 and only ever increase (`next_id`).
-//
-// JSON follows the repo's verified pattern (clipboard.blood / notes.blood): @derive(std.Json)
-// with std.json.encode / decode, a strict object check and a sanitize pass that repairs or
-// drops invalid entries. Garbage in `from_json` yields an empty Stash, never a trap.
+// Ported from Smooth at upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786:
+// - `crates/platform/src/clipboard.rs` (GPL-3.0-only): `Open`, `text_in`, `read_changed`,
+//   `secret`, `from_passwords`, `has`, `put`, `write_as`.
+// - `crates/core/src/stash.rs` and `crates/shell/src/clips.rs` (`Stash.push`/`trim`, `keep_as`)
+//   and `crates/shell/src/jobs.rs` (self-owned clipboard check), `crates/shell/src/acts.rs`
+//   (`StashPin`, `StashDelete`), `crates/platform/src/util.rs` (`text`).
+// Original authors: fursonek and contributors. Smooth core/platform and Tidebar are GPL-3.0-only.
 
-pub const KIND_FILE: i32 = 1
-pub const KIND_FOLDER: i32 = 2
-pub const KIND_TEXT: i32 = 3
-pub const KIND_IMAGE: i32 = 4
-
-pub const MAX_STASH: i32 = 60
-pub const NAME_MAX: i32 = 28
-
-@derive(std.Json) pub struct StashItem {
-    id: i32
-    kind: i32 // 1 file path, 2 folder, 3 text snippet, 4 image file path
-    name: str
-    path_or_text: str
-    added_min: i32 // absolute minute stamp (owner picks the epoch)
-    pinned: bool
+pub shareable extern service Clipboard {
+    fn listen(hwnd: u64) -> i32 = "AddClipboardFormatListener"
+    fn unlisten(hwnd: u64) -> i32 = "RemoveClipboardFormatListener"
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(format: u32, data: u64) -> u64 = "SetClipboardData"
+    fn is_clipboard_format_available(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn register_clipboard_format_w(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn get_clipboard_sequence_number() -> u32 = "GetClipboardSequenceNumber"
+    fn get_clipboard_owner() -> u64 = "GetClipboardOwner"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(h: u64) -> u64 = "GlobalLock"
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    fn global_size(h: u64) -> u64 = "GlobalSize"
+    fn global_free(h: u64) -> u64 = "GlobalFree"
 }
 
-@derive(std.Json) pub struct Stash {
-    next_id: i32
-    items: Vec<StashItem> // oldest first, newest last
+/// What a shelf entry holds (Smooth `StashKind`: text, files or picture).
+@derive(Copy, std.Eq)
+pub enum ItemKind { Text, Files, Image }
+
+pub struct Item {
+    pub text: str
+    pub pinned: bool = false
+    pub when: i64
+    pub kind: ItemKind = .Text
+    pub files: Vec<str> = []
+    /// Original retained DIB/DIBV5 payload bytes, re-emitted verbatim on copy.
+    pub image: Vec<u8> = []
+    pub image_format: u32 = 8
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Whether an image came from a screenshot tool (Smooth `Picture.shot`).
+    pub shot: bool = false
+    /// Non-empty for a one-time login code and names its source app (Smooth `StashKind::Code.from`).
+    pub code_from: str = ""
 }
 
-pub fn stash_new() -> Stash {
-    Stash { next_id: 1, items: Vec.new() }
+pub struct Shelf {
+    pub items: Vec<Item> = []
 }
 
-pub fn clamp_kind(kind: i32) -> i32 {
-    if kind >= KIND_FILE && kind <= KIND_IMAGE { kind } else { KIND_TEXT }
+/// Most text items kept on the shelf.
+pub const MAX_ITEMS: u64 = 30
+/// Individual text cap in UTF-8 bytes (64 kB).
+pub const MAX_TEXT_BYTES: u64 = 65_536
+/// Most paths carried by one CF_HDROP item (upstream `MOST_FILES`).
+pub const MOST_FILES: u64 = 2_000
+/// Longest path in UTF-16 code units (Windows NT path limit).
+pub const MAX_PATH_UNITS: u64 = 32_767
+/// Cap on a retained CF_HDROP memory block (4 MiB).
+pub const MAX_HDROP_BYTES: u64 = 4_194_304
+/// Cap on retained DIB/DIBV5 payload bytes (64 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 67_108_864
+/// Cap on decoded pixels per image (32M pixels; upstream bounds 20k a side and 128M pixels).
+pub const MAX_IMAGE_PIXELS: u64 = 33_554_432
+
+pub const CF_DIB: u32 = 8
+pub const CF_DIBV5: u32 = 17
+pub const CF_HDROP: u32 = 15
+
+// `CF_UNICODETEXT` and `GMEM_MOVEABLE` from Win32; upstream `LONGEST` text bound.
+priv const CF_UNICODETEXT: u32 = 13
+priv const GMEM_MOVEABLE: u32 = 2
+priv const LONGEST: u64 = 200_000
+
+/// Inserts or moves a copy to the front, deduplicating by exact text and keeping `pinned`
+/// on a re-copy (Smooth `Stash.push`). Text is capped at `MAX_TEXT_BYTES` on a UTF-8
+/// character boundary, and the shelf never holds more than `MAX_ITEMS` items. Empty or
+/// whitespace-only text is ignored, as in Smooth `text_in`.
+pub fn insert(mut shelf: Shelf, text: str, now: i64) {
+    insert_item(mut shelf, Item { text: text.clone(), when: now })
 }
 
-pub fn stash_count(s: Stash) -> i32 {
-    s.items.len().to_i32()
-}
-
-pub fn stash_pinned_count(s: Stash) -> i32 {
-    let n: i32 = 0
-    let i: u64 = 0
-    while i < s.items.len() {
-        if s.items[i].pinned { n += 1 }
-        i += 1
-    }
-    n
-}
-
-priv fn find_index(s: Stash, id: i32) -> i64 {
-    let i: u64 = 0
-    while i < s.items.len() {
-        if s.items[i].id == id { return i.to_i64() }
-        i += 1
-    }
-    -1
-}
-
-pub fn stash_get(s: Stash, id: i32) -> Option<StashItem> {
-    let idx = find_index(s, id)
-    if idx < 0 { return Option.None }
-    let i = idx.to_u64()
-    if i >= s.items.len() { return Option.None }
-    Option.Some(s.items[i].clone())
-}
-
-pub fn stash_is_pinned(s: Stash, id: i32) -> bool {
-    let idx = find_index(s, id)
-    if idx < 0 { return false }
-    s.items[idx.to_u64()].pinned
-}
-
-// ---- string helpers ----
-
-priv fn str_eq(a: str, b: str) -> bool {
-    if std.text.len(a) != std.text.len(b) { return false }
-    let n = std.text.len(a)
-    let i: u64 = 0
-    while i < n {
-        if a.byte(i) != b.byte(i) { return false }
-        i += 1
-    }
-    true
-}
-
-priv fn lower_byte(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-priv fn eq_ci(a: str, b: str) -> bool {
-    if std.text.len(a) != std.text.len(b) { return false }
-    let n = std.text.len(a)
-    let i: u64 = 0
-    while i < n {
-        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
-        i += 1
-    }
-    true
-}
-
-priv fn is_image_ext(ext: str) -> bool {
-    eq_ci(ext, "png") || eq_ci(ext, "jpg") || eq_ci(ext, "jpeg") || eq_ci(ext, "gif")
-        || eq_ci(ext, "webp") || eq_ci(ext, "bmp")
-}
-
-priv fn basename_of(path: str) -> str {
-    let n = std.text.len(path)
-    if n == 0 { return "".clone() }
-    let cut: u64 = 0
-    let seen = false
-    let i: u64 = 0
-    while i < n {
-        let b = path.byte(i)
-        if b == 47 || b == 92 {
-            cut = i + 1
-            seen = true
+priv fn same_item(a: Item, b: Item) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Text => a.text == b.text
+        .Files => {
+            if a.files.len() != b.files.len() { return false }
+            for i in 0..a.files.len() {
+                if a.files[i] != b.files[i] { return false }
+            }
+            true
         }
-        i += 1
+        .Image => bytes_equal(a.image.view_of(), b.image.view_of())
     }
-    if !seen { return path.clone() }
-    if cut >= n { return "".clone() }
-    path[cut..n].clone()
 }
 
-// Drops trailing "/" or "\" but keeps a drive root such as "C:\".
-priv fn strip_trailing_seps(path: str) -> str {
-    let n = std.text.len(path)
-    let end = n
-    while end > 1 {
-        let b = path.byte(end - 1)
-        if b == 47 || b == 92 {
-            if end == 3 && path.byte(end - 2) == 58 { break }
-            end -= 1
-        } else {
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Inserts or moves any clipboard item to the front (Smooth `Stash.push`): deduplicates by
+/// content identity, keeps `pinned` on re-copy, enforces format/size caps and `MAX_ITEMS`
+/// with pinned preference during trim.
+pub fn insert_item(mut shelf: Shelf, item: Item) {
+    let ready = Item {
+        text: "",
+        pinned: item.pinned,
+        when: item.when,
+        kind: item.kind,
+        files: item.files.clone(),
+        image: item.image.clone(),
+        image_format: item.image_format,
+        width: item.width,
+        height: item.height,
+        shot: item.shot,
+        code_from: item.code_from.clone(),
+    }
+    match item.kind {
+        .Text => {
+            if item.text.trim().is_empty() { return }
+            let end = std.text.floor_char_boundary(item.text, std.num.min(item.text.len(), MAX_TEXT_BYTES))
+            ready.text = item.text[0..end].clone()
+            if ready.text.trim().is_empty() { return }
+        }
+        .Files => {
+            if item.files.is_empty() || item.files.len() > MOST_FILES { return }
+            for f in item.files {
+                if f.is_empty() || f.contains("\0") { return }
+            }
+        }
+        .Image => {
+            if item.image.is_empty() || item.image.len() > MAX_IMAGE_BYTES { return }
+            if item.image_format != CF_DIB && item.image_format != CF_DIBV5 { return }
+            let .Some((w, h)) = dib_dimensions(item.image.view_of()) else { return }
+            ready.width = w
+            ready.height = h
+        }
+    }
+    let pinned = ready.pinned
+    for old in shelf.items {
+        if same_item(old, ready) {
+            pinned = old.pinned
             break
         }
     }
-    if end == n { path.clone() } else { path[0..end].clone() }
-}
-
-// ---- classification ----
-
-// Heuristic kind for a dragged path or pasted text:
-//   - a path with a separator and a non-empty extension is a file (1), or an image (4) for
-//     .png/.jpg/.jpeg/.gif/.webp/.bmp (case-insensitive); a dotfile like ".gitignore" counts;
-//   - a path with a separator and no extension (or a trailing separator) is a folder (2);
-//   - anything without a separator is a text snippet (3).
-pub fn stash_kind_of_path(path: str) -> i32 {
-    let t = std.text.trim(path)
-    let n = std.text.len(t)
-    if n == 0 { return KIND_TEXT }
-    let last_sep: i64 = -1
-    let i: u64 = 0
-    while i < n {
-        let b = t.byte(i)
-        if b == 92 || b == 47 { last_sep = i.to_i64() }
-        i += 1
-    }
-    if last_sep < 0 { return KIND_TEXT }
-    let start = last_sep.to_u64() + 1
-    if start >= n { return KIND_FOLDER }
-    let last_dot: i64 = -1
-    let j = start
-    while j < n {
-        if t.byte(j) == 46 { last_dot = j.to_i64() }
-        j += 1
-    }
-    if last_dot < 0 { return KIND_FOLDER }
-    let dot_u = last_dot.to_u64()
-    if dot_u + 1 >= n { return KIND_FOLDER }
-    let ext = t[dot_u + 1..n]
-    if is_image_ext(ext) { KIND_IMAGE } else { KIND_FILE }
-}
-
-// Display name derived from a payload: basename for paths, first line (<= NAME_MAX code
-// points, "…" when cut) for snippets, "文本片段" when a snippet is blank.
-pub fn stash_name_for(kind: i32, payload: str) -> str {
-    let k = clamp_kind(kind)
-    let t = std.text.trim(payload)
-    if k != KIND_TEXT {
-        let p = strip_trailing_seps(t)
-        let b = basename_of(p)
-        if std.text.len(b) > 0 { return b }
-        if std.text.len(p) > 0 { return p.clone() }
-        return "未命名".clone()
-    }
-    let b = std.text.Builder.new()
-    let n: i32 = 0
-    let total: i32 = 0
-    let stop = false
-    for ch in std.text.chars(t) {
-        if !stop {
-            let c = ch.to_i32()
-            if c == 10 || c == 13 {
-                stop = true
-            } else {
-                total += 1
-                if n < NAME_MAX {
-                    if c == 9 { b.push_scalar(32) } else { b.push_scalar(ch) }
-                    n += 1
-                }
-            }
+    ready.pinned = pinned
+    let next: Vec<Item> = Vec.with_capacity(MAX_ITEMS)
+    next.push(ready.clone())
+    for old in shelf.items {
+        if !same_item(old, ready) {
+            next.push(old.clone())
         }
     }
-    let line = b.finish()
-    if std.text.len(line) == 0 { return "文本片段".clone() }
-    if total > NAME_MAX { "${line}…" } else { line }
+    trim(mut next)
+    shelf.items = next
 }
 
-// ---- mutations ----
-
-// Adds (kind, payload) refreshed at the newest position; an existing entry with the same
-// kind and payload is refreshed (newer name/time, pin kept) instead of duplicated. Returns
-// the item id, or 0 when the payload is blank or the shelf is full of pinned entries.
-pub fn stash_add(mut s: Stash, kind: i32, name: str, payload: str, now_min: i32) -> i32 {
-    let k = clamp_kind(kind)
-    let p = std.text.trim(payload)
-    if std.text.len(p) == 0 { return 0 }
-    let i: u64 = 0
-    while i < s.items.len() {
-        if s.items[i].kind == k && str_eq(s.items[i].path_or_text, p) {
-            let old = s.items[i].clone()
-            let nm = std.text.trim(name)
-            let kept_name = if std.text.len(nm) > 0 { nm.clone() } else { old.name.clone() }
-            let refreshed = StashItem {
-                id: old.id,
-                kind: k,
-                name: kept_name,
-                path_or_text: old.path_or_text.clone(),
-                added_min: now_min,
-                pinned: old.pinned,
-            }
-            let _ = s.items.try_remove(i)
-            s.items.push(refreshed)
-            return old.id
-        }
-        i += 1
-    }
-    if s.items.len().to_i32() >= MAX_STASH {
-        // Evict the oldest unpinned entry; an all-pinned shelf refuses the new item.
-        let victim: i64 = -1
-        let j: u64 = 0
-        while j < s.items.len() {
-            if !s.items[j].pinned {
-                victim = j.to_i64()
-                break
-            }
-            j += 1
-        }
-        if victim < 0 { return 0 }
-        let _ = s.items.try_remove(victim.to_u64())
-    }
-    let id = if s.next_id < 1 { 1 } else { s.next_id }
-    s.next_id = id + 1
-    let nm = std.text.trim(name)
-    let nm_fixed = if std.text.len(nm) > 0 { nm.clone() } else { stash_name_for(k, p) }
-    s.items.push(StashItem {
-        id: id,
-        kind: k,
-        name: nm_fixed,
-        path_or_text: p.clone(),
-        added_min: now_min,
-        pinned: false,
-    })
-    id
-}
-
-pub fn stash_remove(mut s: Stash, id: i32) -> bool {
-    let idx = find_index(s, id)
-    if idx < 0 { return false }
-    let _ = s.items.try_remove(idx.to_u64())
-    true
-}
-
-// Flips the pinned flag. Returns true when the item was found and toggled (read the new
-// state with stash_is_pinned / stash_get).
-pub fn stash_toggle_pin(mut s: Stash, id: i32) -> bool {
-    let idx = find_index(s, id)
-    if idx < 0 { return false }
-    let i = idx.to_u64()
-    let old = s.items[i].clone()
-    s.items[i] = StashItem {
-        id: old.id,
-        kind: old.kind,
-        name: old.name.clone(),
-        path_or_text: old.path_or_text.clone(),
-        added_min: old.added_min,
-        pinned: !old.pinned,
-    }
-    true
-}
-
-pub fn stash_clear_unpinned(mut s: Stash) {
-    let i = s.items.len()
-    while i > 0 {
-        i -= 1
-        if !s.items[i].pinned {
-            let _ = s.items.try_remove(i)
-        }
-    }
-}
-
-// Display order: pinned entries first, then the rest, newest first in each block.
-pub fn stash_order(s: Stash) -> Vec<i32> {
-    let out: Vec<i32> = Vec.new()
-    let pass: i32 = 0
-    while pass < 2 {
-        let want_pin = pass == 0
-        let i = s.items.len()
+priv fn trim(mut items: Vec<Item>) {
+    let bytes = 0u64
+    for item in items { bytes += item.image.len() }
+    while items.len() > MAX_ITEMS || bytes > 2 * MAX_IMAGE_BYTES {
+        let victim = items.len() - 1
+        let i = items.len()
         while i > 0 {
             i -= 1
-            if s.items[i].pinned == want_pin {
-                out.push(s.items[i].id)
+            if !items[i].pinned && (bytes <= 2 * MAX_IMAGE_BYTES || !items[i].image.is_empty()) {
+                victim = i
+                break
             }
         }
-        pass += 1
+        bytes -= items[victim].image.len()
+        let _ = items.try_remove(victim)
     }
+}
+
+/// Removes the item at index `i` (Smooth `Stash.remove` / `StashDelete`); out-of-range is a no-op.
+pub fn remove(mut shelf: Shelf, i: u64) {
+    let _ = shelf.items.try_remove(i)
+}
+
+/// Toggles `pinned` on the item at index `i` (Smooth `Act::StashPin` `i.pinned ^= true`).
+pub fn pin(mut shelf: Shelf, i: u64) {
+    if i < shelf.items.len() {
+        shelf.items[i].pinned = !shelf.items[i].pinned
+    }
+}
+
+/// Drops everything not pinned (Smooth `Stash::clear` / `Act::StashClear`); pinned items keep their order.
+pub fn clear(mut shelf: Shelf) {
+    let keep: Vec<Item> = []
+    for item in shelf.items {
+        if item.pinned { keep.push(item.clone()) }
+    }
+    shelf.items = keep
+}
+
+/// Current Win32 clipboard sequence number (`GetClipboardSequenceNumber`).
+pub fn sequence() -> u32 needs { Clipboard } {
+    Clipboard.get_clipboard_sequence_number()
+}
+
+/// Reads CF_UNICODETEXT for a stash capture, unlike an explicit paste. Skips items marked
+/// secret/history-disabled/excluded by their source format (Smooth `secret`) and items last
+/// copied by our own `hwnd` (Smooth `jobs.rs` `owner() == link.host`).
+pub fn read_changed(hwnd: u64, mut previous: u32) -> Option<str> needs { Clipboard, std.Unsafe } {
+    if Clipboard.open_clipboard(hwnd) == 0 { return .None }
+    defer close_clipboard()
+    let current = sequence()
+    if current == previous { return .None }
+    previous = current
+    let owner = Clipboard.get_clipboard_owner()
+    if owner != 0 && owner == hwnd {
+        return .None
+    }
+    if marked_private() {
+        return .None
+    }
+    if Clipboard.is_clipboard_format_available(CF_UNICODETEXT) == 0 {
+        return .None
+    }
+    let h = Clipboard.get_clipboard_data(CF_UNICODETEXT)
+    if h == 0 {
+        return .None
+    }
+    let units = Clipboard.global_size(h) / 2
+    let count = if units < LONGEST { units } else { LONGEST }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        return .None
+    }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    let buf: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        buf.push(p.read_at(i))
+        if buf[buf.len() - 1] == 0 {
+            break
+        }
+    }
+    let _ = Clipboard.global_unlock(h)
+    let text = from_utf16_units(buf.view_of())
+    if text.trim().is_empty() || text.len() >= LONGEST {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Writes UTF-8 `text` to CF_UNICODETEXT (Smooth `put`/`write_as` for `Clip::Text`).
+/// Clipboard takes ownership of the global memory block only when `SetClipboardData` succeeds.
+pub fn copy(hwnd: u64, text: str) -> bool needs { Clipboard, std.Unsafe } {
+    if Clipboard.open_clipboard(hwnd) == 0 { return false }
+    defer close_clipboard()
+    let units = to_utf16_units(text)
+    let h = Clipboard.global_alloc(GMEM_MOVEABLE, units.len() * 2)
+    if h == 0 {
+        return false
+    }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    for i in 0..units.len() {
+        p.write_at(i, units[i])
+    }
+    let _ = Clipboard.global_unlock(h)
+    if Clipboard.empty_clipboard() == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    if Clipboard.set_clipboard_data(CF_UNICODETEXT, h) == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    true
+}
+
+priv fn close_clipboard() needs { Clipboard } {
+    let _ = Clipboard.close_clipboard()
+}
+
+priv fn has_format(format: u32) -> bool needs { Clipboard } {
+    Clipboard.is_clipboard_format_available(format) != 0
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for c in s.chars() {
+        out.push(c.to_u16())
+    }
+    out.push(0)
     out
 }
 
-// ---- drag payload (C-09 / X-05) ----
-
-// File kinds (1/2/4) yield the path for CF_HDROP / OLE drag; snippets yield their text.
-pub fn drag_payload(item: StashItem) -> str {
-    item.path_or_text.clone()
+priv fn named_format(name: str) -> u32 needs { Clipboard } {
+    let w = wide(name)
+    Clipboard.register_clipboard_format_w(w.view_of())
 }
 
-pub fn drag_is_file(item: StashItem) -> bool {
-    item.kind == KIND_FILE || item.kind == KIND_FOLDER || item.kind == KIND_IMAGE
+priv fn named_has(name: str) -> bool needs { Clipboard } {
+    let f = named_format(name)
+    f != 0 && has_format(f)
 }
 
-pub fn kind_label(kind: i32) -> str {
-    if kind == KIND_FILE { "文件" }
-    else if kind == KIND_FOLDER { "文件夹" }
-    else if kind == KIND_IMAGE { "图片" }
-    else { "文本" }
-}
-
-// ---- drop-in import helper (WM_DROPFILES / OLE drop list -> Stash) ----
-
-// Imports a newline-separated list of dropped paths (HDROP / clipboard file lists; "\r\n"
-// and blank lines are tolerated). Each path is classified with stash_kind_of_path and
-// added/refreshed through stash_add, so dedupe, the 60-entry cap and oldest-unpinned
-// eviction all apply. (A host that can stat the files should pass the exact kind to
-// stash_add instead, e.g. GetFileAttributesW distinguishes folders from extensionless
-// files.) Returns the number of non-empty paths imported (0 for a blank list).
-pub fn stash_import_paths(mut s: Stash, paths_nl: str, now_min: i32) -> i32 {
-    let n: i32 = 0
-    let start: u64 = 0
-    let total = std.text.len(paths_nl)
-    while start <= total {
-        let nl = start
-        while nl < total && paths_nl.byte(nl) != 10 { nl += 1 }
-        if nl > start {
-            let p = std.text.trim(paths_nl[start..nl])
-            if std.text.len(p) > 0 {
-                let k = stash_kind_of_path(p)
-                if stash_add(mut s, k, "", p, now_min) > 0 { n += 1 }
-            }
-        }
-        if nl >= total { break }
-        start = nl + 1
+priv fn format_prefix(name: str, limit: u64) -> Option<Vec<u8>> needs { Clipboard, std.Unsafe } {
+    let f = named_format(name)
+    if f == 0 || !has_format(f) {
+        return .None
     }
-    n
+    let h = Clipboard.get_clipboard_data(f)
+    if h == 0 {
+        return .None
+    }
+    let size = Clipboard.global_size(h)
+    let want = if size < limit { size } else { limit }
+    if want == 0 {
+        return .Some([])
+    }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        return .None
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    let out: Vec<u8> = Vec.with_capacity(want)
+    for i in 0..want {
+        out.push(p.read_at(i))
+    }
+    let _ = Clipboard.global_unlock(h)
+    .Some(out)
 }
 
-// ---- JSON persistence ----
-
-pub fn to_json(s: Stash) -> str {
-    std.json.encode(s)
+priv fn from_passwords(url: [u8]) -> bool {
+    let prefix = "https://passwords.google.com/"
+    if url.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if url[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
 }
 
-priv fn id_taken(items: Vec<StashItem>, id: i32) -> bool {
-    let i: u64 = 0
-    while i < items.len() {
-        if items[i].id == id { return true }
-        i += 1
+/// Smooth `clipboard.rs` `secret()`: password managers and history opt-outs are never stashed.
+priv fn marked_private() -> bool needs { Clipboard, std.Unsafe } {
+    if named_has("ExcludeClipboardContentFromMonitorProcessing") {
+        return true
+    }
+    if named_has("Clipboard Viewer Ignore") {
+        return true
+    }
+    let hist = format_prefix("CanIncludeInClipboardHistory", 1)
+    if hist is .Some(b) {
+        if b.len() > 0 && b[0] == 0 {
+            return true
+        }
+    }
+    let url = format_prefix("Chromium internal source URL", 64)
+    if url is .Some(u) {
+        if from_passwords(u.view_of()) {
+            return true
+        }
     }
     false
 }
 
-priv fn dup_index(items: Vec<StashItem>, kind: i32, payload: str) -> i64 {
+/// UTF-16LE code units (up to NUL, lossy on unpaired surrogates) to UTF-8 `str` (Smooth `text` + `from_utf16_lossy`).
+priv fn from_utf16_units(units: [u16]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2)
     let i: u64 = 0
-    while i < items.len() {
-        if items[i].kind == kind && str_eq(items[i].path_or_text, payload) { return i.to_i64() }
+    while i < units.len() {
+        let u = units[i].to_u32()
         i += 1
-    }
-    -1
-}
-
-// Repairs a decoded Stash: clamps kinds, trims payloads, drops blank payloads, non-positive
-// or duplicate ids, blanks names become derived names, duplicates keep the newer entry, and
-// the list is capped at MAX_STASH (oldest unpinned dropped first, then oldest).
-pub fn stash_sanitize(s: Stash) -> Stash {
-    let out: Vec<StashItem> = Vec.new()
-    let max_id: i32 = 0
-    let i: u64 = 0
-    while i < s.items.len() {
-        let raw = s.items[i].clone()
-        let k = clamp_kind(raw.kind)
-        let p = std.text.trim(raw.path_or_text)
-        let ok = raw.id > 0 && std.text.len(p) > 0 && !id_taken(out, raw.id)
-        if ok {
-            let di = dup_index(out, k, p)
-            let keep = true
-            if di >= 0 {
-                let d = di.to_u64()
-                if raw.added_min >= out[d].added_min {
-                    let _ = out.try_remove(d)
-                } else {
-                    keep = false
+        if u == 0 {
+            break
+        }
+        if u >= 0xd800 && u <= 0xdbff {
+            if i < units.len() {
+                let lo = units[i].to_u32()
+                if lo >= 0xdc00 && lo <= 0xdfff {
+                    i += 1
+                    let _ = bytes.push_scalar(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00))
+                    continue
                 }
             }
-            if keep {
-                let nm = std.text.trim(raw.name)
-                let name_fixed = if std.text.len(nm) > 0 { nm.clone() } else { stash_name_for(k, p) }
-                out.push(StashItem {
-                    id: raw.id,
-                    kind: k,
-                    name: name_fixed,
-                    path_or_text: p.clone(),
-                    added_min: raw.added_min,
-                    pinned: raw.pinned,
-                })
-                if raw.id > max_id { max_id = raw.id }
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        if u >= 0xdc00 && u <= 0xdfff {
+            let _ = bytes.push_scalar(0xfffd)
+            continue
+        }
+        let _ = bytes.push_scalar(u)
+    }
+    bytes.into_str_lossy()
+}
+
+/// UTF-8 `str` to NUL-terminated UTF-16LE code units (Smooth `encode_utf16().chain([0])`).
+priv fn to_utf16_units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    for c in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000
+            out.push((0xd800 + (v >> 10)).to_u16())
+            out.push((0xdc00 + (v & 0x3ff)).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+// ---------------------------------------------------------------------------
+// Pure DROPFILES (CF_HDROP) and DIB/DIBV5 codecs: no Win32 handles or FFI needed.
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+/// Parses a Unicode `DROPFILES` block (double-NUL-terminated UTF-16LE paths after `pFiles`).
+/// Rejects truncated/unaligned headers, missing final double NUL, non-Unicode (`fWide != 1`),
+/// empty lists, more than `MOST_FILES` entries and overlong paths.
+priv fn parse_dropfiles(b: [u8]) -> Option<Vec<str>> {
+    if b.len() < 20 || b.len() > MAX_HDROP_BYTES { return .None }
+    let p_files = le32(b, 0).to_u64()
+    if p_files < 20 || p_files >= b.len() || p_files % 2 != 0 { return .None }
+    if le32(b, 16) != 1 { return .None }
+    let out: Vec<str> = []
+    let units: Vec<u16> = []
+    let pos = p_files
+    loop {
+        if pos + 2 > b.len() { return .None }
+        let u = le16(b, pos)
+        pos += 2
+        if u != 0 {
+            if units.len() >= MAX_PATH_UNITS { return .None }
+            units.push(u.to_u16())
+        } else {
+            if units.is_empty() {
+                if out.is_empty() { return .None }
+                return .Some(out)
+            }
+            let path = from_utf16_units(units.view_of())
+            if path.is_empty() { return .None }
+            out.push(path)
+            if out.len() > MOST_FILES { return .None }
+            units.clear()
+        }
+    }
+    .None
+}
+
+/// Serializes paths into a Unicode `DROPFILES` block (offset 20, `fWide = 1`, double NUL end).
+priv fn build_dropfiles(files: [str]) -> Option<Vec<u8>> {
+    if files.is_empty() || files.len() > MOST_FILES { return .None }
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 20)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 1)
+    for f in files {
+        if f.is_empty() || f.contains("\0") { return .None }
+        let units = to_utf16_units(f)
+        for u in units {
+            out.push((u.to_u32() & 255).to_u8())
+            out.push(((u.to_u32() >> 8) & 255).to_u8())
+        }
+    }
+    out.push(0)
+    out.push(0)
+    .Some(out)
+}
+
+/// Validated layout of a `BITMAPINFOHEADER` (or V4/V5) DIB block (`crates/platform/src/clipboard.rs` `dib`).
+priv struct DibMeta {
+    w: u64
+    h: u64
+    top_down: bool
+    bpp: u32
+    start: u64
+    stride: u64
+    pal_at: u64
+    colors: u64
+    rm: u32
+    gm: u32
+    bm: u32
+    am: u32
+}
+
+/// Pure validation of a CF_DIB / CF_DIBV5 payload (Smooth `dib` header/format/pixel-bounds rules).
+/// Supports uncompressed `BI_RGB` and `BI_BITFIELDS` at 8/16/24/32 bpp; returns pixel dimensions.
+pub fn dib_dimensions(b: [u8]) -> Option<(u64, u64)> {
+    let .Some(m) = parse_dib(b) else { return .None }
+    .Some((m.w, m.h))
+}
+
+priv fn parse_dib(b: [u8]) -> Option<DibMeta> {
+    if b.len() < 40 { return .None }
+    let bi_size = le32(b, 0).to_u64()
+    if bi_size < 40 || bi_size > b.len() { return .None }
+    let w_raw = le32(b, 4)
+    let h_raw = le32(b, 8)
+    if w_raw == 0 || w_raw >= 2_147_483_648u32 || h_raw == 0 { return .None }
+    let top_down = h_raw >= 2_147_483_648u32
+    let h = if top_down { 4_294_967_296u64 - h_raw.to_u64() } else { h_raw.to_u64() }
+    let w = w_raw.to_u64()
+    if w > 20_000 || h > 20_000 || w * h > MAX_IMAGE_PIXELS { return .None }
+    if le16(b, 12) != 1 { return .None }
+    let bpp = le16(b, 14)
+    if bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 { return .None }
+    let comp = le32(b, 16)
+    if comp != 0 && comp != 3 { return .None }
+    if comp == 3 && bpp != 16 && bpp != 32 { return .None }
+
+    let clr_used = le32(b, 32).to_u64()
+    let colors = if bpp == 8 {
+        if clr_used > 0 { std.num.min(clr_used, 256u64) } else { 256u64 }
+    } else {
+        std.num.min(clr_used, 256u64)
+    }
+    let masks = if comp == 3 && bi_size == 40 { 12u64 } else { 0u64 }
+    let pal_at = bi_size + masks
+    let start = pal_at + colors * 4
+    let stride = ((w * bpp.to_u64() + 31) / 32) * 4
+    if start > b.len() || stride * h > b.len() - start { return .None }
+
+    let rm = 0u32
+    let gm = 0u32
+    let bm = 0u32
+    let am = 0u32
+    if bpp == 16 || bpp == 32 {
+        if comp == 3 {
+            if b.len() < 52 { return .None }
+            rm = le32(b, 40)
+            gm = le32(b, 44)
+            bm = le32(b, 48)
+            if bi_size >= 56 { am = le32(b, 52) }
+            let allowed = if bpp == 16 { 0xFFFFu32 } else { 0xFFFFFFFFu32 }
+            if rm == 0 || gm == 0 || bm == 0 { return .None }
+            if (rm & gm) != 0 || (rm & bm) != 0 || (gm & bm) != 0 { return .None }
+            if (rm & allowed) != rm || (gm & allowed) != gm || (bm & allowed) != bm || (am & allowed) != am { return .None }
+            if (am & rm) != 0 || (am & gm) != 0 || (am & bm) != 0 { return .None }
+        } else if bpp == 16 {
+            rm = 0x7C00u32
+            gm = 0x03E0u32
+            bm = 0x001Fu32
+        } else {
+            rm = 0x00FF0000u32
+            gm = 0x0000FF00u32
+            bm = 0x000000FFu32
+        }
+    }
+    .Some(DibMeta { w, h, top_down, bpp, start, stride, pal_at, colors, rm, gm, bm, am })
+}
+
+priv fn mask_shift(mask: u32) -> u32 {
+    let s: u32 = 0
+    while s < 32 && ((mask >> s) & 1) == 0 { s += 1 }
+    s
+}
+
+priv fn channel(v: u32, mask: u32) -> u32 {
+    if mask == 0 { return 255 }
+    let s = mask_shift(mask)
+    let maxv = mask >> s
+    if maxv == 0 { return 0 }
+    let c = ((v & mask) >> s) * 255 / maxv
+    if c > 255 { 255 } else { c }
+}
+
+/// Scaled preview of a DIB in premultiplied top-down 32bpp BGRA (like Smooth `image.rs` `Pixels`),
+/// bounded to `max_side` on its longer side (0: original size).
+pub struct DibPreview {
+    pub width: u64
+    pub height: u64
+    pub bgra: Vec<u8>
+}
+
+pub fn dib_preview(b: [u8], max_side: u64) -> Option<DibPreview> {
+    let .Some(m) = parse_dib(b) else { return .None }
+    let side = if max_side == 0 { m.w } else { max_side }
+    let longest = std.num.max(m.w, m.h)
+    let (ow, oh) = if longest <= side { (m.w, m.h) } else {
+        (std.num.max(1u64, m.w * side / longest), std.num.max(1u64, m.h * side / longest))
+    }
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    for dy in 0..oh {
+        let iy = dy * m.h / oh
+        let file_row = if m.top_down { iy } else { m.h - 1 - iy }
+        let row = m.start + file_row * m.stride
+        for dx in 0..ow {
+            let sx = dx * m.w / ow
+            let (r, g, bl, a) = if m.bpp == 8 {
+                let idx = b[row + sx].to_u64()
+                if idx < m.colors && m.pal_at + idx * 4 + 4 <= b.len() {
+                    let p = m.pal_at + idx * 4
+                    (b[p + 2].to_u32(), b[p + 1].to_u32(), b[p].to_u32(), 255u32)
+                } else {
+                    (0u32, 0u32, 0u32, 255u32)
+                }
+            } else if m.bpp == 24 {
+                let p = row + sx * 3
+                (b[p + 2].to_u32(), b[p + 1].to_u32(), b[p].to_u32(), 255u32)
+            } else {
+                let v = if m.bpp == 16 { le16(b, row + sx * 2) } else { le32(b, row + sx * 4) }
+                let a = if m.am != 0 { channel(v, m.am) } else { 255u32 }
+                (channel(v, m.rm), channel(v, m.gm), channel(v, m.bm), a)
+            }
+            if a < 255 {
+                out.push((bl * a / 255).to_u8())
+                out.push((g * a / 255).to_u8())
+                out.push((r * a / 255).to_u8())
+                out.push(a.to_u8())
+            } else {
+                out.push(bl.to_u8())
+                out.push(g.to_u8())
+                out.push(r.to_u8())
+                out.push(255)
             }
         }
-        i += 1
     }
-    while out.len() > MAX_STASH.to_u64() {
-        let victim: i64 = -1
-        let j: u64 = 0
-        while j < out.len() {
-            if !out[j].pinned {
-                victim = j.to_i64()
-                break
+    .Some(DibPreview { width: ow, height: oh, bgra: out })
+}
+
+// ---------------------------------------------------------------------------
+// Win32 clipboard read/write for `Item` (Smooth `read_changed`, `read_open`, `write_as`).
+
+priv fn read_global_bytes(format: u32, max_bytes: u64) -> Option<Vec<u8>> needs { Clipboard, std.Unsafe } {
+    let h = Clipboard.get_clipboard_data(format)
+    if h == 0 { return .None }
+    let size = Clipboard.global_size(h)
+    if size == 0 || size > max_bytes { return .None }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 { return .None }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        out.push(p.read_at(i))
+    }
+    let _ = Clipboard.global_unlock(h)
+    .Some(out)
+}
+
+priv fn read_text_open() -> Option<str> needs { Clipboard, std.Unsafe } {
+    let h = Clipboard.get_clipboard_data(CF_UNICODETEXT)
+    if h == 0 { return .None }
+    let units = Clipboard.global_size(h) / 2
+    let count = if units < LONGEST { units } else { LONGEST }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 { return .None }
+    let p = std.ffi.MutPtr<u16>.from_raw(raw)
+    let buf: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        buf.push(p.read_at(i))
+        if buf[buf.len() - 1] == 0 { break }
+    }
+    let _ = Clipboard.global_unlock(h)
+    let text = from_utf16_units(buf.view_of())
+    if text.trim().is_empty() || text.len() >= LONGEST { return .None }
+    .Some(text)
+}
+
+/// Reads CF_HDROP (files), CF_UNICODETEXT (text) or CF_DIB / CF_DIBV5 (image) from an open
+/// clipboard, or None when sequence unchanged, owned by `hwnd` or marked private. Priorities
+/// follow Smooth `read_open` (files first, then text, then picture); `previous` is advanced.
+pub fn read_item(hwnd: u64, mut previous: u32, now: i64) -> Option<Item> needs { Clipboard, std.Unsafe } {
+    if Clipboard.open_clipboard(hwnd) == 0 { return .None }
+    defer close_clipboard()
+    let current = sequence()
+    if current == previous { return .None }
+    previous = current
+    let owner = Clipboard.get_clipboard_owner()
+    if owner != 0 && owner == hwnd { return .None }
+    if marked_private() { return .None }
+
+    if Clipboard.is_clipboard_format_available(CF_HDROP) != 0 {
+        let .Some(raw) = read_global_bytes(CF_HDROP, MAX_HDROP_BYTES) else { return .None }
+        let .Some(files) = parse_dropfiles(raw.view_of()) else { return .None }
+        if files.is_empty() { return .None }
+        return .Some(Item { text: "", when: now, kind: .Files, files })
+    }
+    if Clipboard.is_clipboard_format_available(CF_UNICODETEXT) != 0 {
+        let .Some(text) = read_text_open() else { return .None }
+        return .Some(Item { text, when: now })
+    }
+    for format in [CF_DIB, CF_DIBV5] {
+        if Clipboard.is_clipboard_format_available(format) == 0 { continue }
+        let .Some(raw) = read_global_bytes(format, MAX_IMAGE_BYTES) else { continue }
+        let .Some((w, h)) = dib_dimensions(raw.view_of()) else { continue }
+        return .Some(Item { text: "", when: now, kind: .Image, image: raw, image_format: format, width: w, height: h })
+    }
+    .None
+}
+
+priv fn put_global(format: u32, data: [u8]) -> bool needs { Clipboard, std.Unsafe } {
+    if data.is_empty() { return false }
+    let h = Clipboard.global_alloc(GMEM_MOVEABLE, data.len())
+    if h == 0 { return false }
+    let raw = Clipboard.global_lock(h)
+    if raw == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(raw)
+    for i in 0..data.len() {
+        p.write_at(i, data[i])
+    }
+    let _ = Clipboard.global_unlock(h)
+    if Clipboard.set_clipboard_data(format, h) == 0 {
+        let _ = Clipboard.global_free(h)
+        return false
+    }
+    true
+}
+
+priv fn encode_item_payload(item: Item) -> Option<(u32, Vec<u8>)> {
+    match item.kind {
+        .Text => {
+            let data: Vec<u8> = []
+            for u in to_utf16_units(item.text) {
+                data.push((u.to_u32() & 255).to_u8())
+                data.push(((u.to_u32() >> 8) & 255).to_u8())
             }
-            j += 1
+            .Some((CF_UNICODETEXT, data))
         }
-        if victim < 0 { victim = 0 }
-        let _ = out.try_remove(victim.to_u64())
+        .Files => {
+            let .Some(b) = build_dropfiles(item.files.view_of()) else { return .None }
+            .Some((CF_HDROP, b))
+        }
+        .Image => {
+            if item.image.is_empty() || item.image.len() > MAX_IMAGE_BYTES { return .None }
+            if item.image_format != CF_DIB && item.image_format != CF_DIBV5 { return .None }
+            if dib_dimensions(item.image.view_of()).is_none() { return .None }
+            .Some((item.image_format, item.image.clone()))
+        }
     }
-    let nid = if s.next_id > max_id + 1 { s.next_id } else { max_id + 1 }
-    Stash { next_id: if nid < 1 { 1 } else { nid }, items: out }
 }
 
-// Bad or non-object JSON yields an empty Stash.
-pub fn from_json(t: str) -> Stash {
-    let tt = std.text.trim(t)
-    if !std.text.starts_with(tt, "{") || !std.text.ends_with(tt, "}") { return stash_new() }
-    let decoded = std.json.decode<Stash>(tt) catch { std.json.Bad { .. } => { return stash_new() } }
-    stash_sanitize(decoded)
-}
-
-// ---- tests ----
-
-test "stash add dedupes by kind and payload and keeps ids increasing" {
-    let s = stash_new()
-    assert stash_count(s) == 0 && s.next_id == 1
-    assert stash_add(mut s, KIND_FILE, "", "C:\\Users\\张三\\报告.docx", 100) == 1
-    assert stash_add(mut s, KIND_TEXT, "", "hello", 101) == 2
-    assert stash_add(mut s, KIND_FOLDER, "", "C:\\Users\\张三\\文档", 102) == 3
-    assert stash_add(mut s, KIND_IMAGE, "", "D:\\图库\\风景.PNG", 103) == 4
-    assert stash_count(s) == 4 && s.next_id == 5
-    // derived names
-    let f = stash_get(s, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert f.name == "报告.docx" && f.kind == KIND_FILE
-    // same kind + payload refreshes at newest without duplicating
-    assert stash_add(mut s, KIND_FILE, "新名字", "C:\\Users\\张三\\报告.docx", 200) == 1
-    assert stash_count(s) == 4 && s.next_id == 5
-    let f2 = stash_get(s, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert f2.added_min == 200 && f2.name == "新名字"
-    let ord = stash_order(s)
-    assert ord.len().to_i32() == 4 && ord[0] == 1
-    // same payload under another kind stays a separate entry
-    assert stash_add(mut s, KIND_TEXT, "", "C:\\Users\\张三\\报告.docx", 201) == 5
-    assert stash_count(s) == 5
-    // blank payloads are rejected and do not consume ids
-    assert stash_add(mut s, KIND_TEXT, "", "   ", 202) == 0
-    assert stash_add(mut s, KIND_FILE, "", "", 203) == 0
-    assert stash_count(s) == 5 && s.next_id == 6
-}
-
-test "stash pin orders above newest and remove clear keep other entries" {
-    let s = stash_new()
-    let a = stash_add(mut s, KIND_FILE, "", "C:\\a.txt", 10)
-    let b = stash_add(mut s, KIND_TEXT, "", "beta", 20)
-    let c = stash_add(mut s, KIND_IMAGE, "", "C:\\c.png", 30)
-    assert stash_order(s)[0] == c && stash_order(s)[2] == a
-    // pin the oldest: it floats above everything; pin block is newest-first
-    assert stash_toggle_pin(mut s, a) == true
-    assert stash_is_pinned(s, a)
-    let o1 = stash_order(s)
-    assert o1[0] == a && o1[1] == c && o1[2] == b
-    // pin the newest too: newest of the pinned block leads
-    assert stash_toggle_pin(mut s, b) == true
-    let o2 = stash_order(s)
-    assert o2[0] == b && o2[1] == a && o2[2] == c
-    assert stash_pinned_count(s) == 2
-    // unknown ids are ignored
-    assert stash_toggle_pin(mut s, 999) == false
-    assert stash_remove(mut s, 999) == false
-    // unpin a: back below the pinned block
-    assert stash_toggle_pin(mut s, a) == true
-    let o3 = stash_order(s)
-    assert o3[0] == b && o3[1] == c && o3[2] == a
-    // clear unpinned keeps only pinned
-    stash_clear_unpinned(mut s)
-    assert stash_count(s) == 1 && stash_get(s, b) is .Some(_)
-    assert stash_get(s, a) is .None
-    // remove
-    assert stash_remove(mut s, b) == true
-    assert stash_count(s) == 0 && stash_order(s).len() == 0
-}
-
-test "stash evicts the oldest unpinned at the cap and refuses an all-pinned shelf" {
-    let s = stash_new()
-    let i: i32 = 0
-    while i < MAX_STASH {
-        assert stash_add(mut s, KIND_TEXT, "", "item-${i}", i) > 0
-        i += 1
-    }
-    assert stash_count(s) == MAX_STASH
-    // pin item 1 (oldest) so the next add evicts item 2, not item 1
-    assert stash_toggle_pin(mut s, 1) == true
-    let nid = stash_add(mut s, KIND_TEXT, "", "overflow", 999)
-    assert nid == MAX_STASH + 1
-    assert stash_count(s) == MAX_STASH
-    assert stash_get(s, 1) is .Some(_)
-    assert stash_get(s, 2) is .None
-    assert stash_get(s, nid) is .Some(_)
-    // dedupe at the cap does not evict anything
-    let before = stash_count(s)
-    assert stash_add(mut s, KIND_TEXT, "", "overflow", 1000) == nid
-    assert stash_count(s) == before
-    // pin everything: adding a brand new item is refused (nothing evictable)
-    let k: i32 = 1
-    while k <= nid {
-        if !stash_is_pinned(s, k) { let _ = stash_toggle_pin(mut s, k) }
-        k += 1
-    }
-    assert stash_pinned_count(s) == MAX_STASH
-    assert stash_add(mut s, KIND_TEXT, "", "new-while-full", 1001) == 0
-    assert stash_count(s) == MAX_STASH
-}
-
-test "stash classifies windows paths with CJK spaces and images" {
-    // files
-    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档\\报告.docx") == KIND_FILE
-    assert stash_kind_of_path("C:/Program Files/App/data.json") == KIND_FILE
-    assert stash_kind_of_path("C:\\Users\\张三\\a.b.c") == KIND_FILE
-    assert stash_kind_of_path("C:\\Users\\张三\\.gitignore") == KIND_FILE
-    // images (case-insensitive)
-    assert stash_kind_of_path("D:\\图库\\风景 2026\\海边.PNG") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.jpg") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.jpeg") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.gif") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.webp") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.BMP") == KIND_IMAGE
-    assert stash_kind_of_path("C:\\pics\\a.svg") == KIND_FILE
-    // folders: no extension after the last separator, trailing separator, root, dot in dir only
-    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档") == KIND_FOLDER
-    assert stash_kind_of_path("C:\\Users\\张三\\我的 文档\\") == KIND_FOLDER
-    assert stash_kind_of_path("C:\\") == KIND_FOLDER
-    assert stash_kind_of_path("D:/相册/2026.12.29/合影") == KIND_FOLDER
-    assert stash_kind_of_path("C:\\dir.v2\\folder") == KIND_FOLDER
-    // text: no separator (short, multi-line, very long) or blank
-    assert stash_kind_of_path("hello") == KIND_TEXT
-    assert stash_kind_of_path("第一行\n第二行") == KIND_TEXT
-    assert stash_kind_of_path("   ") == KIND_TEXT
-    assert stash_kind_of_path("") == KIND_TEXT
-    let long = ""
-    let i: i32 = 0
-    while i < 90 {
-        long.push("x")
-        i += 1
-    }
-    assert stash_kind_of_path(long) == KIND_TEXT
-}
-
-test "stash name derivation and drag payload" {
-    assert stash_name_for(KIND_FILE, "C:\\Users\\张三\\我的 文档\\报告.docx") == "报告.docx"
-    assert stash_name_for(KIND_FOLDER, "C:\\Users\\张三\\我的 文档\\") == "我的 文档"
-    assert stash_name_for(KIND_FOLDER, "C:\\") == "C:\\"
-    assert stash_name_for(KIND_IMAGE, "D:/图库/海边.PNG") == "海边.PNG"
-    assert stash_name_for(KIND_TEXT, "  第一行内容\n第二行") == "第一行内容"
-    assert stash_name_for(KIND_TEXT, "  \n\t ") == "文本片段"
-    let long = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"
-    let nm = stash_name_for(KIND_TEXT, long)
-    assert std.text.contains(nm, "…")
-    assert nm == "一二三四五六七八九十一二三四五六七八九十一二三四五六七八…"
-    // drag payload: path for files/folders/images, text for snippets
-    let file = StashItem { id: 1, kind: KIND_FILE, name: "a.txt", path_or_text: "C:\\Users\\张三\\a.txt", added_min: 5, pinned: false }
-    let snip = StashItem { id: 2, kind: KIND_TEXT, name: "hi", path_or_text: "你好 \"世界\"", added_min: 6, pinned: false }
-    assert drag_payload(file) == "C:\\Users\\张三\\a.txt"
-    assert drag_payload(snip) == "你好 \"世界\""
-    assert drag_is_file(file) == true && drag_is_file(snip) == false
-    let folder = StashItem { id: 3, kind: KIND_FOLDER, name: "d", path_or_text: "C:\\d", added_min: 7, pinned: false }
-    let img = StashItem { id: 4, kind: KIND_IMAGE, name: "p.png", path_or_text: "C:\\p.png", added_min: 8, pinned: false }
-    assert drag_is_file(folder) && drag_is_file(img)
-    assert kind_label(KIND_FILE) == "文件" && kind_label(KIND_FOLDER) == "文件夹"
-    assert kind_label(KIND_IMAGE) == "图片" && kind_label(KIND_TEXT) == "文本"
-}
-
-test "stash json round-trips CJK quotes backslashes and newlines" {
-    let s = stash_new()
-    let p1 = "C:\\Users\\张三\\我的 文档\\\"年度\"报告.docx"
-    let p2 = "第一行 \"引号\"\n第二行 \\ 反斜杠"
-    assert stash_add(mut s, KIND_FILE, "", p1, 120) == 1
-    assert stash_add(mut s, KIND_TEXT, "备注 \"A\"", p2, 121) == 2
-    assert stash_add(mut s, KIND_IMAGE, "", "D:\\图库\\海边.PNG", 122) == 3
-    assert stash_toggle_pin(mut s, 1) == true
-    let json = to_json(s)
-    let back = from_json(json)
-    assert stash_count(back) == 3 && back.next_id == 4
-    let b1 = stash_get(back, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    let b2 = stash_get(back, 2) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    let b3 = stash_get(back, 3) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert b1.path_or_text == p1 && b1.kind == KIND_FILE && b1.pinned == true && b1.added_min == 120
-    assert b2.name == "备注 \"A\"" && b2.path_or_text == p2 && b2.kind == KIND_TEXT && b2.pinned == false
-    assert b3.path_or_text == "D:\\图库\\海边.PNG" && b3.kind == KIND_IMAGE && b3.name == "海边.PNG"
-    // order survives: pinned first, then newest first
-    let o = stash_order(back)
-    assert o[0] == 1 && o[1] == 3 && o[2] == 2
-    // re-encoding the decoded shelf is stable
-    let again = from_json(to_json(back))
-    assert stash_count(again) == 3 && again.next_id == 4
-    assert (stash_get(again, 2) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }).path_or_text == p2
-}
-
-test "stash from_json rejects junk and sanitize repairs hand-edited data" {
-    assert from_json("").next_id == 1 && stash_count(from_json("")) == 0
-    assert stash_count(from_json("not json")) == 0
-    assert stash_count(from_json("[1,2,3]")) == 0
-    assert stash_count(from_json("{\"bogus\":1}")) == 0
-    assert stash_count(from_json("{\"next_id\":1,\"items\":[")) == 0
-    // hand-built invalid entries: bad kind, blank payload, non-positive id, duplicate id,
-    // duplicate payload (the newer one wins), blank name (derived), stale next_id
-    let items: Vec<StashItem> = Vec.new()
-    items.push(StashItem { id: 1, kind: 99, name: "", path_or_text: "  C:\\Users\\张三\\a.txt  ", added_min: 10, pinned: true })
-    items.push(StashItem { id: 2, kind: KIND_TEXT, name: "x", path_or_text: "   ", added_min: 11, pinned: false })
-    items.push(StashItem { id: 0, kind: KIND_TEXT, name: "zero", path_or_text: "zero-id", added_min: 12, pinned: false })
-    items.push(StashItem { id: 3, kind: KIND_TEXT, name: "short", path_or_text: "same", added_min: 13, pinned: false })
-    items.push(StashItem { id: 4, kind: KIND_TEXT, name: "long", path_or_text: "same", added_min: 14, pinned: false })
-    let dirty = Stash { next_id: 2, items: items }
-    let clean = stash_sanitize(dirty)
-    assert stash_count(clean) == 2
-    assert clean.next_id == 5
-    let c1 = stash_get(clean, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    // kind 99 clamps to TEXT, so the blank name is derived from the snippet's first line
-    assert c1.kind == KIND_TEXT && c1.path_or_text == "C:\\Users\\张三\\a.txt" && c1.name == "C:\\Users\\张三\\a.txt" && c1.pinned == true
-    // duplicate payload: the newer entry (id 4, added_min 14) is kept
-    assert stash_get(clean, 3) is .None
-    let c4 = stash_get(clean, 4) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert c4.name == "long" && c4.path_or_text == "same" && c4.added_min == 14
-    // and the sanitized shelf still round-trips
-    let again = from_json(to_json(clean))
-    assert stash_count(again) == 2 && again.next_id == 5
-}
-
-test "stash import paths splits dropped file lists and preserves dedupe" {
-    let s = stash_new()
-    let list = "C:\\Users\\张三\\我的 文档\\报告.docx\r\nD:/图库/海边.PNG\n\nC:\\Users\\张三\\笔记\n"
-    assert stash_import_paths(mut s, list, 50) == 3
-    assert stash_count(s) == 3 && s.next_id == 4
-    let o = stash_order(s)
-    // newest last line: "笔记" has no extension -> folder heuristic
-    let newest = stash_get(s, o[0]) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert newest.path_or_text == "C:\\Users\\张三\\笔记" && newest.kind == KIND_FOLDER
-    let img = stash_get(s, 2) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert img.kind == KIND_IMAGE && img.name == "海边.PNG"
-    // re-importing the same list refreshes (same ids, no duplicates)
-    assert stash_import_paths(mut s, list, 80) == 3
-    assert stash_count(s) == 3 && s.next_id == 4
-    let first = stash_get(s, 1) ?? StashItem { id: 0, kind: 0, name: "", path_or_text: "", added_min: 0, pinned: false }
-    assert first.added_min == 80 && first.path_or_text == "C:\\Users\\张三\\我的 文档\\报告.docx"
-    // blank / whitespace-only lists import nothing
-    assert stash_import_paths(mut s, "", 90) == 0
-    assert stash_import_paths(mut s, " \r\n \n", 91) == 0
-    assert stash_count(s) == 3
+/// Copies an item back to the clipboard in its original format: UTF-16 text, Unicode
+/// CF_HDROP `DROPFILES`, or the original CF_DIB / CF_DIBV5 bytes (Smooth `write_as`).
+pub fn copy_item(hwnd: u64, item: Item) -> bool needs { Clipboard, std.Unsafe } {
+    let .Some((fmt, data)) = encode_item_payload(item) else { return false }
+    if Clipboard.open_clipboard(hwnd) == 0 { return false }
+    defer close_clipboard()
+    if Clipboard.empty_clipboard() == 0 { return false }
+    put_global(fmt, data.view_of())
 }

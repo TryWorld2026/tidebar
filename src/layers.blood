@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Smooth `crates/shell/src/render.rs` (`layers`, part of `run`)
+// (upstream commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786, https://github.com/fursonek/smooth).
+// Original authors: fursonek and contributors. Upstream license: GPL-3.0-only.
+// This Blood port is part of Tidebar (GPL-3.0-only).
+// Transparent production parts without glass, plus `layers.json` in Smooth's schema.
+// Only views and islands implemented by Tidebar's production `panel`/`bar` are exported;
+// switcher selection `ring` is recorded from production spots, while unimplemented
+// Rust metadata (`sprites`, `wave`, `caret`) is emitted empty/null.
+namespace tidebar.main
+
+@derive(Copy, Eq)
+priv enum LayerTarget { Bar, Pill, View }
+
+priv struct LayerPlan {
+    st: State
+    target: LayerTarget
+}
+
+priv fn layer_number(value: str) -> Option<f64> {
+    if value.is_empty() { return .None }
+    let v = std.num.parse_f64(value) catch { std.Malformed { .. } => return .None }
+    if !(v >= 0.0 || v < 0.0) { return .None }
+    .Some(v)
+}
+
+priv fn layer_island_name(kind: i32) -> str {
+    match kind {
+        DISK => "disk"
+        MEMORY => "memory"
+        CPU => "cpu"
+        STATUS => "status"
+        PILL => "pill"
+        APPS => "apps"
+        DESKTOP => "showdesktop"
+        BAR_AI => "ai"
+        BAR_GITHUB => "github"
+        BAR_WALLPAPER => "wallpaper"
+        _ => "island"
+    }
+}
+
+priv fn layer_is_render_language(a: str) -> bool {
+    for code in ["en", "cs", "de", "es", "fr", "it", "hu", "pl", "pt", "vi", "tr", "ru", "ja", "zh-cn", "zh-tw", "ko"] {
+        if a == code { return true }
+    }
+    false
+}
+
+// `args` is the full `std.os.args()` vector: `["--render", "layers", dir, ...]`.
+priv fn layer_names_from_args(args: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    if args.len() <= 3 { return names }
+    for i in 3..args.len() {
+        let a = args[i]
+        if a == "light" || a == "12h" || a.contains("=") || layer_is_render_language(a) { continue }
+        names.push(a.clone())
+    }
+    names
+}
+
+// Fresh production fixture per part, mirroring `demo()` plus the `name:value` handling in Rust `layers`.
+priv fn layer_plan(full: str, dark: bool, twelve: bool) -> Option<LayerPlan> {
+    let colon = std.text.find(full, ":") catch { std.NotFound { .. } => full.len() }
+    let name = full[0..colon].clone()
+    let value = if colon < full.len() { full[colon + 1..].clone() } else { "" }
+    let st = render_state(dark)
+    st.prefs.twelve = twelve
+    if name == "bar" {
+        bar_fixture(mut st)
+        // Layer exports mirror Smooth's fixture islands; pass `bar:legacy` for the legacy-only bar
+        // or `bar:ai,github` / `bar:wallpaper` to select a subset of the optional islands.
+        if value == "legacy" || value == "none" { return .Some(LayerPlan { st, target: .Bar }) }
+        let spec = if value.is_empty() || value == "all" || value == "bar-islands" { "all" } else { value }
+        if !bar_island_fixture(mut st, spec) { return .None }
+        // Smooth demo order: [Wallpaper, Github, Cpu, Memory, Status, Pill, Apps, Ai, Disk] + ShowDesktop.
+        st.prefs = st.prefs.set_full_order([BAR_WALLPAPER, BAR_GITHUB, CPU, MEMORY, STATUS, PILL, APPS, BAR_AI, DISK])
+        return .Some(LayerPlan { st, target: .Bar })
+    }
+    if name == "pill-volume" {
+        st.level_until = st.now + 60000
+        if layer_number(value) is .Some(v) {
+            let pct = std.f32.round(std.f32.clamp(v.to_f32(), 0.0, 1.0) * 100.0).to_i32()
+            st.stats.volume = pct
+        }
+        st.stats.muted = false
+        return .Some(LayerPlan { st, target: .Pill })
+    }
+    if name == "pill-timer" {
+        let remaining: i64 = if layer_number(value) is .Some(v) {
+            if v < 0.0 { 0i64 } else if v > 86400.0 { 86400i64 } else { (v * 1000.0).to_i64() }
+        } else { 1112000 }
+        let total = if value.is_empty() { 1500 } else { 600 }
+        st.timers.timer = .Some(tidebar.timer.Timer { total, ends: st.now + remaining, paused: .None, focus: false })
+        return .Some(LayerPlan { st, target: .Pill })
+    }
+    if !render_page(mut st, name) { return .None }
+    if name == "search" && !value.is_empty() {
+        st.draft = value
+        search(mut st)
+        st.chosen = .Some(0)
+    } else if name == "switcher" {
+        if layer_number(value) is .Some(v) {
+            let index = if v < 0.0 { 0u64 } else if v > 100000.0 { 100000u64 } else { v.to_u64() }
+            st.chosen = .Some(index)
+        }
+    }
+    .Some(LayerPlan { st, target: .View })
+}
+
+priv fn layer_spot_name(st: State, act: Act) -> str {
+    match act {
+        .Window(hwnd) => {
+            let (title, _) = switch_meta(st, hwnd)
+            if title.is_empty() { "window" } else { title }
+        }
+        .CloseWindow(_) => "close"
+        .Open(_) => "open"
+        .App(_) => "app"
+        .Launch(_) => "launch"
+        .Favorite(_) => "favorite"
+        .Pinned(_) => "pinned"
+        .Field(f) => {
+            match f {
+                .Search => "search"
+                .Filter => "filter"
+                .Clips => "clips"
+                .Todo => "todo"
+                .Timer => "timer"
+                _ => "field"
+            }
+        }
+        .Tab(_) => "tab"
+        .Day(_) => "day"
+        .Month => "month"
+        .Brightness => "brightness"
+        .Volume => "volume"
+        .Mute => "mute"
+        .Settings(_) => "settings"
+        .ShowDesktop => "showdesktop"
+        .StartTimer(_) => "start-timer"
+        .Pause => "pause"
+        .Stop => "stop"
+        .Check(_) => "check"
+        .DeleteTodo(_) => "delete-todo"
+        .CopyClip(_) => "copy-clip"
+        .SelectClip(_) => "select-clip"
+        .PinClip(_) => "pin-clip"
+        .DeleteClip(_) => "delete-clip"
+        .Transport(_) => "transport"
+        .RadioToggle(_) => "radio"
+        .Theme => "theme"
+        _ => "spot"
+    }
+}
+
+priv fn layer_rect_json(x: f32, y: f32, w: f32, h: f32) -> str {
+    let out = "["
+    out.push(std.json.encode(x))
+    out.push(",")
+    out.push(std.json.encode(y))
+    out.push(",")
+    out.push(std.json.encode(w))
+    out.push(",")
+    out.push(std.json.encode(h))
+    out.push("]")
+    out
+}
+
+priv fn layer_color_json(c: tidebar.shapes.Color) -> str {
+    layer_rect_json(c.r, c.g, c.b, c.a)
+}
+
+priv fn layer_windows_json(spots: [Spot]) -> str {
+    let out = "["
+    let first = true
+    for spot in spots {
+        if spot.act is .Window(hwnd) {
+            if hwnd == 0 { continue }
+            if !first { out.push(",") }
+            first = false
+            let sw = std.f32.max(0.0, spot.r.w - SHOT_DX)
+            let sh = std.f32.max(0.0, spot.r.h - SHOT_DY)
+            out.push("{\"id\":")
+            out.push(std.json.encode(hwnd))
+            out.push(",\"at\":")
+            out.push(layer_rect_json(spot.r.x + SHOT_X, spot.r.y + SHOT_Y, sw, sh))
+            out.push("}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn layer_spots_json(st: State, island: i32, spots: [Spot]) -> str {
+    let out = "["
+    let count = 0u64
+    for i in 0..spots.len() {
+        let spot = spots[i]
+        // Zero-area IME anchors and collapsed rects are not interactive spots.
+        if spot.r.w <= 0.0 || spot.r.h <= 0.0 { continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push("{\"name\":")
+        let name = if bar_island_kind(island) { bar_island_spot_name(island) } else { layer_spot_name(st, spot.act) }
+        out.push(std.json.encode(name))
+        out.push(",\"at\":")
+        out.push(layer_rect_json(spot.r.x, spot.r.y, spot.r.w, spot.r.h))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn layer_ring_json(st: State, spots: [Spot]) -> str {
+    let .Some(r) = switcher_ring(st, spots) else { return "null" }
+    let out = "["
+    out.push(std.json.encode(r.x))
+    out.push(",")
+    out.push(std.json.encode(r.y))
+    out.push(",")
+    out.push(std.json.encode(r.w))
+    out.push(",")
+    out.push(std.json.encode(r.h))
+    out.push(",")
+    out.push(std.json.encode(16.0f32))
+    out.push("]")
+    out
+}
+
+priv fn layer_view_json(file: str, at_x: f32, at_y: f32, w: f32, h: f32, radius: f32, ring_json: str, spots_json: str, windows_json: str) -> str {
+    let out = "{\"file\":"
+    out.push(std.json.encode(file))
+    out.push(",\"at\":")
+    out.push(layer_rect_json(at_x, at_y, w, h))
+    out.push(",\"radius\":")
+    out.push(std.json.encode(radius))
+    out.push(",\"sprites\":[],\"ring\":")
+    out.push(ring_json)
+    out.push(",\"wave\":null,\"caret\":null,\"windows\":")
+    out.push(windows_json)
+    out.push(",\"spots\":")
+    out.push(spots_json)
+    out.push("}")
+    out
+}
+
+priv fn layer_palette_json(palette: tidebar.shapes.Palette) -> str {
+    let out = "{\"accent\":"
+    out.push(layer_color_json(palette.accent))
+    out.push(",\"text\":")
+    out.push(layer_color_json(palette.text))
+    out.push(",\"dim\":")
+    out.push(layer_color_json(palette.dim))
+    out.push(",\"rim\":")
+    out.push(layer_color_json(palette.rim.0))
+    out.push(",\"top\":")
+    out.push(layer_color_json(palette.tint.0))
+    out.push(",\"bottom\":")
+    out.push(layer_color_json(palette.tint.1))
+    out.push("}")
+    out
+}
+
+priv fn layers_root_json(all: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for key in all.keys_view() {
+        let value = all.lookup(key) ?? "{}"
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(value)
+    }
+    out.push("}")
+    out
+}
+
+priv fn write_layers_manifest(dir: str, text: str) needs { std.sys.Fs } fails { NativeError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail NativeError { call: "layers mkdir", code: -1 }
+    }
+    let path = std.path.join(dir, "layers.json")
+    if path.len() >= 3800 { fail NativeError { call: "render path", code: -1 } }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail NativeError { call: "layers manifest", code: -1 }
+    }
+}
+
+priv fn export_layer_part(mut s: Scope, g: Gfx, scale: f32, palette: tidebar.shapes.Palette, island: i32, st: State, q: Metrics, w: f32, h: f32, at_x: f32, at_y: f32, radius: f32, file: str, dir: str) -> str needs { Win, Offscreen, std.Unsafe } fails { NativeError } {
+    if w <= 0.0 || h <= 0.0 { fail NativeError { call: "layers size", code: -1 } }
+    let path = std.path.join(dir, file)
+    if path.len() >= 3800 { fail NativeError { call: "render path", code: -1 } }
+    let mark = s.refs.len()
+    defer { s.rewind(mark) }
+    let sheet = offscreen(mut s, g, scale, w, h, palette)?
+    let ui = Ui { p: sheet.p }
+    if island > 0 {
+        bar(mut ui, island, st, q)
+        if island == APPS { start_mark(ui.p, 26.0, 20.0, 26.0) }
+    } else {
+        panel(mut ui, st)
+    }
+    let ring_json = layer_ring_json(st, ui.spots)
+    let spots_json = layer_spots_json(st, island, ui.spots)
+    let windows_json = layer_windows_json(ui.spots)
+    export_png(sheet, path)?
+    layer_view_json(file, at_x, at_y, w, h, radius, ring_json, spots_json, windows_json)
+}
+
+priv fn export_layers(mut s: Scope, g: Gfx, dir: str, names: Vec<str>, scale: f32, dark: bool, twelve: bool, palette: tidebar.shapes.Palette) needs { Win, Offscreen, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { NativeError } {
+    if dir.is_empty() || dir.len() >= 3600 { fail NativeError { call: "render path", code: -1 } }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail NativeError { call: "layers mkdir", code: -1 }
+    }
+    let all = Map.new<str, str>()
+    for n in 0..names.len() {
+        let full = names[n].clone()
+        let .Some(plan) = layer_plan(full, dark, twelve) else {
+            std.sys.Stdio.eprintln("unknown view: $full")
+            continue
+        }
+        let st = plan.st
+        let q = metrics(s.m, g.writer, st)
+        if plan.target == .Bar {
+            let places = arrange(mut st, q, st.screen_width, 0.0)
+            let key_root = if full.starts_with("bar:") { "bar" } else { full }
+            for place in places {
+                let slug = layer_island_name(place.kind)
+                if slug == "island" { continue }
+                let h = if place.kind == PILL { 46.0f32 } else { 40.0f32 }
+                let file = "${n}${slug}.png"
+                let view = export_layer_part(mut s, g, scale, palette, place.kind, st, q, place.w, h, place.x, 1049.0 - h / 2.0, h / 2.0, file, dir)?
+                all.insert("${key_root}/${slug}", view)
+            }
+        } else if plan.target == .Pill {
+            let h = 46.0f32
+            let file = "${n}.png"
+            let view = export_layer_part(mut s, g, scale, palette, PILL, st, q, q.pill, h, 0.0, 0.0, h / 2.0, file, dir)?
+            all.insert(full, view)
+        } else {
+            if st.panel == .Closed { fail NativeError { call: "layers panel", code: -1 } }
+            let (w, h) = render_panel_size(st, 1080.0)
+            let file = "${n}.png"
+            let view = export_layer_part(mut s, g, scale, palette, 0, st, q, w, h, 0.0, 0.0, 28.0, file, dir)?
+            all.insert(full, view)
+        }
+    }
+    all.insert("palette", layer_palette_json(palette))
+    write_layers_manifest(dir, layers_root_json(all))?
+}
+
+test "layers: named values, arg filtering and switcher fixture use real production state" {
+    let base = render_state(true)
+    assert render_page(mut base, "switcher")
+    assert base.panel == .Switcher
+    assert base.apps.len() == 4 && switch_handles(base).len() == 7
+    assert base.chosen == .Some(1)
+    for app in base.apps {
+        assert app.icon == 0 && app.hwnd != 0 && !app.title.is_empty()
+    }
+    let (sw, sh) = panel_size(base, 1080.0)
+    assert sw > 0.0 && sh > 0.0
+
+    let filtered = layer_names_from_args(["--render", "layers", "out", "bar", "light", "12h", "scale=1.5", "zh-cn", "switcher:4", "search:timer 10"])
+    assert filtered.len() == 3 && filtered[0] == "bar" && filtered[1] == "switcher:4" && filtered[2] == "search:timer 10"
+
+    let .Some(swplan) = layer_plan("switcher:4", true, false) else { assert false; return }
+    assert swplan.target == .View && swplan.st.panel == .Switcher && swplan.st.chosen == .Some(4)
+
+    let .Some(searchplan) = layer_plan("search:timer 10", false, true) else { assert false; return }
+    assert searchplan.st.panel == .Start && searchplan.st.draft == "timer 10" && searchplan.st.chosen == .Some(0)
+    assert searchplan.st.prefs.twelve
+
+    let .Some(volplan) = layer_plan("pill-volume:0.4", true, false) else { assert false; return }
+    assert volplan.target == .Pill && volplan.st.stats.volume == 40 && volplan.st.now < volplan.st.level_until
+
+    let .Some(timerplan) = layer_plan("pill-timer:30", true, false) else { assert false; return }
+    assert timerplan.target == .Pill
+    if timerplan.st.timers.timer is .Some(t) { assert t.total == 600 && t.ends == timerplan.st.now + 30000 } else { assert false }
+
+    let .Some(usageplan) = layer_plan("usage", true, false) else { assert false; return }
+    assert usageplan.target == .View && usageplan.st.panel == .Usage && usage_count(usageplan.st) == 3
+    assert layer_plan("definitely-not-a-view", true, false).is_none()
+
+    let .Some(barplan) = layer_plan("bar", false, false) else { assert false; return }
+    let q = Metrics { disk: 60.0, free: 30.0, percent: 40.0, memory: 60.0, status: 300.0, date: 80.0, clock: 50.0, pill: 200.0 }
+    let bst = barplan.st
+    let places = arrange(mut bst, q, 1920.0, 0.0)
+    assert places.len() >= 6
+    for p in places { assert layer_island_name(p.kind) != "island" }
+}
+
+test "layers: manifest JSON follows Rust schema and survives escaping and MemFs write" {
+    provide { std.sys.MemFs } {
+        let spots = layer_spots_json(render_state(true), 0, [])
+        assert spots == "[]"
+        let st = render_state(true)
+        assert render_page(mut st, "switcher")
+        // Build the same spot list switch_panel produces without a device context.
+        let spots_list: Vec<Spot> = [
+            Spot { r: tidebar.shapes.rect(350.0, 20.0, 322.0, 230.25), act: .Window(21) },
+            Spot { r: tidebar.shapes.rect(644.0, 24.0, 24.0, 24.0), act: .CloseWindow(21) }
+        ]
+        let sj = layer_spots_json(st, 0, spots_list)
+        let wj = layer_windows_json(spots_list)
+        let ring_json = layer_ring_json(st, spots_list)
+        assert ring_json.starts_with("[") && ring_json.contains("350") && ring_json.ends_with("]")
+        let view = layer_view_json("0.png", 10.0, 12.0, 240.0, 160.0, 28.0, ring_json, sj, wj)
+        let all = Map.new<str, str>()
+        all.insert("switcher:\"4\"", view)
+        all.insert("palette", layer_palette_json(tidebar.shapes.Palette.new(true, tidebar.shapes.rgb(0x7aa2f7), 0.62)))
+        let text = layers_root_json(all)
+        write_layers_manifest("nested/layers-out", text)?
+        let read_back = std.sys.Fs.read_text("nested/layers-out/layers.json")?
+        assert read_back == text
+        let bytes = std.bytes.of_str(read_back)
+        let root = std.json.decode_value_bytes(bytes, 32)?
+        assert root.is_object()
+        let palette = root.get("palette")?
+        for key in ["accent", "text", "dim", "rim", "top", "bottom"] {
+            let rgba = palette.get(key)?
+            assert rgba.is_array() && rgba.len() == 4
+            for i in 0..4 {
+                let channel = (rgba.at(i)?.as_f64() ?? -1.0)
+                assert channel >= 0.0 && channel <= 1.0
+            }
+        }
+        let entry = root.get("switcher:\"4\"")?
+        assert entry.get("file")?.as_str() == .Some("0.png")
+        assert entry.get("sprites")?.is_array()
+        assert entry.get("ring")?.is_array()
+        assert entry.get("ring")?.len() == 5
+        assert entry.get("wave")?.is_null()
+        assert entry.get("caret")?.is_null()
+        let at = entry.get("at")?
+        assert at.len() == 4 && (at.at(2)?.as_f64() ?? 0.0) == 240.0
+        let wins = entry.get("windows")?
+        assert wins.len() == 1 && (wins.at(0)?.get("id")?.as_u64() ?? 0) == 21u64
+        let spot_arr = entry.get("spots")?
+        assert spot_arr.len() == 2
+        assert spot_arr.at(0)?.get("name")?.as_str() == .Some("Calculator")
+    }
+}

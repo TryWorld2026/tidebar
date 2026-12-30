@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth crates/shell/src/views/bar.rs (media pill, song, sung) and shell/src/layout.rs.
+// Ported from Smooth at commit 1f8b2cc07c88b0a524974bae6487ce537c1d9786,
+// original authors fursonek and contributors. Licensed GPL-3.0-only.
+namespace tidebar.main
+
+@derive(Copy)
+priv struct Metrics {
+    disk: f32, free: f32, percent: f32, memory: f32, status: f32,
+    date: f32, clock: f32, pill: f32,
+    // Smooth Flow::sized text widths (`ceil(measure)+1`) for optional bar islands.
+    gh_num: f32 = 9.0, gh_today: f32 = 26.0, ai_label: f32 = 58.0
+}
+
+priv fn pill_label(st: State) -> str {
+    if st.now < st.level_until { return "音量  ${st.stats.volume}%" }
+    if st.now < st.remind_until { return st.reminder.clone() }
+    if st.alarm { return "计时结束" }
+    if st.timers.timer is .Some(t) { return t.shown(st.now).0 }
+    if st.track is .Some(track) && track.playing { return track.title.clone() }
+    greeting(st)
+}
+
+priv fn day_label(st: State) -> str { "${weekday(st.today)} ${st.today.d}" }
+
+priv fn clock_text(st: State, minute: i64, second: i64) -> str {
+    if st.prefs.seconds { return tidebar.date.clock_seconds(minute*60 + second, !st.prefs.twelve) }
+    tidebar.date.clock(minute, !st.prefs.twelve)
+}
+
+priv fn privacy_mark(st: State) -> str {
+    if st.in_use.shared { return "" }
+    if !st.in_use.camera.is_empty() { return "" }
+    if !st.in_use.microphone.is_empty() { return "" }
+    ""
+}
+
+priv fn metrics(m: u64, writer: u64, st: State) -> Metrics needs { Win, std.Unsafe } {
+    let s = st.stats
+    let disk = measure(m, writer, bytes(s.disk_total - s.disk_used), 13.0, 600)
+    let free = measure(m, writer, "可用", 12.5, 400)
+    let percent = measure(m, writer, "100%", 13.0, 600)
+    let memory = measure(m, writer, bytes(s.mem_total + 858993459), 12.5, 400)
+    let date = measure(m, writer, day_label(st), 13.0, 400)
+    let clock = measure(m, writer, clock_text(st, 1378, 58), 13.5, 600)
+    let status = 30.0f32 + date + 7.0 + clock
+    let icons = if s.network >= 0 { 17.0f32 } else { 0.0f32 }
+    if s.volume >= 0 { icons += if icons > 0.0 { 25.0 } else { 17.0 } }
+    if s.battery >= 0 {
+        if icons > 0.0 { icons += 8.0 }
+        icons += 22.0 + measure(m, writer, "100%", 12.5, 400)
+    }
+    if icons > 0.0 { status += icons + 18.0 }
+    if !st.language.is_empty() { status += 37.0 }
+    if !privacy_mark(st).is_empty() { status += 29.0 }
+    if st.weather.is_some() { status += 65.0 }
+    let plan = media_pill_plan(m, writer, st)
+    let pill = if plan.media { plan.total.ceil() } else { 55.0 + std.f32.min(320.0, measure(m, writer, pill_label(st), 13.5, 600)) }
+    let (gh_has, gh_n, _) = bar_github_today(st)
+    let gh_num = measure(m, writer, bar_github_count_text(gh_has, gh_n), 13.0, 600).ceil() + 1.0
+    let gh_today = measure(m, writer, bar_github_today_label(), 12.5, 400).ceil() + 1.0
+    let ai_label = measure(m, writer, bar_ai_label(), 12.5, 400).ceil() + 1.0
+    Metrics { disk, free, percent, memory, status, date, clock, pill, gh_num, gh_today, ai_label }
+}
+
+priv fn arrange(mut st: State, q: Metrics, w: f32, opened: f32) -> Vec<tidebar.layout.Placed> {
+    let items = [
+        tidebar.layout.Item { kind: DISK, w: 61.0 + q.disk + q.free },
+        tidebar.layout.Item { kind: MEMORY, w: 62.0 + q.percent + q.memory },
+        tidebar.layout.Item { kind: CPU, w: 108.0 + q.percent },
+        tidebar.layout.Item { kind: STATUS, w: q.status },
+        tidebar.layout.Item { kind: PILL, w: q.pill }
+    ]
+    if st.prefs.side != 0 {
+        items[0].w = 60.0
+        items[1].w = 60.0
+        items[2].w = 60.0
+        items[3].w = 81.0 + if st.stats.battery >= 0 { 22.0 } else { 0.0 }
+        items[4].w = 58.0
+    }
+    let active = if opened > 0.0 { owner(st.panel) } else { 0 }
+    let room = w - if st.prefs.show_desktop { 64.0 } else { 16.0 }
+    let enabled: Vec<tidebar.layout.Item> = []
+    for item in items {
+        if item.kind != owner(st.panel) && item.kind <= CPU && st.prefs.meters & (1u32 << (item.kind - 1).to_u32()) == 0 { continue }
+        enabled.push(item)
+        room -= item.w + 8.0
+    }
+    let row: Vec<tidebar.layout.Item> = []
+    for item in enabled {
+        if item.kind <= CPU && item.kind != owner(st.panel) && room < 52.0 + std.num.min(st.dock.len(), 4).to_f32() * 42.0 {
+            room += item.w + 8.0
+        } else {
+            row.push(item)
+        }
+    }
+    // Optional islands share the same item list and remaining app budget before `fit_apps`,
+    // and are placed once by `layout.rows`/`grow` below.
+    let island_items = bar_island_items(st, q, room)
+    for item in island_items {
+        row.push(item)
+        room -= item.w + 8.0
+    }
+    st.shown = tidebar.layout.fit_apps(st.dock.len(), 42.0, 52.0, room)
+    let more = if st.shown < st.dock.len() { 42.0f32 } else { 0.0f32 }
+    row.push(tidebar.layout.Item { kind: APPS, w: 52.0 + st.shown.to_f32() * 42.0 + more })
+    let ordered: Vec<tidebar.layout.Item> = []
+    for kind in st.prefs.full_order() {
+        for item in row { if item.kind == kind { ordered.push(item); break } }
+    }
+    let end: Vec<tidebar.layout.Item> = []
+    if st.prefs.show_desktop { end.push(tidebar.layout.Item { kind: DESKTOP, w: 40.0 }) }
+    let places = tidebar.layout.rows([], ordered, end, w, 8.0, 8.0)
+    if active == 0 { return places }
+    let hold = if active == PILL { 0.5f32 } else if active < PILL { 1.0f32 } else { 0.0f32 }
+    tidebar.layout.grow(places, active, opened, hold, w, 8.0, 8.0)
+}
+
+priv fn curve(p: Canvas, loads: [f32], x: f32, y: f32, w: f32, h: f32, thickness: f32) needs { Win, std.Unsafe } {
+    let step = w / 29.0
+    let n = loads.len()
+    let col = p.c.accent
+    for i in 0..n {
+        let px = x + w - step * (n - i - 1).to_f32()
+        let py = y + h * (1.0 - loads[i])
+        if i > 0 {
+            let prev = y + h * (1.0 - loads[i - 1])
+            p.line(px - step, prev, px, py, thickness, col)
+        }
+        p.dot(px, py, thickness * 0.5, col)
+    }
+}
+
+priv fn draw_meter(p: Canvas, kind: i32, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let s = st.stats
+    let c = p.c
+    if kind == CPU {
+        p.glyph("", 18.5, 20.0, 15.0, c.dim)
+        p.text(percent(s.cpu), 34.0, 0.0, q.percent, 40.0, 13.0, 600, LEFT, c.text)
+        curve(p, st.loads, 42.0 + q.percent, 11.0, 52.0, 18.0, 1.6)
+        return
+    }
+    let v = if kind == DISK { s.disk } else { s.memory }
+    p.ring(22.0, 20.0, 11.0, 2.4, v, load_color(c, v), c.track)
+    p.glyph(if kind == DISK { "" } else { "" }, 22.0, 20.0, 10.0, c.dim)
+    if kind == DISK {
+        let free = if s.disk < 0.0 { "–" } else { bytes(s.disk_total - s.disk_used) }
+        p.text(free, 42.0, 0.0, q.disk, 40.0, 13.0, 600, LEFT, c.text)
+        p.text("可用", 47.0 + q.disk, 0.0, q.free, 40.0, 12.5, 400, LEFT, c.dim)
+    } else {
+        p.text(percent(s.memory), 42.0, 0.0, q.percent, 40.0, 13.0, 600, LEFT, c.text)
+        p.text(bytes(s.mem_used), 48.0 + q.percent, 0.0, q.memory, 40.0, 12.5, 400, LEFT, c.dim)
+    }
+}
+
+priv fn draw_status(mut ui: Ui, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let p = ui.p
+    let c = p.c
+    let s = st.stats
+    let x = 15.0f32
+    if st.weather is .Some(weather) {
+        ui.button(6.0, 4.0, 64.0, 32.0, 16.0, .Open(.Weather))
+        p.glyph(sky_glyph(weather.sky, weather.day), x+8.0, 20.0, 16.0, c.text)
+        p.text(temperature(weather.temp), x+21.0, 0.0, 40.0, 40.0, 13.0, 600, LEFT, c.text)
+        x += 65.0
+    }
+    if !st.language.is_empty() {
+        ui.button(x-4.0, 4.0, 36.0, 32.0, 14.0, .Open(.Layouts))
+        p.text(st.language, x-4.0, 0.0, 36.0, 40.0, 12.0, 600, CENTER, c.dim)
+        x += 37.0
+    }
+    let mark = privacy_mark(st)
+    if !mark.is_empty() {
+        ui.button(x-4.0, 4.0, 28.0, 32.0, 14.0, .Open(.Privacy))
+        p.glyph(mark, x+10.0, 20.0, 15.0, c.good)
+        x += 29.0
+    }
+    let quick_x = x - 9.0
+    if s.network >= 0 {
+        p.glyph(network_symbol(s), x + 8.5, 20.0, 15.0, if s.network == 0 { c.dim } else { c.text })
+        x += 25.0
+    }
+    if s.volume >= 0 {
+        p.glyph(volume_symbol(s), x + 8.5, 20.0, 15.0, if s.muted { c.dim } else { c.text })
+        x += 25.0
+    }
+    if s.battery >= 0 {
+        let col = if s.charging { c.good } else if s.battery <= 20 { c.warn } else { c.text }
+        p.glyph(battery_symbol(s), x + 9.5, 20.0, 17.0, col)
+        p.text("${s.battery}%", x + 22.0, 0.0, 40.0, 40.0, 12.5, 400, LEFT, c.dim)
+    }
+    let date = p.w - 15.0 - q.clock - 7.0 - q.date
+    if date > quick_x+9.0 { ui.button(quick_x, 4.0, date - quick_x - 9.0, 32.0, 16.0, .Open(.Quick)) }
+    ui.button(date - 9.0, 4.0, p.w - date + 3.0, 32.0, 16.0, .Open(.Home))
+    p.text(day_label(st), date, 0.0, q.date, 40.0, 13.0, 400, LEFT, c.dim)
+    p.text(clock_text(st, st.minute, st.wall % 60), p.w - 15.0 - q.clock, 0.0, q.clock, 40.0, 13.5, 600, LEFT, c.text)
+}
+
+priv fn start_mark(p: Canvas, x: f32, y: f32, size: f32) needs { Win, std.Unsafe } {
+    let s = size * 0.285
+    for i in 0..4 {
+        let dx = if i % 2 == 0 { -s - 1.0 } else { 1.0 }
+        let dy = if i < 2 { -s - 1.0 } else { 1.0 }
+        let col = if dx * dy > 0.0 { p.c.accent } else { p.c.accent.mix(p.c.text, 0.55) }
+        p.fill(x + dx, y + dy, s, s, s * 0.38, col)
+    }
+}
+
+priv fn app_strip(mut ui: Ui, st: State) needs { Win, std.Unsafe } {
+    let p = ui.p
+    ui.button(8.0, 4.0, 36.0, 32.0, 11.0, .Open(.Start))
+    for i in 0..st.shown {
+        let x = 68.0 + i.to_f32() * 42.0
+        let act = st.dock[i].action
+        let on = st.dock[i].active
+        if on { p.fill(x - 18.0, 3.0, 36.0, 34.0, 11.0, p.c.raised) }
+        ui.button(x - 19.0, 3.0, 38.0, 34.0, 11.0, act)
+        if st.dock[i].count == 0 { continue }
+        let width = if on { 16.0f32 } else if st.dock[i].count > 1 { 9.0f32 } else { 4.0f32 }
+        p.fill(x - width * 0.5, 34.0, width, 3.4, 1.7, if on { p.c.accent } else { p.c.faint })
+    }
+    if st.shown < st.dock.len() {
+        let x = p.w - 26.0
+        ui.button(x - 18.0, 4.0, 36.0, 32.0, 11.0, .Open(.More))
+        p.glyph("", x, 20.0, 16.0, p.c.dim)
+    }
+}
+
+priv fn bar(mut ui: Ui, kind: i32, st: State, q: Metrics) needs { Win, std.Unsafe } {
+    let p = ui.p
+    if bar_island_kind(kind) { bar_island_draw(mut ui, kind, st, q); return }
+    if kind == DESKTOP {
+        ui.button(0.0, 0.0, p.w, p.h, 20.0, .ShowDesktop)
+        p.glyph("", 20.0, 20.0, 16.0, p.c.text)
+        return
+    }
+    if st.prefs.side != 0 { upright(mut ui, kind, st); return }
+    if kind == APPS { app_strip(mut ui, st); return }
+    if kind == STATUS { draw_status(mut ui, st, q); return }
+    if kind != PILL {
+        draw_meter(p, kind, st, q)
+        ui.button(0.0, 0.0, p.w, p.h, 20.0, .Open(.Widget(kind)))
+        return
+    }
+    ui.button(0.0, 0.0, p.w, p.h, 23.0, .Open(.Home))
+    let plan = media_pill_plan(p.m, p.writer, st)
+    if plan.media && st.track is .Some(t) {
+        if !p.cover(st.cover, 8.0, 8.0, 30.0, 30.0, 9.0) {
+            p.fill(8.0, 8.0, 30.0, 30.0, 9.0, p.c.track)
+            p.glyph("\u{E8D6}", 23.0, 23.0, 15.0, p.c.accent)
+        }
+        if plan.singing {
+            let vbox = media_pill_verse_box(plan.text_w, plan.below.is_empty())
+            let w135 = measure(p.m, p.writer, plan.lyric, 13.5, 600)
+            let w125 = measure(p.m, p.writer, plan.lyric, 12.5, 600)
+            let vs = media_verse_size(w135, w125, plan.text_w)
+            p.text(plan.lyric, vbox.x, vbox.y, vbox.w, vbox.h, vs, 600, CENTER, p.c.text)
+            if !plan.below.is_empty() {
+                p.text(plan.below, 48.0, 24.0, plan.text_w, 15.0, 11.0, 400, CENTER, p.c.dim)
+            }
+        } else {
+            let tbox = media_pill_title_box(plan.text_w, !t.artist.is_empty())
+            p.text(t.title, tbox.x, tbox.y, tbox.w, tbox.h, 13.0, 600, LEFT, p.c.text)
+            if !t.artist.is_empty() {
+                p.text(t.artist, 48.0, 23.0, plan.text_w, 16.0, 11.5, 400, LEFT, p.c.dim)
+            }
+        }
+        p.glyph("\u{E8D6}", 48.0 + plan.text_w + 27.0, 23.0, 13.0, p.c.accent)
+        return
+    }
+    if st.now < st.level_until { p.glyph(volume_symbol(st.stats), 20.0, 23.0, 16.0, p.c.accent) }
+    else if st.timers.timer is .Some(t) {
+        p.ring(22.0, 23.0, 9.0, 2.0, t.shown(st.now).1, p.c.accent, p.c.track)
+    } else if st.track is .Some(t) && t.playing {
+        if !p.icon(st.cover, 19.0, 23.0, 23.0) { p.glyph("", 19.0, 23.0, 15.0, p.c.accent) }
+    } else {
+        p.dot(22.0, 23.0, 3.5, p.c.accent)
+    }
+    p.text(pill_label(st), 35.0, 0.0, p.w - 35.0, p.h, 13.5, 600, LEFT, p.c.text)
+}

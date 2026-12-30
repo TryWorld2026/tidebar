@@ -1,0 +1,211 @@
+namespace tidebar.timer
+
+// Tests ported from Smooth `crates/shell/src/state.rs` (`a_stopwatch_counts_up_and_never_ends`)
+// and `crates/core/src/store.rs` (`KeptTimer` unit test) at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786, plus timer/countdown lifecycle coverage
+// for `acts.rs` / `app.rs` behaviour (pause, resume, snooze, break handoff, tick delay, restore).
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+
+test "timer_tests: a stopwatch counts up and never ends" {
+    let now: i64 = 1_000_000
+    let t = Timer.up(75_000, now)
+    let sh0 = t.shown(now)
+    assert sh0.0 == "1:15" && (sh0.1 - 0.25).abs() < 1e-6 && !t.over(now)
+
+    // Pause at 75s (elapsed while paused stays frozen), then resume for 5s -> 80s ("1:20").
+    let pt = t
+    pt.toggle_pause(now)
+    assert pt.left_ms(now + 50_000) == 75_000
+    pt.go_on(now + 10_000)
+    assert pt.paused.is_none()
+    let sh1 = pt.shown(now + 15_000)
+    assert sh1.0 == "1:20" && (sh1.1 - (20.0 / 60.0)).abs() < 1e-6
+    assert !t.over(now + 1_000_000_000)
+
+    // Rust unit test equivalent: countdown at its end instant is over.
+    let c = Timer { total: 60, ends: now, paused: .None, focus: false }
+    assert c.over(now)
+    assert Timer { ends: now + 1, ..c }.over(now) == false
+
+    // `checked_sub(gone).unwrap_or(now)` fallback when gone_ms exceeds the monotonic origin.
+    assert Timer.up(75_000, 10_000).ends == 10_000
+}
+
+test "timer_tests: countdown left, ring and over boundaries" {
+    let t0: i64 = 100_000
+    let t = Timer.new(60, false, t0)
+    assert !t.counts_up() && t.total == 60 && t.focus == false
+    assert t.ends == t0 + 60_000
+    assert t.left_ms(t0) == 60_000
+    let s0 = t.shown(t0)
+    assert s0.0 == "1:00" && (s0.1 - 1.0).abs() < 1e-6
+
+    // Half way.
+    let half = t0 + 30_000
+    assert t.left_ms(half) == 30_000
+    let sh = t.shown(half)
+    assert sh.0 == "0:30" && (sh.1 - 0.5).abs() < 1e-6
+
+    // Sub-second rounding of the displayed seconds (ceil for countdowns).
+    assert t.shown(t0 + 59_001).0 == "0:01"
+    assert t.shown(t0 + 59_999).0 == "0:01"
+    assert t.shown(t0 + 60_000).0 == "0:00"
+    assert !t.over(t0 + 59_999)
+    assert t.over(t0 + 60_000) && t.over(t0 + 60_001)
+    assert t.left_ms(t0 + 90_000) == 0
+
+    // Non-positive `secs` schedules at least 1s (`secs.max(1)`), and `total` stays verbatim.
+    let one = Timer.new(0, false, t0)
+    assert one.counts_up() && one.ends == t0 + 1000
+}
+
+test "timer_tests: pause freezes countdown and stopwatch and go_on shifts ends" {
+    let t0: i64 = 1_000
+    let t = Timer.new(100, true, t0)
+    t.toggle_pause(t0 + 20_000)
+    assert t.paused == .Some(80_000)
+    assert t.left_ms(t0 + 50_000) == 80_000
+    assert !t.over(t0 + 50_000)
+    assert !t.quiets_alerts() // paused focus does not quiet alerts
+
+    // Toggle again to resume at t0 + 50s; still 80s left, so ends moves to t0 + 130s.
+    t.toggle_pause(t0 + 50_000)
+    assert t.paused.is_none()
+    assert t.ends == t0 + 130_000
+    assert t.left_ms(t0 + 50_000) == 80_000
+    assert t.quiets_alerts()
+
+    // Stopwatch pause/resume via go_on (ports Rust `go_on` branch for `counts_up`).
+    let sw = Timer.up(10_000, t0 + 10_000)
+    sw.toggle_pause(t0 + 15_000)
+    assert sw.paused == .Some(15_000)
+    assert sw.left_ms(t0 + 99_000) == 15_000
+    sw.go_on(t0 + 100_000)
+    assert sw.paused.is_none() && sw.ends == t0 + 85_000
+    assert sw.left_ms(t0 + 100_000) == 15_000
+    assert sw.shown(t0 + 100_000).0 == "0:15"
+
+    // Stopwatch ring wraps every minute: 75s -> 15s within the minute -> 0.25.
+    let sw75 = Timer.up(75_000, 0)
+    assert (sw75.shown(75_000).1 - 0.25).abs() < 1e-6
+
+    // go_on is a no-op when not paused.
+    let c = Timer.new(10, false, 0)
+    c.go_on(5_000)
+    assert c.ends == 10_000
+}
+
+test "timer_tests: TimerState Home actions, snooze and break handoff" {
+    let s = TimerState.new()
+    assert s.timer.is_none() && s.next_tick_ms(0).is_none() && !s.quiets_alerts()
+
+    // Timer button (`Act::Timer(n * 60)`).
+    s.start_timer(5 * 60, 1_000)
+    assert s.timer == .Some(Timer.new(300, false, 1_000))
+
+    // Pause/resume on the slot (`Act::TimerPause`).
+    s.pause_or_resume(1_000 + 10_000)
+    assert s.next_tick_ms(20_000).is_none()
+    s.pause_or_resume(30_000)
+    assert s.next_tick_ms(30_000).is_some()
+
+    // Stop (`Act::TimerStop`).
+    s.stop()
+    assert s.timer.is_none()
+
+    // Focus button (`Act::Focus`): `focus_minutes` from config -> seconds, focus = true.
+    s.start_focus(25, 100_000)
+    assert s.quiets_alerts()
+    let focus_end = 100_000 + 25 * 60_000
+    assert s.due(focus_end - 1, 5) == .None
+    assert s.due(focus_end, 5) == .Some(Timer.new(25 * 60, true, 100_000))
+
+    // Focus finishing starts a non-focus break timer of `break_minutes` (`timer_done`).
+    assert s.timer == .Some(Timer.new(5 * 60, false, focus_end))
+    assert !s.quiets_alerts()
+    let break_end = focus_end + 5 * 60_000
+    let done = s.due(break_end, 5)
+    let bt = done.unwrap_or(Timer {})
+    assert done.is_some() && !bt.focus && bt.total == 300
+    assert s.timer.is_none()
+
+    // Non-focus timer finishing does not start a break; focus with break_minutes == 0 starts none.
+    s.start_timer(30, 10_000)
+    assert s.due(40_000, 5).is_some() && s.timer.is_none()
+    s.start_focus(1, 0)
+    assert s.due(60_000, 0).is_some() && s.timer.is_none()
+
+    // Paused timer never fires `due`.
+    s.start_timer(10, 0)
+    s.pause_or_resume(1_000)
+    assert s.due(100_000, 5) == .None
+
+    // Snooze (`Act::Snooze`): fresh 5-minute timer carrying the toast's focus flag.
+    s.snooze(true, 200_000)
+    assert s.timer == .Some(Timer.new(300, true, 200_000)) && s.quiets_alerts()
+
+    // Stopwatch started via `Act::Stopwatch` never fires `due`.
+    s.start_stopwatch(500_000)
+    let st = s.timer.unwrap_or(Timer {})
+    assert s.timer.is_some() && st.counts_up()
+    assert s.due(999_999_999, 5) == .None
+}
+
+test "timer_tests: second-hand next tick delay matches app.rs" {
+    let s = TimerState { timer: .Some(Timer { total: 60, ends: 61_000, paused: .None, focus: false }) }
+    // left = 60_000ms -> ms = 0 -> ms + 2 = 2.
+    assert s.next_tick_ms(0) == .Some(2)
+    // left = 59_500ms -> ms = 500 -> 502.
+    assert s.next_tick_ms(500) == .Some(502)
+    // left = 989ms -> ms = 989 > 988 -> 1.
+    assert s.next_tick_ms(60_011) == .Some(1)
+    // left = 0ms (over, not yet cleared) -> 1.
+    assert s.next_tick_ms(61_000) == .Some(1)
+
+    // Stopwatch branch: delay = 1002 - ms.
+    let sw = TimerState { timer: .Some(Timer.up(998, 1_000)) }
+    // At now = 1000, left = 2ms -> 1000ms delay? left_ms = 1000 - (1000 - 998) = 998 -> 1002 - 998 = 4.
+    assert sw.next_tick_ms(1_000) == .Some(4)
+}
+
+test "timer_tests: KeptTimer persistence arithmetic and restore" {
+    // Ported from Smooth `crates/core/src/store.rs` unit test.
+    let k = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true }
+    assert k.remaining_ms(1002) == .Some(88_000)
+    assert k.remaining_ms(990) == .Some(90_000)
+    assert k.remaining_ms(1090) == .None
+    assert KeptTimer { paused: true, ..k }.remaining_ms(5000) == .Some(90_000)
+    assert KeptTimer {}.remaining_ms(0) == .None
+    assert KeptTimer { total: 0, ..k }.remaining_ms(1002) == .Some(92_000)
+
+    // Round-trip snapshot -> restore for a running countdown (`timer_changed` + `arrived`).
+    let live = Timer.new(600, true, 10_000)
+    let kept = KeptTimer.of(live, 20_000, 1_700_000_010)
+    assert kept.total == 600 && kept.left == 590_000 && kept.at == 1_700_000_010 && !kept.paused && kept.focus
+    // 5 wall seconds pass before the new process starts at monotonic 50_000ms.
+    let restored = KeptTimer.restore(kept, 1_700_000_015, 50_000)
+    let rt = restored.unwrap_or(Timer {})
+    assert restored.is_some() && rt.total == 600 && rt.focus && rt.paused.is_none()
+    assert rt.left_ms(50_000) == 585_000
+    assert rt.ends == 50_000 + 585_000
+
+    // Paused countdown restore stays paused at the saved milliseconds.
+    let p_kept = KeptTimer { total: 600, left: 12_345, at: 1_700_000_000, paused: true, focus: false }
+    let p_rest = KeptTimer.restore(p_kept, 1_700_000_100, 5_000)
+    let prt = p_rest.unwrap_or(Timer {})
+    assert prt.paused == .Some(12_345)
+    assert prt.left_ms(999_999) == 12_345
+
+    // Stopwatch restore: keeps counting up by wall time since `at`, or stays frozen if paused.
+    let sw_kept = KeptTimer { total: 0, left: 75_000, at: 1000, paused: false, focus: false }
+    let sw_rest = KeptTimer.restore(sw_kept, 1005, 1_000_000)
+    let swt = sw_rest.unwrap_or(Timer {})
+    assert sw_rest.is_some() && swt.counts_up()
+    assert swt.left_ms(1_000_000) == 80_000
+    let sw_paused = KeptTimer.restore(KeptTimer { paused: true, ..sw_kept }, 2000, 1_000_000)
+    let spt = sw_paused.unwrap_or(Timer {})
+    assert spt.paused == .Some(75_000)
+
+    // Expired countdown is not restored.
+    assert KeptTimer.restore(k, 1090, 50_000) == .None
+}

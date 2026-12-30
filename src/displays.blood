@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth shell/{win,overlay,app}.rs. Window coordinates are relative to the
+// virtual desktop; GetCursorPos and WM_MOUSEWHEEL supply physical screen points.
+namespace tidebar.main
+
+@derive(Copy, Eq)
+priv struct Display {
+    left: i32, top: i32, right: i32, bottom: i32, dpi: u32, primary: bool
+}
+
+@c_fn("tb_monitor")
+pub fn visit_display(monitor: u64, dc: u64, rect: u64, data: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Desktop } {
+            let n = word(data)
+            if n >= 32 { return 0 }
+            let area = data + 8 + n.to_u64() * 48
+            set32(area, 40)
+            if Desktop.monitor_info(monitor, area) != 0 {
+                if Desktop.monitor_dpi(monitor, 0, area + 40, area + 44) < 0 { set32(area + 40, 96) }
+                set32(data, n + 1)
+            }
+        }
+    }
+    1
+}
+
+priv fn displays(m: u64, all: bool, full: bool) -> Vec<Display> needs { Desktop, std.Unsafe } fails { NativeError } {
+    set32(m, 0)
+    let _ = Desktop.monitors(0, 0, Desktop.visitor().raw(), m)
+    let count = word(m).to_u64()
+    let list: Vec<Display> = []
+    for i in 0..count {
+        let record = m + 8 + i * 48
+        let primary = word(record + 36) & 1 != 0
+        if !primary && !all { continue }
+        let area = record + if full { 4u64 } else { 20u64 }
+        let d = Display { left: signed(area), top: signed(area+4), right: signed(area+8), bottom: signed(area+12),
+            dpi: std.num.max(48u32, word(record + 40)), primary }
+        if d.left < d.right && d.top < d.bottom && !list.contains(d) { list.push(d) }
+    }
+    if list.is_empty() { fail system_error("EnumDisplayMonitors") }
+    list
+}
+
+priv fn virtual_bounds(mut win: Pair, list: [Display]) {
+    // Keep the primary monitor's origin at zero on single-screen desktops,
+    // including when the work area starts below the top taskbar.
+    let x = 0i32
+    let y = 0i32
+    let right = 0i32
+    let bottom = 0i32
+    for d in list {
+        x = std.num.min(x, d.left)
+        y = std.num.min(y, d.top)
+        right = std.num.max(right, d.right)
+        bottom = std.num.max(bottom, d.bottom)
+    }
+    win.origin_x = x
+    win.origin_y = y
+    win.canvas_w = right - x
+    win.canvas_h = bottom - y
+}
+
+priv fn on_display(win: Pair, d: Display) -> Pair {
+    let pair = win
+    pair.left = d.left - win.origin_x
+    pair.width = d.right - d.left
+    pair.top = d.top - win.origin_y
+    pair.bottom = d.bottom - win.origin_y
+    pair.scale = d.dpi.to_f32() / 96.0
+    pair
+}
+
+priv fn monitor_at(screens: [Scene], x: f32, y: f32, current: u64) -> u64 {
+    for i in 0..screens.len() {
+        let w = screens[i].window
+        if x >= w.left.to_f32() && x < (w.left+w.width).to_f32() && y >= w.top.to_f32() && y < w.bottom.to_f32() { return i }
+    }
+    current
+}
+
+priv fn make_screens(mut s: Scope, g: Gfx, win: Pair, list: [Display], st: State) -> Vec<Scene> needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let screens: Vec<Scene> = []
+    for d in list { screens.push(make_scene(mut s, g, on_display(win, d), st)?) }
+    screens
+}
+
+priv fn paint_screens(mut screens: Vec<Scene>, active: u64, mut s: Scope, g: Gfx, mut st: State, repaint: u32) needs { Win, std.Unsafe, Desktop } fails { NativeError } {
+    let panel = st.panel
+    let hot = st.hot
+    let changed = false
+    // Share data, icon ownership and the clock. Only the selected screen
+    // owns a panel, its editor and hover animations.
+    for i in 0..screens.len() {
+        if i == active { continue }
+        st.panel = .Closed
+        st.hot = .None
+        if render(mut screens[i], mut s, g, mut st, repaint)? { changed = true }
+    }
+    st.panel = panel
+    st.hot = hot
+    if render(mut screens[active], mut s, g, mut st, repaint)? { changed = true }
+    if changed { input_region(screens[active].window.input, screens)? }
+}

@@ -1,0 +1,1363 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.ics
+
+// Ported from Smooth `crates/core/src/ics.rs` (and calendar loading policy of
+// `crates/shell/src/jobs.rs::calendars`) at upstream commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Original authors: fursonek and contributors. Smooth and this port are GPL-3.0-only.
+//
+// Conventions:
+// - `parse(text, start, end, offset)` lists events touching days `start..=end`
+//   inclusive (`start`/`end` are civil dates; upstream `to` is exclusive, so we
+//   pass `end.add(1)` as the exclusive bound). `offset` is LOCAL minus UTC in
+//   minutes and replaces upstream's `to_local` closure (`u -> u + offset * 60`).
+// - `Event.date` is the local start date, `Event.minutes` is minutes after local
+//   midnight for timed events and `.None` for whole-day events. `start`/`end` are
+//   local seconds; `location` maps upstream `place`; `url` holds the video-call
+//   address or `""`; `all_day` mirrors upstream `all_day`.
+// - Pure parsing with fixed budgets and bounds checks; never invokes Rust, shell
+//   or Python, and never touches the desktop or clipboard.
+
+/// Seconds in a day (mirrors `tidebar.date.DAY`).
+pub const DAY: i64 = 86_400
+/// More than anybody has, but a file from the internet can say anything.
+pub const EVENTS_CAP: u64 = 20_000
+/// How many entries of a calendar are looked at, besides those that are over.
+pub const ENTRIES_CAP: u64 = 100_000
+/// Calendar download / local read cap (Smooth `jobs.rs` `LARGEST`: 32 MiB).
+pub const LARGEST: u64 = 33_554_432
+
+priv const TITLE_CAP: u64 = 300
+priv const PLACE_CAP: u64 = 1_000
+/// Nothing lasts longer than a hundred years, in seconds.
+priv const LONGEST: i64 = 36_525 * DAY
+/// No two clocks in the world are further apart.
+priv const APART: i64 = 2 * DAY
+priv const STEPS_CAP: u32 = 2_000_000
+priv const ZONE_STEPS_CAP: u32 = 400_000
+
+/// One calendar occurrence in local seconds (`ics::Event` adapted for Tidebar).
+@derive(Eq)
+pub struct Event {
+    pub date: tidebar.date.Date = tidebar.date.Date { y: 1970, m: 1, d: 1 }
+    pub minutes: Option<i64> = .None
+    pub title: str = ""
+    pub location: str = ""
+    pub url: str = ""
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub all_day: bool = false
+}
+
+priv struct Prop {
+    name: str
+    params: str
+    val: str
+}
+
+@derive(Copy)
+priv struct Change {
+    at: i64
+    before: i64
+    after: i64
+}
+
+priv struct Zone {
+    name: str = ""
+    changes: Vec<Change> = []
+}
+
+@derive(Copy)
+priv struct StampVal {
+    t: i64
+    day: bool
+    utc: bool
+}
+
+@derive(Copy)
+priv struct ReadT {
+    t: i64
+    day: bool
+    zone: i64
+}
+
+@derive(Copy)
+priv struct Extra {
+    start: i64
+    zone: i64
+    end: Option<i64>
+}
+
+priv struct Raw {
+    title: str = ""
+    place: str = ""
+    link: Option<str> = .None
+    has_start: bool = false
+    start_t: i64 = 0
+    start_day: bool = false
+    start_zone: i64 = -1
+    has_end: bool = false
+    end_t: i64 = 0
+    end_zone: i64 = -1
+    length: Option<i64> = .None
+    rule: str = ""
+    skip: Vec<i64> = []
+    more: Vec<Extra> = []
+    has_rid: bool = false
+    recurrence_id: i64 = 0
+    uid: str = ""
+    cancelled: bool = false
+}
+
+@derive(Copy)
+priv struct Span {
+    start: i64
+    end: i64
+    period: bool
+}
+
+@derive(Copy)
+priv struct Kept {
+    s: i64
+    at: u64
+    e: i64
+}
+
+// ---------------------------------------------------------------------------
+// Small bounds-safe helpers
+// ---------------------------------------------------------------------------
+
+priv fn sat_sub(a: i64, b: i64) -> i64 {
+    if b > 0 && a < i64.MIN + b { return i64.MIN }
+    if b < 0 && a > i64.MAX + b { return i64.MIN }
+    a - b
+}
+
+priv fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > i64.MAX - b { return i64.MAX }
+    if b < 0 && a < i64.MIN - b { return i64.MIN }
+    a + b
+}
+
+priv fn is_z(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(s.len() - 1)
+    b == 90u8 || b == 122u8
+}
+
+// Safe UTF-8 slice by byte indices; `.None` when out of bounds or mid-character.
+priv fn sub(s: str, a: u64, b: u64) -> Option<str> {
+    if a > b || b > s.len() { return .None }
+    if !s.is_char_boundary(a) || !s.is_char_boundary(b) { return .None }
+    .Some(s[a..b].clone())
+}
+
+priv fn parse_i(s: str) -> Option<i64> {
+    let v = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn sub_i(s: str, a: u64, b: u64) -> Option<i64> {
+    let part = sub(s, a, b) ?? return .None
+    parse_i(part)
+}
+
+priv fn find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn contains_i(v: [i64], x: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < v.len() && v[lo] == x
+}
+
+priv fn take_chars(s: str, cap: u64) -> str {
+    let n = s.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            if count == cap { return s[0..i].clone() }
+            count += 1
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn raw_over(r: Raw, t: i64) -> bool {
+    let once = r.rule.is_empty() && r.more.is_empty() && !r.has_rid
+    if !once { return false }
+    if !r.has_start { return true }
+    let base = r.start_t
+    let e = if r.has_end {
+        let e0 = r.end_t
+        if e0 > base { e0 } else { base }
+    } else {
+        base + (r.length ?? DAY)
+    }
+    e < t
+}
+
+// ---------------------------------------------------------------------------
+// Video call address (`ics::meeting`)
+// ---------------------------------------------------------------------------
+
+priv fn is_delim_byte(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x7Fu8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 41u8
+}
+
+// `at` must be a UTF-8 char start in valid UTF-8 `s`.
+priv fn char_width(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 0x80u8 { return 1 }
+    if (b & 0xE0u8) == 0xC0u8 { return 2 }
+    if (b & 0xF0u8) == 0xE0u8 { return 3 }
+    4
+}
+
+// Matches Rust `c.is_whitespace() || c.is_control()` for non-ASCII Unicode code points.
+priv fn is_nonascii_space_or_ctrl(s: str, at: u64) -> bool {
+    let n = s.len()
+    let b0 = s.byte(at)
+    if b0 == 0xC2u8 && at + 1 < n {
+        let b1 = s.byte(at + 1)
+        return b1 >= 0x80u8 && b1 <= 0x9Fu8 || b1 == 0xA0u8
+    }
+    if b0 == 0xE1u8 && at + 2 < n && s.byte(at + 1) == 0x9Au8 && s.byte(at + 2) == 0x80u8 { return true }
+    if b0 == 0xE2u8 && at + 2 < n {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) { return true }
+        if b1 == 0x81u8 && b2 == 0x9Fu8 { return true }
+    }
+    if b0 == 0xE3u8 && at + 2 < n && s.byte(at + 1) == 0x80u8 && s.byte(at + 2) == 0x80u8 { return true }
+    false
+}
+
+priv fn host_matches(host: str) -> bool {
+    let hosts = [
+        "zoom.us", "meet.google.com", "teams.microsoft.com", "teams.live.com",
+        "webex.com", "whereby.com", "meet.jit.si", "gotomeeting.com", "discord.gg",
+        "telemost.yandex.ru", "meeting.tencent.com", "vc.feishu.cn",
+    ]
+    for h in hosts {
+        if host == h { return true }
+        if host.ends_with(h) {
+            let plen = host.len() - h.len()
+            if plen > 0 {
+                let pre = host[0..plen]
+                if pre.ends_with(".") && !pre.contains("@") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The address of a video call in a text (`ics::meeting`).
+pub fn meeting(text: str) -> Option<str> {
+    let needle = "https://"
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let found = std.text.find_from(text, needle, i) catch {
+            std.NotFound { .. } => return .None
+        }
+        if found + 8 > n { return .None }
+        let end = found
+        while end < n {
+            let b = text.byte(end)
+            if b < 0x80u8 {
+                if is_delim_byte(b) { break }
+            } else if is_nonascii_space_or_ctrl(text, end) {
+                break
+            }
+            end += char_width(text, end)
+        }
+        while end > found {
+            let b = text.byte(end - 1)
+            if b == 46u8 || b == 44u8 || b == 59u8 { end -= 1 } else { break }
+        }
+        if end > found + 8 {
+            let url = text[found..end]
+            let body = url[8..]
+            let hend = body.len()
+            let hb: u64 = 0
+            while hb < hend {
+                let c = body.byte(hb)
+                if c == 47u8 || c == 63u8 || c == 35u8 { break }
+                hb += 1
+            }
+            if host_matches(body[0..hb]) { return .Some(url.clone()) }
+        }
+        i = found + 8
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unescaping, properties, zones, stamps, durations (`ics.rs` helpers)
+// ---------------------------------------------------------------------------
+
+priv fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b != 92u8 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let c = s.byte(i + 1)
+        if c == 110u8 || c == 78u8 {
+            out.push_byte(32u8)
+        } else if c == 44u8 || c == 59u8 || c == 92u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(b)
+            out.push_byte(c)
+        }
+        i += 2
+    }
+    let decoded = out.to_str() ?? ""
+    decoded.trim().clone()
+}
+
+priv fn property(line: str) -> Option<Prop> {
+    let n = line.len()
+    let quoted = false
+    let i: u64 = 0
+    let at: u64 = n
+    while i < n {
+        let b = line.byte(i)
+        if b == 34u8 { quoted = !quoted }
+        if b == 58u8 && !quoted {
+            at = i
+            break
+        }
+        i += 1
+    }
+    if at == n { return .None }
+    let head = line[0..at]
+    let sc = find_byte(head, 59u8, 0)
+    let name_raw = if sc is .Some(p) { head[0..p].clone() } else { head.clone() }
+    let params = if sc is .Some(p) { head[(p + 1)..] } else { "" }
+    .Some(Prop {
+        name: std.text.ascii_upper_str(name_raw)
+        params: params.clone()
+        val: line[(at + 1)..].clone()
+    })
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    let b = n
+    while a < b && s.byte(a) == 34u8 { a += 1 }
+    while b > a && s.byte(b - 1) == 34u8 { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn tzid(params: str) -> Option<str> {
+    for p in params.split(";") {
+        if split_once_pair(p, 61u8) is .Some((k, v)) {
+            if std.text.eq_ignore_ascii_case(k, "TZID") { return .Some(trim_quotes(v)) }
+        }
+    }
+    .None
+}
+
+priv fn split_once_pair(s: str, sep: u8) -> Option<(str, str)> {
+    let at = find_byte(s, sep, 0) ?? return .None
+    .Some((s[0..at].clone(), s[(at + 1)..].clone()))
+}
+
+/// `-0500` in seconds (`ics::offset`).
+priv fn tz_offset(v: str) -> Option<i64> {
+    let h = sub_i(v, 1, 3) ?? return .None
+    let m = sub_i(v, 3, 5) ?? return .None
+    let s = sub_i(v, 5, 7) ?? 0
+    if v.len() < 1 { return .None }
+    let t = h * 3600 + m * 60 + s
+    let sign = v.byte(0)
+    if sign == 43u8 { return .Some(t) }
+    if sign == 45u8 { return .Some(-t) }
+    .None
+}
+
+/// `20261224T150000Z`, `20261224T150000`, `20261224` (`stamp` with identity `to_local`).
+priv fn stamp(v: str) -> Option<StampVal> {
+    let y = sub_i(v, 0, 4) ?? return .None
+    let mi = sub_i(v, 4, 6) ?? return .None
+    let di = sub_i(v, 6, 8) ?? return .None
+    if mi < 1 || mi > 12 || di < 1 || di > 31 { return .None }
+    if y < -2_000_000_000 || y > 2_000_000_000 { return .None }
+    let d = tidebar.date.Date.new(y.to_i32(), mi.to_u8(), di.to_u8())
+    if di > d.month_len().to_i64() { return .None }
+    let utc = is_z(v)
+    if v.len() < 15 {
+        return .Some(StampVal { t: d.days() * DAY, day: true, utc: utc })
+    }
+    let h = sub_i(v, 9, 11) ?? return .None
+    let m = sub_i(v, 11, 13) ?? return .None
+    let s = sub_i(v, 13, 15) ?? return .None
+    if h < 0 || h > 24 || m < 0 || m >= 60 || s < 0 || s > 60 { return .None }
+    let t = d.days() * DAY + h * 3600 + m * 60 + s
+    .Some(StampVal { t: t, day: false, utc: utc })
+}
+
+/// `PT1H30M`, `P2D`, `P1W` → seconds (`ics::length`).
+priv fn duration_secs(v: str) -> Option<i64> {
+    let t0 = v.trim()
+    let t1 = if t0.starts_with("+") { t0[1..].clone() } else { t0.clone() }
+    if !t1.starts_with("P") { return .None }
+    let rest = t1[1..]
+    let total: i64 = 0
+    let num: i64 = 0
+    let has_num = false
+    let time = false
+    let any = false
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            let digit = (c - 48u8).to_i64()
+            if num > (i64.MAX - digit) / 10 { return .None }
+            num = num * 10 + digit
+            has_num = true
+            continue
+        }
+        if c == 84u8 && !has_num && !time {
+            time = true
+            continue
+        }
+        let k: i64 = if c == 87u8 && !time {
+            DAY * 7
+        } else if c == 68u8 && !time {
+            DAY
+        } else if c == 72u8 && time {
+            3600
+        } else if c == 77u8 && time {
+            60
+        } else if c == 83u8 && time {
+            1
+        } else {
+            return .None
+        }
+        if !has_num { return .None }
+        if num > i64.MAX / k { return .None }
+        let prod = num * k
+        if total > i64.MAX - prod { return .None }
+        total += prod
+        num = 0
+        has_num = false
+        any = true
+    }
+    if !any || has_num { return .None }
+    .Some(if total < LONGEST { total } else { LONGEST })
+}
+
+/// Whether this is a calendar with nothing missing at its end (`ics::whole`).
+pub fn whole(text: str) -> bool {
+    let lines = text.lines()
+    let mut_i: u64 = lines.len()
+    while mut_i > 0 {
+        mut_i -= 1
+        let l = lines[mut_i].trim()
+        if std.text.eq_ignore_ascii_case(l, "BEGIN:VCALENDAR") { return false }
+        if std.text.eq_ignore_ascii_case(l, "END:VCALENDAR") { return true }
+    }
+    false
+}
+
+/// The lines of a calendar: long lines put together again, BEGIN/END uppercased.
+priv fn unfold(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    for line in text.lines() {
+        let n = line.len()
+        if n > 0 && (line.byte(0) == 32u8 || line.byte(0) == 9u8) {
+            out.push_bytes(line[1..])
+            continue
+        }
+        out.push_byte(10u8)
+        let up = (line.len() >= 6 && line.is_char_boundary(6) && std.text.eq_ignore_ascii_case(line[0..6], "BEGIN:")) ||
+            (line.len() >= 4 && line.is_char_boundary(4) && std.text.eq_ignore_ascii_case(line[0..4], "END:"))
+        if up {
+            out.push_str(std.text.ascii_upper_str(line))
+        } else {
+            out.push_str(line)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// Read a local calendar, including UTF-16LE/BE and UTF-8 BOMs (`ics::read_file`).
+/// Uses the given byte size cap and never returns half of a file.
+pub fn read_file(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded(path, most) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    decode_calendar_bytes(b.view_of())
+}
+
+priv fn decode_calendar_bytes(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    if n >= 2 && ((bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8) || (bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8)) {
+        let little = bytes[0] == 0xFFu8
+        if (n - 2) % 2 != 0 { return .None }
+        let out = std.text.with_capacity(n)
+        let i: u64 = 2
+        while i < n {
+            let u: u32 = if little {
+                bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+            } else {
+                (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+            }
+            i += 2
+            if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                if i >= n { return .None }
+                let lo: u32 = if little {
+                    bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8u32)
+                } else {
+                    (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+                }
+                if lo < 0xDC00u32 || lo > 0xDFFFu32 { return .None }
+                i += 2
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                continue
+            }
+            if u >= 0xDC00u32 && u <= 0xDFFFu32 { return .None }
+            std.text.push_scalar(mut out, u)
+        }
+        return .Some(out)
+    }
+    let start: u64 = if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 { 3 } else { 0 }
+    let s = std.text.from_utf8_slice(bytes[start..]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+// ---------------------------------------------------------------------------
+// Time zones (`Zone`, `zones`)
+// ---------------------------------------------------------------------------
+
+priv fn change_cmp(a: Change, b: Change) -> std.Ordering {
+    let c = a.at.cmp(b.at)
+    if c != std.Ordering.Equal { return c }
+    let d = a.before.cmp(b.before)
+    if d != std.Ordering.Equal { return d }
+    a.after.cmp(b.after)
+}
+
+priv fn count_changes_before(z: Zone, key: i64, by_end: bool) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.changes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = z.changes[mid]
+        let point = if by_end {
+            let m = if c.before > c.after { c.before } else { c.after }
+            c.at + m
+        } else {
+            c.at
+        }
+        if point <= key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn zone_ahead(z: Zone, changed: u64) -> i64 {
+    if z.changes.is_empty() { return 0 }
+    if changed == 0 { return z.changes[0].before }
+    let idx = if changed > z.changes.len() { z.changes.len() } else { changed }
+    z.changes[idx - 1].after
+}
+
+priv fn zone_clock(z: Zone, utc: i64) -> i64 {
+    utc + zone_ahead(z, count_changes_before(z, utc, false))
+}
+
+priv fn zone_utc(z: Zone, t: i64) -> i64 {
+    t - zone_ahead(z, count_changes_before(z, t, true))
+}
+
+// Defined below `repeat` forward reference works in Blood (top-level order free).
+
+priv fn zones_of(text: str, hi: i64) -> Vec<Zone> {
+    let all: Vec<Zone> = []
+    all.push(Zone { name: "UTC", changes: [] })
+    let blocks = text.split("\nBEGIN:VTIMEZONE\n")
+    if blocks.len() <= 1 { return all }
+    // A period that starts in or before the window can end after another clock change.
+    let hi2 = hi
+    for line in text.lines() {
+        if line.len() < 6 || !line.is_char_boundary(6) { continue }
+        if !std.text.eq_ignore_ascii_case(line[0..6], "RDATE;") { continue }
+        let .Some(p) = property(line) else { continue }
+        if tzid(p.params) is .None { continue }
+        for value in p.val.split(",") {
+            let .Some((st_s, end_s)) = split_once_pair(value, 47u8) else { continue }
+            let .Some(sv) = stamp(st_s) else { continue }
+            if sv.day || sv.t >= hi2 { continue }
+            let len_end: Option<i64> = duration_secs(end_s)
+            let end_t: Option<i64> = if len_end is .Some(l) {
+                .Some(sv.t + l)
+            } else {
+                let .Some(ev) = stamp(end_s) else { continue }
+                .Some(ev.t)
+            }
+            let et = end_t ?? sv.t
+            let cand = std.num.min(et + APART, hi2 + LONGEST)
+            if cand > hi2 { hi2 = cand }
+        }
+    }
+    let steps: u32 = ZONE_STEPS_CAP
+    let bi: u64 = 1
+    while bi < blocks.len() {
+        let full = blocks[bi]
+        let epos = std.text.find(full, "\nEND:VTIMEZONE") catch { std.NotFound { .. } => full.len() }
+        let block = full[0..epos].clone()
+        let mut_zone = Zone { name: "", changes: [] }
+        for part in block.split("\nBEGIN:") {
+            let from: Option<i64> = .None
+            let to: Option<i64> = .None
+            let has_start = false
+            let start_t: i64 = 0
+            let rule = ""
+            let dates: Vec<i64> = []
+            for line in part.lines() {
+                let .Some(p) = property(line) else { continue }
+                if p.name == "TZID" {
+                    mut_zone.name = unescape(p.val)
+                } else if p.name == "TZOFFSETFROM" {
+                    from = tz_offset(p.val)
+                } else if p.name == "TZOFFSETTO" {
+                    to = tz_offset(p.val)
+                } else if p.name == "DTSTART" {
+                    let st = stamp(p.val)
+                    has_start = st.is_some()
+                    if st is .Some(sv) { start_t = sv.t }
+                } else if p.name == "RRULE" {
+                    rule = std.text.ascii_upper_str(p.val)
+                } else if p.name == "RDATE" {
+                    for v in p.val.split(",") {
+                        if stamp(v) is .Some(dv) { dates.push(dv.t) }
+                    }
+                }
+            }
+            if from is .Some(f) && to is .Some(t2) && has_start {
+                for d in dates {
+                    mut_zone.changes.push(Change { at: d - f, before: f, after: t2 })
+                }
+                let until = zone_until(rule, f)
+                let emitted = repeat(rule, start_t, i64.MIN, hi2, until, mut steps)
+                for t in emitted {
+                    mut_zone.changes.push(Change { at: t - f, before: f, after: t2 })
+                }
+            }
+        }
+        mut_zone.changes.sort_by(change_cmp)
+        if !mut_zone.changes.is_empty() { all.push(mut_zone) }
+        bi += 1
+    }
+    all
+}
+
+priv fn zone_until(rule: str, from: i64) -> i64 {
+    let uv = rule_get(rule, "UNTIL") ?? return i64.MAX
+    let st = stamp(uv) ?? return i64.MAX
+    if st.day { return st.t + DAY - 1 }
+    if st.utc { return st.t + from }
+    st.t
+}
+
+priv fn event_until(rule: str, zone: i64, zones: [Zone], off_secs: i64) -> i64 {
+    let uv = rule_get(rule, "UNTIL") ?? return i64.MAX
+    let st = stamp(uv) ?? return i64.MAX
+    if st.day { return st.t + DAY - 1 }
+    if st.utc {
+        if zone >= 0 {
+            if zone.to_u64() < zones.len() { return zone_clock(zones[zone.to_u64()], st.t) }
+        }
+        return st.t + off_secs
+    }
+    st.t
+}
+
+priv fn here_of(t: i64, zone: i64, zones: [Zone], off_secs: i64) -> i64 {
+    if zone < 0 { return t }
+    let zi = zone.to_u64()
+    if zi >= zones.len() { return t }
+    zone_utc(zones[zi], t) + off_secs
+}
+
+priv fn read_time(params: str, val: str, zones: [Zone]) -> Option<ReadT> {
+    let st = stamp(val) ?? return .None
+    let zone: i64 = -1
+    if !st.day {
+        let name: Option<str> = if st.utc { .Some("UTC") } else { tzid(params) }
+        if name is .Some(nm) {
+            let idx: u64 = 0
+            while idx < zones.len() {
+                if zones[idx].name == nm {
+                    zone = idx.to_i64()
+                    break
+                }
+                idx += 1
+            }
+        }
+    }
+    .Some(ReadT { t: st.t, day: st.day, zone: zone })
+}
+
+priv fn read_local(params: str, val: str, zones: [Zone], off_secs: i64) -> Option<i64> {
+    let r = read_time(params, val, zones) ?? return .None
+    .Some(here_of(r.t, r.zone, zones, off_secs))
+}
+
+priv fn read_extra(params: str, v: str, zones: [Zone], off_secs: i64) -> Option<Extra> {
+    let pair = split_once_pair(v, 47u8)
+    let from_s = if pair is .Some(p) { p.0.clone() } else { v }
+    let until_s: Option<str> = if pair is .Some(p) { .Some(p.1.clone()) } else { .None }
+    let rt = read_time(params, from_s, zones) ?? return .None
+    let start = rt.t
+    let day = rt.day
+    let zone = rt.zone
+    let end_opt: Option<i64> = .None
+    if until_s is .Some(until) {
+        if day { return .None }
+        let lopt = duration_secs(until)
+        if lopt is .Some(len) && len > 0 {
+            let before_t = find_byte(until, 84u8, 0) ?? until.len()
+            let head = until[0..before_t]
+            let nom = duration_secs(head) ?? 0
+            let nominal = if nom < len { nom } else { len }
+            let e = if zone >= 0 && zone.to_u64() < zones.len() {
+                zone_utc(zones[zone.to_u64()], start + nominal) + off_secs + len - nominal
+            } else {
+                start + len
+            }
+            end_opt = .Some(e)
+        } else {
+            let er = read_time(params, until, zones) ?? return .None
+            let later = if zone >= 0 && zone.to_u64() < zones.len() && er.zone >= 0 && er.zone.to_u64() < zones.len() {
+                zone_utc(zones[zone.to_u64()], start) < zone_utc(zones[er.zone.to_u64()], er.t)
+            } else {
+                here_of(start, zone, zones, off_secs) < here_of(er.t, er.zone, zones, off_secs)
+            }
+            if er.day || !later { return .None }
+            end_opt = .Some(here_of(er.t, er.zone, zones, off_secs))
+        }
+    }
+    .Some(Extra { start: start, zone: zone, end: end_opt })
+}
+
+// ---------------------------------------------------------------------------
+// Recurrence rules (`ics::repeat`)
+// ---------------------------------------------------------------------------
+
+priv fn rule_get(rule: str, key: str) -> Option<str> {
+    for p in rule.split(";") {
+        if split_once_pair(p, 61u8) is .Some((k, v)) {
+            if k == key { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn rule_has(rule: str, key: str) -> bool {
+    for p in rule.split(";") {
+        if split_once_pair(p, 61u8) is .Some((k, _)) {
+            if k == key { return true }
+        }
+    }
+    false
+}
+
+priv fn weekday_index(s: str) -> Option<u64> {
+    let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    for i in 0..names.len() {
+        if names[i] == s { return .Some(i) }
+    }
+    .None
+}
+
+// `by` codes encode `(n, weekday)` as `(n + 64) * 8 + weekday` for `n` in `-53..=53`.
+priv fn parse_byday(rule: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let v = rule_get(rule, "BYDAY") ?? return out
+    for x in v.split(",") {
+        let xl = x.len()
+        if xl < 2 || !x.is_char_boundary(xl - 2) { continue }
+        let n = parse_i(x[0..xl - 2]) ?? 0
+        let .Some(w) = weekday_index(x[(xl - 2)..]) else { continue }
+        if n < -53 || n > 53 { continue }
+        out.push((n + 64) * 8 + w.to_i64())
+    }
+    out.sort()
+    // dedup
+    let ded: Vec<i64> = []
+    for code in out {
+        if ded.is_empty() || ded[ded.len() - 1] != code { ded.push(code) }
+    }
+    ded
+}
+
+priv fn rule_numbers(rule: str, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let v = rule_get(rule, key) ?? return out
+    for part in v.split(",") {
+        if parse_i(part) is .Some(n) {
+            if n >= -366 && n <= 366 { out.push(n) }
+        }
+    }
+    out.sort()
+    let ded: Vec<i64> = []
+    for n in out {
+        if ded.is_empty() || ded[ded.len() - 1] != n { ded.push(n) }
+    }
+    ded
+}
+
+priv fn on_date_f(dates: [i64], day: i64, len: i64) -> bool {
+    if dates.is_empty() { return true }
+    contains_i(dates, day) || contains_i(dates, day - len - 1)
+}
+
+priv fn by_matches(by: [i64], w: u64, nth: i64, from_end: i64) -> bool {
+    if by.is_empty() { return true }
+    for code in by {
+        let n = code / 8 - 64
+        let bw = (code % 8).to_u64()
+        if w == bw && (n == 0 || n == nth || n == from_end) { return true }
+    }
+    false
+}
+
+priv fn placed_days(days: Vec<tidebar.date.Date>, places: [i64]) -> Vec<tidebar.date.Date> {
+    let n = days.len().to_i64()
+    let out: Vec<tidebar.date.Date> = []
+    for i in 0..days.len() {
+        let idx = i.to_i64() + 1
+        if places.is_empty() || contains_i(places, idx) || contains_i(places, idx - n - 1) {
+            out.push(days[i])
+        }
+    }
+    out
+}
+
+priv fn arr_has(v: [i64], x: i64) -> bool {
+    for item in v {
+        if item == x { return true }
+    }
+    false
+}
+
+priv fn emit_day(d: tidebar.date.Date, start: i64, tod: i64, until: i64, hi: i64, lo: i64, months: [i64], mut left: i64, mut out: Vec<i64>) -> bool {
+    let t = d.days() * DAY + tod
+    if t < start { return true }
+    if t > until || t >= hi || left <= 0 { return false }
+    if !months.is_empty() && !arr_has(months, d.m.to_i64()) { return true }
+    left -= 1
+    if t >= lo { out.push(t) }
+    true
+}
+
+priv fn emit_all(days: Vec<tidebar.date.Date>, start: i64, tod: i64, until: i64, hi: i64, lo: i64, months: [i64], mut left: i64, mut out: Vec<i64>) -> bool {
+    for d in days {
+        if !emit_day(d, start, tod, until, hi, lo, months, mut left, mut out) { return false }
+    }
+    true
+}
+
+priv fn fits_day(first: tidebar.date.Date, day: i64, all_year: bool, by: [i64], dates: [i64]) -> bool {
+    let len = first.month_len().to_i64()
+    let w = (first.weekday() + day.to_u64()) % 7
+    let before: i64 = 0
+    let behind: i64 = 0
+    if all_year {
+        let date = first.days() + day
+        before = date - tidebar.date.Date.new(first.y, 1u8, 1u8).days()
+        behind = tidebar.date.Date.new(first.y, 12u8, 31u8).days() - date
+    } else {
+        before = day
+        behind = len - 1 - day
+    }
+    let nth = before / 7 + 1
+    let from_end = -(behind / 7 + 1)
+    by_matches(by, w, nth, from_end) && on_date_f(dates, day + 1, len)
+}
+
+priv fn fitting(firsts: [tidebar.date.Date], all_year: bool, by: [i64], dates: [i64], places: [i64]) -> Vec<tidebar.date.Date> {
+    let days: Vec<tidebar.date.Date> = []
+    for first in firsts {
+        let ml = first.month_len().to_i64()
+        for day in 0..ml {
+            if fits_day(first, day, all_year, by, dates) {
+                days.push(first.add(day))
+            }
+        }
+    }
+    placed_days(days, places)
+}
+
+/// `ics::repeat` returning the rule-clock seconds pushed by `push` (budget in `steps`).
+priv fn repeat(rule: str, start: i64, lo: i64, hi: i64, until: i64, mut steps: u32) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let step = (parse_i(rule_get(rule, "INTERVAL") ?? "") ?? 1)
+    let step_c = std.num.clamp(step, 1, 10_000)
+    let left: i64 = parse_i(rule_get(rule, "COUNT") ?? "") ?? i64.MAX
+    let d0 = tidebar.date.Date.of(start)
+    let tod = start % DAY
+    let tod_r = if tod < 0 { tod + DAY } else { tod }
+    let by = parse_byday(rule)
+    let places = rule_numbers(rule, "BYSETPOS")
+    let months_raw = rule_numbers(rule, "BYMONTH")
+    let dates2 = rule_numbers(rule, "BYMONTHDAY")
+    let freq = rule_get(rule, "FREQ") ?? ""
+    let all_year = freq == "YEARLY" && !rule_has(rule, "BYMONTH") && !rule_has(rule, "BYWEEKNO") && !rule_has(rule, "BYYEARDAY") && !(by.is_empty() && dates2.is_empty())
+    let months: Vec<i64> = []
+    for m in months_raw {
+        if m >= 1 && m <= 12 { months.push(m) }
+    }
+    if all_year {
+        for m in 1..=12 { months.push(m.to_i64()) }
+    }
+    let dates_final: Vec<i64> = []
+    for d in dates2 { dates_final.push(d) }
+    if (freq == "MONTHLY" || freq == "YEARLY") && by.is_empty() && dates_final.is_empty() {
+        dates_final.push(d0.d.to_i64())
+    }
+    let every: i64 = if freq == "DAILY" { step_c } else if freq == "WEEKLY" { step_c * 7 } else { 0 }
+    let skipped: i64 = if every > 0 && left == i64.MAX {
+        std.num.max((sat_sub(lo, start) / DAY) / every - 1, 0)
+    } else { 0 }
+
+    for i in 0..73_000i64 {
+        if steps == 0 { break }
+        steps -= 1
+        if skipped > 1_000_000_000 { break }
+        let k = (skipped + i) * step_c
+        if k < -40_000_000 || k > 40_000_000 { break }
+        let go = if freq == "DAILY" {
+            let d = d0.add(k)
+            if (by.is_empty() || by_has_w(by, d.weekday())) && on_date_f(dates_final, d.d.to_i64(), d.month_len().to_i64()) {
+                emit_day(d, start, tod_r, until, hi, lo, months, mut left, mut out)
+            } else {
+                d.days() * DAY < hi
+            }
+        } else if freq == "WEEKLY" && by.is_empty() {
+            emit_day(d0.add(7 * k), start, tod_r, until, hi, lo, months, mut left, mut out)
+        } else if freq == "WEEKLY" {
+            let begin = if rule_get(rule, "WKST") is .Some(wk) { weekday_index(wk) ?? 0 } else { 0 }
+            let week = d0.add(7 * k - week_into(d0.weekday(), begin))
+            let wdays: Vec<i64> = []
+            for code in by { wdays.push(week_into((code % 8).to_u64(), begin)) }
+            wdays.sort()
+            let wded: Vec<i64> = []
+            for w in wdays { if wded.is_empty() || wded[wded.len() - 1] != w { wded.push(w) } }
+            if week.days() * DAY >= hi {
+                false
+            } else {
+                let ds: Vec<tidebar.date.Date> = []
+                for d in wded {
+                    let dd = week.add(d)
+                    if months.is_empty() || arr_has(months, dd.m.to_i64()) { ds.push(dd) }
+                }
+                emit_all(placed_days(ds, places), start, tod_r, until, hi, lo, months, mut left, mut out)
+            }
+        } else if freq == "MONTHLY" {
+            let first = tidebar.date.Date.new(d0.y, d0.m, 1u8).add_months(k.to_i32())
+            if first.days() * DAY >= hi {
+                false
+            } else {
+                let fs: Vec<tidebar.date.Date> = [first]
+                emit_all(fitting(fs, all_year, by, dates_final, places), start, tod_r, until, hi, lo, months, mut left, mut out)
+            }
+        } else if freq == "YEARLY" && !months.is_empty() {
+            if months.len() > 1 {
+                let extra = (months.len() - 1).to_u32()
+                steps = if steps > extra { steps - extra } else { 0 }
+            }
+            let y64 = d0.y.to_i64() + k
+            if y64 < -1_000_000 || y64 > 1_000_000 {
+                false
+            } else {
+                let firsts: Vec<tidebar.date.Date> = []
+                for m in months { firsts.push(tidebar.date.Date.new(y64.to_i32(), m.to_u8(), 1u8)) }
+                if firsts[0].days() * DAY >= hi {
+                    false
+                } else {
+                    emit_all(fitting(firsts, all_year, by, dates_final, places), start, tod_r, until, hi, lo, months, mut left, mut out)
+                }
+            }
+        } else if freq == "YEARLY" {
+            let y64 = d0.y.to_i64() + k
+            if y64 < -1_000_000 || y64 > 1_000_000 {
+                false
+            } else {
+                let d = tidebar.date.Date.new(y64.to_i32(), d0.m, d0.d)
+                if d.d <= d.month_len() {
+                    emit_day(d, start, tod_r, until, hi, lo, months, mut left, mut out)
+                } else {
+                    true
+                }
+            }
+        } else {
+            let _ = emit_day(d0, start, tod_r, until, hi, lo, months, mut left, mut out)
+            false
+        }
+        if !go { break }
+    }
+    out
+}
+
+priv fn week_into(w: u64, begin: u64) -> i64 {
+    ((w + 7 - begin) % 7).to_i64()
+}
+
+priv fn by_has_w(by: [i64], w: u64) -> bool {
+    for code in by {
+        if (code % 8).to_u64() == w { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Events (`ics::events` -> `parse`) and bounded max-heap
+// ---------------------------------------------------------------------------
+
+priv fn span_cmp(a: Span, b: Span) -> std.Ordering {
+    let c = a.start.cmp(b.start)
+    if c != std.Ordering.Equal { return c }
+    // `!period` ascending: period=true first.
+    let pa: i64 = if a.period { 0 } else { 1 }
+    let pb: i64 = if b.period { 0 } else { 1 }
+    let p = pa.cmp(pb)
+    if p != std.Ordering.Equal { return p }
+    a.end.cmp(b.end)
+}
+
+priv fn event_cmp(a: Event, b: Event) -> std.Ordering {
+    let c = a.start.cmp(b.start)
+    if c != std.Ordering.Equal { return c }
+    a.title.cmp(b.title)
+}
+
+priv fn kept_less(a: Kept, b: Kept) -> bool {
+    if a.s != b.s { return a.s < b.s }
+    if a.at != b.at { return a.at < b.at }
+    a.e < b.e
+}
+
+priv fn heap_sift_up(mut h: Vec<Kept>, start_idx: u64) {
+    let i = start_idx
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if kept_less(h[parent], h[i]) {
+            let tmp = h[parent]
+            h[parent] = h[i]
+            h[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_push(mut h: Vec<Kept>, move k: Kept) {
+    h.push(move k)
+    heap_sift_up(mut h, h.len() - 1)
+}
+
+priv fn heap_pop(mut h: Vec<Kept>) {
+    let last = h.len() - 1
+    h[0] = h[last]
+    let _ = h.pop() catch { std.NotFound { .. } => Kept { s: 0, at: 0, e: 0 } }
+    let n = h.len()
+    if n == 0 { return }
+    let i: u64 = 0
+    while true {
+        let l = 2 * i + 1
+        if l >= n { break }
+        let r = l + 1
+        let big = if r < n && kept_less(h[l], h[r]) { r } else { l }
+        if kept_less(h[i], h[big]) {
+            let tmp = h[i]
+            h[i] = h[big]
+            h[big] = tmp
+            i = big
+        } else {
+            break
+        }
+    }
+}
+
+priv fn uid_key(uid: str, t: i64) -> str {
+    "${uid.len()}:${uid}#${t}"
+}
+
+priv fn make_span(t: i64, zone: i64, zones: [Zone], off_secs: i64, real: Option<i64>, len: i64) -> Span {
+    let s = here_of(t, zone, zones, off_secs)
+    let e = if real is .Some(rv) && zone >= 0 && zone.to_u64() < zones.len() {
+        zone_utc(zones[zone.to_u64()], t) + rv + off_secs
+    } else {
+        s + len
+    }
+    Span { start: s, end: e, period: false }
+}
+
+/// Lists everything touching `start..=end` (inclusive days). `offset` is LOCAL minus
+/// UTC in minutes (`ics::events` with `to_local` = `u -> u + offset * 60`).
+pub fn parse(text: str, start: tidebar.date.Date, end: tidebar.date.Date, offset: i64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    if end.days() < start.days() { return out }
+    let off_min = std.num.clamp(offset, -1_000_000_000, 1_000_000_000)
+    let off_secs = off_min * 60
+    let unfolded = unfold(text)
+    let lo = start.days() * DAY
+    let hi = end.add(1).days() * DAY
+    let zones = zones_of(unfolded, sat_add(hi, APART))
+
+    let raws: Vec<Raw> = []
+    let cur = Raw {}
+    let has_cur = false
+    let nested: u64 = 0
+    for line in unfolded.lines() {
+        let .Some(p) = property(line) else { continue }
+        if p.name == "BEGIN" && p.val == "VEVENT" {
+            cur = Raw {}
+            has_cur = true
+            nested = 0
+        } else if p.name == "END" && p.val == "VEVENT" && raws.len() < ENTRIES_CAP {
+            if has_cur {
+                if !raw_over(cur, sat_sub(lo, APART)) { raws.push(cur.clone()) }
+                has_cur = false
+            }
+        } else if p.name == "BEGIN" && has_cur {
+            nested += 1
+        } else if p.name == "END" && has_cur {
+            nested = if nested > 0 { nested - 1 } else { 0 }
+        }
+        if !has_cur || nested != 0 { continue }
+        if p.name == "SUMMARY" {
+            cur.title = take_chars(unescape(p.val), TITLE_CAP)
+        } else if p.name == "LOCATION" {
+            let place = unescape(p.val)
+            let m = meeting(place)
+            if m is .Some(u) {
+                cur.link = .Some(u)
+            }
+            cur.place = take_chars(place, PLACE_CAP)
+        } else if p.name == "DESCRIPTION" || p.name == "URL" || p.name == "X-GOOGLE-CONFERENCE" || p.name == "X-MICROSOFT-SKYPETEAMSMEETINGURL" {
+            if cur.link is .None {
+                cur.link = meeting(unescape(p.val))
+            }
+        } else if p.name == "DTSTART" {
+            let r = read_time(p.params, p.val, zones)
+            cur.has_start = r.is_some()
+            if r is .Some(rt) {
+                cur.start_t = rt.t
+                cur.start_day = rt.day
+                cur.start_zone = rt.zone
+            } else {
+                cur.start_t = 0
+                cur.start_day = false
+                cur.start_zone = -1
+            }
+        } else if p.name == "DTEND" {
+            let r = read_time(p.params, p.val, zones)
+            cur.has_end = r.is_some()
+            if r is .Some(rt) {
+                cur.end_t = rt.t
+                cur.end_zone = rt.zone
+            } else {
+                cur.end_t = 0
+                cur.end_zone = -1
+            }
+        } else if p.name == "DURATION" {
+            cur.length = duration_secs(p.val)
+        } else if p.name == "RRULE" {
+            cur.rule = std.text.ascii_upper_str(p.val)
+        } else if p.name == "EXDATE" {
+            for v in p.val.split(",") {
+                if read_local(p.params, v, zones, off_secs) is .Some(lt) { cur.skip.push(lt) }
+            }
+        } else if p.name == "RDATE" {
+            for v in p.val.split(",") {
+                if read_extra(p.params, v, zones, off_secs) is .Some(ex) { cur.more.push(move ex) }
+            }
+        } else if p.name == "RECURRENCE-ID" {
+            let rid = read_local(p.params, p.val, zones, off_secs)
+            cur.has_rid = rid.is_some()
+            if rid is .Some(rt) { cur.recurrence_id = rt }
+        } else if p.name == "UID" {
+            cur.uid = p.val
+        } else if p.name == "STATUS" {
+            cur.cancelled = std.text.eq_ignore_ascii_case(p.val, "CANCELLED")
+        }
+    }
+
+    let moved = Set.new<str>()
+    for r in raws {
+        if r.has_rid { moved.insert(uid_key(r.uid, r.recurrence_id)) }
+    }
+    let steps: u32 = STEPS_CAP
+    let kept: Vec<Kept> = []
+    for at in 0..raws.len() {
+        let r = raws[at]
+        if !r.has_start || r.cancelled { continue }
+        let first = r.start_t
+        let all_day = r.start_day
+        let zone = r.start_zone
+        let start_loc = here_of(first, zone, zones, off_secs)
+        let end_abs = if r.has_end {
+            here_of(r.end_t, r.end_zone, zones, off_secs)
+        } else if r.length is .Some(l) {
+            start_loc + l
+        } else {
+            start_loc + (if all_day { DAY } else { 0 })
+        }
+        let len_raw = end_abs - start_loc
+        let len = if len_raw > 0 { len_raw } else { 0 }
+        let real: Option<i64> = if r.has_end {
+            if zone >= 0 && zone.to_u64() < zones.len() && r.end_zone >= 0 && r.end_zone.to_u64() < zones.len() {
+                let diff = zone_utc(zones[r.end_zone.to_u64()], r.end_t) - zone_utc(zones[zone.to_u64()], first)
+                .Some(if diff > 0 { diff } else { 0 })
+            } else {
+                .None
+            }
+        } else if r.length is .Some(l) && l % DAY != 0 {
+            .Some(l)
+        } else {
+            .None
+        }
+
+        let spans: Vec<Span> = []
+        if r.rule.is_empty() || r.has_rid {
+            spans.push(make_span(first, zone, zones, off_secs, real, len))
+        } else {
+            let until = event_until(r.rule, zone, zones, off_secs)
+            let rlo = sat_sub(sat_sub(lo, len), APART)
+            let rhi = sat_add(hi, APART)
+            let emitted = repeat(r.rule, first, rlo, rhi, until, mut steps)
+            for t in emitted {
+                spans.push(make_span(t, zone, zones, off_secs, real, len))
+            }
+        }
+        for d in r.more {
+            if d.end is .Some(e_end) {
+                spans.push(Span { start: here_of(d.start, d.zone, zones, off_secs), end: e_end, period: true })
+            } else {
+                spans.push(make_span(d.start, d.zone, zones, off_secs, real, len))
+            }
+        }
+        spans.sort_by(span_cmp)
+        let skip_set = Set.new<i64>()
+        for sk in r.skip { skip_set.insert(sk) }
+
+        let stop_more = false
+        let si: u64 = 0
+        let prev_s: i64 = i64.MIN
+        let have_prev = false
+        while si < spans.len() && !stop_more {
+            let sp = spans[si]
+            si += 1
+            if have_prev && sp.start == prev_s { continue }
+            have_prev = true
+            prev_s = sp.start
+            let s = sp.start
+            let e_loc = sp.end
+            let gone = skip_set.contains(s) || (!r.has_rid && moved.contains(uid_key(r.uid, s)))
+            if !gone && s < hi && (e_loc > lo || s >= lo) {
+                if kept.len() == EVENTS_CAP {
+                    if kept[0].s <= s {
+                        stop_more = true
+                        continue
+                    }
+                    heap_pop(mut kept)
+                }
+                heap_push(mut kept, Kept { s: s, at: at, e: e_loc })
+            }
+        }
+    }
+
+    for k in kept {
+        let r = raws[k.at]
+        out.push(Event {
+            date: tidebar.date.Date.of(k.s)
+            minutes: if r.start_day { .None } else { .Some(tidebar.date.minutes(k.s)) }
+            title: r.title.clone()
+            location: r.place.clone()
+            url: r.link.clone() ?? ""
+            start: k.s
+            end: k.e
+            all_day: r.start_day
+        })
+    }
+    out.sort_by(event_cmp)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Local / HTTPS loader (`jobs.rs::calendars` policy, pure functions)
+// ---------------------------------------------------------------------------
+
+/// Fetches a calendar URL (`https`, `webcal`, `webcals`) via WinHTTP (`tidebar.feeds`),
+/// enforcing the 32 MiB cap and requiring a complete `VCALENDAR`. No disk cache.
+pub fn fetch_url(url: str) -> Option<str> needs { tidebar.feeds.Web } {
+    let u = if tidebar.feeds.calendar(url) is .Some(cu) {
+        cu
+    } else {
+        let t = url.trim()
+        if t.len() >= 8 && t.is_char_boundary(8) && std.text.eq_ignore_ascii_case(t[0..8], "https://") {
+            t
+        } else {
+            return .None
+        }
+    }
+    let text = tidebar.feeds.get_up_to(u, LARGEST) ?? return .None
+    if !whole(text) { return .None }
+    .Some(text)
+}
+
+/// Reads a local calendar file with BOM decoding and size limit (`ics::read_file`).
+pub fn load_local(path: str) -> Option<str> needs { std.sys.Fs } {
+    read_file(path, LARGEST)
+}
+
+/// Loads events from a calendar address (https/webcal URL, `file:///` link, quoted or
+/// bare `.ics` path) and parses `start..=end` inclusive at `offset` (LOCAL - UTC minutes).
+pub fn load(source: str, start: tidebar.date.Date, end: tidebar.date.Date, offset: i64) -> Vec<Event> needs { tidebar.feeds.Web, std.sys.Fs } {
+    let t = source.trim()
+    let is_url = tidebar.feeds.calendar(t) is .Some || (t.len() >= 8 && t.is_char_boundary(8) && std.text.eq_ignore_ascii_case(t[0..8], "https://"))
+    if is_url {
+        let text = fetch_url(t) ?? return []
+        return parse(text, start, end, offset)
+    }
+    let local = tidebar.feeds.calendar_file(t) ?? t
+    let text = read_file(local, LARGEST) ?? return []
+    parse(text, start, end, offset)
+}
