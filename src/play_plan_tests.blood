@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.play_plan
+
+priv fn close(got: f32, want: f32) -> bool {
+    std.f32.abs(got - want) < 0.0002
+}
+
+priv fn op_spring(op: TrackOp) -> SpringTrack {
+    match op {
+        .Spring(s) => s
+        _ => SpringTrack { omega_or_period: -12345.0 }
+    }
+}
+
+priv fn op_keys(op: TrackOp) -> KeyframeTrack {
+    match op {
+        .Keyframes(k) => k.clone()
+        _ => KeyframeTrack { keys: [], duration_ms: -12345.0 }
+    }
+}
+
+priv fn is_set_to(op: TrackOp, want: f32) -> bool {
+    match op {
+        .Set(v) => v == want
+        _ => false
+    }
+}
+
+priv fn is_bezier(e: Ease, x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+    close(e.x1, x1) && close(e.y1, y1) && close(e.x2, x2) && close(e.y2, y2)
+}
+
+test "play_plan: span period ease constants and bezier evaluation" {
+    assert span(1.0) == 10000 && span(520.0) == 5200000 && span(0.0) == 0
+    assert close(spring_period_ms(20.0), 50.0)
+    let s = SpringParams { omega: 20.0, zeta: 0.7 }
+    assert close(s.period_ms(), 50.0) && close(s.omega, 20.0) && close(s.zeta, 0.7)
+    let e = ease()
+    assert is_bezier(e, 0.16, 1.0, 0.3, 1.0)
+    assert bezier(e, 0.0) == 0.0 && bezier(e, 1.0) == 1.0
+    assert bezier(e, -0.5) == 0.0 && bezier(e, 1.5) == 1.0
+    assert bezier(e, 0.2) > 0.2
+    let prev: f32 = 0.0
+    for i in 1..101 {
+        let x = i.to_f32() / 100.0
+        let y = bezier(e, x)
+        assert y >= prev
+        prev = y
+    }
+    let linear = Ease { x1: 0.3333333, y1: 0.3333333, x2: 0.6666667, y2: 0.6666667 }
+    assert (bezier(linear, 0.37) - 0.37).abs() < 0.001
+}
+
+test "play_plan: go_at put fallback speed delay and fade/zoom helpers" {
+    let sp = SpringParams { omega: 18.0, zeta: 0.82 }
+    assert is_set_to(go("Offset.X", .Some(12.0), 0.0, .None, 50.0).op, 0.0)
+    assert is_set_to(go_at("Offset.Y", .Some(7.0), 7.0, .Some(sp), 80.0, .Some(99.0)).op, 7.0)
+    let normal = op_spring(go("Offset.X", .Some(30.0), 0.0, .Some(sp), 40.0).op)
+    assert normal.from == .Some(30.0) && normal.to == 0.0
+    assert close(normal.omega_or_period, 18.0) && close(normal.zeta, 0.82)
+    assert normal.initial_velocity.is_none()
+    assert close(normal.delay_ms, 40.0) && normal.set_initial_value_before_delay
+    let no_delay = op_spring(go("Offset.X", .None, 5.0, .Some(sp), 0.0).op)
+    assert no_delay.from.is_none() && close(no_delay.delay_ms, 0.0) && !no_delay.set_initial_value_before_delay
+    let scales = scale(.Some(0.8), 1.0, .Some(sp), 10.0)
+    assert scales.len() == 2 && scales[0].target == "Scale.X" && scales[1].target == "Scale.Y"
+    assert op_spring(scales[1].op).from == .Some(0.8)
+    assert is_set_to(fade(.Some(0.3), 1.0, 0.0, 50.0).op, 1.0)
+    let f = op_keys(fade(.Some(0.0), 1.0, 200.0, 30.0).op)
+    assert f.duration_ms == 200.0 && f.delay_ms == 30.0 && f.set_initial_value_before_delay
+    assert f.keys.len() == 2
+    assert f.keys[0].at == 0.0 && f.keys[0].value == 0.0 && f.keys[0].ease.is_none()
+    assert f.keys[1].at == 1.0 && f.keys[1].value == 1.0
+    assert f.keys[1].ease is .Some(le) && is_bezier(le, 0.16, 1.0, 0.3, 1.0)
+    let fl = op_keys(fade_late(0.0, 260.0, 15.0).op)
+    assert fl.duration_ms == 260.0 && fl.delay_ms == 15.0 && fl.set_initial_value_before_delay
+    assert fl.keys.len() == 1 && fl.keys[0].at == 1.0 && fl.keys[0].value == 0.0
+    assert fl.keys[0].ease is .Some(ee) && is_bezier(ee, 0.4, 0.0, 0.85, 1.0)
+    let z0 = zoom(.None, 1.0, 0.0)
+    assert z0.len() == 2 && z0[0].target == "Scale.X" && z0[1].target == "Scale.Y"
+    assert op_keys(z0[0].op).duration_ms == 1.0 && op_keys(z0[0].op).keys.len() == 1
+    let z1 = zoom(.Some(0.12), 1.0, 0.5)
+    assert op_keys(z1[1].op).duration_ms == 1.0
+    let z2 = zoom(.Some(0.12), 1.0, 80.0)
+    let zk = op_keys(z2[0].op)
+    assert zk.duration_ms == 80.0 && zk.keys.len() == 2 && zk.keys[0].value == 0.12 && zk.keys[0].ease.is_none()
+}
+
+test "play_plan: carrier stow and enter hidden versus visible" {
+    let sp = SpringParams { omega: 23.0, zeta: 0.78 }
+    let c = Carrier {}
+    c.stow(1000)
+    assert c.gone_ms == .Some(1000)
+    assert c.visual.len() == 1 && c.visual[0].target == "Opacity" && is_set_to(c.visual[0].op, 0.0)
+    c.enter(Away { x: -20.0, y: 30.0, scale: 0.8 }, .Some(sp), 40.0, 180.0, 1050)
+    assert c.gone_ms.is_none()
+    assert c.visual.len() == 5
+    assert c.visual[0].target == "Offset.X" && c.visual[1].target == "Offset.Y"
+    assert c.visual[2].target == "Scale.X" && c.visual[3].target == "Scale.Y" && c.visual[4].target == "Opacity"
+    let ox = op_spring(c.visual[0].op)
+    assert ox.from == .Some(-20.0) && ox.to == 0.0 && ox.delay_ms == 40.0 && ox.set_initial_value_before_delay
+    assert op_spring(c.visual[1].op).from == .Some(30.0)
+    assert op_spring(c.visual[2].op).from == .Some(0.8)
+    let op = op_keys(c.visual[4].op)
+    assert op.keys.len() == 2 && op.keys[0].value == 0.0 && op.delay_ms == 40.0 && op.duration_ms == 180.0
+    c.stow(2000)
+    c.enter(Away { x: -20.0, y: 30.0, scale: 0.8 }, .Some(sp), 40.0, 180.0, 1500)
+    assert c.gone_ms.is_none()
+    assert op_spring(c.visual[0].op).from.is_none() && op_spring(c.visual[0].op).delay_ms == 0.0
+    let op_mid = op_keys(c.visual[4].op)
+    assert op_mid.keys.len() == 1 && op_mid.delay_ms == 0.0 && !op_mid.set_initial_value_before_delay
+    let fresh = Carrier {}
+    fresh.enter(Away { x: 10.0, y: 10.0, scale: 0.5 }, .None, 25.0, 0.0, 10)
+    assert fresh.gone_ms.is_none() && fresh.visual.len() == 5
+    assert is_set_to(fresh.visual[0].op, 0.0) && is_set_to(fresh.visual[2].op, 1.0)
+    assert is_set_to(fresh.visual[4].op, 1.0)
+}
+
+test "play_plan: carrier leave run_up directions and gone deadline" {
+    let sp = SpringParams { omega: 18.0, zeta: 1.0 }
+    let c = Carrier {}
+    c.leave(Away { x: -50.0, y: 80.0, scale: 0.6 }, .Some(sp), 20.0, 260.0, .Some(2.5), 1000)
+    assert c.gone_ms == .Some(1280)
+    assert c.visual.len() == 5
+    let ox = op_spring(c.visual[0].op)
+    let oy = op_spring(c.visual[1].op)
+    assert close(ox.initial_velocity ?? 0.0, 125.0)
+    assert close(oy.initial_velocity ?? 0.0, -200.0)
+    assert ox.to == -50.0 && oy.to == 80.0 && ox.delay_ms == 20.0
+    assert op_spring(c.visual[2].op).initial_velocity.is_none()
+    assert op_spring(c.visual[2].op).to == 0.6
+    let fl = op_keys(c.visual[4].op)
+    assert fl.keys.len() == 1 && fl.delay_ms == 20.0 && fl.duration_ms == 260.0
+    assert fl.keys[0].ease is .Some(e) && is_bezier(e, 0.4, 0.0, 0.85, 1.0)
+    c.leave(Away { x: 30.0, y: -20.0, scale: 0.9 }, .Some(sp), 0.0, 100.0, .Some(-1.5), 2000)
+    assert c.gone_ms == .Some(2100)
+    assert close(op_spring(c.visual[0].op).initial_velocity ?? 0.0, 45.0)
+    c.leave(Away { x: 30.0, y: -20.0, scale: 0.9 }, .Some(sp), 0.0, 100.0, .None, 2000)
+    assert op_spring(c.visual[0].op).initial_velocity.is_none()
+    c.leave(Away { x: 30.0, y: -20.0, scale: 0.9 }, .None, 50.0, 100.0, .Some(3.0), 0)
+    assert is_set_to(c.visual[0].op, 30.0) && is_set_to(c.visual[3].op, 0.9)
+    assert c.visual[4].op is .Keyframes(_)
+}
+
+test "play_plan: hop axes constants easing order and time zero" {
+    assert hop(40.0, 0.0, 0.0).is_empty()
+    assert hop(0.0, -30.0, -5.0).is_empty()
+    let h = hop(40.0, 7.0, 500.0)
+    assert h.len() == 3
+    assert h[0].target == "Offset.X" && h[1].target == "Scale.Y" && h[2].target == "Scale.X"
+    let rise = Ease { x1: 0.2, y1: 0.75, x2: 0.45, y2: 1.0 }
+    let fall = Ease { x1: 0.55, y1: 0.0, x2: 0.8, y2: 0.25 }
+    let way = op_keys(h[0].op)
+    assert way.duration_ms == 500.0 && way.keys.len() == 5
+    let want_at: Vec<f32> = [0.08, 0.36, 0.64, 0.80, 1.0]
+    let want_way: Vec<f32> = [0.0, 40.0, 0.0, 6.4, 0.0]
+    for i in 0u64..5u64 {
+        assert close(way.keys[i].at, want_at[i])
+        assert close(way.keys[i].value, want_way[i])
+        assert way.keys[i].ease is .Some(_)
+    }
+    assert way.keys[0].ease is .Some(e0) && is_bezier(e0, 0.55, 0.0, 0.8, 0.25)
+    assert way.keys[1].ease is .Some(e1) && is_bezier(e1, 0.2, 0.75, 0.45, 1.0)
+    let wide = op_keys(h[1].op)
+    assert wide.keys.len() == 5
+    let wide_vals: Vec<f32> = [1.08, 0.95, 0.98, 1.10, 1.0]
+    let high_vals: Vec<f32> = [0.88, 1.07, 1.02, 0.88, 1.0]
+    let wide_at: Vec<f32> = [0.08, 0.24, 0.60, 0.70, 1.0]
+    let high = op_keys(h[2].op)
+    assert high.keys.len() == 5
+    for i in 0u64..5u64 {
+        assert close(wide.keys[i].value, wide_vals[i]) && close(wide.keys[i].at, wide_at[i])
+        assert close(high.keys[i].value, high_vals[i]) && close(high.keys[i].at, wide_at[i])
+    }
+    let v = hop(0.0, -30.0, 200.0)
+    assert v[0].target == "Offset.Y" && v[1].target == "Scale.X" && v[2].target == "Scale.Y"
+    assert close(op_keys(v[0].op).keys[1].value, -30.0)
+    assert close(op_keys(v[0].op).keys[3].value, -4.8)
+    assert sample_track(h[0].op, 0.0) == 0.0
+    assert sample_track(h[0].op, 180.0) == 40.0
+    assert sample_track(h[0].op, 320.0) == 0.0
+    assert sample_track(h[0].op, 500.0) == 0.0
+    let local_mid = (0.22 - 0.08) / (0.36 - 0.08)
+    let expected_mid = 40.0 * bezier(rise, local_mid)
+    assert close(sample_track(h[0].op, 500.0 * 0.22), expected_mid)
+}
+
+test "play_plan: dip velocity and spring none" {
+    assert dip(10.0, 0.0, .None).is_empty()
+    let sp = SpringParams { omega: 18.0, zeta: 0.9 }
+    let d = dip(30.0, -50.0, .Some(sp))
+    assert d.len() == 3 && d[0].target == "Offset.X" && d[1].target == "Scale.X" && d[2].target == "Scale.Y"
+    let s0 = op_spring(d[0].op)
+    assert s0.to == 0.0 && s0.from.is_none() && s0.delay_ms == 0.0
+    assert close(s0.initial_velocity ?? 0.0, 30.0 * 18.0 * 1.7)
+    assert close(s0.omega_or_period, 18.0) && close(s0.zeta, 0.9)
+    assert close(sample_track(d[0].op, 0.0), 0.0)
+    assert sample_track(d[0].op, 30.0) > 0.0
+    let dy = dip(0.0, -20.0, .Some(sp))
+    assert dy[0].target == "Offset.Y"
+    assert close(op_spring(dy[0].op).initial_velocity ?? 0.0, -20.0 * 18.0 * 1.7)
+    assert sample_track(dy[0].op, 30.0) < 0.0
+}
+
+test "play_plan: fly fresh and non-fresh tracks geometry and corner radius" {
+    let from = Rect { x: 10.0, y: 20.0, w: 200.0, h: 100.0 }
+    let to = Rect { x: 400.0, y: 500.0, w: 50.0, h: 25.0 }
+    assert close(fly_corner_radius(16.0, from, to), 64.0)
+    assert close(fly_corner_radius(16.0, from, Rect { x: 0.0, y: 0.0, w: 0.5, h: 5.0 }), 3200.0)
+    assert close(from.cx(), 110.0) && close(from.cy(), 70.0)
+    let fresh_tracks = fly(16.0, from, to, true, 560.0)
+    assert fresh_tracks.len() == 5
+    assert fresh_tracks[0].target == "Offset.X" && fresh_tracks[1].target == "Offset.Y"
+    assert fresh_tracks[2].target == "Scale.X" && fresh_tracks[3].target == "Scale.Y" && fresh_tracks[4].target == "Opacity"
+    let fx = op_keys(fresh_tracks[0].op)
+    assert fx.duration_ms == 560.0 && fx.keys.len() == 3
+    assert fx.keys[0].at == 0.0 && fx.keys[0].value == 40.0 && fx.keys[0].ease.is_none()
+    assert fx.keys[1].at == 0.24 && fx.keys[1].value == 10.0
+    assert fx.keys[1].ease is .Some(p) && is_bezier(p, 0.2, 0.9, 0.3, 1.0)
+    assert fx.keys[2].at == 1.0 && fx.keys[2].value == 400.0
+    assert fx.keys[2].ease is .Some(s) && is_bezier(s, 0.5, 0.0, 0.3, 1.0)
+    let fy = op_keys(fresh_tracks[1].op)
+    assert fy.keys[0].value == 35.0 && fy.keys[1].value == 20.0 && fy.keys[2].value == 500.0
+    assert fy.keys[2].ease is .Some(d) && is_bezier(d, 0.6, -0.12, 0.45, 1.0)
+    let fsx = op_keys(fresh_tracks[2].op)
+    assert fsx.keys[0].value == 0.7 && fsx.keys[1].value == 1.0 && fsx.keys[2].value == 0.25
+    let fop = op_keys(fresh_tracks[4].op)
+    assert fop.duration_ms == 560.0 && fop.keys.len() == 3
+    assert fop.keys[0].at == 0.0 && fop.keys[0].value == 0.0 && fop.keys[0].ease.is_none()
+    assert fop.keys[1].at == 0.12 && fop.keys[1].value == 1.0 && fop.keys[1].ease.is_none()
+    assert fop.keys[2].at == 1.0 && fop.keys[2].value == 1.0 && fop.keys[2].ease.is_none()
+    let still = fly(16.0, from, to, false, 560.0)
+    assert still.len() == 4
+    let k0 = op_keys(still[0].op)
+    assert k0.keys.len() == 2 && k0.keys[0].at == 0.0 && k0.keys[0].value == 10.0 && k0.keys[0].ease.is_none()
+    assert k0.keys[1].at == 1.0 && k0.keys[1].value == 400.0
+    let ks = op_keys(still[3].op)
+    assert ks.keys[0].value == 1.0 && ks.keys[1].value == 0.25
+    let tiny_from = Rect { x: 0.0, y: 0.0, w: 0.4, h: 10.0 }
+    let small_tracks = fly(10.0, tiny_from, to, false, 100.0)
+    assert close(op_keys(small_tracks[2].op).keys[1].value, 50.0)
+}
+
+test "play_plan: bloom clip reach geometry zoom and shine" {
+    let r = Rect { x: 100.0, y: 50.0, w: 200.0, h: 80.0 }
+    let b = bloom(r, 100.0, 100.0, 50.0, 420.0)
+    assert close(b.corner_radius, 40.0)
+    let reach = std.f32.hypot(200.0, 80.0) * 1.35
+    assert close(b.size_w, reach * 2.0) && close(b.size_h, reach * 2.0)
+    assert close(b.offset_x, -reach) && close(b.offset_y, -reach)
+    assert close(b.center_x, reach) && close(b.center_y, reach)
+    assert b.tracks.len() == 3
+    assert b.tracks[0].target == "Scale.X" && b.tracks[1].target == "Scale.Y" && b.tracks[2].target == "Opacity"
+    let z = op_keys(b.tracks[0].op)
+    assert z.duration_ms == 420.0 && z.keys.len() == 2
+    assert z.keys[0].value == 0.12 && z.keys[1].value == 1.0
+    assert z.keys[1].ease is .Some(e) && is_bezier(e, 0.16, 1.0, 0.3, 1.0)
+    let s = op_keys(b.tracks[2].op)
+    assert s.keys.len() == 4 && s.keys[0].ease.is_none() && s.keys[3].ease.is_none()
+    assert s.keys[0].at == 0.0 && s.keys[0].value == 0.7
+    assert s.keys[1].at == 0.15 && s.keys[1].value == 1.0
+    assert s.keys[2].at == 0.4 && s.keys[2].value == 0.75
+    assert s.keys[3].at == 1.0 && s.keys[3].value == 0.0
+    let b2 = bloom(r, 12.0, 120.0, 90.0, 0.0)
+    assert close(b2.corner_radius, 12.0)
+    let reach2 = std.f32.hypot(180.0, 40.0) * 1.35
+    assert close(b2.offset_x, 20.0 - reach2) && close(b2.offset_y, 40.0 - reach2)
+    assert op_keys(b2.tracks[0].op).duration_ms == 1.0
+}
+
+test "play_plan: Touch.at time zero offset shine and zoom" {
+    let t = Touch { size_w: 80.0, size_h: 20.0 }
+    assert t.at(300.0, 50.0, 0.0).is_empty()
+    let tracks = t.at(300.0, 50.0, 240.0)
+    assert tracks.len() == 5
+    assert tracks[0].target == "Offset.X" && is_set_to(tracks[0].op, 260.0)
+    assert tracks[1].target == "Offset.Y" && is_set_to(tracks[1].op, 40.0)
+    assert tracks[2].target == "Opacity" && tracks[3].target == "Scale.X" && tracks[4].target == "Scale.Y"
+    let shine = op_keys(tracks[2].op)
+    assert shine.duration_ms == 240.0 && shine.keys.len() == 3
+    assert shine.keys[0].at == 0.0 && shine.keys[0].value == 0.0
+    assert shine.keys[1].at == 0.16 && shine.keys[1].value == 1.0
+    assert shine.keys[2].at == 1.0 && shine.keys[2].value == 0.0
+    let zk = op_keys(tracks[3].op)
+    assert zk.duration_ms == 240.0 && zk.keys[0].value == 0.35 && zk.keys[1].value == 1.0
+}
+
+test "play_plan: sample_track spring delay keyframe segment easing and endpoints" {
+    let s = SpringTrack {
+        from: .Some(10.0),
+        to: 100.0,
+        omega_or_period: 20.0,
+        zeta: 0.8,
+        initial_velocity: .Some(5.0),
+        delay_ms: 50.0,
+        set_initial_value_before_delay: true,
+    }
+    assert sample_track(.Spring(s), 0.0) == 10.0
+    assert sample_track(.Spring(s), 40.0) == 10.0
+    assert sample_track(.Spring(s), 50.0) == 10.0
+    let expected = tidebar.motion.Spring { omega: 20.0, zeta: 0.8 }.sample(10.0, 5.0, 100.0, 0.05).0
+    assert close(sample_track(.Spring(s), 100.0), expected)
+    let k = KeyframeTrack {
+        keys: [
+            KeyFrame { at: 0.0, value: 0.0, ease: .None },
+            KeyFrame { at: 0.5, value: 10.0, ease: .None },
+            KeyFrame { at: 1.0, value: 30.0, ease: .Some(ease()) },
+        ],
+        duration_ms: 200.0,
+    }
+    assert sample_track(.Keyframes(k.clone()), 0.0) == 0.0
+    assert sample_track(.Keyframes(k.clone()), 100.0) == 10.0
+    assert sample_track(.Keyframes(k.clone()), 200.0) == 30.0
+    assert close(sample_track(.Keyframes(k.clone()), 50.0), 5.0)
+    let seg_p = (150.0 - 100.0) / (200.0 - 100.0)
+    let want = 10.0 + 20.0 * bezier(ease(), seg_p)
+    assert close(sample_track(.Keyframes(k.clone()), 150.0), want)
+    assert sample_track(.Set(3.5), 999.0) == 3.5
+}
