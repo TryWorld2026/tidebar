@@ -23,6 +23,9 @@
 
 namespace tidebar.config_toml
 
+// Active defensive limits, deliberately stricter than upstream toml_parser's default ~80 nesting levels:
+// 4 MiB input, 262144 value/table nodes, and 64 key-path levels (~63 nested value levels). Inputs or
+// documents exceeding these guards are rejected cleanly with a syntax error rather than risking a trap.
 pub const MAX_TOML_INPUT: u64 = 4194304 // 4 MiB hard input guard; config files are tiny.
 pub const MAX_TOML_DEPTH: u64 = 64
 pub const MAX_TOML_NODES: u64 = 262144
@@ -1391,6 +1394,7 @@ priv fn tp_number(mut p: TParser, tok: str) -> u64 {
     }
     let cleanf = tp_clean_us(tok)
     let fv = std.num.parse_f64(cleanf) catch { std.Malformed { .. } => { tp_fail(mut p, "invalid float"); return 0 } }
+    if std.f64.is_infinite(fv) { tp_fail(mut p, "float out of range"); return 0 }
     tp_float_node(mut p, fv)
 }
 
@@ -1792,7 +1796,7 @@ pub fn toml_table_parse(text: str) -> Result<TomlValue, str> {
     .Err("TOML document root is not a table")
 }
 
-priv fn tv_is_str(v: TomlValue) -> bool { if v is .Str(_) { return true }; false }
+priv fn tv_is_str(v: TomlValue) -> bool { if v is .Str(_) { return true }; if v is .Date(_) { return true }; false }
 priv fn tv_is_bool(v: TomlValue) -> bool { if v is .Bool(_) { return true }; false }
 priv fn tv_is_num(v: TomlValue) -> bool { if v is .Float(_) { return true }; if v is .F32(_) { return true }; if v is .Int(_) { return true }; false }
 priv fn tv_is_int_range(v: TomlValue, lo: i64, hi: i64) -> bool {
@@ -1954,6 +1958,22 @@ priv fn section_table_fits(sec: i64, m: Map<str, TomlValue>) -> bool {
 // Mirrors upstream section<T>() recovery: whole section first, else salvage keys,
 // retaining fitting array entries and fitting map entries one by one.
 priv fn recover_section_map(sec: i64, v: TomlValue) -> Map<str, TomlValue> {
+    // serde visit_seq: root array maps to fields in declaration order; any length overflow
+    // or element type mismatch fails the whole sequence (arrays have no per-key salvage).
+    if v is .Array(arr) {
+        let specs = field_specs(sec)
+        if arr.len() > specs.len() { return Map.new<str, TomlValue>() }
+        let seq = Map.new<str, TomlValue>()
+        for i in 0..arr.len() {
+            if specs.get_cloned(i) is .Some(spec) {
+                if arr.get_cloned(i) is .Some(el) {
+                    if !value_fits(spec.1, el) { return Map.new<str, TomlValue>() }
+                    seq.insert(spec.0.clone(), el)
+                } else { return Map.new<str, TomlValue>() }
+            } else { return Map.new<str, TomlValue>() }
+        }
+        return seq
+    }
     if v is .Table(m0) {
         if section_table_fits(sec, m0) { return m0.clone() }
         let good = Map.new<str, TomlValue>()
@@ -2002,7 +2022,8 @@ priv fn recover_section_map(sec: i64, v: TomlValue) -> Map<str, TomlValue> {
 
 priv fn tv_str(m: Map<str, TomlValue>, k: str) -> Option<str> {
     if m.get_cloned(k) is .Some(v) {
-        if v is .Str(s) { return .Some(s) }
+        if v is .Str(s) { return .Some(s.clone()) }
+        if v is .Date(s) { return .Some(s.clone()) }
     }
     .None
 }
@@ -2059,7 +2080,7 @@ priv fn g_str_vec(m: Map<str, TomlValue>, k: str) -> Vec<str> {
     if m.get_cloned(k) is .Some(v) {
         if v is .Array(a) {
             for i in 0..a.len() {
-                if a.get_cloned(i) is .Some(el) { if el is .Str(s) { out.push(s) } }
+                if a.get_cloned(i) is .Some(el) { if el is .Str(s) { out.push(s.clone()) } else if el is .Date(s) { out.push(s.clone()) } }
             }
         }
     }
@@ -2083,6 +2104,7 @@ priv fn island_vec_or(m: Map<str, TomlValue>, k: str, fb: Vec<Island>) -> Vec<Is
 
 priv fn percent_val(m: Map<str, TomlValue>, k: str, fb: f32) -> f32 {
     if m.get_cloned(k) is .Some(v) {
+        if v is .Date(_) { return 100.0 }
         if v is .Str(s) {
             if s == "small" { return 88.0 }
             if s == "large" { return 114.0 }
@@ -2123,6 +2145,7 @@ priv fn decode_pins(v: TomlValue) -> StartPins {
         for i in 0..a.len() {
             if a.get_cloned(i) is .Some(el) {
                 if el is .Str(s) { items.push(.App(s.clone())) }
+                else if el is .Date(s) { items.push(.App(s.clone())) }
                 else if el is .Table(m) {
                     let f = Folder { id: g_u32(m, "id", 0), name: g_str(m, "name", ""), apps: g_str_vec(m, "apps") }
                     items.push(.Folder(f))
@@ -3136,17 +3159,59 @@ pub fn Config.given(text: str) -> Option<Config> {
     }
 }
 
-/// Upstream Config::load: missing/unreadable -> default; syntactically broken -> keep `<stem>.broken.toml` copy.
+priv fn load_keep_bad_copy(path: str) needs { std.sys.Fs } {
+    let bad = std.path.with_extension(path, "bad") catch { std.NotFound { .. } => return }
+    let _ = std.sys.Fs.copy_file(path, bad) catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn decode_utf16le_units(raw: Vec<u8>) -> Vec<u16> {
+    let units = Vec.new<u16>()
+    let i: u64 = 2
+    while i + 1 < raw.len() {
+        let u = (raw[i].to_u32() + raw[i + 1].to_u32() * 256u32).to_u16()
+        units.push(u)
+        i += 2
+    }
+    units
+}
+
+/// Upstream Config::load over store::read: UTF-16LE BOM decoded as u16 units (lossy replacement
+/// plus .bad copy when strict decoding fails or an odd trailing byte exists), else UTF-8 BOM
+/// stripped and invalid UTF-8 replaced lossily with a raw-byte .bad copy (with_extension("bad")).
+/// Decoded text that fails TOML table syntax is copied byte-for-byte to with_extension("broken.toml").
 pub fn Config.load(path: str) -> Config needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Config.default() }
-    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return Config.default() }
+    let text = ""
+    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        let units = decode_utf16le_units(bytes)
+        let strict = std.utf16.utf16_to_utf8_strict(units.view_of()) catch {
+            std.Malformed { .. } => { "" }
+        }
+        let units_lossy = std.utf16.utf16_to_utf8_lossy(units.view_of())
+        if (bytes.len() % 2u64) != 0u64 || units_lossy != strict {
+            load_keep_bad_copy(path)
+            text = units_lossy
+        } else {
+            text = strict
+        }
+    } else {
+        let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 { 3 } else { 0 }
+        let body_vec = Vec.new<u8>()
+        for i in start..bytes.len() { body_vec.push(bytes[i]) }
+        let body = body_vec.view_of()
+        if !std.bytes.is_valid_utf8(body) {
+            load_keep_bad_copy(path)
+        }
+        text = std.text.from_utf8_lossy(body)
+    }
     if toml_table_parse(text).is_err() {
-        let broken = std.path.with_extension(path, "broken.toml") catch { std.NotFound { .. } => "${path}.broken.toml" }
-        let _ = std.sys.Fs.copy_file(path, broken) catch { std.sys.IoError { .. } => 0 }
+        let broken = std.path.with_extension(path, "broken.toml") catch { std.NotFound { .. } => "" }
+        if !broken.is_empty() {
+            let _ = std.sys.Fs.copy_file(path, broken) catch { std.sys.IoError { .. } => 0 }
+        }
     }
     Config.parse(text)
 }
-
 /// Upstream Config::save via store::write_atomic.
 pub fn Config.save(c: Config, path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() { return false }
@@ -3456,8 +3521,7 @@ pub fn Bar.drives(b: Bar, all: [str]) -> Vec<str> {
         for i in 0..all.len() {
             let item = all[i]
             if !item.is_empty() {
-                let first = item[0..1].clone()
-                if b.drive == first { return [item.clone()] }
+                if item.starts_with(b.drive) { return [item.clone()] }
             }
         }
     }
@@ -3630,11 +3694,13 @@ priv fn lang_supported(s: str) -> bool {
 
 priv fn accent_valid(s: str) -> bool {
     let t = s.trim()
-    let h = t.clone()
-    let body = if h.starts_with("#") { h[1..].clone() } else { h.clone() }
-    if body.len() != 6 { return false }
-    for i in 0..6 {
-        if !std.text.is_ascii_hexdigit(body.byte(i)) { return false }
+    let at: u64 = 0
+    while at < t.len() && t.byte(at) == 35 { at += 1 }
+    let h = t[at..]
+    if h.len() != 6 { return false }
+    let start: u64 = if h.byte(0) == 43 { 1 } else { 0 }
+    for i in start..6 {
+        if !std.text.is_ascii_hexdigit(h.byte(i)) { return false }
     }
     true
 }
@@ -3866,7 +3932,7 @@ pub fn QuickCfg.step(mut q: QuickCfg, t: Tile, back: bool) {
     let n: i64 = -1
     for i in 0..alike.len() {
         if alike.get_cloned(i) is .Some(idx) {
-            if idx < q.tiles.len() && q.tiles[idx] == t { n = i.to_i64() }
+            if idx < q.tiles.len() && q.tiles[idx] == t { n = i.to_i64(); break }
         }
     }
     if n < 0 { return }
