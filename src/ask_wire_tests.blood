@@ -231,3 +231,217 @@ test "ask wire: ask_run_job with allow_run=false refuses without touching temp f
         assert after == "synthetic-sentinel-not-a-real-binary"
     }
 }
+
+priv fn wire_review_plan(id: str, used: f32, seen: i64) -> tidebar.usage.Plan {
+    tidebar.usage.Plan {
+        name: if id == "claude" { "Claude" } else { "Codex" }
+        windows: [tidebar.usage.Window { label: "", used: used, reset: 1900000000, length: 18000, worth: .None }]
+        id: id.clone()
+        maker: if id == "claude" { "Claude" } else { "Codex" }
+        balance: .None
+        seen: seen
+        spare: 0u32
+    }
+}
+
+priv fn wire_review_used(st: State, id: str) -> Option<f32> {
+    for q in st.quotas {
+        if q.id == id && !q.windows.is_empty() { return .Some(q.windows[0].used) }
+    }
+    .None
+}
+
+test "ask wire review fix: UsageClear invalidates in-flight late reply without cooldown and keeps Spent" {
+    provide { std.sys.MemFs } {
+        let st = render_state(false)
+        st.panel = .Usage
+        st.folder = "wire-review-clear"
+        st.wall = 10000
+        st.sources.agent_seq = 42
+        st.ask_codex.outcome = tidebar.ask_proto.Outcome.Spent
+        let ch = std.sync.Channel.new<ActionJob>(8)
+        defer { std.sync.Channel.release(move ch) }
+
+        assert ask_begin_click(mut st, ch, true)
+        let old_seq = st.ask_seq
+        assert ch.try_recv() is .Ok(_)
+        assert usage_handle_act(mut st, ch, .UsageClear) == ""
+        assert st.quotas.is_empty() && st.ask_inflight == 0u64
+        assert st.ask_seq != old_seq
+
+        let late = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.66f32, 10000)))
+        action_result(mut st, .AskQuota(old_seq, 1u64, late, ""))
+        assert st.quotas.is_empty() && st.ask_claude.at is .None
+        assert st.ask_claude.outcome == tidebar.ask_proto.Outcome.Idle && st.error.is_empty()
+        assert st.ask_codex.outcome == tidebar.ask_proto.Outcome.Spent
+
+        assert ask_begin_click(mut st, ch, true)
+        assert st.ask_inflight == 1u64 && st.ask_claude.at == .Some(10000)
+    }
+}
+
+test "ask wire review fix: same-second ask and SourceScan keep known Limits and consistent label" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 10000
+    st.sources.agent_seq = 42
+    st.quotas = [wire_review_plan("claude", 0.22f32, 10000)]
+    let ch = std.sync.Channel.new<ActionJob>(8)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    let answer = tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.77f32, 10000)))
+    action_result(mut st, .AskQuota(st.ask_seq, 1u64, answer, ""))
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.77f32).abs() < 0.0001f32
+    } else { assert false }
+    assert ask_detail(st, true) == "已获取"
+
+    let older = SourceScan { plans: [wire_review_plan("claude", 0.11f32, 9999)] }
+    action_result(mut st, .SourceScan(older, 42, false))
+    if wire_review_used(st, "claude") is .Some(u) {
+        assert (u - 0.77f32).abs() < 0.0001f32
+    } else { assert false }
+    assert ask_detail(st, true) == "已获取"
+
+    action_result(mut st, .SourceScan(SourceScan {}, 42, false))
+    assert wire_review_used(st, "claude").is_some() && ask_detail(st, true) == "已获取"
+
+    action_result(mut st, .Usage([wire_review_plan("codex", 0.40f32, 10000)]))
+    assert wire_review_used(st, "claude").is_some() && wire_review_used(st, "codex").is_some()
+    assert ask_detail(st, true) == "已获取" && usage_count(st) == usage_rows(st).len()
+}
+
+test "ask wire review fix: in-flight who and remembered plans for Claude and Codex do not cross" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.wall = 10000
+    st.sources.agent_seq = 7
+    let ch = std.sync.Channel.new<ActionJob>(8)
+    defer { std.sync.Channel.release(move ch) }
+
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    let cseq = st.ask_seq
+    action_result(mut st, .AskQuota(cseq, 2u64, tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("codex", 0.91f32, 10000))), ""))
+    assert st.ask_inflight == 1u64 && st.ask_codex.plan is .None
+    action_result(mut st, .AskQuota(cseq, 1u64, tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.31f32, 10000))), ""))
+
+    st.wall = 10601
+    assert ask_begin_click(mut st, ch, false)
+    assert ch.try_recv() is .Ok(_)
+    let xseq = st.ask_seq
+    action_result(mut st, .AskQuota(xseq, 1u64, tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("claude", 0.99f32, 10601))), ""))
+    assert st.ask_inflight == 2u64 && st.ask_codex.outcome != tidebar.ask_proto.Outcome.Limits
+    action_result(mut st, .AskQuota(xseq, 2u64, tidebar.ask_proto.ask_ok(tidebar.usage.Report.Limits(wire_review_plan("codex", 0.44f32, 10601))), ""))
+
+    action_result(mut st, .SourceScan(SourceScan { plans: [] }, 7, false))
+    if wire_review_used(st, "claude") is .Some(u) { assert (u - 0.31f32).abs() < 0.0001f32 } else { assert false }
+    if wire_review_used(st, "codex") is .Some(u) { assert (u - 0.44f32).abs() < 0.0001f32 } else { assert false }
+    assert ask_detail(st, true) == "已获取" && ask_detail(st, false) == "已获取"
+}
+
+test "ask wire review fix: notice-test preview label and trial note feedback avoid cooldown" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.notice_test = true
+    assert ask_detail(st, true) != "手动询问" && !ask_detail(st, true).is_empty()
+    assert ask_detail(st, false) != "手动询问" && !ask_detail(st, false).is_empty()
+
+    st.notice_test = false
+    st.trial = true
+    st.wall = 10000
+    let ch = std.sync.Channel.new<ActionJob>(8)
+    defer { std.sync.Channel.release(move ch) }
+    assert ask_begin_click(mut st, ch, true)
+    assert ch.try_recv() is .Ok(_)
+    ask_apply_reply(mut st, st.ask_seq, 1u64, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "试用模式不启动外部 CLI")
+    assert st.ask_claude.at is .None && st.ask_claude.outcome == tidebar.ask_proto.Outcome.Idle
+    assert st.error == "试用模式不启动外部 CLI" && ask_detail(st, true) != "手动询问"
+    assert ask_detail(st, false) == "手动询问"
+    assert ask_begin_click(mut st, ch, true)
+}
+
+test "ask wire review fix: AskQuota hand-off loopback and closed queue fallback never wedge ask_inflight" {
+    let st = render_state(false)
+    st.panel = .Usage
+    st.trial = false
+    st.wall = 10000
+    let ch = std.sync.Channel.new<ActionJob>(8)
+    defer { std.sync.Channel.release(move ch) }
+    assert ask_begin_click(mut st, ch, true)
+    let job = ch.try_recv()
+    assert job is .Ok(_)
+
+    let ask_jobs = std.sync.Channel.new<AskJobSpec>(1)
+    let results = std.sync.Channel.new<ResultMsg>(2)
+    defer {
+        std.sync.Channel.close(ask_jobs)
+        std.sync.Channel.release(move ask_jobs)
+        std.sync.Channel.release(move results)
+    }
+
+    if job is .Ok(j) && j is .AskQuota(spec) {
+        assert spec.allow_run
+        assert ask_enqueue_spec(ask_jobs, spec.clone())
+        // The hand-off only enqueues: no result appears until a separate consumer replies.
+        assert results.try_recv().is_err()
+        assert !ask_enqueue_spec(ask_jobs, spec.clone())
+        if ask_jobs.try_recv() is .Ok(back) {
+            assert back.seq == st.ask_seq && back.who == 1u64 && back.allow_run
+        } else { assert false }
+    } else { assert false }
+
+    std.sync.Channel.close(ask_jobs)
+    if job is .Ok(j) && j is .AskQuota(spec) {
+        assert !ask_enqueue_spec(ask_jobs, spec.clone())
+        action_result(mut st, .AskQuota(spec.seq, spec.who, tidebar.ask_proto.ask_err(tidebar.ask_proto.Outcome.Silent), "无法投递额度询问任务"))
+        assert st.ask_inflight == 0u64 && st.ask_claude.at is .None
+        assert st.error == "无法投递额度询问任务" && ask_detail(st, true) == "未执行询问"
+    } else { assert false }
+}
+
+test "ask wire review fix: dedicated fork roundtrip returns allow_run=false refusal without touching sentinel" {
+    provide { std.tasks.PoolTasks, std.sys.Host, tidebar.ver_info.WinVer, std.Unsafe } {
+        let seed = std.sys.Fs.temp_seed("ask-wire-fork")
+        let dir = "${std.sys.temp_dir()}\\tidebar-ask-wire-fork-${std.sys.Process.pid()}-${seed.1}"
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} } }
+        let marker = "${dir}\\claude.exe"
+        std.sys.Fs.write(marker, std.bytes.of_str("fork-sentinel"))?
+        let worker_env: Vec<(str, str)> = [("PATH", dir.clone()), ("USERPROFILE", dir.clone())]
+
+        let ask_jobs = std.sync.Channel.new<AskJobSpec>(2)
+        let results = std.sync.Channel.new<ResultMsg>(2)
+        defer {
+            std.sync.Channel.release(move ask_jobs)
+            std.sync.Channel.release(move results)
+        }
+        let spec = AskJobSpec { who: 2u64, seq: 77u64, dir: dir.clone(), now_sec: 1000, allow_run: false }
+        assert ask_enqueue_spec(ask_jobs, spec)
+
+        scope {
+            let t = fork {
+                if ask_jobs.recv_timeout(5_000_000_000u64) is .Ok(got) {
+                    let out = ask_run_job(got, worker_env)
+                    let _ = results.try_send(.Action(.AskQuota(got.seq, got.who, out.0, out.1)))
+                }
+            }
+            defer { std.tasks.Task.join_ok(move t) }
+            // Producers never call join or ask_run_job: they can keep doing work, then receive on results.
+            assert results.try_recv().is_err()
+            match results.recv_timeout(5_000_000_000u64) {
+                .Ok(msg) => {
+                    if msg is .Action(ar) && ar is .AskQuota(seq, who, ans, note) {
+                        assert seq == 77u64 && who == 2u64
+                        assert note == "试用模式不启动外部 CLI" && ans.report is .None
+                    } else { assert false }
+                }
+                .Err(_) => assert false
+            }
+        }
+        assert std.sys.decode_utf8_lossy(std.sys.Fs.read(marker)?) == "fork-sentinel"
+    }
+}
