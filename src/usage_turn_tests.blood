@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.usage_turn
+
+// Upstream test vectors for Turn/turn, Window.runs_out, Window.money, Plan.shown and seats,
+// plus zero / negative / extreme boundary tests. `TurnWindow.used` is per cent (0..100).
+
+const ONE_DAY: i64 = 86400
+
+priv fn mkwin(used: f32, resets_at: i64, length: i64) -> TurnWindow {
+    TurnWindow { label: "", used: used, resets_at: resets_at, length: length, worth: .None }
+}
+
+priv fn mkplan(id: str, maker: str) -> TurnPlan {
+    TurnPlan { id: id.clone(), name: id.clone(), maker: maker.clone() }
+}
+
+test "usage turn: says it once (upstream turn vectors)" {
+    assert turn(89.0, 91.0) == .Some(Turn.NearlyOut)
+    assert turn(91.0, 95.0) is .None
+    assert turn(95.0, 89.0) is .None
+    assert turn(95.0, 0.0) == .Some(Turn.Fresh)
+    assert turn(0.0, 10.0) is .None
+}
+
+test "usage turn: predicts (upstream runs_out, current, gone vectors)" {
+    let w = mkwin(80.0, 18000, 18000)
+    if w.runs_out(9000) is .Some(s) {
+        assert (s - 2250).abs() < 3
+    } else {
+        assert false
+    }
+
+    // Window.current and Window.gone already exist on tidebar.usage.Window; same vectors.
+    let wu = tidebar.usage.Window { label: "", used: 0.8, reset: 18000, length: 18000 }
+    assert wu.current(18000).used == 0.0
+    let wu_zero = tidebar.usage.Window { label: "", used: 0.8, reset: 0, length: 0 }
+    assert wu_zero.current(5).used == 0.8
+    assert wu.gone(9000) == .Some(0.5)
+    assert wu.gone(-1) is .None
+    assert wu.gone(18000) is .None
+
+    assert mkwin(30.0, 7 * ONE_DAY, 7 * ONE_DAY).runs_out(5 * ONE_DAY) is .None
+    assert mkwin(9.0, 18000, 18000).runs_out(10) is .None
+    assert mkwin(50.0, 0, 0).runs_out(5) is .None
+
+    if usage_window_runs_out(wu, 9000) is .Some(s2) {
+        assert (s2 - 2250).abs() < 3
+    } else {
+        assert false
+    }
+}
+
+test "usage turn: session and week go together if there are both" {
+    let model = TurnWindow { label: "Opus", used: 99.0, resets_at: 0, length: 7 * ONE_DAY }
+    let all: Vec<TurnWindow> = [mkwin(30.0, 0, 7 * ONE_DAY), mkwin(20.0, 0, 18000), model]
+
+    let p_both = plan_shown(TurnPlan { windows: all.clone() }, true, .Fullest, 0)
+    assert p_both.windows.len() == 2u64
+    assert (p_both.windows[0].used, p_both.windows[0].length) == (20.0, 18000)
+    assert (p_both.windows[1].used, p_both.windows[1].length) == (30.0, 7 * 86400)
+
+    let p_single = plan_shown(TurnPlan { windows: all }, false, .Fullest, 0)
+    assert p_single.windows.len() == 1u64
+    assert (p_single.windows[0].used, p_single.windows[0].length) == (30.0, 7 * 86400)
+
+    let one_long = plan_shown(TurnPlan { windows: [mkwin(5.0, 0, 30 * 86400)] }, true, .Fullest, 0)
+    assert one_long.windows.len() == 1u64
+    assert (one_long.windows[0].used, one_long.windows[0].length) == (5.0, 30 * 86400)
+
+    let none = plan_shown(TurnPlan {}, true, .Fullest, 0)
+    assert none.windows.is_empty()
+
+    // Explicit Ai.number (`number` parameter) is honoured when `both` is false.
+    let two_plain: Vec<TurnWindow> = [mkwin(30.0, 0, 7 * 86400), mkwin(20.0, 0, 18000)]
+    let by_session = plan_shown(TurnPlan { windows: two_plain }, false, .Session, 0)
+    assert by_session.windows.len() == 1u64
+    assert (by_session.windows[0].used, by_session.windows[0].length) == (20.0, 18000)
+}
+
+test "usage turn: one account of each service is on the bar" {
+    let all: Vec<TurnPlan> = [mkplan("a", "A"), mkplan("a2", "A"), mkplan("b", "B"), mkplan("c", "C"), mkplan("d", "D")]
+    let empty_accounts: Map<str, Showing> = Map.new()
+    let got = seats(empty_accounts, all)
+    let want: Vec<Showing> = [Showing.Bar, Showing.Panel, Showing.Bar, Showing.Bar, Showing.Panel]
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+
+    let accounts: Map<str, Showing> = Map.new()
+    accounts.insert("a", Showing.Hidden)
+    accounts.insert("a2", Showing.Bar)
+    let overridden = seats(accounts, all)
+    assert overridden[0] == Showing.Hidden && overridden[1] == Showing.Bar
+    assert overridden[2] == Showing.Bar && overridden[3] == Showing.Bar && overridden[4] == Showing.Panel
+}
+
+test "usage turn: window money share and balance-only plan" {
+    // Upstream money_goes_with_limits_or_without vectors via existing own() parser.
+    let json = "[{\"name\":\"API\",\"balance\":\"12.40\",\"currency\":\"usd\"},{\"name\":\"Work\",\"maker\":\"Claude\",\"balance\":{\"amount\":3,\"currency\":\"EUR\"},\"windows\":[{\"used\":250,\"of\":1000,\"currency\":\"USD\"}]},{\"name\":\"x\",\"balance\":\"NaN\",\"currency\":\"USD\"}]"
+    let p = tidebar.usage.own(json, "f", 9)
+    assert p.len() == 2u64 && p[0].windows.is_empty() && p[0].main(.Fullest, 0).is_none()
+    assert plan_shown_from_usage(p[0], false, .Fullest, 0).windows.is_empty()
+
+    // Window.money(0.75) scales worth (1000 USD) to 750 USD; `worth` field alone is 1000.
+    if usage_window_money(p[1].windows[0], 0.75) is .Some(m) {
+        assert m.amount == 750.0 && m.unit == "USD"
+    } else {
+        assert false
+    }
+    let mirrored = window_from_usage(p[1].windows[0])
+    assert mirrored.used == 25.0
+    if mirrored.money(0.75) is .Some(m2) {
+        assert m2.amount == 750.0 && m2.unit == "USD"
+    } else {
+        assert false
+    }
+
+    let no_worth = mkwin(25.0, 0, 1000)
+    assert no_worth.money(0.75) is .None
+}
+
+test "usage turn: turn thresholds and non-finite inputs" {
+    assert turn(89.999, 90.0) == .Some(Turn.NearlyOut)
+    assert turn(90.0, 90.0) is .None
+    assert turn(100.0, 50.0) is .None
+    if turn(100.0, 49.99) is .Some(t) { assert t == Turn.Fresh } else { assert false }
+    assert turn(0.0, 90.0) == .Some(Turn.NearlyOut)
+    assert turn(-5.0, 90.0) == .Some(Turn.NearlyOut)
+    assert turn(0.0, -10.0) is .None
+
+    // Upstream matches on `(was >= 90, is >= 90)` booleans: NaN compares false on `>=`.
+    let nan = std.f32.from_bits(0x7fc00000)
+    assert turn(nan, 95.0) == .Some(Turn.NearlyOut)
+    assert turn(95.0, nan) is .None
+    assert turn(nan, nan) is .None
+}
+
+test "usage turn: runs_out guard boundaries and negative values" {
+    assert mkwin(1.0, 18000, 18000).runs_out(9000) is .None
+    assert mkwin(50.0, 0, 18000).runs_out(0) is .None
+    assert mkwin(50.0, -100, 18000).runs_out(0) is .None
+    assert mkwin(50.0, 1000, 0).runs_out(0) is .None
+    assert mkwin(50.0, 1000, -200).runs_out(0) is .None
+
+    // `gone <= length / 20` boundary is inclusive: length 20000 -> length/20 = 1000.
+    assert mkwin(50.0, 20000, 20000).runs_out(1000) is .None
+    assert mkwin(50.0, 20000, 20000).runs_out(1001) == .Some(1001)
+
+    // Usage above 100% yields a negative estimate clamped to 0 by `empty.max(0)`.
+    assert mkwin(120.0, 20000, 20000).runs_out(2000) == .Some(0)
+    // Positive usage whose estimated empty time is at or after reset returns None.
+    assert mkwin(2.0, 18000, 18000).runs_out(9000) is .None
+}
+
+test "usage turn: extreme i64 inputs never overflow or trap" {
+    assert mkwin(50.0, std.i64.MAX, 18000).runs_out(std.i64.MIN) is .None
+    assert mkwin(50.0, std.i64.MIN, 18000).runs_out(std.i64.MAX) is .None
+    assert mkwin(50.0, std.i64.MIN, std.i64.MIN).runs_out(std.i64.MAX) is .None
+    assert mkwin(50.0, std.i64.MAX, std.i64.MAX).runs_out(std.i64.MAX - 100) is .None
+
+    let extreme_plan = TurnPlan {
+        windows: [
+            TurnWindow { label: "", used: 10.0, resets_at: std.i64.MAX, length: std.i64.MIN },
+            TurnWindow { label: "", used: 20.0, resets_at: 1, length: std.i64.MAX }
+        ]
+    }
+    let wk = plan_shown(extreme_plan, false, .Week, 0)
+    assert wk.windows.len() == 1u64
+}
+
+test "usage turn: seats overrides, empty makers and adapters" {
+    let plans: Vec<TurnPlan> = [mkplan("a", ""), mkplan("b", ""), mkplan("c", "B"), mkplan("d", "C"), mkplan("e", "D"), mkplan("f", "B")]
+    let empty_accounts: Map<str, Showing> = Map.new()
+    assert seats(empty_accounts, []).is_empty()
+    assert seats_from_usage(empty_accounts, []).is_empty()
+
+    let got = seats(empty_accounts, plans)
+    let want: Vec<Showing> = [Showing.Bar, Showing.Panel, Showing.Bar, Showing.Bar, Showing.Panel, Showing.Panel]
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+
+    let accounts: Map<str, Showing> = Map.new()
+    accounts.insert("a", Showing.Hidden)
+    accounts.insert("e", Showing.Bar)
+    accounts.insert("b", Showing.Panel)
+    let overridden = seats(accounts, plans)
+    let want2: Vec<Showing> = [Showing.Hidden, Showing.Panel, Showing.Bar, Showing.Bar, Showing.Bar, Showing.Panel]
+    for i in 0..want2.len() { assert overridden[i] == want2[i] }
+
+    // Same logic directly over existing tidebar.usage.Plan values.
+    let uplans: Vec<tidebar.usage.Plan> = [tidebar.usage.Plan { id: "a", maker: "A" }, tidebar.usage.Plan { id: "a2", maker: "A" }]
+    let ugot = seats_from_usage(empty_accounts, uplans)
+    assert ugot.len() == 2u64 && ugot[0] == Showing.Bar && ugot[1] == Showing.Panel
+}
+
+test "usage turn: plan_shown expiry, whole preference and tie breaking" {
+    let expired = TurnPlan {
+        windows: [
+            TurnWindow { label: "", used: 80.0, resets_at: 1000, length: 18000 },
+            TurnWindow { label: "", used: 20.0, resets_at: 2000, length: 18000 }
+        ]
+    }
+    let after_one = plan_shown(expired, false, .Fullest, 1000)
+    assert after_one.windows.len() == 1u64 && after_one.windows[0].used == 20.0
+
+    // Equal Fullest used values pick the last one (Rust max_by); Session/Week first min.
+    let ties = TurnPlan {
+        windows: [
+            TurnWindow { label: "", used: 50.0, resets_at: 100, length: 18000 },
+            TurnWindow { label: "", used: 50.0, resets_at: 200, length: 18000 }
+        ]
+    }
+    let fullest = plan_shown(ties, false, .Fullest, 0)
+    assert fullest.windows.len() == 1u64 && fullest.windows[0].resets_at == 200
+    let sess = plan_shown(ties, false, .Session, 0)
+    assert sess.windows.len() == 1u64 && sess.windows[0].resets_at == 100
+
+    // When both=false and number=Week picks the same Window value as Session, dedup applies.
+    let same_ref = TurnPlan { windows: [mkwin(7.0, 0, 604800)] }
+    let shown_one = plan_shown(same_ref, true, .Week, 0)
+    assert shown_one.windows.len() == 1u64 && shown_one.windows[0].used == 7.0
+}
