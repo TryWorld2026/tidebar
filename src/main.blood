@@ -546,6 +546,7 @@ priv fn run(args: Vec<str>, name: str, path: str, roaming: str) needs { std.sys.
     defer { free_icons(st.icons) }
     defer { free_icons(st.recent_icons) }
     defer { tidebar.launcher.release(st.cover) }
+    defer { free_tray_icons(mut st) }
     if st.prefs.stash { st.sequence = tidebar.stash.sequence() }
     let screens = make_screens(mut s, g, win, monitors, st)?
     let primary = 0u64
@@ -640,6 +641,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
     if !st.notice_test { load_notes(mut st, actions, .Notes(false)) }
     let hook = update_keys(mut st, win.input, 0)
     defer { if hook != 0 { let _ = Keys.remove(hook) } }
+    let focus_hook = update_focus_hook(st, 0u64)
+    defer { if focus_hook != 0 { let _ = Desktop.unhook_win_event(focus_hook) } }
+    defer { let _ = Desktop.kill_timer(win.input, 10); let _ = Desktop.kill_timer(win.input, 11) }
+    let app_vis = 0u64
+    let app_vis_bad = false
+    defer { if app_vis != 0u64 { release(app_vis) } }
     let paste_at = 0i64
     let paste_sequence = 0u32
     if st.prefs.hide != 0 { let _ = Desktop.timer(win.input, 6, 65, 0) }
@@ -693,6 +700,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         let lp = word(s.m + 24)
         st.now = Desktop.now().to_i64()
         let before = st.panel
+        let menu_handled_focus = false
         if msg == 0x113 && wp == 8 {
             let _ = Desktop.kill_timer(win.input, 8)
             let .Some(bound_hold) = touch.finger else { continue }
@@ -703,7 +711,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             msg = 0x205
             lp = touch.origin
         }
-        if before == .Closed && paste_at == 0 {
+        if before == .Closed && paste_at == 0 && !st.menu_track.active {
             let front = Desktop.foreground()
             if front != win.input && front != win.show { st.typing_target = front }
         }
@@ -794,6 +802,17 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         } else if msg == 0x113 && wp == 3 {
             let _ = Desktop.kill_timer(win.input, 3)
             ask_stats = true
+        } else if msg == 0x113 && wp == 10 {
+            let _ = Desktop.kill_timer(win.input, 10)
+            let opened_now = theirs_os_check(mut st, s.m, win.input, win.show, mut app_vis, mut app_vis_bad)
+            if opened_now { dirty = true; repaint = bar_full_repaint() }
+        } else if msg == 0x113 && wp == 11 {
+            let _ = Desktop.kill_timer(win.input, 11)
+            if st.menu_track.active || !focus_track_enabled(st) {
+                menu_handled_focus = menu_track_os_check(mut st, s.m, win.input, win.show, true)
+            }
+            dirty = true
+            repaint = bar_full_repaint()
         } else if msg == tidebar.incoming.DROP_MESSAGE {
             // Copy-only in-memory drop: pop only this window's current registration while
             // history is enabled; never launch, paste, or touch the real clipboard.
@@ -824,7 +843,20 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if event_id == 1 || event_id == 2 || event_id == 4 || event_id == 13 || event_id == 14 {
                 let _ = Desktop.timer(win.input, 4, 75, 0)
             }
-            continue
+            if st.menu_track.active && (event_id == 2 || event_id == 4) {
+                menu_handled_focus = menu_track_os_check(mut st, s.m, win.input, win.show, false)
+                dirty = true
+            } else {
+                continue
+            }
+        } else if msg == FOCUS_FOREGROUND_MSG {
+            if focus_track_enabled(st) || st.theirs.has_next || st.theirs.tries > 0u32 {
+                let theirs_opened_now = theirs_os_check(mut st, s.m, win.input, win.show, mut app_vis, mut app_vis_bad)
+                if theirs_opened_now { dirty = true; repaint = bar_full_repaint() }
+            }
+            if st.menu_track.active {
+                menu_handled_focus = menu_track_os_check(mut st, s.m, win.input, win.show, false)
+            }
         } else if msg == 0x113 && wp == 4 {
             let _ = Desktop.kill_timer(win.input, 4)
             repaint = 0
@@ -919,6 +951,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                         if st.panel == .Group { load_jumps(mut st, actions) }
                         if st.panel == .Start { rank_apps(mut st) }
                         if st.folders_mode { rebuild_folder_rows(mut st) }
+                        if st.panel == .Tray { refresh_tray_icons(mut st) }
                     }
                     .Brightness(level, revision) => {
                         if revision == st.brightness_revision {
@@ -1282,6 +1315,9 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             if msg == 0x202 {
                 if act == .Quit { break }
+                if act is .TrayItem(i) {
+                    if begin_tray_click_track(mut st, win.input, i) { menu_handled_focus = true }
+                }
                 if radio_page(st.panel) || (st.panel == .Quick && act is .RadioToggle(_)) { control_action(mut st, radios, act, false, f) }
                 else { control_action(mut st, controls, act, false, f) }
                 if !st.notice_test {
@@ -1344,7 +1380,10 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 else { click(mut st, s.m, act, f, actions, notice_jobs) }
                 dirty = true
             } else if msg == 0x205 {
-                if act is .TrayItem(_) { control_action(mut st, controls, act, true, f) }
+                if act is .TrayItem(i) {
+                    if begin_tray_click_track(mut st, win.input, i) { menu_handled_focus = true }
+                    control_action(mut st, controls, act, true, f)
+                }
                 else if act == .Open(.Start) { navigate(mut st, .Switcher) }
                 else if act is .PinApp(slot) { let _ = run_pin_act(mut st, .PinAppMenu(slot), room) }
                 else if act is .PinFolder(id) { let _ = run_pin_act(mut st, .PinFolderMenu(id), room) }
@@ -1371,6 +1410,10 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             let _ = Desktop.dispatch(s.m)
             continue
         }
+        if msg == 0x113 && wp == 1 && st.menu_track.active {
+            menu_handled_focus = menu_track_os_check(mut st, s.m, win.input, win.show, false)
+            dirty = true
+        }
         if refresh_apps || (before != st.panel && (st.panel == .Switcher || st.panel == .Group || st.panel == .More)) {
             if tidebar.apps.refresh(mut st.apps) {
                 rebuild_dock(mut st)
@@ -1383,6 +1426,12 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             if (st.panel == .Group || st.panel == .Peek) && running_count(st) == 0 { navigate(mut st, .Closed); dirty = true }
         }
         if before != st.panel {
+            if before != .Start && st.panel == .Start { st.theirs = theirs_opened(st.theirs, st.now.to_u64()) }
+            if before == .Start && st.panel != .Start { st.theirs = theirs_closed(st.theirs, st.now.to_u64()) }
+            if st.panel == .Tray {
+                if !catalog_requested { catalog_requested = loads.try_send(.Enumerate) is .Ok(_) }
+                refresh_tray_icons(mut st)
+            }
             if st.panel != .Start { pin_press = .None }
             if touch.speed != 0.0 { touch.speed = 0.0; let _ = Desktop.kill_timer(win.input, 9) }
             if payload.is_some() {
@@ -1449,6 +1498,17 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
         if st.refresh_data { refresh_sources(mut st, s.m, data_jobs) }
         if previous.shortcuts != st.prefs.shortcuts || previous.stash != st.prefs.stash {
             hook = update_keys(mut st, win.input, hook)
+        }
+        if previous.shortcuts != st.prefs.shortcuts {
+            focus_hook = update_focus_hook(st, focus_hook)
+            if !focus_track_enabled(st) {
+                st.menu_track = TrayMenuTrack {}
+                st.theirs = Theirs {}
+                let _ = Desktop.kill_timer(win.input, 10)
+                let _ = Desktop.kill_timer(win.input, 11)
+                st.activate_after_close = 0u64
+                menu_handled_focus = true
+            }
         }
         if previous.hide != st.prefs.hide {
             if st.prefs.hide == 0 { let _ = Desktop.kill_timer(win.input, 6) }
@@ -1563,6 +1623,7 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
                 show_at = 0
             }
         }
+        let menu_suppress = menu_handled_focus || tray_suppress_our_focus(st.menu_track, focus_track_enabled(st))
         if st.field != editing || (switched && input != 0) {
             if input != 0 { let _ = Desktop.destroy(input); allow_focus(win.input, false); input = 0 }
             if st.field != .None {
@@ -1575,14 +1636,16 @@ priv fn events(mut s: Scope, g: Gfx, mut win: Pair, mut screens: Vec<Scene>, mut
             }
             editing = st.field
         } else if input != 0 && (msg == 0x202 || msg == 0x205) {
-            if Desktop.foreground() != win.input { let _ = Desktop.activate(win.input) }
-            let _ = Desktop.focus(input)
+            if !menu_suppress {
+                if Desktop.foreground() != win.input { let _ = Desktop.activate(win.input) }
+                let _ = Desktop.focus(input)
+            }
         }
-        if before != .Closed && st.panel == .Closed && st.activate_after_close == 0 && Desktop.foreground() == win.input {
+        if !menu_suppress && before != .Closed && st.panel == .Closed && st.activate_after_close == 0 && Desktop.foreground() == win.input {
             st.activate_after_close = st.typing_target
         }
         if st.activate_after_close != 0 {
-            tidebar.apps.activate(st.activate_after_close)
+            if !menu_suppress { tidebar.apps.activate(st.activate_after_close) }
             st.activate_after_close = 0
         }
         let watch = st.panel != .Closed || st.hot != .None || note_active(st)
