@@ -84,17 +84,22 @@ pub fn build_talk_command(exe: str, args: [str], dir: str) -> std.sys.Command {
     cmd
 }
 
-priv fn send_line(mut child: std.sys.IoChild, text: str) -> bool {
+// Returns (sent, timed_out); a budget/write timeout is not an IO failure or an external stop.
+priv fn send_line(mut child: std.sys.IoChild, text: str) -> (bool, bool) {
     // Bounded by `cmd.timeout_ns` (set to the talk budget before `spawn_io`): stdlib Windows
     // `write_all` / `write_some` both check `winp_budget_wait_ms(child.budget)` and drain
     // cancelled overlapped writes within `WINP_STUCK_REAP_MS` on budget expiry. No separate
     // `write_all_within` API exists in Blood 0.0.26.
     let bytes = std.bytes.of_str(text)
     bytes.push(10u8)
-    child.write_all(bytes.view_of()) catch {
-        std.sys.IoError { .. } => return false
+    try {
+        child.write_all(bytes.view_of())?
+        (true, false)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { (false, true) } else { (false, false) }
+        }
     }
-    true
 }
 
 // Returns (count, is_eof, is_hard_error); a slice timeout is not an error and not EOF.
@@ -165,9 +170,13 @@ pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, fi
             res.cancelled = true
             res.done_ok = false
             running = false
-        } else if !send_line(mut child, text) {
-            res.io_failed = true
-            running = false
+        } else {
+            let sent = send_line(mut child, text)
+            if !sent.0 {
+                res.io_failed = !sent.1
+                res.done_ok = false
+                running = false
+            }
         }
     }
 
@@ -200,8 +209,9 @@ pub fn talk_lines_with_stop(exe: str, args: [str], dir: str, timeout_ms: u64, fi
                         running = false
                         break
                     }
-                    if !send_line(mut child, t) {
-                        res.io_failed = true
+                    let sent = send_line(mut child, t)
+                    if !sent.0 {
+                        res.io_failed = !sent.1
                         res.done_ok = false
                         running = false
                         break
