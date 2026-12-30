@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests ported from Smooth crates/core/src/usage.rs at commit
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786.
+// Smooth by fursonek and contributors; GPL-3.0-only.
+//
+// Vector mapping notes:
+// - Upstream `Window.used` is 0..100; here `Window.used` is the 0..1 share computed as
+//   `pct / 100.0` (f32), and `Window.reset` corresponds to `resets_at`.
+// - Upstream `left` divides percentage by 100; here `used` is already 0..1, so we pass
+//   it straight to `Ai.shown` and multiply by 100 for the same round-trip value.
+namespace tidebar.usage
+
+priv fn urem_says(id: str, used: i64) -> str {
+    let s = "{\"session_id\":\""
+    s.push(id)
+    s.push("\",\"cwd\":\"C:\\\\secret\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":")
+    let n = std.text.show(used)
+    s.push(n)
+    s.push(",\"resets_at\":1000}}}")
+    s
+}
+
+priv fn urem_used(note: str) -> f32 {
+    let .Some(p) = claude(note, 0) else { return -1.0f32 }
+    p.windows[0].used
+}
+
+test "usage remaining: accounts_of_claude_have_names" {
+    let pairs: [(str, str)] = [
+        (r"C:\Users\me\.claude-work", "work"),
+        ("/home/me/.claude-2/", "2"),
+        (r"D:\work\.claude", "work"),
+        ("/home/me/.config/Claude_Team", "Team"),
+        (r"C:\Users\me\private", "private"),
+        ("/home/me/.claude-a:b", "a-b"),
+        ("/home/me/рабочий", "рабочий"),
+        (r"C:\.claude", ""),
+        ("", ""),
+    ]
+    assert pairs.len() == 9
+    for pair in pairs {
+        assert claude_account(pair.0) == pair.1
+    }
+    let json = r#"{"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":1000}}}"#
+    let .Some(own) = claude_of("", json, 5) else { assert false }
+    let .Some(work) = claude_of("work", json, 5) else { assert false }
+    let .Some(direct) = claude(json, 5) else { assert false }
+    assert own.id == direct.id && own.name == direct.name && own.maker == direct.maker
+    assert own.seen == direct.seen && own.windows.len() == direct.windows.len()
+    assert own.balance is .None && own.spare == 0u32
+    for i in 0..own.windows.len() {
+        assert own.windows[i].label == direct.windows[i].label
+        assert own.windows[i].used == direct.windows[i].used
+        assert own.windows[i].reset == direct.windows[i].reset
+        assert own.windows[i].length == direct.windows[i].length
+        assert own.windows[i].worth is .None
+    }
+    assert work.id == "claude:work" && work.name == "Claude work" && work.maker == "Claude"
+    assert work.seen == 5 && work.balance is .None && work.spare == 0u32
+    assert work.windows.len() == 1 && work.windows[0].worth is .None
+    assert work.windows[0].used == own.windows[0].used && work.windows[0].reset == own.windows[0].reset
+    assert merge([own, work]).len() == 2
+}
+
+test "usage remaining: a_waiting_session_does_not_bring_back_old_limits" {
+    let .Some(a) = claude_note("", urem_says("a", 10)) else { assert false }
+    assert !a.contains("secret")
+    let .Some(b) = claude_note(a, urem_says("b", 40)) else { assert false }
+    let f40: f32 = 40.0 / 100.0
+    let f3: f32 = 3.0 / 100.0
+    let f10: f32 = 10.0 / 100.0
+    assert urem_used(b) == f40
+    assert claude_note(b, urem_says("a", 10)) is .None
+    let .Some(a3) = claude_note(b, urem_says("a", 3)) else { assert false }
+    assert urem_used(a3) == f3
+    let .Some(fromBare) = claude_note(urem_says("b", 90), urem_says("a", 10)) else { assert false }
+    assert urem_used(fromBare) == f10
+    let .Some(fromNope) = claude_note("nope", urem_says("a", 10)) else { assert false }
+    assert urem_used(fromNope) == f10
+    assert claude_note(b, "nope") is .None
+    assert claude_note(b, r#"{"rate_limits":{}}"#) is .None
+
+    let many = ""
+    for i in 0..100i64 {
+        let .Some(nxt) = claude_note(many, urem_says(std.text.show(i), i)) else {
+            assert false
+            return
+        }
+        many = nxt
+    }
+    let mv = std.json.Value.parse(many) ?? .Null
+    let sess = mv.get("sessions")?
+    assert sess.is_object() && sess.len() == 32
+    assert claude_note(many, urem_says("99", 99)) is .None
+}
+
+test "usage remaining: a_newer_reading_counts_even_in_a_file_that_looks_older" {
+    let line1 = r#"{"timestamp":100,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10,"resets_at":700}}}}"#
+    let line2 = r#"{"timestamp":200,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":20,"resets_at":700}}}}"#
+    let files: Vec<(i64, str)> = [(300, line1), (50, line2)]
+    let expectedUsed: f32 = 20.0 / 100.0
+    let signIns: Vec<Option<i64>> = [.None, .Some(150i64)]
+    for signed_in in signIns {
+        let .Some(p) = newest_codex_blobs(files, signed_in) else {
+            assert false
+            return
+        }
+        assert p.seen == 200
+        assert p.windows[0].used == expectedUsed
+    }
+}
+
+test "usage remaining: switching_accounts_waits_for_a_new_reading" {
+    let line = r#"{"timestamp":90,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":99,"resets_at":700}}}}"#
+    let files: Vec<(i64, str)> = [(130, line.clone()), (119, line.clone())]
+    // Local mapping: upstream `read` returns `None` for unreadable `(mtime, None)` files,
+    // which `newest_codex` skips; passing only readable `(mtime, content)` blobs to
+    // `newest_codex_blobs` is identical (unreadable entries simply omitted from `files`).
+    let .Some(pNone) = newest_codex_blobs(files, .None) else { assert false }
+    assert pNone.seen == 90
+    assert newest_codex_blobs(files, .Some(100i64)) is .None
+    assert newest_codex_blobs(files, .Some(90i64)) is .None
+    let missing = line.replace(r#""timestamp":90,"#, "")
+    assert newest_codex_blobs([(130, missing.clone())], .Some(100i64)) is .None
+    let .Some(missingFallback) = newest_codex_blobs([(130, missing)], .None) else { assert false }
+    assert missingFallback.seen == 130
+
+    let fresh = r#"{"timestamp":115,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":53,"resets_at":700},"secondary":{"used_percent":8,"resets_at":800}}}}"#
+    let freshFiles: Vec<(i64, str)> = [(130, line), (119, fresh)]
+    let .Some(plan) = newest_codex_blobs(freshFiles, .Some(100i64)) else { assert false }
+    assert plan.seen == 115
+    let ai = tidebar.config_toml.Ai {}
+    let .Some(ws) = plan.main(Number.Session, 120) else { assert false }
+    let .Some(ww) = plan.main(Number.Week, 120) else { assert false }
+    let leftSession = (ai.shown(ws.used) * 100.0).round().to_i32()
+    let leftWeek = (ai.shown(ww.used) * 100.0).round().to_i32()
+    assert leftSession == 47 && leftWeek == 92
+}
+
+test "usage remaining: writing_to_a_session_does_not_refresh_its_limits" {
+    let line = r#"{"timestamp":"1970-01-01T00:01:00.500Z","payload":{"rate_limits":{"primary":{"used_percent":80,"resets_in_seconds":30}}}}"#
+    let .Some(p) = codex(line, 120) else { assert false }
+    assert p.seen == 60
+    assert p.windows.len() == 1
+    let expectedUsed: f32 = 80.0 / 100.0
+    assert p.windows[0].label == ""
+    assert p.windows[0].used == expectedUsed
+    assert p.windows[0].reset == 90 && p.windows[0].length == 18000
+    assert p.windows[0].worth is .None
+    assert p.balance is .None && p.spare == 0u32
+
+    let later = line.replace("01:00", "01:15")
+    // Upstream `(100, None)` and `(70, None)` are unreadable files skipped by `read`,
+    // so only the readable `(120, line)` and `(80, later)` tuples enter `newest_codex_blobs`.
+    let files: Vec<(i64, str)> = [(120, line), (80, later)]
+    let .Some(newest) = newest_codex_blobs(files, .None) else { assert false }
+    assert newest.seen == 75 && newest.windows[0].reset == 105
+}
