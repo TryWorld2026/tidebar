@@ -680,3 +680,192 @@ test "config toml: pretty serialization layout escaping and round trip fidelity"
     assert only_folders.to_toml().contains("[[bar.start_pins]]\nid = 1\nname = \"F\"\n")
     assert Config.parse(only_folders.to_toml()) == only_folders
 }
+test "config toml: m2 float overflow literals are syntax errors while inf and underflow pass" {
+    for lit in ["1e400", "-1e400", "1e309"] {
+        let src = "[bar]\nhide = \"always\"\nicon_size = ${lit}\n"
+        assert Config.parse(src).bar.hide == Hide.Never
+        assert Config.parse_toml(src).is_err()
+        assert Config.parse_toml_table(src).is_err()
+        assert Config.changed(src) is .None
+        assert Config.given(src) is .None
+    }
+    for lit in ["inf", "+inf", "-inf", "nan", "1e-400"] {
+        let src = "[bar]\nhide = \"always\"\nicon_size = ${lit}\n"
+        assert Config.parse_toml(src).is_ok()
+        assert Config.parse(src).bar.hide == Hide.Always
+        assert Config.changed(src).is_some()
+        assert Config.given(src).is_some()
+    }
+    assert Config.parse("[bar]\nhide = \"always\"\nicon_size = 1e-400\n").bar.icon_size == Bar.ICON_SIZE_MIN
+}
+
+test "config toml: l1 load decodes utf16le bom lossy utf8 and keeps bad and broken copies" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve("build/config-toml-tests")?
+        std.sys.Fs.make_dir_all(base)?
+        let tmp = std.r#test.TempDir.new_in(base, "load-enc")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let rootp = tmp.path()
+
+        let u16ok = "${rootp}/u16ok.toml"
+        let raw_ok: Vec<u8> = [0xFFu8, 0xFEu8]
+        for b in std.bytes.of_str("[look]\ntint = 0.5") {
+            raw_ok.push(b)
+            raw_ok.push(0u8)
+        }
+        std.sys.Fs.write(u16ok, raw_ok)?
+        assert Config.load(u16ok).look.tint == 0.5
+        assert !std.sys.Fs.exists("${rootp}/u16ok.bad")?
+
+        let u16bad = "${rootp}/u16bad.toml"
+        let raw_bad: Vec<u8> = [0xFFu8, 0xFEu8]
+        for b in std.bytes.of_str("[look\ntint = 0.5") {
+            raw_bad.push(b)
+            raw_bad.push(0u8)
+        }
+        std.sys.Fs.write(u16bad, raw_bad)?
+        assert Config.load(u16bad) == Config.default()
+        assert std.sys.Fs.read("${rootp}/u16bad.broken.toml")? == raw_bad
+
+        let u16sur = "${rootp}/u16sur.toml"
+        let raw_sur: Vec<u8> = [0xFFu8, 0xFEu8]
+        for b in std.bytes.of_str("[general]\nname = \"") {
+            raw_sur.push(b)
+            raw_sur.push(0u8)
+        }
+        raw_sur.push(0x00u8)
+        raw_sur.push(0xD8u8)
+        for b in std.bytes.of_str("\"\n") {
+            raw_sur.push(b)
+            raw_sur.push(0u8)
+        }
+        std.sys.Fs.write(u16sur, raw_sur)?
+        assert Config.load(u16sur).general.name == "\u{FFFD}"
+        assert std.sys.Fs.exists("${rootp}/u16sur.bad")?
+        assert std.sys.Fs.read("${rootp}/u16sur.bad")? == raw_sur
+
+        let bad8 = "${rootp}/bad8.toml"
+        let raw8: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        for b in std.bytes.of_str("[general]\nname = \"ab") { raw8.push(b) }
+        raw8.push(0xFFu8)
+        for b in std.bytes.of_str("cd\"\n[bar]\nhide = \"always\"\n") { raw8.push(b) }
+        std.sys.Fs.write(bad8, raw8)?
+        let c8 = Config.load(bad8)
+        assert c8.general.name == "ab�cd"
+        assert c8.bar.hide == Hide.Always
+        assert std.sys.Fs.exists("${rootp}/bad8.bad")?
+        assert std.sys.Fs.read("${rootp}/bad8.bad")? == raw8
+        assert !std.sys.Fs.exists("${rootp}/bad8.broken.toml")?
+
+        let trunc = "${rootp}/trunc.toml"
+        let rawt: Vec<u8> = []
+        for b in std.bytes.of_str("[general]\nname = \"a") { rawt.push(b) }
+        rawt.push(0xE4u8)
+        rawt.push(0xB8u8)
+        for b in std.bytes.of_str("x\"\n[bar]\nhide = \"always\"\n") { rawt.push(b) }
+        std.sys.Fs.write(trunc, rawt)?
+        let ct = Config.load(trunc)
+        assert ct.general.name == "a�x"
+        assert ct.bar.hide == Hide.Always
+        assert std.sys.Fs.read("${rootp}/trunc.bad")? == rawt
+
+        let broken_only = "${rootp}/syntax.toml"
+        std.sys.Fs.write(broken_only, std.bytes.of_str("[look\ntint = 0.5"))?
+        assert Config.load(broken_only) == Config.default()
+        assert std.sys.Fs.read_text("${rootp}/syntax.broken.toml")? == "[look\ntint = 0.5"
+        assert !std.sys.Fs.exists("${rootp}/syntax.bad")?
+
+        let salvage_only = "${rootp}/salvage.toml"
+        std.sys.Fs.write(salvage_only, std.bytes.of_str("[bar]\nhide = 123\n"))?
+        assert Config.load(salvage_only).bar.hide == Hide.Never
+        assert !std.sys.Fs.exists("${rootp}/salvage.broken.toml")?
+    }
+}
+
+test "config toml: l2 datetime values deserialize into string fields and round trip" {
+    let c1 = Config.parse("[general]\nname = 2024-01-02\n")
+    assert c1.general.name == "2024-01-02"
+    assert Config.parse(c1.text()) == c1
+
+    let c2 = Config.parse("[bar]\ndrive = 2024-01-02T03:04:05Z\n")
+    assert c2.bar.drive == "2024-01-02T03:04:05Z"
+    assert Config.parse(c2.text()) == c2
+
+    let c3 = Config.parse("[bar]\npins = [\"a\", 2024-01-02]\n")
+    assert c3.bar.pins == .Some(["a", "2024-01-02"])
+    assert Config.parse(c3.text()) == c3
+
+    let c4 = Config.parse("[bar]\nicons = { x = 2024-01-02 }\n")
+    assert c4.bar.icons.get_cloned("x") == .Some("2024-01-02")
+    assert Config.parse(c4.text()) == c4
+
+    let c5 = Config.parse("[search]\nown = 12:34:56\n")
+    assert c5.search.own == "12:34:56"
+    assert Config.parse(c5.text()) == c5
+
+    assert Config.parse("[general]\nname = 12:34:56\n").general.name == "12:34:56"
+    assert Config.parse("[bar]\nhide = 2024-01-02\n").bar.hide == Hide.Never
+    assert Config.parse("[home]\nfocus_minutes = 2024-01-02\n").home.focus_minutes == Home.default().focus_minutes
+    assert Config.parse("[general]\nreplace_taskbar = 2024-01-02\n").general.replace_taskbar == true
+}
+
+test "config toml: l3 root array section maps positionally by declaration order" {
+    let t1 = Config.parse("tools = [\"a\"]").tools
+    assert t1.task_manager == "a" && t1.file_manager == "" && t1.settings == ""
+
+    let t2 = Config.parse("tools = [\"a\", \"b\"]").tools
+    assert t2.task_manager == "a" && t2.file_manager == "b" && t2.settings == ""
+
+    let t3 = Config.parse("tools = [\"a\", \"b\", \"c\"]").tools
+    assert t3.task_manager == "a" && t3.file_manager == "b" && t3.settings == "c"
+
+    assert Config.parse("tools = [\"a\", \"b\", \"c\", \"d\"]").tools == Tools.default()
+    assert Config.parse("tools = [123]").tools == Tools.default()
+    assert Config.parse("tools = [\"a\", 123]").tools == Tools.default()
+    assert Config.parse("tools = [\"a\", \"b\", 1]").tools == Tools.default()
+    assert Config.parse("tools = []").tools == Tools.default()
+
+    let g = Config.parse("general = [\"en\", \"Bob\"]")
+    assert g.general.language == "en" && g.general.name == "Bob"
+    assert Config.parse(g.text()) == g
+
+    assert Config.parse("feeds = [\"gh\"]").feeds.github == "gh"
+}
+
+test "config toml: l4 accent validation strips repeated hashes and plus sign" {
+    assert Config.parse("[look]\naccent = \"##a1b2c3\"\n").look.accent == "##a1b2c3"
+    assert Config.parse("[look]\naccent = \"#+a1b2c\"\n").look.accent == "#+a1b2c"
+    assert Config.parse("[look]\naccent = \"  #a1b2c3 \"\n").look.accent == "  #a1b2c3 "
+    assert Config.parse("[look]\naccent = \"+a1b2c\"\n").look.accent == "+a1b2c"
+    assert Config.parse("[look]\naccent = \"#-a1b2c\"\n").look.accent == ""
+    assert Config.parse("[look]\naccent = \"##+\"\n").look.accent == ""
+    assert Config.parse("[look]\naccent = \"#a1b2cg\"\n").look.accent == ""
+}
+
+test "config toml: l5 quick step uses first matching index" {
+    let q1 = QuickCfg { tiles: [Tile.Network, Tile.Sound, Tile.Focus, Tile.Sound], ..QuickCfg.default() }
+    q1.step(Tile.Sound, true)
+    assert q1.tiles == [Tile.Sound, Tile.Network, Tile.Focus, Tile.Sound]
+
+    let q2 = QuickCfg { tiles: [Tile.Sound, Tile.Focus, Tile.Network, Tile.Sound], ..QuickCfg.default() }
+    q2.step(Tile.Sound, false)
+    assert q2.tiles == [Tile.Network, Tile.Focus, Tile.Sound, Tile.Sound]
+
+    let q3 = QuickCfg { tiles: [Tile.Sound, Tile.Network, Tile.Sound, Tile.Focus], ..QuickCfg.default() }
+    q3.step(Tile.Sound, true)
+    assert q3.tiles == [Tile.Sound, Tile.Network, Tile.Sound, Tile.Focus]
+
+    let q4 = QuickCfg { tiles: [Tile.Sound, Tile.Network, Tile.Sound, Tile.Focus], ..QuickCfg.default() }
+    q4.step(Tile.Sound, false)
+    assert q4.tiles == [Tile.Network, Tile.Sound, Tile.Sound, Tile.Focus]
+}
+
+test "config toml: m1 drives utf8 non ascii input never traps" {
+    let b1 = Bar { drive: "A", ..Bar.default() }
+    assert b1.drives(["中文", "B"]) == ["中文"]
+    let b2 = Bar { drive: "中", ..Bar.default() }
+    assert b2.drives(["中文", "B"]) == ["中文"]
+    assert b2.drives(["B", "中"]) == ["B"]
+    let b3 = Bar { drive: "all", ..Bar.default() }
+    assert b3.drives(["中文", "B"]) == ["中文", "B"]
+}
