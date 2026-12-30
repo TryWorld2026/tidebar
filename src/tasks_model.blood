@@ -1,0 +1,878 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure Blood port of Smooth crates/core/src/tasks.rs at
+// 1f8b2cc07c88b0a524974bae6487ce537c1d9786. No Win32, filesystem or process access.
+namespace tidebar.tasks_model
+
+/// The app that is also the desktop.
+pub const EXPLORER: str = "Microsoft.Windows.Explorer"
+
+@derive(Eq)
+pub struct Task {
+    pub id: str = ""
+    pub windows: Vec<i64> = []
+    pub pinned: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Aside {
+    Asked
+    ClickThrough
+}
+
+@derive(Eq)
+pub struct Shortcut {
+    pub id: str = ""
+    pub program: str = ""
+    pub file: str = ""
+}
+
+priv struct PathParts {
+    dir: str
+    name: str
+}
+
+priv fn insert_item<T>(mut v: Vec<T>, at: u64, move x: T) {
+    let idx = std.num.min(at, v.len())
+    let old_len = v.len()
+    v.push(move x)
+    let j: u64 = old_len
+    while j > idx {
+        v.swap(j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+priv fn has_str(items: [str], value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn has_i64(items: [i64], value: i64) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn str_pos(items: [str], value: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i] == value { return .Some(i) }
+    }
+    .None
+}
+
+priv fn i64_pos(items: [i64], value: i64) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i] == value { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ascii_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// Rust `char::is_whitespace` (`White_Space`); Blood `.trim()` leaves U+00A0 untrimmed.
+priv fn rust_whitespace(c: u32) -> bool {
+    (c >= 0x09u32 && c <= 0x0Du32) || c == 0x20u32 || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 ||
+        (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+/// Rust `str::trim()` with UTF-8 scalar-boundary indexing.
+priv fn rust_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if !rust_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    if start == s.len() { return s[0u64..0u64].clone() }
+    let pos: u64 = start
+    let end: u64 = start
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !rust_whitespace(dec.c) { end = pos }
+    }
+    s[start..end].clone()
+}
+
+priv fn last_at(s: str, needle: str) -> Option<u64> {
+    let at = std.text.rfind(s, needle) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn base_name(path: str) -> str {
+    if last_at(path, "\\") is .Some(at) {
+        return path[(at + 1u64)..].clone()
+    }
+    path.clone()
+}
+
+priv fn exe_extension(s: str) -> bool {
+    if last_at(s, ".") is .Some(at) {
+        return ascii_eq(s[(at + 1u64)..], "exe")
+    }
+    false
+}
+
+priv fn split_path(p: str) -> Option<PathParts> {
+    if last_at(p, "\\") is .Some(at) {
+        return .Some(PathParts { dir: p[0u64..(at + 1u64)].lower(), name: p[(at + 1u64)..].lower() })
+    }
+    .None
+}
+
+priv fn suffix_at(s: str, end: u64, suffix: str) -> bool {
+    if end < suffix.len() { return false }
+    let start = end - suffix.len()
+    for k in 0u64..suffix.len() {
+        if s.byte(start + k) != suffix.byte(k) { return false }
+    }
+    true
+}
+
+/// `file.trim_end_matches(".exe").trim_end_matches("launcher").trim_end_matches(['.', '-', '_', ' '])`.
+priv fn own_name(file: str) -> str {
+    let end: u64 = file.len()
+    while suffix_at(file, end, ".exe") { end -= 4u64 }
+    while suffix_at(file, end, "launcher") { end -= 8u64 }
+    while end > 0u64 {
+        let b = file.byte(end - 1u64)
+        if b == 46u8 || b == 45u8 || b == 95u8 || b == 32u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    file[0u64..end].clone()
+}
+
+priv fn has_window_id(windows: [(i64, str)], id: str) -> bool {
+    for w in windows {
+        if w.1 == id { return true }
+    }
+    false
+}
+
+/// `order` is the user's arrangement and survives between calls; new apps go to its end.
+pub fn arrange(mut order: Vec<str>, pins: [str], windows: [(i64, str)], hidden: [str]) -> Vec<Task> {
+    let kept_order: Vec<str> = []
+    for id in order {
+        if (has_str(pins, id) || has_window_id(windows, id)) && !has_str(kept_order, id) {
+            kept_order.push(id.clone())
+        }
+    }
+    order.clear()
+    for id in kept_order { order.push(id.clone()) }
+    for pin_index in 0u64..pins.len() {
+        let p = pins[pin_index]
+        if str_pos(order.view_of(), p).is_none() {
+            let first_i = pin_index
+            for earlier in 0u64..pins.len() {
+                if pins[earlier] == p {
+                    first_i = earlier
+                    break
+                }
+            }
+            let at: u64 = 0
+            let back = first_i
+            while back > 0u64 {
+                back -= 1u64
+                if str_pos(order.view_of(), pins[back]) is .Some(found) {
+                    at = found + 1u64
+                    break
+                }
+            }
+            insert_item(mut order, at, p.clone())
+        }
+    }
+    let back = windows.len()
+    while back > 0u64 {
+        back -= 1u64
+        if str_pos(order.view_of(), windows[back].1).is_none() { order.push(windows[back].1.clone()) }
+    }
+    let out: Vec<Task> = []
+    for id in order {
+        if has_str(hidden, id) { continue }
+        let handles: Vec<i64> = []
+        for w in windows {
+            if w.1 == id { handles.push(w.0) }
+        }
+        out.push(Task { id: id.clone(), windows: handles, pinned: has_str(pins, id) })
+    }
+    out
+}
+
+/// Whether a window has a place on the bar and in Alt+Tab.
+pub fn shown(app: str, aside: Option<Aside>, always: [str]) -> bool {
+    aside.is_none() || has_str(always, app)
+}
+
+priv fn aside_rank(a: Aside) -> u64 {
+    match a {
+        .Asked => 0
+        .ClickThrough => 1
+    }
+}
+
+priv fn left_pair_before(a: (str, Aside), b: (str, Aside)) -> bool {
+    let c = a.0.cmp(b.0)
+    if c != .Equal { return c == .Less }
+    aside_rank(a.1) < aside_rank(b.1)
+}
+
+/// The apps with windows that are left out, each once. Order is independent of Z-order.
+pub fn left_out(windows: [(str, Option<Aside>)]) -> Vec<(str, Aside)> {
+    let out: Vec<(str, Aside)> = []
+    for w in windows {
+        if !w.0.is_empty() {
+            if w.1 is .Some(a) { out.push((w.0.clone(), a)) }
+        }
+    }
+    for i in 1u64..out.len() {
+        let j: u64 = i
+        while j > 0u64 && left_pair_before(out[j], out[j - 1u64]) {
+            out.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    let deduped: Vec<(str, Aside)> = []
+    for item in out {
+        if deduped.is_empty() || deduped[deduped.len() - 1u64].0 != item.0 {
+            deduped.push((item.0.clone(), item.1))
+        }
+    }
+    deduped
+}
+
+/// Apps that had no window and have one now. Returns owned task snapshots instead of a borrowing iterator.
+pub fn opened(before: [Task], now: [Task]) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for t in now {
+        if t.windows.is_empty() { continue }
+        let had_open = false
+        for b in before {
+            if b.id == t.id && !b.windows.is_empty() {
+                had_open = true
+                break
+            }
+        }
+        if !had_open { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The window of an app to bring forward: the one in use, or else the first (last used).
+pub fn to_show(windows: [i64], active: i64) -> Option<i64> {
+    for w in windows {
+        if w == active { return .Some(w) }
+    }
+    if windows.is_empty() { return .None }
+    .Some(windows[0])
+}
+
+/// The window of a player to bring forward: title match first, then any window of the player.
+pub fn playing(song: str, windows: [(i64, str)], active: i64) -> Option<i64> {
+    let needle = rust_trim(song).lower()
+    let named: Vec<i64> = []
+    let all: Vec<i64> = []
+    for w in windows {
+        all.push(w.0)
+        if !needle.is_empty() && w.1.lower().contains(needle) { named.push(w.0) }
+    }
+    if to_show(named, active) is .Some(found) { return .Some(found) }
+    to_show(all, active)
+}
+
+/// A click outside a menu only closes it, unless it asks for a different app's menu.
+pub fn switch_menu(open: Option<str>, requested: Option<str>) -> bool {
+    match (open, requested) {
+        (.Some(a), .Some(b)) => a != b
+        _ => false
+    }
+}
+
+/// The `n` apps used last that are not among `tasks`. `lately` is last used first.
+pub fn recent(tasks: [Task], lately: [str], n: u64) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for id in lately {
+        if out.len() == n { break }
+        let present = false
+        for item in out {
+            if item.id == id { present = true; break }
+        }
+        for t in tasks {
+            if t.id == id { present = true; break }
+        }
+        if !present {
+            out.push(Task { id: id.clone(), windows: [], pinned: false })
+        }
+    }
+    out
+}
+
+/// The window next to `now` in the list, around its ends.
+pub fn beside(windows: [i64], now: i64, back: bool) -> Option<i64> {
+    let i = i64_pos(windows, now) ?? return .None
+    if windows.is_empty() { return .None }
+    let step: u64 = if back { windows.len() - 1u64 } else { 1u64 }
+    .Some(windows[(i + step) % windows.len()])
+}
+
+/// Window `h` is in use now. `recent` is last used first.
+pub fn used(mut recent: Vec<i64>, h: i64) {
+    if !recent.is_empty() && recent[0] == h { return }
+    let next: Vec<i64> = [h]
+    for w in recent {
+        if w != h { next.push(w) }
+    }
+    recent.clear()
+    for w in next { recent.push(w) }
+}
+
+priv fn recent_rank(recent: [i64], w: i64) -> u64 {
+    if i64_pos(recent, w) is .Some(i) { return i }
+    recent.len()
+}
+
+/// The windows for Alt+Tab, last used first, keeping never-used windows in their given order at the end.
+pub fn by_use(windows: [i64], recent: [i64]) -> Vec<i64> {
+    let out = windows.to_vec()
+    for i in 1u64..out.len() {
+        let j: u64 = i
+        while j > 0u64 && recent_rank(recent, out[j]) < recent_rank(recent, out[j - 1u64]) {
+            out.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    out
+}
+
+/// Only windows for which `here` holds, or all of them if none does. Inline callback accepts capturing closures.
+pub fn nearby(windows: [i64], here: i64 -> bool from { here }) -> Vec<i64> {
+    let flags: Vec<bool> = []
+    let any = false
+    for w in windows {
+        let keep = here(w)
+        flags.push(keep)
+        if keep { any = true }
+    }
+    if !any { return windows.to_vec() }
+    let out: Vec<i64> = []
+    for i in 0u64..windows.len() {
+        if flags[i] { out.push(windows[i]) }
+    }
+    out
+}
+
+/// Which window Alt+Tab begins with.
+pub fn begin(windows: [i64], recent: [i64], minimized: bool, back: bool) -> u64 {
+    let n = std.num.max(windows.len(), 1u64)
+    let away = minimized || (if windows.is_empty() { true } else if recent.is_empty() { true } else { windows[0] != recent[0] })
+    if back { return n - 1u64 }
+    if away { return 0 }
+    1u64 % n
+}
+
+/// Take `gone` out of `list`, returning the selected index after removal.
+pub fn leave(mut list: Vec<i64>, chosen: u64, gone: i64) -> u64 {
+    let before = false
+    for i in 0u64..list.len() {
+        if list[i] == gone {
+            before = i < chosen
+            break
+        }
+    }
+    let kept: Vec<i64> = []
+    for w in list {
+        if w != gone { kept.push(w) }
+    }
+    list.clear()
+    for w in kept { list.push(w) }
+    let reduced = chosen - (if before { 1u64 } else { 0u64 })
+    let last = if list.is_empty() { 0u64 } else { list.len() - 1u64 }
+    std.num.min(reduced, last)
+}
+
+/// Put apps behind another one in the arrangement, or first of all.
+pub fn put(mut order: Vec<str>, ids: [str], after: Option<str>) {
+    let at: u64 = 0
+    if after is .Some(a) {
+        if str_pos(order.view_of(), a) is .Some(i) {
+            for k in 0u64..(i + 1u64) {
+                if !has_str(ids, order[k]) { at += 1u64 }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    for o in order {
+        if !has_str(ids, o) { kept.push(o.clone()) }
+    }
+    order.clear()
+    for o in kept { order.push(o.clone()) }
+    for k in 0u64..ids.len() {
+        insert_item(mut order, at + k, ids[k].clone())
+    }
+}
+
+/// The arguments that make a program open files: its own come first, then every path in quotes.
+pub fn arguments(own: str, files: [str]) -> str {
+    let parts: Vec<str> = []
+    let own_trim = rust_trim(own)
+    if !own_trim.is_empty() { parts.push(own_trim) }
+    for f in files {
+        let end = f.len()
+        while end > 0u64 && f.byte(end - 1u64) == 92u8 { end -= 1u64 }
+        let tail_count = f.len() - end
+        let slashes = std.text.repeat("\\", tail_count)
+        let quoted = "\"${f}${slashes}\""
+        parts.push(quoted)
+    }
+    std.text.join(parts, " ")
+}
+
+/// What is left of `tasks` for a screen that shows only its own windows.
+pub fn only(tasks: [Task], pins: bool, here: i64 -> bool from { here }) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for t in tasks {
+        let handles: Vec<i64> = []
+        for w in t.windows {
+            if here(w) { handles.push(w) }
+        }
+        if !handles.is_empty() || (pins && t.pinned) {
+            out.push(Task { id: t.id.clone(), windows: handles, pinned: t.pinned })
+        }
+    }
+    out
+}
+
+priv fn opened_pos(opened: [i64], w: i64) -> Option<u64> {
+    i64_pos(opened, w)
+}
+
+/// Rust compares `Option<usize>` keys directly here: `None` sorts before `Some(rank)`.
+priv fn apart_before(a: i64, b: i64, opened: [i64]) -> bool {
+    let ra = opened_pos(opened, a)
+    let rb = opened_pos(opened, b)
+    if ra is .None { return rb is .Some(_) }
+    if rb is .None { return false }
+    if ra is .Some(ia) && rb is .Some(ib) { return ia < ib }
+    false
+}
+
+/// An icon for every window, where the one of its app was.
+pub fn apart(tasks: [Task], opened: [i64]) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for t in tasks {
+        let sorted = t.windows.clone()
+        for i in 1u64..sorted.len() {
+            let j: u64 = i
+            while j > 0u64 && apart_before(sorted[j], sorted[j - 1u64], opened) {
+                sorted.swap(j, j - 1u64)
+                j -= 1u64
+            }
+        }
+        if sorted.is_empty() {
+            out.push(Task { id: t.id.clone(), windows: [], pinned: t.pinned })
+        } else {
+            for w in sorted {
+                out.push(Task { id: t.id.clone(), windows: [w], pinned: t.pinned })
+            }
+        }
+    }
+    out
+}
+
+priv fn pin_rank(pins: [str], id: str) -> u64 {
+    if str_pos(pins, id) is .Some(i) { return i }
+    pins.len()
+}
+
+/// Pins first and in their order, then the rest as it was.
+pub fn pins_first(mut order: Vec<str>, pins: [str]) {
+    for i in 1u64..order.len() {
+        let j: u64 = i
+        while j > 0u64 && pin_rank(pins, order[j]) < pin_rank(pins, order[j - 1u64]) {
+            order.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+}
+
+/// First Start shortcut for each Steam manifest, matching exact rungameid id or non-Steam shortcut name.
+pub fn steam_shortcuts(apps: [(str, str)], games: [(str, str)]) -> Vec<Option<u64>> {
+    let prefix = "steam://rungameid/"
+    let out: Vec<Option<u64>> = []
+    if games.is_empty() { return out }
+    for game in games {
+        let id_at: Option<u64> = .None
+        let name_at: Option<u64> = .None
+        for i in 0u64..apps.len() {
+            let steam = apps[i].0.starts_with(prefix)
+            if steam && id_at.is_none() && apps[i].0 == game.0 { id_at = .Some(i) }
+            if !steam && name_at.is_none() && apps[i].1 == game.1 { name_at = .Some(i) }
+        }
+        out.push(match (id_at, name_at) {
+            (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+            (.Some(a), .None) => .Some(a)
+            (.None, .Some(b)) => .Some(b)
+            (.None, .None) => .None
+        })
+    }
+    out
+}
+
+/// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
+pub fn match_app(aumid: str, exe: str, apps: [(str, str)]) -> Option<u64> {
+    if !aumid.is_empty() {
+        for i in 0u64..apps.len() {
+            if ascii_eq(apps[i].0, aumid) { return .Some(i) }
+        }
+    }
+    if exe.is_empty() { return .None }
+    if exe.lower().ends_with("\\explorer.exe") {
+        for i in 0u64..apps.len() {
+            if ascii_eq(apps[i].0, EXPLORER) { return .Some(i) }
+        }
+    }
+    for i in 0u64..apps.len() {
+        if ascii_eq(apps[i].1, exe) { return .Some(i) }
+    }
+    let split = split_path(exe) ?? return .None
+    let dir = split.dir
+    let name = split.name
+    let same_name: Option<u64> = .None
+    for i in 0u64..apps.len() {
+        if split_path(apps[i].1) is .Some(parts) {
+            if (parts.name == "update.exe" || parts.name == name) && dir.starts_with(parts.dir) {
+                same_name = .Some(i)
+                break
+            }
+        }
+    }
+    if same_name.is_some() || dir.contains("\\steamapps\\") { return same_name }
+    for i in 0u64..apps.len() {
+        if split_path(apps[i].1) is .Some(parts) {
+            let own = own_name(parts.name)
+            if own.len() > 2u64 && name.starts_with(own) && dir.len() > parts.dir.len() && dir.starts_with(parts.dir) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn words(s: str) -> str {
+    let low = s.lower()
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < low.len() {
+        while i < low.len() {
+            let dec = std.text.decode_char(low, i)
+            if std.text.is_alphanumeric(dec.c) { break }
+            i += dec.len
+        }
+        let start = i
+        while i < low.len() {
+            let dec = std.text.decode_char(low, i)
+            if !std.text.is_alphanumeric(dec.c) { break }
+            i += dec.len
+        }
+        if i > start { parts.push(low[start..i].clone()) }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn has_words(long: str, short: str) -> bool {
+    if short.is_empty() { return false }
+    let hay = " ${long} "
+    let needle = " ${short} "
+    hay.contains(needle)
+}
+
+@derive(Copy)
+priv struct AlikeScore {
+    short_len: u64
+    long_len: u64
+}
+
+priv fn alike_score(raw_name: str, title_words: str) -> Option<AlikeScore> {
+    let name = words(raw_name)
+    if has_words(title_words, name) || has_words(name, title_words) {
+        return .Some(AlikeScore { short_len: std.num.min(name.len(), title_words.len()), long_len: std.num.max(name.len(), title_words.len()) })
+    }
+    .None
+}
+
+priv fn same_score(a: AlikeScore, b: AlikeScore) -> bool {
+    a.short_len == b.short_len && a.long_len == b.long_len
+}
+
+/// `(short, Reverse(long))` maximum: larger `short`, then smaller `long`.
+priv fn score_better(a: AlikeScore, b: AlikeScore) -> bool {
+    if a.short_len != b.short_len { return a.short_len > b.short_len }
+    a.long_len < b.long_len
+}
+
+/// Finds the installed app for a window, disambiguating apps sharing one launcher by title, previous app and name.
+pub fn match_window(aumid: str, exe: str, title: str, was: str, apps: [(str, str)], shared: [str]) -> Option<u64> {
+    let i = match_app(aumid, exe, apps) ?? return .None
+    let is_shared_i = i < shared.len() && !shared[i].is_empty()
+    if !is_shared_i || ascii_eq(apps[i].0, aumid) { return .Some(i) }
+    let program = apps[i].1
+    let candidates: Vec<u64> = []
+    for j in 0u64..apps.len() {
+        if j < shared.len() && !shared[j].is_empty() && ascii_eq(apps[j].1, program) { candidates.push(j) }
+    }
+    let title_words = words(title)
+    let best: Option<AlikeScore> = .None
+    for j in candidates {
+        if alike_score(shared[j], title_words) is .Some(sc) {
+            if best is .None || score_better(sc, best ?? AlikeScore { short_len: 0, long_len: 0 }) { best = .Some(sc) }
+        }
+    }
+    if best is .Some(best_score) {
+        let first_titled: Option<u64> = .None
+        for j in candidates {
+            if alike_score(shared[j], title_words) is .Some(sc) && same_score(sc, best_score) {
+                first_titled = .Some(j)
+                break
+            }
+        }
+        if first_titled is .Some(first) {
+            let first_words = words(shared[first])
+            let all_same_name = true
+            for j in candidates {
+                if alike_score(shared[j], title_words) is .Some(sc) && same_score(sc, best_score) && words(shared[j]) != first_words {
+                    all_same_name = false
+                    break
+                }
+            }
+            if all_same_name { return .Some(first) }
+        }
+    }
+    for j in candidates {
+        if apps[j].0 == was { return .Some(j) }
+    }
+    let file_name = std.text.lower(base_name(program))
+    let target_words = words(own_name(file_name))
+    for j in candidates {
+        if words(shared[j]) == target_words { return .Some(j) }
+    }
+    .None
+}
+
+priv fn one_task_only(ids: [str]) -> Option<str> {
+    if ids.is_empty() { return .None }
+    let first = ids[0].clone()
+    for i in 1u64..ids.len() {
+        if ids[i] != first { return .None }
+    }
+    .Some(first)
+}
+
+/// Which task owns a media session? Each window supplies `(task, app id, executable)`. Returns an owned task id.
+pub fn media_owner(source: str, windows: [(str, str, str)]) -> Option<str> {
+    if source.is_empty() { return .None }
+    let exact: Vec<str> = []
+    for w in windows {
+        if ascii_eq(source, w.1) || ascii_eq(source, w.0) { exact.push(w.0.clone()) }
+    }
+    if !exact.is_empty() { return one_task_only(exact) }
+    let file = exe_extension(source)
+    let others: Vec<str> = []
+    for w in windows {
+        if is_profile(w.1, source) || ascii_eq(source, w.2) || (file && ascii_eq(source, base_name(w.2))) {
+            others.push(w.0.clone())
+        }
+    }
+    one_task_only(others)
+}
+
+/// Which installed app is playing, when it has no window?
+pub fn media_app(source: str, apps: [(str, str)]) -> Option<u64> {
+    if match_app(source, source, apps) is .Some(i) { return .Some(i) }
+    if source.contains("\\") || !source.lower().ends_with(".exe") { return .None }
+    let first: Option<u64> = .None
+    for i in 0u64..apps.len() {
+        if ascii_eq(base_name(apps[i].1), source) {
+            first = .Some(i)
+            break
+        }
+    }
+    let idx = first ?? return .None
+    for i in 0u64..apps.len() {
+        if ascii_eq(base_name(apps[i].1), source) && !ascii_eq(apps[i].1, apps[idx].1) { return .None }
+    }
+    .Some(idx)
+}
+
+/// Which program in the mixer is the one that plays? Multiple matching mixer rows yield `.None`.
+pub fn media_audio(source: str, mixer: [str], apps: [(str, str)], place: str) -> Option<str> {
+    if source.is_empty() { return .None }
+    let file = exe_extension(source)
+    let first: Option<str> = .None
+    let count: u64 = 0
+    for exe in mixer {
+        if exe.is_empty() { continue }
+        let in_place = false
+        if !place.is_empty() && exe.len() >= place.len() && exe.is_char_boundary(place.len()) {
+            if ascii_eq(exe[0u64..place.len()], place) {
+                let rest = exe[place.len()..]
+                if rest.starts_with("\\") { in_place = true }
+            }
+        }
+        let match_app_row = false
+        for a in apps {
+            if ascii_eq(source, a.0) && ascii_eq(exe, a.1) { match_app_row = true; break }
+        }
+        if ascii_eq(source, exe) || (file && ascii_eq(source, base_name(exe))) || match_app_row || in_place {
+            if count == 0u64 { first = .Some(exe.clone()) }
+            count += 1u64
+        }
+    }
+    if count == 1u64 { return first }
+    .None
+}
+
+/// The pins, with those that cannot be started exchanged for the app they stand for, deduplicated.
+pub fn mend(pins: [str], shortcuts: [Shortcut], apps: [(str, str)], shared: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pins {
+        let id = mend_pin(p, shortcuts, apps, shared)
+        if !has_str(out, id) { out.push(id) }
+    }
+    out
+}
+
+pub fn mend_pin(p: str, shortcuts: [Shortcut], apps: [(str, str)], shared: [str]) -> str {
+    let known = has_app_id(apps, p)
+    let shortcut: Option<Shortcut> = .None
+    for s in shortcuts {
+        if s.id == p {
+            shortcut = .Some(s.clone())
+            break
+        }
+    }
+    let exe = if p.contains(":\\") { p.clone() } else if shortcut is .Some(s) { s.program.clone() } else { "" }
+    let app: Option<u64> = .None
+    if !known { app = match_window("", exe, "", "", apps, shared) }
+    if app is .Some(i) { return apps[i].0.clone() }
+    if known || apps.is_empty() { return p.clone() }
+    if exe.is_empty() {
+        if shortcut is .Some(s) { return s.file.clone() }
+        return p.clone()
+    }
+    exe
+}
+
+priv fn has_app_id(apps: [(str, str)], id: str) -> bool {
+    for a in apps {
+        if a.0 == id { return true }
+    }
+    false
+}
+
+/// The app that a shortcut or a program stands for when put on the bar.
+pub fn stands_for(s: Shortcut, apps: [(str, str)], shared: [str]) -> str {
+    let found: Option<u64> = .None
+    if !s.id.is_empty() {
+        for i in 0u64..apps.len() {
+            if ascii_eq(apps[i].0, s.id) { found = .Some(i); break }
+        }
+    }
+    if found.is_none() && !s.file.is_empty() {
+        for i in 0u64..apps.len() {
+            if ascii_eq(apps[i].0, s.file) { found = .Some(i); break }
+        }
+    }
+    if found.is_none() { found = match_window("", s.program, "", "", apps, shared) }
+    if found is .Some(i) { return apps[i].0.clone() }
+    if s.program.is_empty() { return s.file.clone() }
+    s.program.clone()
+}
+
+/// A window naming itself like a taskbar shortcut belongs to that shortcut's file. Returns an owned string.
+pub fn own_shortcut(aumid: str, shortcuts: [Shortcut], apps: [(str, str)]) -> Option<str> {
+    if aumid.is_empty() { return .None }
+    let found: Option<Shortcut> = .None
+    for s in shortcuts {
+        if ascii_eq(s.id, aumid) {
+            found = .Some(s.clone())
+            break
+        }
+    }
+    let s = found ?? return .None
+    if !s.program.is_empty() || s.file.is_empty() { return .None }
+    for a in apps {
+        if ascii_eq(a.0, aumid) { return .None }
+    }
+    .Some(s.file.clone())
+}
+
+/// Whether `id` is a browser profile id `app.suffix`.
+pub fn is_profile(id: str, app: str) -> bool {
+    if app.is_empty() || id.len() < app.len() || !id.is_char_boundary(app.len()) { return false }
+    ascii_eq(id[0u64..app.len()], app) && id[app.len()..].starts_with(".")
+}
+
+priv fn is_i32_decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    let negative = false
+    let first = s.byte(0)
+    if first == 43u8 || first == 45u8 {
+        negative = first == 45u8
+        i = 1u64
+    }
+    if i >= s.len() { return false }
+    let magnitude: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        if magnitude > 10000000000u64 { return false }
+        magnitude = magnitude * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    if magnitude > 10000000000u64 { return false }
+    if negative { return magnitude <= 2147483648u64 }
+    magnitude <= 2147483647u64
+}
+
+/// The file in the name of an icon: `C:\Icons\a.ico,0`.
+pub fn icon_file(icon: str) -> str {
+    let file = icon.clone()
+    if last_at(icon, ",") is .Some(at) {
+        let number = rust_trim(icon[(at + 1u64)..])
+        if is_i32_decimal(number) { file = icon[0u64..at].clone() }
+    }
+    std.text.trim_matches(rust_trim(file), "\"")
+}
+
+/// The pin an app is on the bar as, or `app` when no single shortcut file pin identifies it.
+pub fn pinned_as(app: str, pins: [str], shortcuts: [Shortcut]) -> str {
+    for p in pins {
+        if ascii_eq(p, app) { return p.clone() }
+    }
+    let files: Vec<str> = []
+    if !app.is_empty() {
+        for s in shortcuts {
+            if !ascii_eq(s.id, app) { continue }
+            for p in pins {
+                if ascii_eq(p, s.file) {
+                    files.push(p.clone())
+                    break
+                }
+            }
+        }
+    }
+    if files.is_empty() { return app.clone() }
+    let first = files[0].clone()
+    for i in 1u64..files.len() {
+        if files[i] != first { return app.clone() }
+    }
+    first
+}
