@@ -384,3 +384,49 @@ test "ask wire cancel: talk variants return Silent on pre-set and in-flight stop
         let _ = std.sync.Atomic.into_inner(move mid_stop)
     }
 }
+
+test "ask wire cancel: talk_lines_with_stop cancels silent child well before budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = fresh_host_dir("silent-direct")?
+        defer {
+            std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => {} }
+        }
+        // Synthetic copy of system ping.exe wrapped in a .cmd that redirects child stdout to NUL,
+        // producing zero stdout lines for 300s unless cancelled. Never touches real claude/codex.
+        let other = tidebar.ask_proto.join_win(dir, "other.exe")
+        let ping_src = tidebar.ask_proto.join_win(system_root(), "System32\\ping.exe")
+        let _ = std.sys.Fs.copy_file(ping_src, other)?
+        let script = fake_cmd(dir, "silent.cmd", "@\"%~dp0other.exe\" -n 300 127.0.0.1 >nul")?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let start_ns = std.sys.Clock.now()
+        scope {
+            let setter = fork {
+                std.sys.Clock.sleep(std.time.millis(200))
+                stop.store(true, .Relaxed)
+            }
+            defer { std.tasks.Task.join_ok(move setter) }
+            let res = talk_lines_with_stop(script, [], dir, 30000, .None, { _ =>
+                tidebar.ask_proto.AskNext.Listen
+            }, stop)
+            assert res.cancelled && !res.done_ok
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000u64
+        // Far below the 30s budget; `WINP_STUCK_REAP_MS` is 2s so 5s leaves generous margin.
+        assert elapsed_ms < 5000u64
+        let _ = std.sync.Atomic.into_inner(move stop)
+
+        // Killing the Job tree releases the child image and leaves no live ping process behind.
+        let gone = false
+        for _ in 0..50 {
+            if !gone {
+                if remove_file_ok(other) {
+                    gone = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+            }
+        }
+        assert gone
+    }
+}
