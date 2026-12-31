@@ -13,7 +13,7 @@
   - `package.blood` 固定 `toolchain: "0.0.28"`，提交 `package.lock`（零外部依赖）；
   - 新增 `blood-resource.json`（Blood Resource Manifest `v1.2.0`）与根目录截图资源；
   - 新增 `.github/workflows/blood-scan.yml`（HOL `blood-scanner` 静态安全扫描与向 HOL 上报）；
-  - GitHub 仓库补充 `blood`、`blood-lang` 等主题标签、英文描述与 Blood 官方链接。
+  - GitHub 仓库补充 `blood`、`blood-lang` 等主题标签、英文描述与 Blood 官方链接；新增 `.bloodpkg.json`（BloodPkg 分类提示 `User interface`），供 BloodPkg 自动索引收录使用。
 - **英文 README 与界面截图**：新增英文 `README.md`（原中文说明迁移至 `README.zh-CN.md` 并保持同步链接），补充由 `--render` 离屏生成的真实界面截图。
 
 ### Changed
