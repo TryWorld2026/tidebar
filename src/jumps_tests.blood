@@ -204,12 +204,71 @@ test "jumps: fit matches upstream order, budget and known-task filtering" {
     assert fit(all, 4u64, known) == want
     assert fit(all, 0u64, []).is_empty()
     assert fit([], 10u64, known).is_empty()
+    // Upstream jumps.rs line 71: tasks are budgeted before earlier-positioned titled groups,
+    // but the output still keeps the input relative order (Recent, then tasks).
+    assert fit([all[1].clone(), all[0].clone()], 3u64, []) == [labeled_group("Recent", ["a"]), all[0].clone()]
+    // Upstream jumps.rs line 72: only titled groups with non-empty labels count as recent.
+    assert has_recent(all)
+    assert !has_recent([all[0].clone(), labeled_group("Recent", [""])])
+    assert !has_recent([])
+    assert !has_recent([labeled_group("", ["Task only"])])
 
     // Untitled groups lose every label in `known` (case-insensitive) and are omitted when nothing is left.
     let only_known: Vec<Group> = [labeled_group("", ["new window", "NEW WINDOW"]), labeled_group("Tasks", ["New window"])]
     let filtered = fit(only_known, 20u64, known)
     assert filtered == [labeled_group("Tasks", ["New window"])]
     assert filtered[0].jumps[0].args == "New window"
+}
+
+test "jumps: files_with_the_same_name_say_where_they_are" {
+    // Upstream jumps.rs lines 75-80 (`documents`).
+    let files = ["D:\\My work\\画板.slnx", "C:\\One\\Demo.sln", "C:\\Two\\DEMO.sln"]
+    let all = documents(files)
+    assert all.len() == 3u64
+    assert all[0].label == "画板.slnx"
+    assert all[1].label == "Demo.sln — C:\\One"
+    assert all[2].label == "DEMO.sln — C:\\Two"
+    for i in 0..files.len() {
+        assert all[i].exe.is_empty() && all[i].args == files[i]
+    }
+}
+
+test "jumps: documents precomputes names and fit budgets all task groups first" {
+    // All names are computed before `twice`: later collisions affect earlier entries too.
+    let edge = documents([
+        "solo.txt",
+        "D:\\dirA\\report.txt",
+        "C:\\dirB\\REPORT.TXT",
+        "plain",
+        "also\\plain",
+        "trail\\",
+        "other\\",
+    ])
+    assert edge[0].label == "solo.txt"
+    assert edge[1].label == "report.txt — D:\\dirA"
+    assert edge[2].label == "REPORT.TXT — C:\\dirB"
+    assert edge[3].label == "plain — "
+    assert edge[4].label == "plain — also"
+    assert edge[5].label == " — trail"
+    assert edge[6].label == " — other"
+    // ASCII-only case folding: non-ASCII case differences stay distinct.
+    let non_ascii = documents(["A:\\é.txt", "B:\\É.txt"])
+    assert non_ascii[0].label == "é.txt" && non_ascii[1].label == "É.txt"
+
+    // Multiple untitled task groups consume budget in relative task order, before titled groups,
+    // and every group keeps its input position in the output.
+    let groups = [
+        labeled_group("Recent", ["r1", "r2", "r3"]),
+        labeled_group("", ["Known", "t1", "t2"]),
+        labeled_group("More", ["m1"]),
+        labeled_group("", ["t3"]),
+    ]
+    let fitted = fit(groups, 4u64, ["KNOWN"])
+    assert fitted == [
+        labeled_group("Recent", ["r1"]),
+        labeled_group("", ["t1", "t2"]),
+        labeled_group("", ["t3"]),
+    ]
 }
 
 test "jumps: parse groups of ShellLink shortcuts matches upstream" {
@@ -349,4 +408,151 @@ test "jumps: read uses supplied appdata, Windows filename and strict size cap" {
             }
         }
     }
+}
+
+test "jumps: documents root and leading-backslash collisions match upstream" {
+    // Upstream jumps.rs lines 35-36: f[..f.len() - n.len()].trim_end_matches('\\').
+    // Leading-backslash root gives an empty directory part, not a trailing backslash.
+    let root = documents(["\\a.txt", "a.txt"])
+    assert root.len() == 2u64
+    assert root[0].label == "a.txt \u{2014} "
+    assert root[1].label == "a.txt \u{2014} "
+    assert root[0].exe.is_empty() && root[0].args == "\\a.txt"
+    assert root[1].exe.is_empty() && root[1].args == "a.txt"
+
+    let mixed = documents(["C:\\a.txt", "\\a.txt", "a.txt"])
+    assert mixed[0].label == "a.txt \u{2014} C:"
+    assert mixed[1].label == "a.txt \u{2014} "
+    assert mixed[2].label == "a.txt \u{2014} "
+    for i in 0..mixed.len() {
+        assert mixed[i].exe.is_empty()
+    }
+
+    let dup_sep = documents(["C:\\dir\\\\a.txt", "a.txt"])
+    assert dup_sep[0].label == "a.txt \u{2014} C:\\dir"
+    assert dup_sep[1].label == "a.txt \u{2014} "
+    assert dup_sep[0].args == "C:\\dir\\\\a.txt" && dup_sep[1].args == "a.txt"
+
+    // Empty names collide by ASCII case-insensitive comparison and trim trailing backslashes.
+    let empty_names = documents(["\\", "\\\\", "C:\\"])
+    assert empty_names[0].label == " \u{2014} "
+    assert empty_names[1].label == " \u{2014} "
+    assert empty_names[2].label == " \u{2014} C:"
+    assert empty_names[0].args == "\\" && empty_names[1].args == "\\\\" && empty_names[2].args == "C:\\"
+
+    // A single leading-backslash path has no collision and keeps its bare name.
+    let single = documents(["\\a.txt"])
+    assert single.len() == 1u64 && single[0].label == "a.txt" && single[0].args == "\\a.txt"
+}
+
+test "jumps: fit known filtering uses Rust full to_lowercase" {
+    // Upstream jumps.rs line 46: k.to_lowercase() == j.label.to_lowercase().
+    // Case 1: U+0130 -> i + U+0307, while known I -> i; distinct, so label is kept.
+    let case1 = fit([labeled_group("", ["\u{130}"])], 10u64, ["I"])
+    assert case1 == [labeled_group("", ["\u{130}"])]
+    // Case 2: label i + U+0307 equals known U+0130 lowered to i + U+0307 -> dropped.
+    assert fit([labeled_group("", ["i\u{307}"])], 10u64, ["\u{130}"]).is_empty()
+    // Case 3: label capital Omicron+Sigma -> lowercase Omicron+final-sigma, matches known -> dropped.
+    assert fit([labeled_group("", ["\u{39f}\u{3a3}"])], 10u64, ["\u{3bf}\u{3c2}"]).is_empty()
+
+    // Standalone Sigma -> U+03C3, not U+03C2; non-final Sigma in Sigma+Alpha -> U+03C3.
+    assert fit([labeled_group("", ["\u{3a3}"])], 10u64, ["\u{3c3}"]).is_empty()
+    assert fit([labeled_group("", ["\u{3a3}"])], 10u64, ["\u{3c2}"]) == [labeled_group("", ["\u{3a3}"])]
+    assert fit([labeled_group("", ["\u{3a3}\u{391}"])], 10u64, ["\u{3c3}\u{3b1}"]).is_empty()
+    assert fit([labeled_group("", ["\u{3a3}\u{391}"])], 10u64, ["\u{3c2}\u{3b1}"]) == [labeled_group("", ["\u{3a3}\u{391}"])]
+    assert fit([labeled_group("", ["\u{39f}\u{3a3}"])], 10u64, ["\u{3bf}\u{3c3}"]) == [labeled_group("", ["\u{39f}\u{3a3}"])]
+
+    // `known` is lowered once and still applies only to untitled task groups.
+    let titled = fit([labeled_group("Recent", ["\u{130}", "\u{39f}\u{3a3}"]), labeled_group("", ["\u{39f}\u{3a3}", "keep"])], 10u64, ["\u{130}", "\u{3bf}\u{3c2}"])
+    assert titled == [labeled_group("Recent", ["\u{130}", "\u{39f}\u{3a3}"]), labeled_group("", ["keep"])]
+}
+
+test "jumps: rust_lower matches Unicode 17 Final_Sigma and SpecialCasing contexts" {
+    assert rust_lower("\u{130}") == "i\u{307}"
+    assert rust_lower("i\u{307}") == "i\u{307}"
+    assert rust_lower("\u{39f}\u{3a3}") == "\u{3bf}\u{3c2}"
+    assert rust_lower("\u{3a3}") == "\u{3c3}"
+    assert rust_lower("\u{3a3}\u{391}") == "\u{3c3}\u{3b1}"
+    assert rust_lower("\u{39b}\u{39f}\u{393}\u{39f}\u{3a3} \u{391}") == "\u{3bb}\u{3bf}\u{3b3}\u{3bf}\u{3c2} \u{3b1}"
+    assert rust_lower("A\u{3a3}\u{301}") == "a\u{3c2}\u{301}"
+    assert rust_lower("A\u{3a3}\u{301}B") == "a\u{3c3}\u{301}b"
+    assert rust_lower("A\u{3a3}.B") == "a\u{3c3}.b"
+    assert rust_lower("A\u{301}\u{3a3}") == "a\u{301}\u{3c2}"
+    assert rust_lower("A\u{3a3}\u{200d}") == "a\u{3c2}\u{200d}"
+    assert rust_lower("\u{3a3}\u{301}") == "\u{3c3}\u{301}"
+    assert rust_lower("\u{301}\u{3a3}") == "\u{301}\u{3c3}"
+    assert rust_lower("\u{130}\u{3a3}") == "i\u{307}\u{3c2}"
+    assert rust_lower("\u{130}\u{3a3}B") == "i\u{307}\u{3c3}b"
+    assert rust_lower("a\u{3a3}'") == "a\u{3c2}'"
+    assert rust_lower("a\u{3a3}'b") == "a\u{3c3}'b"
+}
+
+test "jumps: rust_lower keeps Unicode 17.0 unmapped-lowercase scalars identity" {
+    // Unicode 17.0 removed lowercase mappings for these 20 scalars; Rust returns them unchanged.
+    let overrides: [u32] = [
+        0xa7ddu32, 0xa7e2u32, 0xab6cu32, 0xab6du32,
+        0x1df40u32, 0x1df48u32, 0x1df4au32, 0x1df4du32,
+        0x1df51u32, 0x1df68u32, 0x1df6au32, 0x1df6cu32,
+        0x1df6eu32, 0x1df72u32, 0x1df74u32, 0x1df76u32,
+        0x1df78u32, 0x1df7au32, 0x1df7cu32, 0x1df7eu32,
+    ]
+    assert overrides.len() == 20u64
+    for u in overrides {
+        let s = ""
+        s.push_scalar(u)
+        assert rust_simple_lower(u) == u
+        assert rust_lower(s) == s
+    }
+
+    // 0xA7DD stays distinct from Blood lower_char's 0x277 and 0x1DF40 from 0x1DF41 in fit known.
+    assert fit([labeled_group("", ["x\u{a7dd}y"])], 10u64, ["x\u{277}y"]) == [labeled_group("", ["x\u{a7dd}y"])]
+    assert fit([labeled_group("", ["\u{1df40}z"])], 10u64, ["\u{1df41}z"]) == [labeled_group("", ["\u{1df40}z"])]
+    assert fit([labeled_group("", ["x\u{a7dd}y"])], 10u64, ["x\u{a7dd}y"]).is_empty()
+    assert fit([labeled_group("", ["\u{1df40}z"])], 10u64, ["\u{1df40}z"]).is_empty()
+    assert fit([labeled_group("", ["\u{a7dd}\u{3a3}"])], 10u64, ["\u{a7dd}\u{3c3}"]).is_empty()
+    assert rust_lower("\u{a7dd}\u{3a3}") == "\u{a7dd}\u{3c3}"
+    assert rust_lower("\u{1df40}\u{3a3}") == "\u{1df40}\u{3c3}"
+}
+
+test "jumps: Unicode 17 full lowercase ZWNJ ZWJ and I-dot expansion in documents and fit" {
+    // Case_Ignorable ZWNJ/ZWJ between a preceding cased letter and Sigma (and after Sigma).
+    assert rust_lower("A\u{200c}\u{3a3}\u{200d}B") == "a\u{200c}\u{3c3}\u{200d}b"
+    assert rust_lower("A\u{200c}\u{3a3}\u{200d}") == "a\u{200c}\u{3c2}\u{200d}"
+    assert rust_lower("\u{200c}\u{3a3}") == "\u{200c}\u{3c3}"
+    assert rust_lower("\u{3a3}\u{200c}\u{3c2}") == "\u{3c3}\u{200c}\u{3c2}"
+    assert rust_lower("\u{130}\u{130}\u{3a3}") == "i\u{307}i\u{307}\u{3c2}"
+    assert fit([labeled_group("", ["A\u{200c}\u{3a3}\u{200d}B"])], 10u64, ["a\u{200c}\u{3c3}\u{200d}b"]).is_empty()
+    assert fit([labeled_group("", ["A\u{200c}\u{3a3}\u{200d}"])], 10u64, ["a\u{200c}\u{3c2}\u{200d}"]).is_empty()
+
+    // Multiple U+0130 expansions collapse to i+U+0307 runs, affecting fit dedup, budget and group order.
+    let g1 = labeled_group("", ["\u{130}", "i", "keep1"])
+    let g2 = labeled_group("Recent", ["\u{130}", "i\u{307}"])
+    let g3 = labeled_group("", ["i\u{307}", "\u{130}\u{130}", "keep2"])
+    // Both untitled task groups consume budget before the titled group; original order is kept.
+    assert fit([g1, g2, g3], 4u64, ["\u{130}"]) == [
+        labeled_group("", ["i", "keep1"]),
+        labeled_group("", ["\u{130}\u{130}", "keep2"]),
+    ]
+    assert fit([labeled_group("", ["\u{130}\u{130}\u{3a3}"])], 10u64, ["i\u{307}i\u{307}\u{3c2}"]).is_empty()
+
+    // documents uses ASCII-only case-insensitive collision: non-ASCII I-dot does NOT collide with ASCII i.
+    let docs = documents(["D:\\x\\\u{130}.txt", "C:\\y\\i.txt", "D:\\a\\Demo.txt", "C:\\b\\dEMO.TXT"])
+    assert docs.len() == 4u64
+    assert docs[0].label == "\u{130}.txt" && docs[0].exe.is_empty() && docs[0].args == "D:\\x\\\u{130}.txt"
+    assert docs[1].label == "i.txt" && docs[1].exe.is_empty() && docs[1].args == "C:\\y\\i.txt"
+    assert docs[2].label == "Demo.txt \u{2014} D:\\a"
+    assert docs[3].label == "dEMO.TXT \u{2014} C:\\b"
+}
+
+test "jumps: file_name uses exact Rust full to_uppercase expansions" {
+    assert rust_full_upper("\u{df}") == "SS"
+    assert rust_full_upper("stra\u{df}e") == "STRASSE"
+    assert rust_full_upper("\u{fb01}") == "FI"
+    assert rust_full_upper("\u{277}") == "\u{277}"
+    assert file_name("\u{df}") == file_name("SS") && file_name("\u{df}") == "a4acc13986d7f2b8.customDestinations-ms"
+    assert file_name("stra\u{df}e") == file_name("STRASSE") && file_name("STRASSE") == "2cd67f1a09e1ed46.customDestinations-ms"
+    assert file_name("\u{fb01}") == "5f59b087f50492f8.customDestinations-ms"
+    assert file_name("\u{277}") == "8845147371493330.customDestinations-ms"
+    assert file_name("\u{a7dd}") == "e73a9797d6630636.customDestinations-ms"
+    assert file_name("\u{1df41}") == "f5c893bea98ce573.customDestinations-ms"
 }
