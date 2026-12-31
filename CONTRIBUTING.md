@@ -97,7 +97,7 @@ python -X utf8 tools/bench.py --exe dist/Tidebar.exe --rounds 3 --out outputs/be
 
 ## Blood 生态说明
 
-Tidebar 在仓库根目录包含 Blood 清单（`package.blood`）、固定的编译器版本（`toolchain: "0.0.28"`）与机器可读的生态元数据（[`blood-resource.json`](blood-resource.json)）。`blood-scan.yml` 使用 HOL `blood-scanner` 做静态安全扫描并向 HOL 上报（不上报源码内容，只上报路径、行号与规则结果）。Blood 目前处于 `0.0.x` 预发布阶段，语法与包管理行为可能随版本变化，升级 `toolchain` 时请单独开 PR 并跑完整测试。
+Tidebar 在仓库根目录包含 Blood 清单（`package.blood`）、固定的编译器版本（`toolchain: "0.0.28"`）与机器可读的生态元数据（[`blood-resource.json`](blood-resource.json)）。`blood-scan.yml` 使用 HOL `blood-scanner` 做静态安全扫描并向 HOL 上报（不上报源码内容，只上报路径、行号与规则结果）。它采用官方 report-only 模式（`min_score: 0`、不设 `fail_on_severity` 门禁）：Tidebar 是大量依赖 Win32/COM/WinRT FFI 与 `std.Unsafe` 原生桥接的外壳程序，且项目规模会触达扫描器的固定行为追踪预算（`behavior-limit`），因此扫描结果、告警与工作流摘要会完整公开，而不把原生边界规则当作 CI 失败门禁。Blood 目前处于 `0.0.x` 预发布阶段，语法与包管理行为可能随版本变化，升级 `toolchain` 时请单独开 PR 并跑完整测试。
 
 ---
 
