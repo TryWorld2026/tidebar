@@ -1,0 +1,272 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.engine }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [default, native]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.28 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.0.28'
+          $zipName = "blood-$version-windows-x86_64.zip"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$version"
+          $root = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $zipPath = Join-Path $root $zipName
+          Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile (Join-Path $root 'SHA256SUMS.txt')
+          $line = Get-Content (Join-Path $root 'SHA256SUMS.txt') | Where-Object { $_ -match ([regex]::Escape($zipName) + '$') } | Select-Object -First 1
+          if (-not $line) { throw "SHA256SUMS.txt has no entry for $zipName" }
+          $expected = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Blood archive SHA-256 mismatch: $actual != $expected" }
+          Expand-Archive -Path $zipPath -DestinationPath $root -Force
+          $exe = Get-ChildItem -Path $root -Filter 'blood.exe' -Recurse -File | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe was not found under $root after extraction" }
+          $stdStore = Join-Path (Split-Path -Parent $exe.DirectoryName) 'share\blood\std-store\sysroot.k2'
+          if (-not (Test-Path -LiteralPath $stdStore)) { throw "Bundled std-store sysroot not found at $stdStore" }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure LLVM and Python dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvm 'clang.exe'))) { throw "clang.exe not found at $llvm" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$llvm;$env:Path"
+          "BLOOD_CC=$(Join-Path $llvm 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: Toolchain versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood --version
+          clang --version
+          llvm-objcopy --version
+          Get-Command llvm-rc | Select-Object -ExpandProperty Source
+
+      - name: Blood check (frozen)
+        if: matrix.engine == 'default'
+        run: blood check --frozen
+
+      - name: Blood test
+        shell: pwsh
+        env:
+          TEST_ENGINE: ${{ matrix.engine }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # host_catalog (src/launcher_tests.blood) requires a developer Windows Start
+          # menu with localized app shortcuts (e.g. Chinese Notepad); GitHub-hosted
+          # runners are minimal English VMs. The test is still tagged for local runs.
+          # Default engine dispatches host-effect tests natively; pure --engine vm would
+          # refuse those 245 tests and is not the project's standard test entry point.
+          if ($env:TEST_ENGINE -eq 'native') {
+            blood test --engine native --skip-tag host_catalog
+          } else {
+            blood test --skip-tag host_catalog
+          }
+          if ($LASTEXITCODE -ne 0) { throw "blood test ($env:TEST_ENGINE) failed with exit code $LASTEXITCODE" }
+
+      - name: Offline Python self-tests
+        if: matrix.engine == 'default'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -X utf8 tools/smoke.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'smoke.py --self-test failed' }
+          python -X utf8 -m unittest discover -s tools -p test_reference.py
+          if ($LASTEXITCODE -ne 0) { throw 'test_reference.py failed' }
+
+  build:
+    runs-on: windows-latest
+    needs: test
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.28 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.0.28'
+          $zipName = "blood-$version-windows-x86_64.zip"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$version"
+          $root = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $zipPath = Join-Path $root $zipName
+          Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile (Join-Path $root 'SHA256SUMS.txt')
+          $line = Get-Content (Join-Path $root 'SHA256SUMS.txt') | Where-Object { $_ -match ([regex]::Escape($zipName) + '$') } | Select-Object -First 1
+          if (-not $line) { throw "SHA256SUMS.txt has no entry for $zipName" }
+          $expected = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Blood archive SHA-256 mismatch: $actual != $expected" }
+          Expand-Archive -Path $zipPath -DestinationPath $root -Force
+          $exe = Get-ChildItem -Path $root -Filter 'blood.exe' -Recurse -File | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe was not found under $root after extraction" }
+          $stdStore = Join-Path (Split-Path -Parent $exe.DirectoryName) 'share\blood\std-store\sysroot.k2'
+          if (-not (Test-Path -LiteralPath $stdStore)) { throw "Bundled std-store sysroot not found at $stdStore" }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvm 'llvm-rc.exe'))) { throw "llvm-rc.exe not found at $llvm" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$(Join-Path $llvm 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows GUI executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "tools/build.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Smoke test version and offscreen render
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -LiteralPath 'package.blood' -Raw
+          $version = [regex]::Match($manifest, '(?m)^\s*version\s*:\s*"([^"]+)"').Groups[1].Value
+          if (-not $version) { throw 'Cannot read version from package.blood' }
+          $exe = (Resolve-Path 'dist/Tidebar.exe').Path
+          $verOut = Join-Path $env:GITHUB_WORKSPACE 'build/version-stdout.txt'
+          $verErr = Join-Path $env:GITHUB_WORKSPACE 'build/version-stderr.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $verOut -RedirectStandardError $verErr
+          $verText = (Get-Content -LiteralPath $verOut -Raw).Trim()
+          Write-Host "Tidebar.exe --version -> exit=$($p.ExitCode) output='$verText'"
+          if ($p.ExitCode -ne 0 -or $verText -notlike "*$version*") { throw "Unexpected --version result: exit=$($p.ExitCode) '$verText'" }
+
+          $renderDir = Join-Path $env:GITHUB_WORKSPACE 'build/render-check'
+          New-Item -ItemType Directory -Force -Path $renderDir | Out-Null
+          foreach ($view in @('bar', 'home', 'quick', 'start')) {
+            $png = Join-Path $renderDir "$view.png"
+            $r = Start-Process -FilePath $exe -ArgumentList @('--render', $view, $png, 'framed') -WorkingDirectory (Split-Path -Parent $exe) -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $renderDir "$view.err.txt")
+            if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $png) -or (Get-Item -LiteralPath $png).Length -lt 1024) {
+              throw "Offscreen render failed for $view (exit=$($r.ExitCode))"
+            }
+            Write-Host "render $view -> $((Get-Item -LiteralPath $png).Length) bytes"
+          }
+
+      - name: Package portable zip and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content -LiteralPath 'package.blood' -Raw
+          $version = [regex]::Match($manifest, '(?m)^\s*version\s*:\s*"([^"]+)"').Groups[1].Value
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'build/package-stage'
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'build/release-assets'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
+          foreach ($name in @('Tidebar.exe', 'LICENSE', 'LICENSE-Smooth-MIT', 'NOTICE.md', 'UPSTREAM')) {
+            Copy-Item -LiteralPath (Join-Path 'dist' $name) -Destination $stage -Force
+          }
+          $zipName = "Tidebar-$version-Windows-x64.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $outDir 'SHA256SUMS.txt'), "$hash  $zipName`n", (New-Object Text.UTF8Encoding($false)))
+          Get-Content (Join-Path $outDir 'SHA256SUMS.txt')
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tidebar-windows-x64
+          path: build/release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tidebar-windows-x64
+          path: release-assets
+
+      - name: Verify tag version and checksums
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          pkg_version=$(python3 -c 'import re; print(re.search(r"version:\s*\"([^\"]+)\"", open("package.blood", encoding="utf-8").read()).group(1))')
+          tag_version="${TAG#v}"
+          tag_core="${tag_version%%-*}"
+          if [ "$tag_core" != "$pkg_version" ]; then
+            echo "::error::Tag $TAG version ($tag_version) does not match package.blood version ($pkg_version)"
+            exit 1
+          fi
+          cd release-assets
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/releases/generate-notes" \
+            -f "tag_name=$TAG" \
+            -f "target_commitish=$SHA" \
+            --jq .body > notes.md
+          cat >> notes.md <<'EOF'
+
+          ---
+
+          ## 下载与校验 / Download & verify
+
+          - 下载 `Tidebar-*-Windows-x64.zip`，解压后运行 `Tidebar.exe`。建议首次试用加 `--try` 并设置临时 `TIDEBAR_HOME`（不接管任务栏）。
+          - 当前构建**未做 Authenticode 代码签名**，Windows SmartScreen 可能提示未知发布者。
+          - 请用 `SHA256SUMS.txt` 核对下载文件完整性：`sha256sum -c SHA256SUMS.txt`（Windows 可用 `Get-FileHash`）。
+
+          Build, test and license details: see `README.md` / `README.zh-CN.md`, `NOTICE.md` and `LICENSE` in this repository.
+          EOF
+          args=(release-assets/*.zip release-assets/SHA256SUMS.txt --repo "$REPO" --title "Tidebar ${TAG#v}" --notes-file notes.md)
+          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$TAG" "${args[@]}"
