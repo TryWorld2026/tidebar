@@ -59,6 +59,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1
 
 参考耗时（开发机实测）：`blood check` 约 30 秒，默认引擎 `blood test` 约 3 分钟（1100+ 用例），`--engine native` 约 1.5 分钟；`test_reference.py` 含计时/像素用例，约 1.5 分钟。不要用明显偏小的 CI 超时强行截断测试。
 
+**CI 与本地测试差异**：`src/launcher_tests.blood` 中测试 `native catalog and icons enumerate real start apps` 带有 `@tag("host_catalog")`，它会枚举真实 Windows 开始菜单应用并断言中文本地化名称（如 `记事本`）存在，依赖开发者本机已安装应用与中文 MUI 环境。GitHub 托管的英文精简 `windows-latest` 虚拟机上该断言会失败，因此 CI 使用 `blood test --skip-tag host_catalog`（默认引擎调度）与 `blood test --engine native --skip-tag host_catalog` 跳过这一个用例（其余 1131 个用例均执行）。CI 不单独强制纯 `--engine vm` 模式，因为纯 VM 会拒绝 245 个带宿主效果的测试（README 的标准测试命令也是默认 `blood test` 与 `blood test --engine native`）；在本机开发环境中不带 `--skip-tag` 运行 `blood test` 仍会执行全部用例。
+
 以下测试需要真实交互桌面，不在无桌面 CI 中默认执行；涉及对应功能时请在本机补跑并在 PR 中如实写明：
 
 ```powershell
@@ -91,7 +93,7 @@ python -X utf8 tools/bench.py --exe dist/Tidebar.exe --rounds 3 --out outputs/be
 ## 审查与发布流程
 
 1. 通过 Pull Request 提交到 `main`，不要直接推送到 `main`。
-2. PR 需通过 CI（Blood `vm` 与 `native` 测试、离线 Python 测试、Windows GUI 构建与离屏渲染冒烟）及 `blood-scan.yml` 安全检查。
+2. PR 需通过 CI（Blood 默认与 `native` 引擎测试、离线 Python 测试、Windows GUI 构建与离屏渲染冒烟）及 `blood-scan.yml` 安全检查。
 3. 维护者审查代码、边界行为与安全影响后合入。
 4. 发布时维护者更新 `package.blood` 版本与 `CHANGELOG.md` 后推送匹配的 `v*` 标签；CI 自动构建便携包、生成 `SHA256SUMS.txt` 并创建 GitHub Release。发布前也可手动推送与标签对应的构建或检查产物完整性。
 
