@@ -102,7 +102,7 @@ Compiled artifacts are not committed (`/build/`, `/dist/`, `/outputs/` are git-i
 - Windows 11 x64 with an interactive desktop session (for running the shell and desktop tests).
 - **Blood `0.0.28`** toolchain on `PATH` (pinned via `toolchain: "0.0.28"` in [`package.blood`](package.blood); see [Blood install instructions](https://github.com/anomalyco/blood#install)). On Windows, native builds need Clang 16+, `lld-link` and MSVC/Windows SDK headers per Blood's Windows bootstrap docs.
 - LLVM tools **`llvm-objcopy`** (converts PE subsystem to Windows GUI) and **`llvm-rc`** (compiles icon, manifest and version resources) on `PATH` — normally `C:\Program Files\LLVM\bin`.
-- Python 3 with Pillow (`python -m pip install -r requirements-dev.txt`) for `tools/smoke.py`, `tools/reference.py` and the reference unit tests.
+- Python 3 with NumPy and Pillow (`python -m pip install -r requirements-dev.txt`) for `tools/smoke.py`, `tools/reference.py` and the reference unit tests.
 
 ### Build
 
@@ -198,7 +198,7 @@ blood --all-errors test --engine native
 
 ### Offline Python checks
 
-Require Pillow from `requirements-dev.txt`. Neither opens a window or launches `Tidebar.exe`:
+Require NumPy and Pillow from `requirements-dev.txt`. Neither opens a window or launches `Tidebar.exe`:
 
 ```powershell
 python -X utf8 tools/smoke.py --self-test

@@ -120,7 +120,7 @@ $env:TIDEBAR_HOME = Join-Path $env:TEMP ('tidebar-try-' + [guid]::NewGuid().ToSt
 - Windows 11 x64（交互式桌面会话，用于运行与桌面测试）。
 - Blood 编译器命令 `blood`：已在 **Blood 0.0.28** 上构建测试，且 `package.blood` 已声明 `toolchain: "0.0.28"` 固定版本。
 - LLVM 工具 `clang`（≥ 16）、`llvm-objcopy`（把 PE 子系统改为 Windows GUI）与 `llvm-rc`（编译图标、清单和版本资源），以及 PowerShell 自带的 .NET `Add-Type`（调用 Win32 `BeginUpdateResourceW` / `UpdateResourceW` 嵌入资源）。以上可执行工具需位于 `PATH`（通常在 `C:\Program Files\LLVM\bin`）。
-- Python 3；运行 [tools/smoke.py](tools/smoke.py)（含 `--self-test`）与 [tools/reference.py](tools/reference.py) 需要 Pillow（脚本直接导入 `PIL`）。仓库已附带 [`requirements-dev.txt`](requirements-dev.txt)，运行 `python -m pip install -r requirements-dev.txt` 即可安装。
+- Python 3；运行 [tools/smoke.py](tools/smoke.py)（含 `--self-test`）、[tools/reference.py](tools/reference.py) 与 `test_reference.py` 需要 NumPy 与 Pillow。仓库已附带 [`requirements-dev.txt`](requirements-dev.txt)，运行 `python -m pip install -r requirements-dev.txt` 即可安装。
 
 在仓库根目录用 PowerShell 构建：
 
