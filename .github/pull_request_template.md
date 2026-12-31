@@ -13,7 +13,7 @@
 ## 验证 / Verification
 
 - [ ] `blood check --frozen` 无错误
-- [ ] `blood test --engine vm` 与 `blood test --engine native` 通过
+- [ ] `blood test`（默认引擎）与 `blood test --engine native` 通过（涉及真实开始菜单宿主目录的用例如在本机跳过请说明）
 - [ ] `python -X utf8 tools/smoke.py --self-test` 与 `python -X utf8 -m unittest discover -s tools -p test_reference.py` 通过
 - [ ] `tools/build.ps1` 成功，`dist/Tidebar.exe --version` 与 `--render` 冒烟正常
 - [ ] 涉及界面或交互：已在 Windows 本机验证（建议 `--try` + 临时 `TIDEBAR_HOME`），并附截图或 `--render` 对照

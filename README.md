@@ -192,7 +192,7 @@ Tests live in `src/*_tests.blood` (auto-discovered) plus inline `test` blocks. R
 
 ```powershell
 blood check --frozen
-blood --all-errors test --engine vm
+blood --all-errors test
 blood --all-errors test --engine native
 ```
 
