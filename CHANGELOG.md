@@ -21,6 +21,13 @@
 - 修正文档中“仓库为私有”“不存在公开 Release”等过期描述；仓库现已公开，已有预发布版本可通过 GitHub Releases 获取。
 - 更新 GitHub Release `v0.3.0-test.1` 的公开说明并补充 `SHA256SUMS.txt` 校验文件。
 
+### Fixed
+
+- **Wave 0 纯逻辑对齐收尾**：
+  - 对齐 Smooth v0.7.1 的 `removal` 卸载解析/匹配（Unicode 空白分词与 trim、30 个 `VERSION` 词、33 个新 `fold` 映射及 Unicode 17 小写码点差异修正）；
+  - 对齐 Smooth v0.7.1 的 `jumps`（含 Rust 完整 `to_lowercase`/`to_uppercase` 语义）、`edit` 的 `is_accent`、`looks`（移除 `quiet`）并新增 `blink` 纯逻辑模块；
+  - 修复旧基线 `quickadd`/`datesum`/`eventparse` 的本地化复数日单位、`tonight`/整点 `said` 门控与词表重复解析性能问题（默认参数 `sum`/`parse` 保留确定性全 16 语言口径，精确按语言口径可用 `*_for` 接口）。
+
 ## [0.3.0-test.1] - 2026-12-30
 
 ### Added
