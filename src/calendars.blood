@@ -1,0 +1,304 @@
+namespace tidebar.calendars
+
+// Ported from Smooth `crates/core/src/calendars.rs` at upstream commit
+// 0b93af734ee2cc3ff02f89d10e24eb874bd22107 (`git show` blob verified).
+// Smooth by fursonek and contributors and this port are licensed GPL-3.0-only.
+//
+// Port conventions and self-contained type mapping:
+// - Upstream `crate::config::Calendar` is `choice!(Calendar { Off, Gregorian, Persian, Islamic,
+//   Hebrew, Chinese, Vietnamese, Korean })` in `crates/core/src/config.rs` (line 158). Because
+//   `config_toml.blood`/`prefs.blood` are outside this module's whitelist and have no matching
+//   enum yet, `Calendar` below is a self-contained public enum with the exact 8 variants in
+//   upstream declaration order (`Off` default upstream). Wave 3 wiring maps
+//   `config::Calendar` 1:1 by variant name (`Off` -> `.Off`, ..., `Korean` -> `.Korean`); the
+//   upstream `Calendar::MAIN` set is `[Gregorian, Persian, Islamic, Hebrew]`.
+// - Upstream `crate::date::Date` is reused from `tidebar.date.Date` (same fields `y: i32`,
+//   `m: u8`, `d: u8` and same `new`/`days`/`from_days`/`add`/`month_len`/`add_months`).
+// - `String` -> `str`, `Option<String>` -> `Option<str>`, `Option<Self>` -> `Option<Day>`,
+//   `Option<(Date, i64)>` -> `Option<(tidebar.date.Date, i64)>`.
+// - `number: impl Fn(Date) -> Option<i64>` -> second-class callback parameter
+//   `tidebar.date.Date -> Option<i64> from { number }` (accepts capturing closures inline).
+// - `Day::read` upstream calls `crate::i18n::first_day()` (process-global locale; default
+//   English is `"1"`). Pure Blood `Day.read(s)` passes `"1"` (upstream default) and
+//   `Day.read_with(s, first_day)` takes the locale's `first_day` explicitly (no global locale
+//   or clock state).
+
+/// Upstream `config::Calendar` variants in upstream order.
+@derive(Copy, Eq)
+pub enum Calendar {
+    Off
+    Gregorian
+    Persian
+    Islamic
+    Hebrew
+    Chinese
+    Vietnamese
+    Korean
+}
+
+/// A day as another calendar has it, all of it in words.
+@derive(Eq)
+pub struct Day {
+    /// Its number in the month.
+    pub number: str = ""
+    /// The month, as it stands in a date and as it stands alone.
+    pub month: str = ""
+    pub title: str = ""
+    pub year: str = ""
+    /// `24 Ordibehesht`.
+    pub full: str = ""
+    /// `24/2/1405`.
+    pub digits: str = ""
+}
+
+/// Rust `char::is_whitespace` (White_Space property, 25 codepoints; Blood `s.trim()` omits 20 of
+/// these so `str::trim()` is implemented explicitly for exact parity).
+priv fn is_ws_u(u: u32) -> bool {
+    if u == 0x20u32 || u == 0x85u32 || u == 0xA0u32 || u == 0x1680u32 { return true }
+    if u == 0x2028u32 || u == 0x2029u32 || u == 0x202Fu32 || u == 0x205Fu32 || u == 0x3000u32 { return true }
+    if u >= 0x09u32 && u <= 0x0Du32 { return true }
+    u >= 0x2000u32 && u <= 0x200Au32
+}
+
+priv fn rust_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        let u: u32 = dec.c
+        if !is_ws_u(u) { break }
+        start += dec.len
+    }
+    let end = s.len()
+    while end > start {
+        let prev = std.text.char_start_before(s, end)
+        let dec = std.text.decode_char(s, prev)
+        let u: u32 = dec.c
+        if !is_ws_u(u) { break }
+        end = prev
+    }
+    s[start..end].clone()
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+/// What ICU is to write, given its own ways to write a day with its month and a date in numbers.
+pub fn Day.pattern(full: str, digits: str) -> str {
+    // Which calendar it is needs no words: it was chosen.
+    let d = digits.replace("G", "")
+    let dt = rust_trim(d)
+    "d|MMMM|LLLL|y|${full}|${dt}"
+}
+
+/// `Day::read` with explicit `i18n::first_day()` value.
+pub fn Day.read_with(s: str, first_day: str) -> Option<Day> {
+    // Rust `s.split('|')` yields all fields including trailing empties.
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0x7Cu8 { // '|'
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(s[start..].clone())
+    if parts.len() < 6 { return .None }
+    let number = parts[0].clone()
+    let month = parts[1].clone()
+    let title = parts[2].clone()
+    let year = parts[3].clone()
+    let full0 = parts[4].clone()
+    let digits = parts[5].clone()
+    let full = if full0.starts_with("1 ") {
+        let m = full0[2..].clone()
+        "${first_day} ${m}"
+    } else {
+        full0
+    }
+    .Some(Day { number: number, month: month, title: title, year: year, full: full, digits: digits })
+}
+
+/// And what came of it (English/default `i18n::first_day()` = `"1"`).
+pub fn Day.read(s: str) -> Option<Day> {
+    Day.read_with(s, "1")
+}
+
+pub fn Day.first(d: Day) -> bool {
+    d.number == "1" || d.number == "\u{521d}\u{4e00}"
+}
+
+/// The days people look for: the first of a month, and the full moon of a lunar one in East Asia.
+pub fn Day.marked(d: Day, of: Calendar) -> bool {
+    d.first() || (match of {
+        .Chinese | .Vietnamese | .Korean => true
+        _ => false
+    }) && (d.number == "15" || d.number == "\u{5341}\u{4e94}")
+}
+
+/// How ICU is asked for a calendar in the language with that tag. Those of East Asia are written as at home, as Windows does it on its own
+/// taskbar: other languages only have numbers for their months.
+pub fn locale(of: Calendar, tag: str) -> Option<str> {
+    let chinese = match tag {
+        "zh-TW" => "zh_TW",
+        "ja" => "ja",
+        _ => "zh_CN",
+    }
+    let lang = tag
+    let cal_name = ""
+    let numbers = "latn"
+    match of {
+        .Off | .Vietnamese => { return .None }
+        .Gregorian => { cal_name = "gregorian" }
+        .Persian => { cal_name = "persian" }
+        .Islamic => { cal_name = "islamic-umalqura" }
+        .Hebrew => { cal_name = "hebrew" }
+        .Chinese => { lang = chinese; cal_name = "chinese"; numbers = "hanidays" }
+        .Korean => { lang = "ko"; cal_name = "dangi" }
+    }
+    let l2 = lang.replace("-", "_")
+    .Some("${l2}@calendar=${cal_name};numbers=${numbers}")
+}
+
+/// The first day of the month a day is in, and how many days that has. `number`: which day of the month a day is.
+pub fn month(day: tidebar.date.Date, number: tidebar.date.Date -> Option<i64> from { number }) -> Option<(tidebar.date.Date, i64)> {
+    let .Some(nd) = number(day) else { return .None }
+    let first = day.add(1 - nd)
+    let n: i64 = 28
+    while n <= 31 {
+        let probe = number(first.add(n))
+        if probe == .Some(1) {
+            return .Some((first, n))
+        }
+        n += 1
+    }
+    .None
+}
+
+/// The same day so many months further, or the last one where a month has fewer.
+pub fn further(day: tidebar.date.Date, months: i64, number: tidebar.date.Date -> Option<i64> from { number }) -> Option<tidebar.date.Date> {
+    let .Some(m0) = month(day, number) else { return .None }
+    let first = m0.0
+    let len = m0.1
+    let at = day.days() - first.days()
+    let steps = if months < 0 { -months } else { months }
+    let i: i64 = 0
+    while i < steps {
+        let delta = if months > 0 { len } else { -1 }
+        let .Some(nm) = month(first.add(delta), number) else { return .None }
+        first = nm.0
+        len = nm.1
+        i += 1
+    }
+    .Some(first.add(min_i64(at, len - 1)))
+}
+
+/// A day of the lunar calendar of Vietnam, the way it is written there: an `N` stands for a leap month.
+pub fn vietnamese(day: tidebar.date.Date) -> Day {
+    let m = lunar(day.days(), 7.0)
+    let dn = day.days() - m.first + 1
+    let month = if m.leap { "${m.number}N" } else { "${m.number}" }
+    let full = "${dn}/${month}"
+    let title = "1/${month}"
+    Day { number: "${dn}", month: month, title: title, year: "", full: full.clone(), digits: full }
+}
+
+/// Days are counted from 1970.
+@derive(Copy)
+priv struct Month {
+    pub first: i64 = 0
+    pub number: i64 = 0
+    pub leap: bool = false
+}
+
+// 1970 as a Julian date. Astronomers do not follow the rotation of the earth, which is behind by a little more than a minute.
+priv const EPOCH: f64 = 2440587.5 + 70.0 / 86400.0
+
+priv fn sin_deg(degrees: f64) -> f64 {
+    std.f64.sin(degrees * (std.f64.PI / 180.0))
+}
+
+// The day of a new moon. Number 0 is that of 6 January 2000.
+priv fn new_moon(k_in: i64, hours: f64) -> i64 {
+    let k = k_in.to_f64()
+    let t = k / 1236.85
+    let e = 1.0 - 0.002516 * t - 0.0000074 * t * t
+    let sun = 2.5534 + 29.1053567 * k - 0.0000014 * t * t
+    let moon = 201.5643 + 385.81693528 * k + 0.0107582 * t * t + 0.00001238 * t * t * t
+    let node = 2.0 * (160.7108 + 390.67050284 * k - 0.0016118 * t * t - 0.00000227 * t * t * t)
+    // Without the terms below 20 seconds.
+    let terms: [(f64, f64); 16] = [
+        (-0.40720, moon),
+        (0.17241 * e, sun),
+        (0.01608, 2.0 * moon),
+        (0.01039, node),
+        (0.00739 * e, moon - sun),
+        (-0.00514 * e, moon + sun),
+        (0.00208 * e * e, 2.0 * sun),
+        (-0.00111, moon - node),
+        (-0.00057, moon + node),
+        (0.00056 * e, 2.0 * moon + sun),
+        (-0.00042, 3.0 * moon),
+        (0.00042 * e, sun + node),
+        (0.00038 * e, sun - node),
+        (-0.00024 * e, 2.0 * moon - sun),
+        (0.000325, 299.77 + 0.107408 * k - 0.009173 * t * t),
+        (-0.00017, 124.7746 - 1.56375588 * k),
+    ]
+    let sum: f64 = 0.0
+    for term in terms {
+        sum += term.0 * sin_deg(term.1)
+    }
+    let mean = 2451550.09766 + 29.530588861 * k + 0.00015437 * t * t - 0.00000015 * t * t * t
+    (mean + sum - EPOCH + hours / 24.0).floor().to_i64()
+}
+
+// In which twelfth of its way, from the spring equinox on, the sun is when a day begins.
+priv fn sign(day: i64, hours: f64) -> i64 {
+    let t = (day.to_f64() - hours / 24.0 + EPOCH - 2451545.0) / 36525.0
+    let anomaly = 357.52911 + 35999.05029 * t - 0.0001537 * t * t
+    let centre = (1.914602 - 0.004817 * t) * sin_deg(anomaly) + (0.019993 - 0.000101 * t) * sin_deg(2.0 * anomaly) + 0.000289 * sin_deg(3.0 * anomaly)
+    let place = 280.46646 + 36000.76983 * t + 0.0003032 * t * t + centre - 0.00569 - 0.00478 * sin_deg(125.04 - 1934.136 * t)
+    (std.f64.rem_euclid(place, 360.0) / 30.0).to_i64()
+}
+
+priv fn last_new_moon(day: i64, hours: f64) -> i64 {
+    let k = ((day - 10_962).to_f64() / 29.530588861).floor().to_i64() - 1
+    while new_moon(k + 1, hours) <= day {
+        k += 1
+    }
+    k
+}
+
+priv fn eleventh(y: i32, hours: f64) -> i64 {
+    let day = tidebar.date.Date.new(y, 12, 19).days()
+    while sign(day + 1, hours) < 9 {
+        day += 1
+    }
+    last_new_moon(day, hours)
+}
+
+// The month a day is in, by a clock that is so many hours ahead of UTC.
+priv fn lunar(day: i64, hours: f64) -> Month {
+    let y: i32 = tidebar.date.Date.from_days(day).y
+    let k = last_new_moon(day, hours)
+    let e0 = eleventh(y, hours)
+    let from = if k < e0 { eleventh(y - 1, hours) } else { e0 }
+    let to = if k < e0 { e0 } else { eleventh(y + 1, hours) }
+    let has_leap = false
+    let first_leap_k: i64 = 0
+    let kk = from + 1
+    while kk <= k {
+        if !has_leap && to - from == 13 && sign(new_moon(kk, hours), hours) == sign(new_moon(kk + 1, hours), hours) {
+            has_leap = true
+            first_leap_k = kk
+        }
+        kk += 1
+    }
+    let leap_off: i64 = if has_leap { 1 } else { 0 }
+    let is_leap = has_leap && k == first_leap_k
+    let number = (10 + k - from - leap_off) % 12 + 1
+    Month { first: new_moon(k, hours), number: number, leap: is_leap }
+}
