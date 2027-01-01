@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// What was copied is sealed on the disk, with the key Windows keeps for this user.
+/// Ported from Smooth v0.7.1 (commit 0b93af734ee2cc3ff02f89d10e24eb874bd22107), GPL-3.0-only:
+/// `crates/platform/src/vault.rs` and `data_dir` from `crates/platform/src/util.rs` (`APP` = `"Smooth"`).
+/// Original authors: fursonek and contributors.
+///
+/// Upstream semantics:
+/// - `MARK` = `b"Smooth sealed 1\n"` (16 bytes, last byte `0x0A`).
+/// - `seal`: `let sealed = std::env::var_os("SMOOTH_HOME").is_none().then(|| crypt(&plain, true)).flatten();`
+///   then `sealed.map_or(plain, |s| [MARK, &s].concat())`. Only when `SMOOTH_HOME` is NOT set does it run DPAPI
+///   protect (and prepend `MARK` on success); if `SMOOTH_HOME` is set OR protect fails it returns `plain` unchanged.
+/// - `unseal`: `match b.strip_prefix(MARK)` -> on match `crypt(s, false)` or `Err(InvalidData)`, on no match `Ok(b)`.
+///   `unseal` never checks `SMOOTH_HOME` (a `MARK`-prefixed blob is always unsealed; non-`MARK` bytes pass through).
+/// - `crypt`: `CryptProtectData` / `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN` (0x1, non-interactive,
+///   per-user key; never `CRYPTPROTECT_LOCAL_MACHINE` and never `CRYPTPROTECT_PROMPT_ON_PROTECT`), then copies
+///   `cbData` bytes and calls `LocalFree` on the DPAPI output buffer.
+/// - `read` = `unseal(read(path))`, `ours` = `Path::new(path).starts_with(data_dir().join("stash"))`,
+///   `lend`/`open_up` open one of ours back into an ordinary file before another program sees it.
+///
+/// Implementation notes:
+/// - `crypt32.dll` is loaded via `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` and `CryptProtectData`,
+///   `CryptUnprotectData` and kernel32 `LocalFree` are resolved via `GetProcAddress` (same pattern as
+///   `src/energy.blood`; no `package.blood` or static linker edit).
+/// - `CRYPT_INTEGER_BLOB` (`DATA_BLOB`) x64 layout: 16 bytes, align 8; `cbData: u32` at byte 0, bytes 4..8 zero,
+///   `pbData` (64-bit pointer) at byte 8. Verified against Rust `windows` 0.62.2 `offset_of!` probe.
+/// - Payloads are raw byte slices (`[u8]` / `Vec<u8>`), never C strings, so embedded NUL (`0x00`) bytes are preserved.
+/// - No permission prompt, UI prompt, network call, or real user file is ever touched by this module itself.
+namespace tidebar.vault
+
+pub shareable extern service VaultCrypt {
+    priv fn alloc(bytes: u64) -> u64 = "CoTaskMemAlloc";
+    priv fn free(p: u64) = "CoTaskMemFree";
+    priv fn load_lib(name: u64, file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    priv fn free_lib(h: u64) -> i32 = "FreeLibrary";
+    priv fn proc_addr(h: u64, name: u64) -> u64 = "GetProcAddress";
+    @indirect priv fn call1u(f: u64, a: u64) -> u64;
+    @indirect priv fn call7i(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, x: u64, y: u64) -> i32;
+}
+
+pub const MARK_SIZE: u64 = 16u64
+
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800u32
+priv const CRYPTPROTECT_UI_FORBIDDEN: u64 = 0x1u64
+
+/// Upstream `ErrorKind::InvalidData` from `unseal`, or file IO failure from `read`.
+@derive(Copy, Eq)
+pub enum VaultError {
+    InvalidData
+    Io
+}
+
+/// The exact 16-byte envelope prefix `b"Smooth sealed 1\n"`.
+pub fn mark() -> Vec<u8> {
+    [
+        0x53u8, 0x6du8, 0x6fu8, 0x6fu8, 0x74u8, 0x68u8, 0x20u8, 0x73u8,
+        0x65u8, 0x61u8, 0x6cu8, 0x65u8, 0x64u8, 0x20u8, 0x31u8, 0x0au8,
+    ]
+}
+
+// --- Pure envelope helpers (upstream `MARK` / `strip_prefix` semantics) ---
+
+priv fn has_mark(b: [u8]) -> bool {
+    if b.len() < MARK_SIZE { return false }
+    let m = mark()
+    let i: u64 = 0u64
+    while i < MARK_SIZE {
+        if b[i] != m[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn with_mark(body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(MARK_SIZE + body.len())
+    let m = mark()
+    let i: u64 = 0u64
+    while i < MARK_SIZE {
+        out.push(m[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < body.len() {
+        out.push(body[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Pure parameterized `seal` with injectable `protect` callback. `protect` is only invoked when
+/// `home_set == false` (lazy `.then(|| crypt(...))` upstream), and its `.None` falls back to `plain`.
+pub fn seal_for(home_set: bool, move plain: Vec<u8>, protect: [u8] -> Option<Vec<u8>>) -> Vec<u8> {
+    if home_set { return plain }
+    let sealed = protect(plain)
+    match sealed {
+        .Some(s) => with_mark(s),
+        .None => plain,
+    }
+}
+
+/// Pure parameterized `unseal` with injectable `unprotect` callback. Upstream `unseal` ignores `SMOOTH_HOME`:
+/// non-`MARK` bytes pass through unchanged without calling `unprotect`; `MARK`-prefixed bytes unprotect `b[16..]`
+/// and map failure (`.None`) to `.Err(VaultError.InvalidData)`.
+pub fn unseal_for(move b: Vec<u8>, unprotect: [u8] -> Option<Vec<u8>>) -> Result<Vec<u8>, VaultError> {
+    if !has_mark(b) { return .Ok(b) }
+    let body = b.slice(MARK_SIZE, b.len())
+    match unprotect(body) {
+        .Some(out) => .Ok(out),
+        .None => .Err(.InvalidData),
+    }
+}
+
+// --- Real DPAPI via dynamic crypt32.dll + kernel32 LocalFree ---
+
+priv fn load8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn store8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+
+priv fn write_ascii(p: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        store8(p + i, s.byte(i))
+        i += 1u64
+    }
+    store8(p + n, 0u8)
+}
+
+priv fn write_wide_ascii(p: u64, s: str) needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        store16(p + i * 2u64, s.byte(i).to_u16())
+        i += 1u64
+    }
+    store16(p + n * 2u64, 0u16)
+}
+
+priv fn load_system_dll(buf: u64, dll_name: str) -> u64 needs { VaultCrypt, std.Unsafe } {
+    write_wide_ascii(buf + 64u64, dll_name)
+    let h = VaultCrypt.load_lib(buf + 64u64, 0u64, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if h != 0u64 { return h }
+    VaultCrypt.load_lib(buf + 64u64, 0u64, 0u32)
+}
+
+/// Upstream `fn crypt(b: &[u8], seal: bool) -> Option<Vec<u8>>`: `CRYPTPROTECT_UI_FORBIDDEN` on both protect and
+/// unprotect, no entropy, no prompt struct, `LocalFree` on `to.pbData` after copying `to.cbData` bytes.
+priv fn crypt(b: [u8], seal_op: bool) -> Option<Vec<u8>> needs { VaultCrypt, std.Unsafe } {
+    let blen = b.len()
+    if blen > 4294967295u64 { return .None } // `b.len().try_into().ok()?` (`cbData` is u32)
+    let buf = VaultCrypt.alloc(blen + 1024u64)
+    if buf == 0u64 { return .None }
+    defer VaultCrypt.free(buf)
+
+    // Zero 32 bytes for `from` (at 0) and `to` (at 16) DATA_BLOB structs; padding bytes 4..8 stay 0.
+    let zi: u64 = 0u64
+    while zi < 32u64 {
+        store64(buf + zi, 0u64)
+        zi += 8u64
+    }
+
+    let hc = load_system_dll(buf, "crypt32.dll")
+    if hc == 0u64 { return .None }
+    defer VaultCrypt.free_lib(hc)
+
+    let hk = load_system_dll(buf, "kernel32.dll")
+    if hk == 0u64 { return .None }
+    defer VaultCrypt.free_lib(hk)
+
+    write_ascii(buf + 128u64, "LocalFree")
+    let f_local_free = VaultCrypt.proc_addr(hk, buf + 128u64)
+    if f_local_free == 0u64 { return .None }
+
+    if seal_op {
+        write_ascii(buf + 128u64, "CryptProtectData")
+    } else {
+        write_ascii(buf + 128u64, "CryptUnprotectData")
+    }
+    let f_crypt = VaultCrypt.proc_addr(hc, buf + 128u64)
+    if f_crypt == 0u64 { return .None }
+
+    let i: u64 = 0u64
+    while i < blen {
+        store8(buf + 256u64 + i, b[i])
+        i += 1u64
+    }
+    store32(buf, blen.to_u32())       // from.cbData at offset 0 (bytes 4..8 remain zero)
+    store64(buf + 8u64, buf + 256u64) // from.pbData at offset 8 (non-null even when blen == 0)
+
+    let rc = VaultCrypt.call7i(f_crypt, buf, 0u64, 0u64, 0u64, 0u64, CRYPTPROTECT_UI_FORBIDDEN, buf + 16u64)
+    if rc == 0i32 { return .None } // matches `.ok()?`: on failure return None without touching `to.pbData`
+
+    let out_n = load32(buf + 16u64).to_u64()
+    let pb = load64(buf + 24u64)
+    if pb == 0u64 { return .None }
+    let out = Vec.with_capacity<u8>(out_n)
+    let j: u64 = 0u64
+    while j < out_n {
+        out.push(load8(pb + j))
+        j += 1u64
+    }
+    VaultCrypt.call1u(f_local_free, pb) // LocalFree on DPAPI LocalAlloc buffer
+    .Some(out)
+}
+
+/// Real DPAPI `seal` for an explicit `home_set` branch (`home_set == false` means `SMOOTH_HOME` absent -> seal).
+pub fn seal_real_for(home_set: bool, move plain: Vec<u8>) -> Vec<u8> needs { VaultCrypt, std.Unsafe } {
+    if home_set { return plain }
+    let sealed = crypt(plain, true)
+    match sealed {
+        .Some(s) => with_mark(s),
+        .None => plain,
+    }
+}
+
+/// Upstream `pub fn seal(plain: Vec<u8>) -> Vec<u8>` reading `SMOOTH_HOME` from the environment service.
+pub fn seal(move plain: Vec<u8>) -> Vec<u8> needs { VaultCrypt, std.Unsafe, std.sys.Env } {
+    let home_set = std.sys.Env.var("SMOOTH_HOME").is_some()
+    seal_real_for(home_set, move plain)
+}
+
+/// Upstream `pub fn unseal(b: Vec<u8>) -> Result<Vec<u8>>` with real DPAPI (ignores `SMOOTH_HOME` as upstream does).
+pub fn unseal(move b: Vec<u8>) -> Result<Vec<u8>, VaultError> needs { VaultCrypt, std.Unsafe } {
+    if !has_mark(b) { return .Ok(b) }
+    let body = b.slice(MARK_SIZE, b.len())
+    match crypt(body, false) {
+        .Some(out) => .Ok(out),
+        .None => .Err(.InvalidData),
+    }
+}
+
+// --- File and path functions ---
+
+priv fn join_name(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    let last = a.byte(a.len() - 1u64)
+    if last == 92u8 || last == 47u8 { return "${a}${b}" }
+    // Rust `PathBuf::from("C:").join("x")` appends without a backslash for a bare drive prefix.
+    if a.len() == 2u64 && last == 58u8 { return "${a}${b}" }
+    "${a}\\${b}"
+}
+
+/// Pure upstream `data_dir()` given explicit environment values (`SMOOTH_HOME` even if empty counts as set,
+/// matching Rust `std::env::var_os`; `LOCALAPPDATA` missing falls back to `temp_fallback`, joined with `"Smooth"`).
+pub fn data_dir_for(smooth_home: Option<str>, local_appdata: Option<str>, temp_fallback: str) -> str {
+    if smooth_home is .Some(h) { return h.clone() }
+    let base = if local_appdata is .Some(l) { l.clone() } else { temp_fallback.clone() }
+    join_name(base, "Smooth")
+}
+
+/// Upstream `util::data_dir()`: `SMOOTH_HOME` if set, else `%LOCALAPPDATA%\Smooth` (or temp dir fallback).
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SMOOTH_HOME") is .Some(h) { return h }
+    let la = std.sys.Env.var("LOCALAPPDATA")
+    let base = if la is .Some(l) { l } else { std.sys.temp_dir() }
+    join_name(base, "Smooth")
+}
+
+// --- Windows `std::path::Path` component parsing matching Rust std `Path::starts_with` ---
+
+priv struct PathComp {
+    kind: u32, // 1 RootDir, 2 CurDir, 3 ParentDir, 4 Disk, 5 VerbatimDisk, 6 UNC, 7 VerbatimUNC, 8 DeviceNS, 9 Normal, 10 Verbatim
+    a: str,
+    b: str,
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == 92u8 || b == 47u8
+}
+
+priv fn is_vsep(b: u8) -> bool {
+    // Verbatim (`\\?\`) paths in Rust std treat ONLY backslash as separator.
+    b == 92u8
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { return b - 32u8 }
+    b
+}
+
+priv fn one_char_str(b: u8) -> str {
+    let s = ""
+    s.push_scalar(b.to_u32())
+    s
+}
+
+priv fn sub(s: str, from: u64, to: u64) -> str {
+    if to <= from { return "" }
+    s[from..to].clone()
+}
+
+priv fn comp(kind: u32, a: str, b: str) -> PathComp {
+    PathComp { kind: kind, a: a.clone(), b: b.clone() }
+}
+
+priv fn path_components(p: str) -> Vec<PathComp> {
+    let out: Vec<PathComp> = []
+    let n = p.len()
+    let i: u64 = 0u64
+    let verbatim_mode = false
+
+    if n >= 4u64 && p.byte(0) == 92u8 && p.byte(1) == 92u8 && p.byte(2) == 63u8 && p.byte(3) == 92u8 {
+        // `\\?\` verbatim prefix family (backslash-only separators, `.` kept as CurDir)
+        verbatim_mode = true
+        if n >= 8u64 && p.byte(4) == 85u8 && p.byte(5) == 78u8 && p.byte(6) == 67u8 && p.byte(7) == 92u8 {
+            // `\\?\UNC\server\share`
+            let j: u64 = 8u64
+            while j < n && !is_vsep(p.byte(j)) { j += 1u64 }
+            let server = sub(p, 8u64, j)
+            let share = ""
+            let k = j
+            if j < n {
+                let s2 = j + 1u64
+                let m: u64 = s2
+                while m < n && !is_vsep(p.byte(m)) { m += 1u64 }
+                share = sub(p, s2, m)
+                k = m
+            }
+            out.push(comp(7u32, server, share))
+            if k < n {
+                out.push(comp(1u32, "", ""))
+                i = k + 1u64
+            } else {
+                i = n
+            }
+        } else {
+            // Rust std verbatim drive rule: alpha + ':' at end or followed by '\' or '/' is VerbatimDisk,
+            // consuming only 'C:'; generic Verbatim segment scans up to '\' (or end) only.
+            let is_vd = n >= 6u64 && is_alpha(p.byte(4)) && p.byte(5) == 58u8 && (n == 6u64 || p.byte(6) == 92u8 || p.byte(6) == 47u8)
+            if is_vd {
+                out.push(comp(5u32, one_char_str(upper_ascii(p.byte(4))), ""))
+                if n > 6u64 {
+                    out.push(comp(1u32, "", ""))
+                    i = 7u64
+                } else {
+                    i = n
+                }
+            } else {
+                let e: u64 = 4u64
+                while e < n && !is_vsep(p.byte(e)) { e += 1u64 }
+                out.push(comp(10u32, sub(p, 4u64, e), ""))
+                if e < n {
+                    out.push(comp(1u32, "", ""))
+                    i = e + 1u64
+                } else {
+                    i = n
+                }
+            }
+        }
+    } else if n >= 2u64 && is_sep(p.byte(0)) && is_sep(p.byte(1)) {
+        if n >= 4u64 && p.byte(2) == 46u8 && p.byte(3) == 92u8 {
+            // `\\.\` DeviceNS prefix (`\\?\` above handled; `\\.\` requires literal backslashes)
+            let start = 4u64
+            let e: u64 = start
+            while e < n && !is_sep(p.byte(e)) { e += 1u64 }
+            out.push(comp(8u32, sub(p, start, e), ""))
+            if e < n {
+                out.push(comp(1u32, "", ""))
+                i = e + 1u64
+            } else {
+                i = n
+            }
+        } else {
+            // UNC `\\server\share` candidate: non-empty server, exactly one separator, non-empty share
+            let j: u64 = 2u64
+            while j < n && !is_sep(p.byte(j)) { j += 1u64 }
+            let server_ok = j > 2u64 && j < n
+            let share_start = j + 1u64
+            let share_ok = server_ok && share_start < n && !is_sep(p.byte(share_start))
+            if share_ok {
+                let m: u64 = share_start
+                while m < n && !is_sep(p.byte(m)) { m += 1u64 }
+                out.push(comp(6u32, sub(p, 2u64, j), sub(p, share_start, m)))
+                // Plain UNC components always include RootDir after the share.
+                out.push(comp(1u32, "", ""))
+                i = if m < n { m + 1u64 } else { n }
+            }
+        }
+    } else if n >= 2u64 && is_alpha(p.byte(0)) && p.byte(1) == 58u8 {
+        // Disk drive prefix `X:`
+        out.push(comp(4u32, one_char_str(upper_ascii(p.byte(0))), ""))
+        i = 2u64
+        if i < n && is_sep(p.byte(i)) {
+            out.push(comp(1u32, "", ""))
+            i += 1u64
+        }
+    }
+
+    // Non-prefixed root directory (or UNC fallback `//server` without share).
+    if i == 0u64 && n > 0u64 && is_sep(p.byte(0)) {
+        out.push(comp(1u32, "", ""))
+        while i < n && is_sep(p.byte(i)) { i += 1u64 }
+    }
+
+    // Remaining normal components.
+    while i < n {
+        while i < n && (if verbatim_mode { is_vsep(p.byte(i)) } else { is_sep(p.byte(i)) }) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !(if verbatim_mode { is_vsep(p.byte(i)) } else { is_sep(p.byte(i)) }) { i += 1u64 }
+        let seg = sub(p, start, i)
+        if seg == "." {
+            if verbatim_mode || out.is_empty() { out.push(comp(2u32, "", "")) }
+        } else if seg == ".." {
+            out.push(comp(3u32, "", ""))
+        } else if !seg.is_empty() {
+            out.push(comp(9u32, seg, ""))
+        }
+    }
+    out
+}
+
+/// Windows `Path::new(path).starts_with(base)` (component-wise; drive letters case-insensitive via uppercase
+/// canonical `Disk` value, other components case-sensitive, `/` and `\` both separators, inner `.` skipped).
+pub fn path_starts_with(path: str, base: str) -> bool {
+    let pc = path_components(path)
+    let bc = path_components(base)
+    if bc.len() > pc.len() { return false }
+    let k: u64 = 0u64
+    while k < bc.len() {
+        let x = pc[k]
+        let y = bc[k]
+        if x.kind != y.kind || x.a != y.a || x.b != y.b { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Pure `ours` for a known `data_dir` (upstream `Path::new(path).starts_with(data_dir().join("stash"))`).
+pub fn ours_in(path: str, dir: str) -> bool {
+    path_starts_with(path, join_name(dir, "stash"))
+}
+
+/// Upstream `pub fn ours(path: &str) -> bool` using environment `data_dir()`.
+pub fn ours(path: str) -> bool needs { std.sys.Env } {
+    ours_in(path, data_dir())
+}
+
+/// Upstream `pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>>` (`unseal` of file bytes).
+pub fn read(path: str) -> Result<Vec<u8>, VaultError> needs { VaultCrypt, std.Unsafe, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err(.Io) }
+    unseal(move raw)
+}
+
+/// Pure-callback `read` variant for hermetic filesystem tests with injected `unprotect`.
+pub fn read_for(path: str, unprotect: [u8] -> Option<Vec<u8>>) -> Result<Vec<u8>, VaultError> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err(.Io) }
+    unseal_for(move raw, unprotect)
+}
+
+/// Upstream `open_up`: if file bytes start with `MARK` and `unseal` succeeds, atomically rewrite as plain bytes.
+pub fn open_up(path: str) needs { VaultCrypt, std.Unsafe, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    if !has_mark(raw) { return }
+    match unseal(move raw) {
+        .Ok(plain) => std.sys.Fs.write_atomic(path, plain) catch { std.sys.IoError { .. } => () },
+        .Err(_) => (),
+    }
+}
+
+/// Mock-callback variant of `open_up` (checks raw on-disk bytes for `MARK` before rewriting).
+pub fn open_up_for(path: str, unprotect: [u8] -> Option<Vec<u8>>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    if !has_mark(raw) { return }
+    match unseal_for(move raw, unprotect) {
+        .Ok(plain) => std.sys.Fs.write_atomic(path, plain) catch { std.sys.IoError { .. } => () },
+        .Err(_) => (),
+    }
+}
+
+/// Upstream `pub fn lend(path: &str)`: open up only if the path is one of ours (`ours(path)`).
+pub fn lend(path: str) needs { VaultCrypt, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if ours(path) { open_up(path) }
+}
