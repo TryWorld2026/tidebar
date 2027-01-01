@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tidebar, a native Blood port of Smooth (https://github.com/fursonek/smooth), GPL-3.0-only.
+// Original authors: fursonek and contributors. Aligned with Smooth v0.7.1 commit
+// 0b93af734ee2cc3ff02f89d10e24eb874bd22107:
+// - smooth/crates/platform/src/drives.rs: `Drive` (`number`, `disks`, `name`, `free`, `same`),
+//   `group`, pure decision logic of `outside` and the pure precheck of `eject`.
+// - smooth/crates/platform/src/stats.rs: `Disk` (`letter`, `label`, `free`, `total`, `busy`,
+//   and `name` at 0b93af7 using `i18n::tr("Disk")` + `i18n::together`), `FIXED` (`pub(crate) const`).
+//
+// Contract, character mapping and safety red lines:
+// - `letter` is Rust `char` represented as a `u32` Unicode scalar value (consistent with Blood
+//   `search.blood` / `jumps.blood` char handling). Convert to text with `std.text.from_scalar`.
+//   Defaults (`letter = 0u32`, `label = ""`, `free = 0u64`, `total = 0u64`, `busy = 0.0`) mirror
+//   Rust `#[derive(Default)]` on `Disk`, and `Drive` defaults mirror `Drive::default()`.
+// - `Disk.name` / `Drive.name` use upstream's default locale (`en` at `LANGUAGE = 0`, `rtl = false`,
+//   `tr("Disk") == "Disk"`). `name_in(disk_word, rtl)` ports `i18n::tr("Disk")` and `i18n::together`
+//   explicitly: RTL wraps the `(<letter>:)` token as `U+200E token U+200E U+200F` (LRM ... LRM RLM),
+//   while `Drive.name` always joins with literal `", "` (upstream `.join(", ")`, not `i18n::comma()`).
+// - Pure logic only: this module contains NO FFI / extern service declarations and never calls
+//   `GetLogicalDrives`, `GetDriveTypeW`, `CreateFileW`, `DeviceIoControl`, `GetDiskFreeSpaceExW`,
+//   `GetVolumeInformationW`, `CM_Request_Device_EjectW`, `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`
+//   or `IOCTL_STORAGE_EJECT_MEDIA`. Upstream OS-only functions are deliberately not ported as active
+//   calls and are isolated as pure inputs instead:
+//     * `drives::list()` / `stats::disks()` (OS enumeration wrappers): Wave 3 supplies synthetic or
+//       live-caller-collected `(device_number, Disk)` pairs to `group` and `system` device number,
+//       and filters candidates with `outside(kind, verify_ok, query_ok, bus_type)`.
+//     * `outside(letter, kind)` upstream queries `IOCTL_STORAGE_CHECK_VERIFY2` for `REMOVABLE` (2) and
+//       `IOCTL_STORAGE_QUERY_PROPERTY` (bus type USB=7 or 1394=4) for `FIXED` (3); other kinds return
+//       `false` without touching the OS. `outside` here takes those pure query outcomes directly
+//       (`letter` only shaped the unused path `\\.\{letter}:`, built purely by `volume_device_path`).
+//     * `stats::drive(letter)` (OS `IOCTL_STORAGE_GET_DEVICE_NUMBER` wrapper) is represented in
+//       `eject_precheck` by `present`, the synthetic/observed set of letters that resolved.
+//     * `drives::eject` and private `device`, `interface`, `property`, `take_out` (PnP / handle /
+//       eject / dismount operations) are never executed. `eject_precheck` ports only the pure first
+//       branch of `eject`: when no currently listed drive is `same(d)`, `eject` returns whether none
+//       of `d`'s letters still resolves (`Some(bool)` answer here); when one is listed (`None` answer),
+//       upstream hands off to the OS device-eject stage, which belongs solely to Wave 3 integration.
+namespace tidebar.disks
+
+/// `DRIVE_REMOVABLE` drive kind from `drives.rs` (`const REMOVABLE: u32 = 2`).
+pub const REMOVABLE: u32 = 2u32
+/// `FIXED` drive kind from `stats.rs` (`pub(crate) const FIXED: u32 = 3`).
+pub const FIXED: u32 = 3u32
+/// Windows `BusType1394` (`STORAGE_BUS_TYPE(4)`).
+pub const BUS_TYPE_1394: u32 = 4u32
+/// Windows `BusTypeUsb` (`STORAGE_BUS_TYPE(7)`).
+pub const BUS_TYPE_USB: u32 = 7u32
+/// Default English fallback label for an unlabeled disk (`tr("Disk")` in English locale).
+pub const DISK_WORD_EN: str = "Disk"
+
+/// One volume letter on a device, from `stats.rs` `pub struct Disk`.
+@derive(Eq)
+pub struct Disk {
+    /// Drive letter as a Unicode scalar value (`char` in Rust, e.g. 65 for `'A'`).
+    pub letter: u32 = 0u32
+    /// Volume label; empty means unlabeled (`name` falls back to `Disk` / `disk_word`).
+    pub label: str = ""
+    pub free: u64 = 0u64
+    pub total: u64 = 0u64
+    /// How much of the time the drive it is on was at work, 0-1.
+    pub busy: f32 = 0.0
+}
+
+/// One device, with all the letters it has, from `drives.rs` `pub struct Drive`.
+@derive(Eq)
+pub struct Drive {
+    pub number: u32 = 0u32
+    pub disks: Vec<Disk> = []
+}
+
+/// Pure `format!(r"\\.\{letter}:")` path string used by upstream `outside`, `drive` and `take_out`.
+/// Never opened by this module; returned as text only.
+pub fn volume_device_path(letter: u32) -> str {
+    let ch = std.text.from_scalar(letter)
+    "\\\\.\\${ch}:"
+}
+
+/// Pure `format!("{letter}:\\")` volume root string from `stats.rs` `disk` / `letters`.
+pub fn volume_root_path(letter: u32) -> str {
+    let ch = std.text.from_scalar(letter)
+    "${ch}:\\"
+}
+
+/// As Explorer calls it (`stats.rs` `Disk::name` at 0b93af7, default English non-RTL locale).
+pub fn Disk.name(d: Disk) -> str {
+    d.name_in(DISK_WORD_EN, false)
+}
+
+/// `stats.rs` `Disk::name` with explicit `i18n::tr("Disk")` (`disk_word`) and `i18n::rtl()` (`rtl`).
+pub fn Disk.name_in(d: Disk, disk_word: str, rtl: bool) -> str {
+    let label = if d.label.len() == 0u64 { disk_word } else { d.label }
+    let ch = std.text.from_scalar(d.letter)
+    let inner = "(${ch}:)"
+    let together = if rtl { "\u{200e}${inner}\u{200e}\u{200f}" } else { inner }
+    "${label} ${together}"
+}
+
+/// Comma-joined names of the drive's disks (`drives.rs` `Drive::name`, default English non-RTL).
+pub fn Drive.name(d: Drive) -> str {
+    d.name_in(DISK_WORD_EN, false)
+}
+
+/// `drives.rs` `Drive::name` with explicit locale parameters (`join(", ")` stays literal `", "`).
+pub fn Drive.name_in(d: Drive, disk_word: str, rtl: bool) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..d.disks.len() {
+        parts.push(d.disks[i].name_in(disk_word, rtl))
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Free bytes summed across all disks on the device, or `None` while every disk is locked
+/// (`drives.rs` `Drive::free`: `.any(|d| d.total > 0).then(|| ...map(|d| d.free).sum())`).
+/// Note the sum is lazy in upstream and includes every disk's `free` once any `total > 0`.
+pub fn Drive.free(d: Drive) -> Option<u64> {
+    let any_total = false
+    for i in 0u64..d.disks.len() {
+        if d.disks[i].total > 0u64 {
+            any_total = true
+            break
+        }
+    }
+    if !any_total {
+        return .None
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..d.disks.len() {
+        sum += d.disks[i].free
+    }
+    .Some(sum)
+}
+
+/// Device number and exact ordered letter sequence identity (`drives.rs` private `Drive::same`).
+/// Other fields (`label`, `free`, `total`, `busy`) do not affect identity.
+pub fn Drive.same(a: Drive, b: Drive) -> bool {
+    if a.number != b.number {
+        return false
+    }
+    if a.disks.len() != b.disks.len() {
+        return false
+    }
+    for i in 0u64..a.disks.len() {
+        if a.disks[i].letter != b.disks[i].letter {
+            return false
+        }
+    }
+    true
+}
+
+/// Groups `(device_number, Disk)` pairs into one `Drive` per device number, in first-seen order,
+/// keeping arrival order of disks inside each group (`drives.rs` private `group`).
+/// Entries whose device number equals `system` are skipped; `system == .None` skips nothing.
+pub fn group(all: Vec<(u32, Disk)>, system: Option<u32>) -> Vec<Drive> {
+    let out: Vec<Drive> = []
+    for i in 0u64..all.len() {
+        let number = all[i].0
+        let disk = all[i].1.clone()
+        let skip = false
+        if system is .Some(s) {
+            if number == s {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        let found = false
+        for j in 0u64..out.len() {
+            if out[j].number == number {
+                out[j].disks.push(disk.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(Drive { number: number })
+            out[out.len() - 1u64].disks.push(disk.clone())
+        }
+    }
+    out
+}
+
+/// Pure decision of `drives.rs` `outside` given the OS query outcomes as explicit inputs.
+/// - `kind == REMOVABLE` (2): `verify_ok` (whether `IOCTL_STORAGE_CHECK_VERIFY2` succeeded).
+/// - `kind == FIXED` (3): `query_ok` (`IOCTL_STORAGE_QUERY_PROPERTY` succeeded) and `bus_type`
+///   is `BUS_TYPE_USB` (7) or `BUS_TYPE_1394` (4).
+/// - Any other `kind` (including 0, 1, 4, 5, 6): `false` (upstream `_ => false`, no query at all).
+pub fn outside(kind: u32, verify_ok: bool, query_ok: bool, bus_type: u32) -> bool {
+    if kind == REMOVABLE {
+        verify_ok
+    } else if kind == FIXED {
+        query_ok && (bus_type == BUS_TYPE_USB || bus_type == BUS_TYPE_1394)
+    } else {
+        false
+    }
+}
+
+/// Pure precheck of `drives.rs` `eject(d)` against caller-supplied synthetic snapshots:
+/// - `now`: drives currently listed (upstream `list()`); only `same(d)` matches count.
+/// - `present`: drive letter scalars that currently resolve to a device number (upstream
+///   `drive(d.letter).is_some()`); e.g. from synthetic `group` data or Wave 3's OS query.
+///
+/// Returns `.Some(result)` when upstream `eject` returns early from its first branch:
+/// `.Some(true)` when `d` is not listed and none of its letters resolve, `.Some(false)` when
+/// not listed but at least one of its letters still resolves.
+/// Returns `.None` when a listed drive is `same(d)` and upstream would proceed to its
+/// OS-only device-eject stage (never called here).
+pub fn eject_precheck(d: Drive, now: Vec<Drive>, present: Vec<u32>) -> Option<bool> {
+    let listed_same = false
+    for i in 0u64..now.len() {
+        if now[i].same(d) {
+            listed_same = true
+            break
+        }
+    }
+    if !listed_same {
+        let any_present = false
+        for j in 0u64..d.disks.len() {
+            let letter = d.disks[j].letter
+            for k in 0u64..present.len() {
+                if present[k] == letter {
+                    any_present = true
+                    break
+                }
+            }
+            if any_present {
+                break
+            }
+        }
+        return .Some(!any_present)
+    }
+    .None
+}
