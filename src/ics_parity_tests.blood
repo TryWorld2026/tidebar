@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace tidebar.ics
+
+// Additional test vectors ported 1:1 from Smooth `crates/core/src/ics.rs`
+// (`mod tests`) at v0.7.1 commit 0b93af734ee2cc3ff02f89d10e24eb874bd22107
+// (byte-identical to pin 1f8b2cc07c88b0a524974bae6487ce537c1d9786, SHA-256
+// E79AFDFA35711F69259758E4F2C99D6CAD0A81956DFBDC1ED5D5E043ED351C52).
+// Covers the five upstream `monthly_*` tests individually and the non-linear
+// `to_local` tests (`clocks_that_change`, `utc_does_not_follow_the_clocks_here`,
+// `an_event_takes_as_long_on_the_day_the_clocks_change`) through `parse_to_local`.
+// Original authors: fursonek and contributors. GPL-3.0-only.
+// All mocks are deterministic and never read host timezone or clock.
+
+priv fn p_ny_zone() -> str {
+    "BEGIN:VTIMEZONE\nTZID:America/New_York\nBEGIN:DAYLIGHT\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nDTSTART:19700308T020000\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\nBEGIN:STANDARD\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nDTSTART:19701101T020000\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nEND:VTIMEZONE"
+}
+
+priv fn p_wrap_event(body: str) -> str {
+    "BEGIN:VEVENT\n${body}\nEND:VEVENT"
+}
+
+priv fn p_plus_3600(u: i64) -> i64 {
+    u + 3600
+}
+
+priv fn p_identity(u: i64) -> i64 {
+    u
+}
+
+// Matches upstream `list(body, from, days)` -> `(title, "YYYY-MM-DD clock")`
+// (`to_local` = `u + 3600` seconds; window `from..from.add(days)`).
+priv fn p_list_pairs(body: str, from: tidebar.date.Date, days: i64) -> Vec<(str, str)> {
+    let t = "BEGIN:VCALENDAR\r\n${body.replace("\n", "\r\n")}\r\nEND:VCALENDAR"
+    let evs = parse_to_local(t, from, from.add(days - 1), p_plus_3600)
+    let out: Vec<(str, str)> = []
+    for e in evs {
+        let d = tidebar.date.Date.of(e.start)
+        let c = tidebar.date.clock(tidebar.date.minutes(e.start), true)
+        out.push((e.title.clone(), "${d.key()} ${c}"))
+    }
+    out
+}
+
+priv fn p_list_second(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs { out.push(p.1.clone()) }
+    out
+}
+
+priv fn p_list_day_keys(body: str, from: tidebar.date.Date, days: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in p_list_pairs(body, from, days) {
+        out.push(p.1.split(" ")[0].clone())
+    }
+    out
+}
+
+priv fn p_clock_of(secs: i64) -> str {
+    tidebar.date.clock(tidebar.date.minutes(secs), true)
+}
+
+priv fn p_span_clocks(evs: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in evs {
+        out.push("${p_clock_of(e.start)} \u{2013} ${p_clock_of(e.end)}")
+    }
+    out
+}
+
+// Local clock at UTC+2 before 2026-10-25 01:00 (civil seconds of `.at(60)`), UTC+1 after.
+// Identical to upstream `here` in `utc_does_not_follow_the_clocks_here`.
+priv fn p_here_2h_to_1h(u: i64) -> i64 {
+    let summer = tidebar.date.Date.new(2026, 10, 25).at(60)
+    if u < summer { return u + 7200 }
+    u + 3600
+}
+
+// Ahead 1h -> 2h at civil 2026-03-29 01:00 (`spring.at(60)`).
+priv fn p_ahead_1_to_2(u: i64) -> i64 {
+    let change = tidebar.date.Date.new(2026, 3, 29).at(60)
+    if u < change { return u + 3600 }
+    u + 7200
+}
+
+// Ahead 2h -> 1h at civil 2026-10-25 01:00 (`autumn.at(60)`).
+priv fn p_ahead_2_to_1(u: i64) -> i64 {
+    let change = tidebar.date.Date.new(2026, 10, 25).at(60)
+    if u < change { return u + 7200 }
+    u + 3600
+}
+
+// Local clock jumping from +1h to -1h at 2026-10-25 00:00 civil seconds.
+priv fn p_shift_plus_to_minus(u: i64) -> i64 {
+    let cut = tidebar.date.Date.new(2026, 10, 25).days() * DAY
+    if u < cut { return u + 3600 }
+    u - 3600
+}
+
+// Local clock jumping from +2h to +1h at 2026-03-08 06:00 UTC (during NY spring forward).
+priv fn p_spring_local_cut(u: i64) -> i64 {
+    let cut = tidebar.date.Date.new(2026, 3, 8).days() * DAY + 6 * 3600
+    if u < cut { return u + 7200 }
+    u + 3600
+}
+
+priv fn p_tl_steps(u: i64, pts: [i64], offs: [i64]) -> i64 {
+    let idx: u64 = 0
+    for p in pts {
+        if u >= p { idx += 1 } else { break }
+    }
+    u + offs[idx]
+}
+
+test "ics: monthly_plain_weekdays_include_every_match" {
+    let r = p_list_second(p_list_pairs(p_wrap_event("SUMMARY:x\nDTSTART:20261207T090000\nRRULE:FREQ=MONTHLY;BYDAY=MO;COUNT=5"), tidebar.date.Date.new(2026, 12, 1), 50))
+    assert r == ["2026-12-07 9:00", "2026-12-14 9:00", "2026-12-21 9:00", "2026-12-28 9:00", "2027-01-04 9:00"]
+}
+
+test "ics: monthly_weekdays_are_counted_in_date_order" {
+    let r = p_list_second(p_list_pairs(p_wrap_event("SUMMARY:x\nDTSTART:20261207T090000\nRRULE:FREQ=MONTHLY;BYDAY=-1FR,1MO;COUNT=3"), tidebar.date.Date.new(2026, 12, 1), 62))
+    assert r == ["2026-12-07 9:00", "2026-12-25 9:00", "2027-01-04 9:00"]
+}
+
+test "ics: monthly_overlapping_weekdays_count_once" {
+    let r = p_list_second(p_list_pairs(p_wrap_event("SUMMARY:x\nDTSTART:20260803T090000\nRRULE:FREQ=MONTHLY;BYDAY=1MO,-5MO;COUNT=3\nEXDATE:20260907T090000"), tidebar.date.Date.new(2026, 8, 1), 92))
+    assert r == ["2026-08-03 9:00", "2026-10-05 9:00"]
+}
+
+test "ics: monthly_weekdays_respect_start_and_until" {
+    let r = p_list_second(p_list_pairs(p_wrap_event("SUMMARY:x\nDTSTART:20261209T090000\nRRULE:FREQ=MONTHLY;BYDAY=WE,MO;UNTIL=20270104T090000"), tidebar.date.Date.new(2026, 12, 1), 45))
+    assert r == [
+        "2026-12-09 9:00", "2026-12-14 9:00", "2026-12-16 9:00", "2026-12-21 9:00",
+        "2026-12-23 9:00", "2026-12-28 9:00", "2026-12-30 9:00", "2027-01-04 9:00"
+    ]
+}
+
+test "ics: monthly_places_among_the_weekdays" {
+    let from = tidebar.date.Date.new(2026, 12, 1)
+    let ev = "SUMMARY:x\nDTSTART:20261201T090000\nRRULE:FREQ=MONTHLY;"
+    assert p_list_day_keys(p_wrap_event("${ev}BYDAY=TU;BYSETPOS=2"), from, 62) == ["2026-12-08", "2027-01-12"]
+    assert p_list_day_keys(p_wrap_event("${ev}BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1"), from, 62) == ["2026-12-31", "2027-01-29"]
+    assert p_list_day_keys(p_wrap_event("${ev}BYDAY=SA,SU;BYSETPOS=1,-1;COUNT=3"), from, 62) == ["2026-12-05", "2026-12-27", "2027-01-02"]
+}
+
+test "ics: clocks_that_change" {
+    // Upstream: `zones(&format!("\n{NEW_YORK}\n"), Date::new(2030, 1, 1).at(0))`, `ny = &zones[1]`.
+    let zs = zones_of("\n${p_ny_zone()}\n", tidebar.date.Date.new(2030, 1, 1).at(0))
+    assert zs.len() == 2
+    let ny = zs[1]
+    assert p_clock_of(zone_utc(ny, tidebar.date.Date.new(2007, 11, 4).at(90))) == "5:30"
+    assert p_clock_of(zone_utc(ny, tidebar.date.Date.new(2007, 3, 11).at(150))) == "7:30"
+    let dates: Vec<(u8, u8)> = [(1, 1), (3, 10), (3, 12), (7, 1), (11, 3), (11, 5)]
+    for (m, d) in dates {
+        let t = tidebar.date.Date.new(2027, m, d).at(720)
+        assert zone_clock(ny, zone_utc(ny, t)) == t
+    }
+    // Public `parse_to_local` path with identity and +3600 `to_local`.
+    let body = "${p_ny_zone()}\n${p_wrap_event("DTSTART;TZID=America/New_York:20071104T013000")}"
+    let from = tidebar.date.Date.new(2007, 11, 3)
+    let to = tidebar.date.Date.new(2007, 11, 6)
+    let r0 = parse_to_local(body, from, to, p_identity)
+    assert r0.len() == 1 && p_clock_of(r0[0].start) == "5:30"
+    let r1 = parse_to_local(body, from, to, p_plus_3600)
+    assert r1.len() == 1 && p_clock_of(r1[0].start) == "6:30"
+}
+
+test "ics: utc_does_not_follow_the_clocks_here" {
+    let t = "BEGIN:VEVENT\nDTSTART:20261019T130000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT"
+    let evs = parse_to_local(t, tidebar.date.Date.new(2026, 10, 19), tidebar.date.Date.new(2026, 10, 31), p_here_2h_to_1h)
+    let hours: Vec<i64> = []
+    for e in evs { hours.push(tidebar.date.minutes(e.start) / 60) }
+    assert hours == [15, 14]
+    assert evs.len() == 2
+    assert evs[0].start == tidebar.date.Date.new(2026, 10, 19).at(15 * 60)
+    assert evs[1].start == tidebar.date.Date.new(2026, 10, 26).at(14 * 60)
+    assert evs[1].date == tidebar.date.Date.new(2026, 10, 26)
+    assert evs[1].minutes == .Some(14 * 60)
+}
+
+test "ics: an_event_takes_as_long_on_the_day_the_clocks_change" {
+    let spring = tidebar.date.Date.new(2026, 3, 29)
+    for end in ["DTEND:20260328T013000Z", "DURATION:PT1H"] {
+        let body = p_wrap_event("DTSTART:20260328T003000Z\n${end}\nRRULE:FREQ=DAILY;COUNT=3")
+        let evs = parse_to_local(body, spring.add(-2), spring.add(2), p_ahead_1_to_2)
+        assert p_span_clocks(evs) == ["1:30 \u{2013} 2:30", "1:30 \u{2013} 3:30", "2:30 \u{2013} 3:30"]
+        assert (evs[0].end - evs[0].start) == 3600
+        assert (evs[1].end - evs[1].start) == 7200
+        assert (evs[2].end - evs[2].start) == 3600
+    }
+    let autumn = tidebar.date.Date.new(2026, 10, 25)
+    let autumn_body = p_wrap_event("DTSTART:20261024T000000Z\nDTEND:20261024T030000Z\nRDATE:20261025T000000Z,20261026T000000Z")
+    let ar = parse_to_local(autumn_body, autumn.add(-2), autumn.add(2), p_ahead_2_to_1)
+    assert p_span_clocks(ar) == ["2:00 \u{2013} 5:00", "2:00 \u{2013} 4:00", "1:00 \u{2013} 4:00"]
+    assert (ar[1].end - ar[1].start) == 2 * 3600
+    let day_body = p_wrap_event("DTSTART:20260328T100000Z\nDURATION:P1D")
+    let dr = parse_to_local(day_body, spring.add(-2), spring.add(2), p_ahead_1_to_2)
+    assert p_span_clocks(dr) == ["11:00 \u{2013} 11:00"]
+    assert (dr[0].end - dr[0].start) == DAY
+}
+
+test "ics: parity non-linear to_local on until exdate and recurrence" {
+    let from = tidebar.date.Date.new(2026, 10, 20)
+    let to = tidebar.date.Date.new(2026, 10, 28)
+
+    // Floating DTSTART: UTC UNTIL is translated by `to_local` (`u - 3600` after cut).
+    let t1 = "BEGIN:VEVENT\nDTSTART:20261022T120000\nRRULE:FREQ=DAILY;UNTIL=20261025T120000Z\nEND:VEVENT"
+    let r1 = parse_to_local(t1, from, to, p_shift_plus_to_minus)
+    assert r1.len() == 3
+    assert r1[0].start == tidebar.date.Date.new(2026, 10, 22).at(720)
+    assert r1[1].start == tidebar.date.Date.new(2026, 10, 23).at(720)
+    assert r1[2].start == tidebar.date.Date.new(2026, 10, 24).at(720)
+
+    // EXDATE and RECURRENCE-ID with `Z` suffix are mapped through `to_local` before matching.
+    let t2 = "BEGIN:VEVENT\nUID:a\nSUMMARY:Base\nDTSTART:20261024T120000Z\nRRULE:FREQ=DAILY;COUNT=4\nEXDATE:20261025T120000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nSUMMARY:Moved\nRECURRENCE-ID:20261026T120000Z\nDTSTART:20261026T150000Z\nEND:VEVENT"
+    let r2 = parse_to_local(t2, from, to, p_shift_plus_to_minus)
+    assert r2.len() == 3
+    assert r2[0].title == "Base" && r2[0].start == 1792846800
+    assert r2[1].title == "Moved" && r2[1].start == 1793023200
+    assert r2[2].title == "Base" && r2[2].start == 1793098800
+
+    // Lowercase `z` suffix follows the same non-linear `to_local` conversion.
+    let t3 = "BEGIN:VEVENT\nDTSTART:20261025T010000z\nDTEND:20261025T020000Z\nEND:VEVENT"
+    let r3 = parse_to_local(t3, from, to, p_shift_plus_to_minus)
+    assert r3.len() == 1
+    assert r3[0].start == 1792886400 && r3[0].end == 1792890000
+    assert r3[0].minutes == .Some(0)
+
+    // Capturing closure over an explicit piecewise table gives identical results.
+    let pts: Vec<i64> = [tidebar.date.Date.new(2026, 10, 25).days() * DAY]
+    let offs: Vec<i64> = [3600i64, -3600]
+    let r4 = parse_to_local(t2, from, to, { u => p_tl_steps(u, pts.view_of(), offs.view_of()) })
+    assert r4 == r2
+}
+
+test "ics: parity non-linear to_local on tzid until and periods" {
+    let body = "${p_ny_zone()}\nBEGIN:VEVENT\nUID:z\nSUMMARY:Zed\nDTSTART;TZID=America/New_York:20260307T120000\nDURATION:PT1H\nRRULE:FREQ=DAILY;UNTIL=20260310T160000Z\nEXDATE;TZID=America/New_York:20260309T120000\nRDATE;TZID=America/New_York;VALUE=PERIOD:20260308T120000/P1D,20260308T013000/PT2H,20260308T030000Z/PT1H\nRDATE:20260311T120000/PT1H\nEND:VEVENT"
+    let evs = parse_to_local(body, tidebar.date.Date.new(2026, 3, 6), tidebar.date.Date.new(2026, 3, 13), p_spring_local_cut)
+    let want: Vec<(i64, i64)> = [
+        (1772910000i64, 1772913600),
+        (1772946000, 1772949600),
+        (1772955000, 1772962200),
+        (1772989200, 1773075600),
+        (1773162000, 1773165600),
+        (1773230400, 1773234000)
+    ]
+    assert evs.len() == want.len()
+    for i in 0..want.len() {
+        assert evs[i].start == want[i].0
+        assert evs[i].end == want[i].1
+        assert evs[i].title == "Zed"
+    }
+
+    // Linear `parse` and `parse_to_local` with a linear closure must agree on fixed offsets.
+    for off in [-330i64, 0, 60, 345] {
+        let a = parse(body, tidebar.date.Date.new(2026, 3, 6), tidebar.date.Date.new(2026, 3, 13), off)
+        let b = parse_to_local(body, tidebar.date.Date.new(2026, 3, 6), tidebar.date.Date.new(2026, 3, 13), { u => u + off * 60 })
+        assert a == b
+    }
+
+    // `to_local` wraps `z.utc(start) + len` before applying period offset (`u` is before cut, `u + len` after).
+    let tper = "BEGIN:VEVENT\nSUMMARY:P\nDTSTART:20261020T080000Z\nRDATE:20261024T233000Z/PT2H\nEND:VEVENT"
+    let rper = parse_to_local(tper, tidebar.date.Date.new(2026, 10, 19), tidebar.date.Date.new(2026, 10, 28), p_shift_plus_to_minus)
+    assert rper.len() == 2
+    assert rper[1].start == 1792888200 && rper[1].end == 1792888200
+}

@@ -15,6 +15,7 @@
   - 新增 `.github/workflows/blood-scan.yml`（HOL `blood-scanner` 静态安全扫描与向 HOL 上报）；
   - GitHub 仓库补充 `blood`、`blood-lang` 等主题标签、英文描述与 Blood 官方链接；新增 `.bloodpkg.json`（BloodPkg 分类提示 `User interface`），供 BloodPkg 自动索引收录使用。
 - **英文 README 与界面截图**：新增英文 `README.md`（原中文说明迁移至 `README.zh-CN.md` 并保持同步链接），补充由 `--render` 离屏生成的真实界面截图。
+- **Wave 1 批 1 纯逻辑对齐**：搜索 `fold`/`accent` 对齐 Smooth v0.7.1（拉丁/希腊/阿拉伯/波斯映射、阿拉伯-印度数字、Tatweel/短元音/ZWNJ）；日期新增 `week_start_on`（保留旧 `week_start`）、`layout` 新增 `follow_room`、`shapes` 新增 `Rect.mirror`、新增只读区域参数 `sysregion` 模块（`zero_digit`/`first_day`）；ICS 新增支持非线性 `to_local` 回调的 `parse_to_local` 及上游月度规则/DST 平价测试向量（保留原 4 参 `parse` 签名）。上述新接口暂未全部接入生产 UI。
 
 ### Changed
 

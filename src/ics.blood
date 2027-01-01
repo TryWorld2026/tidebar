@@ -11,6 +11,10 @@ namespace tidebar.ics
 //   inclusive (`start`/`end` are civil dates; upstream `to` is exclusive, so we
 //   pass `end.add(1)` as the exclusive bound). `offset` is LOCAL minus UTC in
 //   minutes and replaces upstream's `to_local` closure (`u -> u + offset * 60`).
+// - `parse_to_local(text, start, end, to_local)` is the same listing with an
+//   arbitrary `to_local` callback turning UTC seconds into local seconds, as in
+//   upstream `ics::events` (so occurrences on different sides of a clock change
+//   get different offsets).
 // - `Event.date` is the local start date, `Event.minutes` is minutes after local
 //   midnight for timed events and `.None` for whole-day events. `start`/`end` are
 //   local seconds; `location` maps upstream `place`; `url` holds the video-call
@@ -693,7 +697,7 @@ priv fn zone_until(rule: str, from: i64) -> i64 {
     st.t
 }
 
-priv fn event_until(rule: str, zone: i64, zones: [Zone], off_secs: i64) -> i64 {
+priv fn event_until(rule: str, zone: i64, zones: [Zone], to_local: i64 -> i64) -> i64 {
     let uv = rule_get(rule, "UNTIL") ?? return i64.MAX
     let st = stamp(uv) ?? return i64.MAX
     if st.day { return st.t + DAY - 1 }
@@ -701,16 +705,16 @@ priv fn event_until(rule: str, zone: i64, zones: [Zone], off_secs: i64) -> i64 {
         if zone >= 0 {
             if zone.to_u64() < zones.len() { return zone_clock(zones[zone.to_u64()], st.t) }
         }
-        return st.t + off_secs
+        return to_local(st.t)
     }
     st.t
 }
 
-priv fn here_of(t: i64, zone: i64, zones: [Zone], off_secs: i64) -> i64 {
+priv fn here_of(t: i64, zone: i64, zones: [Zone], to_local: i64 -> i64) -> i64 {
     if zone < 0 { return t }
     let zi = zone.to_u64()
     if zi >= zones.len() { return t }
-    zone_utc(zones[zi], t) + off_secs
+    to_local(zone_utc(zones[zi], t))
 }
 
 priv fn read_time(params: str, val: str, zones: [Zone]) -> Option<ReadT> {
@@ -732,12 +736,12 @@ priv fn read_time(params: str, val: str, zones: [Zone]) -> Option<ReadT> {
     .Some(ReadT { t: st.t, day: st.day, zone: zone })
 }
 
-priv fn read_local(params: str, val: str, zones: [Zone], off_secs: i64) -> Option<i64> {
+priv fn read_local(params: str, val: str, zones: [Zone], to_local: i64 -> i64) -> Option<i64> {
     let r = read_time(params, val, zones) ?? return .None
-    .Some(here_of(r.t, r.zone, zones, off_secs))
+    .Some(here_of(r.t, r.zone, zones, to_local))
 }
 
-priv fn read_extra(params: str, v: str, zones: [Zone], off_secs: i64) -> Option<Extra> {
+priv fn read_extra(params: str, v: str, zones: [Zone], to_local: i64 -> i64) -> Option<Extra> {
     let pair = split_once_pair(v, 47u8)
     let from_s = if pair is .Some(p) { p.0.clone() } else { v }
     let until_s: Option<str> = if pair is .Some(p) { .Some(p.1.clone()) } else { .None }
@@ -755,7 +759,7 @@ priv fn read_extra(params: str, v: str, zones: [Zone], off_secs: i64) -> Option<
             let nom = duration_secs(head) ?? 0
             let nominal = if nom < len { nom } else { len }
             let e = if zone >= 0 && zone.to_u64() < zones.len() {
-                zone_utc(zones[zone.to_u64()], start + nominal) + off_secs + len - nominal
+                to_local(zone_utc(zones[zone.to_u64()], start + nominal) + len - nominal)
             } else {
                 start + len
             }
@@ -765,10 +769,10 @@ priv fn read_extra(params: str, v: str, zones: [Zone], off_secs: i64) -> Option<
             let later = if zone >= 0 && zone.to_u64() < zones.len() && er.zone >= 0 && er.zone.to_u64() < zones.len() {
                 zone_utc(zones[zone.to_u64()], start) < zone_utc(zones[er.zone.to_u64()], er.t)
             } else {
-                here_of(start, zone, zones, off_secs) < here_of(er.t, er.zone, zones, off_secs)
+                here_of(start, zone, zones, to_local) < here_of(er.t, er.zone, zones, to_local)
             }
             if er.day || !later { return .None }
-            end_opt = .Some(here_of(er.t, er.zone, zones, off_secs))
+            end_opt = .Some(here_of(er.t, er.zone, zones, to_local))
         }
     }
     .Some(Extra { start: start, zone: zone, end: end_opt })
@@ -1119,10 +1123,10 @@ priv fn uid_key(uid: str, t: i64) -> str {
     "${uid.len()}:${uid}#${t}"
 }
 
-priv fn make_span(t: i64, zone: i64, zones: [Zone], off_secs: i64, real: Option<i64>, len: i64) -> Span {
-    let s = here_of(t, zone, zones, off_secs)
+priv fn make_span(t: i64, zone: i64, zones: [Zone], to_local: i64 -> i64, real: Option<i64>, len: i64) -> Span {
+    let s = here_of(t, zone, zones, to_local)
     let e = if real is .Some(rv) && zone >= 0 && zone.to_u64() < zones.len() {
-        zone_utc(zones[zone.to_u64()], t) + rv + off_secs
+        to_local(zone_utc(zones[zone.to_u64()], t) + rv)
     } else {
         s + len
     }
@@ -1132,10 +1136,24 @@ priv fn make_span(t: i64, zone: i64, zones: [Zone], off_secs: i64, real: Option<
 /// Lists everything touching `start..=end` (inclusive days). `offset` is LOCAL minus
 /// UTC in minutes (`ics::events` with `to_local` = `u -> u + offset * 60`).
 pub fn parse(text: str, start: tidebar.date.Date, end: tidebar.date.Date, offset: i64) -> Vec<Event> {
-    let out: Vec<Event> = []
-    if end.days() < start.days() { return out }
     let off_min = std.num.clamp(offset, -1_000_000_000, 1_000_000_000)
     let off_secs = off_min * 60
+    parse_impl(text, start, end, { u => u + off_secs })
+}
+
+/// Lists everything touching `start..=end` (inclusive days) with a non-linear
+/// `to_local` callback (`ics::events` with `to_local: &dyn Fn(i64) -> i64`).
+/// `to_local` takes UTC seconds and returns local seconds; it is applied to UTC
+/// occurrences, to each occurrence's UTC instant after converting from its
+/// VTIMEZONE, to UTC `UNTIL` of floating-time rules, and inside period end times
+/// (`to_local(zone_utc + elapsed)`), exactly as upstream `events`.
+pub fn parse_to_local(text: str, start: tidebar.date.Date, end: tidebar.date.Date, to_local: i64 -> i64) -> Vec<Event> {
+    parse_impl(text, start, end, to_local)
+}
+
+priv fn parse_impl(text: str, start: tidebar.date.Date, end: tidebar.date.Date, to_local: i64 -> i64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    if end.days() < start.days() { return out }
     let unfolded = unfold(text)
     let lo = start.days() * DAY
     let hi = end.add(1).days() * DAY
@@ -1203,14 +1221,14 @@ pub fn parse(text: str, start: tidebar.date.Date, end: tidebar.date.Date, offset
             cur.rule = std.text.ascii_upper_str(p.val)
         } else if p.name == "EXDATE" {
             for v in p.val.split(",") {
-                if read_local(p.params, v, zones, off_secs) is .Some(lt) { cur.skip.push(lt) }
+                if read_local(p.params, v, zones, to_local) is .Some(lt) { cur.skip.push(lt) }
             }
         } else if p.name == "RDATE" {
             for v in p.val.split(",") {
-                if read_extra(p.params, v, zones, off_secs) is .Some(ex) { cur.more.push(move ex) }
+                if read_extra(p.params, v, zones, to_local) is .Some(ex) { cur.more.push(move ex) }
             }
         } else if p.name == "RECURRENCE-ID" {
-            let rid = read_local(p.params, p.val, zones, off_secs)
+            let rid = read_local(p.params, p.val, zones, to_local)
             cur.has_rid = rid.is_some()
             if rid is .Some(rt) { cur.recurrence_id = rt }
         } else if p.name == "UID" {
@@ -1232,9 +1250,9 @@ pub fn parse(text: str, start: tidebar.date.Date, end: tidebar.date.Date, offset
         let first = r.start_t
         let all_day = r.start_day
         let zone = r.start_zone
-        let start_loc = here_of(first, zone, zones, off_secs)
+        let start_loc = here_of(first, zone, zones, to_local)
         let end_abs = if r.has_end {
-            here_of(r.end_t, r.end_zone, zones, off_secs)
+            here_of(r.end_t, r.end_zone, zones, to_local)
         } else if r.length is .Some(l) {
             start_loc + l
         } else {
@@ -1257,21 +1275,21 @@ pub fn parse(text: str, start: tidebar.date.Date, end: tidebar.date.Date, offset
 
         let spans: Vec<Span> = []
         if r.rule.is_empty() || r.has_rid {
-            spans.push(make_span(first, zone, zones, off_secs, real, len))
+            spans.push(make_span(first, zone, zones, to_local, real, len))
         } else {
-            let until = event_until(r.rule, zone, zones, off_secs)
+            let until = event_until(r.rule, zone, zones, to_local)
             let rlo = sat_sub(sat_sub(lo, len), APART)
             let rhi = sat_add(hi, APART)
             let emitted = repeat(r.rule, first, rlo, rhi, until, mut steps)
             for t in emitted {
-                spans.push(make_span(t, zone, zones, off_secs, real, len))
+                spans.push(make_span(t, zone, zones, to_local, real, len))
             }
         }
         for d in r.more {
             if d.end is .Some(e_end) {
-                spans.push(Span { start: here_of(d.start, d.zone, zones, off_secs), end: e_end, period: true })
+                spans.push(Span { start: here_of(d.start, d.zone, zones, to_local), end: e_end, period: true })
             } else {
-                spans.push(make_span(d.start, d.zone, zones, off_secs, real, len))
+                spans.push(make_span(d.start, d.zone, zones, to_local, real, len))
             }
         }
         spans.sort_by(span_cmp)

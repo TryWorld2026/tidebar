@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Smooth v0.7.1 `crates/platform/src/util.rs` `region` / `zero_digit` / `first_day`
+// (upstream commit 0b93af734ee2cc3ff02f89d10e24eb874bd22107 against 1f8b2cc07c88b0a524974bae6487ce537c1d9786).
+// Original authors: fursonek and contributors. Smooth and this port are GPL-3.0-only.
+//
+// Port conventions:
+// - A Rust `char` is returned as its Unicode scalar value `u32` (`Option<u32>`), matching the
+//   `u32` scalar convention of `layouts.blood` and `search.blood` (`for c in s.chars() { let u: u32 = c }`).
+// - Rust `usize` (`first_day`, `usize::from_str`) maps to `u64` (64-bit Windows `usize`), matching `date.blood`.
+// - Pure helpers `zero_digit_for` and `first_day_for` take explicit region strings for deterministic
+//   testing; `zero_digit` and `first_day` are thin `GetLocaleInfoEx` wrappers with `PCWSTR::null()` (locale = 0).
+// - `LCTYPE` constants verified against `windows-0.62.2` `Win32::Globalization` and a kernel32
+//   `GetLocaleInfoEx` probe: `LOCALE_SISO639LANGNAME = 89 (0x59)`, `LOCALE_SNATIVEDIGITS = 19 (0x13)`,
+//   `LOCALE_IFIRSTDAYOFWEEK = 4108 (0x100C)`, `LOCALE_IDIGITSUBSTITUTION = 4116 (0x1014)`.
+//   `LOCALE_IFIRSTDAYOFWEEK` uses 0 = Monday … 6 = Sunday, so it feeds `Date.week_start_on` directly.
+namespace tidebar.sysregion
+
+pub shareable extern service SysRegion {
+    priv fn locale_info(locale: u64, what: u32, @ptr mut buf: [u16], cch: i32) -> i32 = "GetLocaleInfoEx"
+}
+
+priv const LOCALE_SISO639LANGNAME: u32 = 89u32
+priv const LOCALE_SNATIVEDIGITS: u32 = 19u32
+priv const LOCALE_IFIRSTDAYOFWEEK: u32 = 4108u32
+priv const LOCALE_IDIGITSUBSTITUTION: u32 = 4116u32
+
+/// `String::from_utf16_lossy` on a fixed buffer up to its first NUL terminator (or `buf.len()`).
+priv fn utf16_lossy(buf: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = buf.len()
+    while i < n {
+        let u = buf[i].to_u32()
+        if u == 0u32 { break }
+        i += 1u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i < n {
+                let low = buf[i].to_u32()
+                if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                    out.push_scalar(0x10000u32 + ((u - 0xD800u32) * 1024u32) + (low - 0xDC00u32))
+                    i += 1u64
+                    continue
+                }
+            }
+            out.push_scalar(0xFFFDu32)
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+/// Pure logic of Smooth v0.7.1 `zero_digit(language)`: given the values `region` returns for
+/// `LOCALE_SISO639LANGNAME`, `LOCALE_IDIGITSUBSTITUTION` and `LOCALE_SNATIVEDIGITS`, returns the first
+/// native digit unless digit substitution is `"1"` (then `'0'` = U+0030 = `48`), or `.None` when
+/// `region_lang != language` or `native_digits` is empty.
+pub fn zero_digit_for(language: str, region_lang: str, substitution: str, native_digits: str) -> Option<u32> {
+    if region_lang != language { return .None }
+    let plain = substitution == "1"
+    for c in native_digits.chars() {
+        let u: u32 = c
+        return .Some(if plain { 48u32 } else { u })
+    }
+    .None
+}
+
+/// Pure logic of Smooth v0.7.1 `first_day()`: Rust `text.parse::<usize>().unwrap_or(0)` on 64-bit `usize`.
+/// Accepts an optional leading `+` followed by one or more ASCII digits `0..=9` with value at most
+/// `u64::MAX` (`18446744073709551615`, leading zeros allowed); rejects `-`, whitespace, non-ASCII
+/// digits and overflow, returning `0` on any parse error.
+pub fn first_day_for(text: str) -> u64 {
+    let n = text.len()
+    let i: u64 = if n > 0u64 && text.byte(0) == 43u8 { 1u64 } else { 0u64 }
+    if i >= n { return 0u64 }
+    let acc: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return 0u64 }
+        let d = (b - 48u8).to_u64()
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+            return 0u64
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+/// Smooth v0.7.1 private `region(what)` (`region_value` here because `region` is a Blood keyword):
+/// user region setting via `GetLocaleInfoEx(NULL, what, buf, 80)`.
+priv fn region_value(what: u32) -> str needs { SysRegion } {
+    let buf = Vec.filled<u16>(80, 0u16)
+    let _ = SysRegion.locale_info(0u64, what, mut buf, 80i32)
+    utf16_lossy(buf)
+}
+
+/// Smooth v0.7.1 `zero_digit(language) -> Option<char>` (`u32` scalar here): Windows region digits
+/// only when the region's ISO 639 language code equals `language`.
+pub fn zero_digit(language: str) -> Option<u32> needs { SysRegion } {
+    let rl = region_value(LOCALE_SISO639LANGNAME)
+    if rl != language { return .None }
+    let sub = region_value(LOCALE_IDIGITSUBSTITUTION)
+    let nd = region_value(LOCALE_SNATIVEDIGITS)
+    zero_digit_for(language, rl, sub, nd)
+}
+
+/// Smooth v0.7.1 `first_day() -> usize` (`u64` here): day a week begins with where the user is
+/// (`0` = Monday … `6` = Sunday), `0` on parse failure.
+pub fn first_day() -> u64 needs { SysRegion } {
+    first_day_for(region_value(LOCALE_IFIRSTDAYOFWEEK))
+}
