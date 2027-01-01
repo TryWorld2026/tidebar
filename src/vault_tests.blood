@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// Tests for `tidebar.vault`. Only synthetic byte strings (never real secrets, cookies, or user files) are sealed.
+/// Plaintext bytes and protected blobs are NEVER printed; tests assert byte equality or hashes only.
+/// Process environment is never mutated: environment branches are tested via pure `*_for` variants and
+/// scoped `std.sys.Env` layers (`Env.Empty` / `Env.Fixed`), and filesystem tests use `TempDir` or `MemFs`.
+namespace tidebar.vault
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn expect_ok_eq(r: Result<Vec<u8>, VaultError>, want: [u8]) -> bool {
+    match r {
+        .Ok(v) => bytes_eq(v, want),
+        .Err(_) => false,
+    }
+}
+
+priv fn contains_sub(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if hay.len() < needle.len() { return false }
+    let i: u64 = 0u64
+    while i + needle.len() <= hay.len() {
+        if bytes_eq(hay[i..i + needle.len()], needle) { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Deterministic pure mock protect/unprotect ("MOCKP1:" + XOR 0xA5 bijection) for envelope/branch tests.
+
+priv fn mock_seal_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x4du8, 0x4fu8, 0x43u8, 0x4bu8, 0x50u8, 0x31u8, 0x3au8]
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push(b[i] ^ 0xa5u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mock_protect(b: [u8]) -> Option<Vec<u8>> {
+    .Some(mock_seal_bytes(b))
+}
+
+priv fn mock_protect_none(b: [u8]) -> Option<Vec<u8>> {
+    .None
+}
+
+priv fn mock_unprotect(b: [u8]) -> Option<Vec<u8>> {
+    if b.len() < 7u64 { return .None }
+    if b[0] != 0x4du8 || b[1] != 0x4fu8 || b[2] != 0x43u8 || b[3] != 0x4bu8 || b[4] != 0x50u8 || b[5] != 0x31u8 || b[6] != 0x3au8 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 7u64
+    while i < b.len() {
+        out.push(b[i] ^ 0xa5u8)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn mock_unprotect_none(b: [u8]) -> Option<Vec<u8>> {
+    .None
+}
+
+priv fn mock_identity(b: [u8]) -> Option<Vec<u8>> {
+    .Some(b.to_vec())
+}
+
+priv fn synth_bytes(n: u64, salt: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        // Includes 0x00 NUL bytes regularly and deterministic high bytes; never real secrets.
+        let v = ((i * 73u64 + salt.to_u64() * 19u64 + 11u64) % 251u64).to_u8() ^ salt
+        if i % 5u64 == 0u64 { out.push(0u8) } else { out.push(v) }
+        i += 1u64
+    }
+    out
+}
+
+test "vault: upstream only_what_is_sealed_is_opened ported 1:1 with real DPAPI" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            provide { std.Unsafe, VaultCrypt } {
+                let plain = std.bytes.of_str("a secret")
+                    let secret6 = std.bytes.of_str("secret")
+                    let sealed = seal(plain.clone())
+                    assert bytes_eq(sealed.slice(0, MARK_SIZE), mark()) && !contains_sub(sealed, secret6)
+                    assert expect_ok_eq(unseal(sealed.clone()), plain)
+                    let brackets = std.bytes.of_str("[]")
+                    assert expect_ok_eq(unseal(brackets.clone()), brackets)
+                    assert unseal(sealed.slice(0, sealed.len() - 4u64)).is_err()
+
+                    let tmp = std.r#test.TempDir.with_prefix("tidebar-vault21-upstream")?
+                    defer std.r#test.TempDir.close_quiet(move tmp)
+                    let file = tmp.join("smooth-vault.bin")?
+                    std.sys.Fs.write(file, sealed)?
+                    assert expect_ok_eq(read(file), plain)
+                    open_up(file)
+                let after = std.sys.Fs.read(file)?
+                assert bytes_eq(after, plain)
+            }
+        }
+    }
+}
+
+test "vault: MARK exact 16 bytes byte-by-byte and 0x0A last byte" {
+    let m = mark()
+    assert MARK_SIZE == 16u64
+    assert m.len() == 16u64
+    let want: Vec<u8> = [
+        0x53u8, 0x6du8, 0x6fu8, 0x6fu8, 0x74u8, 0x68u8, 0x20u8, 0x73u8,
+        0x65u8, 0x61u8, 0x6cu8, 0x65u8, 0x64u8, 0x20u8, 0x31u8, 0x0au8,
+    ]
+    assert bytes_eq(m, want)
+    assert m[15] == 10u8 && m[15] == 0x0au8
+    assert m[14] == 49u8 // ASCII '1', NOT carriage return or CR+LF line ending
+}
+
+test "vault: seal_for home_set true pass-through never protects" {
+    for n in [0u64, 1u64, 16u64, 64u64] {
+        let p = synth_bytes(n, 3u8)
+        let got = seal_for(true, p.clone(), mock_protect)
+        assert bytes_eq(got, p)
+    }
+    // MARK-prefixed plain input with home_set=true is also untouched (no extra MARK prepended).
+    let m = mark()
+    let already = with_mark(mock_seal_bytes(std.bytes.of_str("abc")))
+    assert bytes_eq(seal_for(true, already.clone(), mock_protect), already)
+    // Empty input stays empty: if protect ran, output would start with 16-byte MARK instead of empty.
+    assert seal_for(true, [], mock_protect).is_empty()
+}
+
+test "vault: seal_for home_set false branch mock envelope and fallback" {
+    for n in [0u64, 1u64, 7u64, 15u64, 16u64, 17u64, 64u64, 128u64] {
+        let p = synth_bytes(n, 9u8)
+        let got = seal_for(false, p.clone(), mock_protect)
+        assert got.len() == MARK_SIZE + n + 7u64
+        assert bytes_eq(got.slice(0, MARK_SIZE), mark())
+        assert bytes_eq(got.slice(MARK_SIZE, got.len()), mock_seal_bytes(p))
+        // Mock roundtrip through pure unseal.
+        assert expect_ok_eq(unseal_for(move got, mock_unprotect), p)
+        // Protect failure falls back to original plain bytes unchanged (upstream map_or(plain, ...)).
+        let failed = seal_for(false, p.clone(), mock_protect_none)
+        assert bytes_eq(failed, p)
+        assert bytes_eq(seal_for(true, p.clone(), mock_protect_none), p)
+    }
+    // Non-MARK input to unseal passes through without invoking unprotect (mock_unprotect_none would fail if called).
+    let raw = std.bytes.of_str("Smooth sealed 2\r\nnot ours")
+    assert expect_ok_eq(unseal_for(raw.clone(), mock_unprotect_none), raw)
+}
+
+test "vault: unseal_for prefix boundary double MARK and failure semantics" {
+    // Partial MARK prefixes of length 0..15 are NOT a prefix match -> pass through raw, unprotect NOT called.
+    let m = mark()
+    for cut in 0u64..16u64 {
+        let partial = m.slice(0, cut)
+        assert expect_ok_eq(unseal_for(partial.clone(), mock_unprotect_none), partial)
+    }
+    // CRLF or missing LF near-miss prefix is NOT MARK.
+    let crlf = std.bytes.of_str("Smooth sealed 1\r\n")
+    assert expect_ok_eq(unseal_for(crlf.clone(), mock_unprotect_none), crlf)
+
+    // MARK alone (16 bytes, empty body): unprotect IS called on empty body.
+    assert unseal_for(m.clone(), mock_unprotect).is_err()
+    assert expect_ok_eq(unseal_for(m.clone(), mock_identity), [])
+
+    // Valid MARK + garbage body fails cleanly via unprotect returning None.
+    let mut_g = with_mark([0u8, 1u8, 255u8, 10u8])
+    assert unseal_for(move mut_g, mock_unprotect) is .Err(.InvalidData)
+
+    // Single MARK around mock frame succeeds with matching mock unprotect (exact roundtrip).
+    let single = with_mark(mock_seal_bytes(std.bytes.of_str("x")))
+    assert expect_ok_eq(unseal_for(move single, mock_unprotect), std.bytes.of_str("x"))
+    // Double MARK strips exactly ONE MARK before calling unprotect: remaining body still starts with MARK -> mock rejects.
+    let inner = with_mark(with_mark(mock_seal_bytes(std.bytes.of_str("x"))))
+    assert unseal_for(move inner, mock_unprotect) is .Err(.InvalidData)
+
+    // Truncating into the 7-byte mock frame tag leaves an incomplete tag -> unprotect fails cleanly.
+    let short_tag = with_mark([0x4du8, 0x4fu8, 0x43u8])
+    assert unseal_for(move short_tag, mock_unprotect) is .Err(.InvalidData)
+    // Truncating tail payload of a prefix-tagged mock yields remaining valid mock body (mock has no length tag;
+    // real DPAPI integrity rejection on truncated blobs is asserted in the real-DPAPI tests above).
+    let full = seal_for(false, std.bytes.of_str("hello"), mock_protect)
+    assert expect_ok_eq(unseal_for(full.slice(0, full.len() - 1u64), mock_unprotect), std.bytes.of_str("hell"))
+}
+
+test "vault: real DPAPI roundtrip lengths 0 1 15 16 17 and embedded NULs" {
+    provide { std.Unsafe } {
+        provide { VaultCrypt } {
+            for n in [0u64, 1u64, 2u64, 15u64, 16u64, 17u64] {
+                let p = synth_bytes(n, 0x5au8)
+                let s = seal_real_for(false, p.clone())
+                assert bytes_eq(s.slice(0, MARK_SIZE), mark())
+                assert expect_ok_eq(unseal(move s), p)
+            }
+            // Explicit NUL-heavy and synthetic token strings (never printed).
+            let with_nuls: Vec<u8> = [0u8, 0u8, 0u8, 65u8, 0u8, 255u8, 0u8]
+            assert expect_ok_eq(unseal(seal_real_for(false, with_nuls.clone())), with_nuls)
+            let tok = std.bytes.of_str("synthetic-token-0123")
+            let ts = seal_real_for(false, tok.clone())
+            assert !contains_sub(ts, tok)
+            assert expect_ok_eq(unseal(ts), tok)
+        }
+    }
+}
+
+test "vault: real DPAPI roundtrip lengths 64 256 1024 and public Env layers" {
+    provide { std.Unsafe } {
+        provide { VaultCrypt } {
+            for n in [64u64, 256u64, 1024u64] {
+                let p = synth_bytes(n, 0xc3u8)
+                assert expect_ok_eq(unseal(seal_real_for(false, p.clone())), p)
+            }
+            // Public seal() with SMOOTH_HOME absent (Env.Empty) seals; with SMOOTH_HOME present passes through.
+            let p = std.bytes.of_str("synthetic-token-0123")
+            provide { std.sys.Env.Empty } {
+                let s1 = seal(p.clone())
+                assert bytes_eq(s1.slice(0, MARK_SIZE), mark())
+                assert !bytes_eq(s1, p)
+                assert expect_ok_eq(unseal(move s1), p)
+                // unseal of non-MARK raw data returns raw unchanged.
+                assert expect_ok_eq(unseal(p.clone()), p)
+            }
+            let map = std.sys.EnvMap.from([("SMOOTH_HOME", "E:\\synthetic-home")])?
+            provide { std.sys.Env.Fixed(move map) } {
+                let s2 = seal(p.clone())
+                assert bytes_eq(s2, p)
+            }
+        }
+    }
+}
+
+test "vault: real DPAPI tamper corruption and non-DPAPI blobs fail cleanly" {
+    provide { std.Unsafe } {
+        provide { VaultCrypt } {
+            // Valid MARK + non-DPAPI garbage bytes.
+            assert unseal(with_mark([1u8, 2u8, 3u8])).is_err()
+            assert unseal(with_mark([])).is_err()
+            assert unseal(with_mark(synth_bytes(96u64, 0x77u8))).is_err()
+            // Valid MARK prefix + ASCII text after prefix.
+            let ascii_tail = std.bytes.of_str("Smooth sealed 1\nnot-a-dpapi-blob")
+            assert unseal(move ascii_tail).is_err()
+
+            // Flip one byte near the end of real DPAPI ciphertext -> integrity failure (clean Err, no panic).
+            let p = std.bytes.of_str("synthetic-tamper-check")
+            let s = seal_real_for(false, move p)
+            assert s.len() > MARK_SIZE + 16u64
+            for pos in [MARK_SIZE, s.len() - 8u64, s.len() - 1u64] {
+                let bad = s.clone()
+                bad[pos] = bad[pos] ^ 0x01u8
+                assert unseal(move bad).is_err()
+            }
+        }
+    }
+}
+
+test "vault: data_dir_for data_dir and ours path component boundaries" {
+    assert data_dir_for(.Some("D:\\home"), .Some("C:\\lad"), "C:\\tmp") == "D:\\home"
+    assert data_dir_for(.Some(""), .Some("C:\\lad"), "C:\\tmp") == ""
+    assert data_dir_for(.None, .Some("C:\\lad"), "C:\\tmp") == "C:\\lad\\Smooth"
+    assert data_dir_for(.None, .None, "C:\\tmp") == "C:\\tmp\\Smooth"
+
+    let dir = "C:\\Users\\u\\AppData\\Local\\Smooth"
+    assert ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\stash", dir)
+    assert ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\stash\\", dir)
+    assert ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\stash\\sub\\a.png", dir)
+    assert ours_in("C:/Users/u/AppData/Local/Smooth/stash/a.png", dir)
+    assert ours_in("c:/Users/u/AppData/Local/Smooth/stash/a.png", dir) // drive letter case-insensitive
+    assert !ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\stash2\\a.png", dir)
+    assert !ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\STASH\\a.png", dir) // component case-sensitive
+    assert !ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\other\\a.png", dir)
+    assert !ours_in("C:\\Users\\u\\AppData\\Local\\Smooth", dir)
+    // Component-wise Path::starts_with does not resolve `..` (matches Rust std on Windows).
+    assert ours_in("C:\\Users\\u\\AppData\\Local\\Smooth\\stash\\..\\a.png", dir)
+    // Trailing separator in data_dir does not double the separator before stash.
+    assert ours_in("C:\\SmoothRoot\\stash\\x", "C:\\SmoothRoot\\")
+
+    let m1 = std.sys.EnvMap.from([("SMOOTH_HOME", "D:\\portable")])?
+    provide { std.sys.Env.Fixed(move m1) } {
+        assert data_dir() == "D:\\portable"
+        assert ours("D:\\portable\\stash\\p.png")
+        assert !ours("D:\\portable\\stash2\\p.png")
+        assert ours_in("D:/portable/stash/./p.png", "D:\\portable")
+    }
+    // Verbatim `\\?\` paths: backslash-only separators and `.` preserved as CurDir (Rust std verbatim rules).
+    assert path_starts_with("\\\\?\\C:\\Smooth\\stash\\x.png", "\\\\?\\C:\\Smooth\\stash")
+    assert !path_starts_with("\\\\?\\C:\\Smooth/.\\stash\\sub", "\\\\?\\C:\\Smooth")
+    assert !path_starts_with("\\\\?\\C:\\Smooth/.\\stash\\sub", "\\\\?\\C:\\Smooth\\stash")
+    assert path_starts_with("\\\\?\\C:\\Smooth\\stash\\.\\a", "\\\\?\\C:\\Smooth\\stash\\.")
+
+    let m2 = std.sys.EnvMap.from([("LOCALAPPDATA", "C:\\lad")])?
+    provide { std.sys.Env.Fixed(move m2) } {
+        assert data_dir() == "C:\\lad\\Smooth"
+        assert ours("C:\\lad\\Smooth\\stash\\p.png")
+        assert !ours("C:\\lad\\Smooth\\other\\p.png")
+    }
+}
+
+test "vault: read read_for open_up and open_up_for on synthetic files" {
+    // In-memory filesystem with mock unprotect: hermetic and deterministic.
+    provide { std.sys.MemFs } {
+        let plain = std.bytes.of_str("synthetic-token-0123")
+        let sealed = seal_for(false, plain.clone(), mock_protect)
+
+        let f1 = "f1.bin"
+        std.sys.Fs.write(f1, sealed)?
+        assert expect_ok_eq(read_for(f1, mock_unprotect), plain)
+        open_up_for(f1, mock_unprotect)
+        assert bytes_eq(std.sys.Fs.read(f1)?, plain)
+        // Idempotent once plain: second open_up does not touch non-MARK content.
+        open_up_for(f1, mock_unprotect)
+        assert bytes_eq(std.sys.Fs.read(f1)?, plain)
+
+        // Non-MARK file passes through unchanged.
+        let f2 = "f2.bin"
+        std.sys.Fs.write(f2, plain)?
+        assert expect_ok_eq(read_for(f2, mock_unprotect), plain)
+        open_up_for(f2, mock_unprotect)
+        assert bytes_eq(std.sys.Fs.read(f2)?, plain)
+
+        // Corrupt MARK+garbage file: read_for Err, open_up_for leaves original bytes intact.
+        let bad = with_mark([9u8, 8u8, 7u8])
+        let f3 = "f3.bin"
+        std.sys.Fs.write(f3, bad)?
+        assert read_for(f3, mock_unprotect).is_err()
+        open_up_for(f3, mock_unprotect)
+        assert bytes_eq(std.sys.Fs.read(f3)?, bad)
+        assert read_for("missing.bin", mock_unprotect) is .Err(.Io)
+    }
+
+    // Real filesystem TempDir with real DPAPI read and lend/open_up on our own synthetic files.
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            provide { std.Unsafe, VaultCrypt } {
+                let tmp = std.r#test.TempDir.with_prefix("tidebar-vault21-io")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let plain = std.bytes.of_str("synthetic-token-0123")
+                let sealed = seal(plain.clone())
+                let f = tmp.join("copied.bin")?
+                std.sys.Fs.write(f, sealed)?
+                assert expect_ok_eq(read(f), plain)
+                // open_up on a sealed file (called directly as upstream test does).
+                open_up(f)
+                assert bytes_eq(std.sys.Fs.read(f)?, plain)
+                // Non-existent path -> Io error, never traps.
+                assert read(tmp.join("nope.bin")?) is .Err(.Io)
+            }
+        }
+    }
+}
